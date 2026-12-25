@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.12.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`，CLI 0.12.0 支持 ProxyJump 目标主机使用 `--agent`（跳板机链仍用各自已保存凭据）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.13.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`，CLI 0.12.0 支持 ProxyJump 目标使用 `--agent`，CLI 0.13.0 新增本地加密的 `export` / `import` 主机库备份恢复：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -30,6 +30,8 @@ GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health
 
 ```sh
 edgessh hosts
+edgessh export ./hosts-backup.json
+EDGESSH_BACKUP_PASSPHRASE='…' edgessh import ./hosts-backup.json --dry-run
 edgessh status
 edgessh exec "日本服务器" --json -- 'uname -a; df -h'
 edgessh exec "日本服务器" --agent -- 'uname -a'
@@ -64,6 +66,24 @@ edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP / `forward` 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+
+## 加密备份与恢复（export/import）
+
+```sh
+export EDGESSH_BACKUP_PASSPHRASE='a-long-unique-passphrase'
+edgessh export ./hosts-backup.json
+edgessh import ./hosts-backup.json --dry-run
+edgessh import ./hosts-backup.json
+```
+
+- `export <file>` 通过现有 API 读取当前工作区的全部主机（含凭据）、每跳跳板机凭据与全部密钥链私钥，在本地用口令派生密钥后加密写入备份文件；文件已存在时必须 `--force` 才覆盖。输入/输出文件上限 32 MiB、最多 200 台主机/100 个密钥链条目。备份文件 JSON envelope 含 `format:"edgessh-backup"`, `version:1`，KDF 固定 `scrypt(N=32768,r=8,p=1,salt)`，使用 `AES-256-GCM`（随机 12 字节 IV、AAD `edgessh-backup:v1`）认证加密，主文件在 POSIX 上以 0600 权限原子落位。
+- 口令必须 12..1024 字节（不含 NUL），通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file <file>` 提供（文件只去掉末尾一个换行，优先于环境变量）；**不会发送到服务端或写入备份文件**。备份包含所有明文凭据/私钥（仅本地加密），请与口令分开保存、限制文件访问；弱口令可被离线暴力破解。
+- `import <file>` 验证格式/KDF/密文认证、主机/跳板字段与 keychain 引用后，先通过现有 `/api/keychain` 重新创建密钥链（记录旧 ID → 新 ID），再通过 `/api/hosts` 创建主机并重映射 `keychainId`（包括嵌套跳板机链）。`--dry-run` 只做解密/结构/引用校验并输出数量，不写入任何主机或密钥。导入不覆盖已有主机，不修改已有主机；不是事务，中途 API/额度错误可能留下已创建的部分密钥或主机，需要人工核对。恢复时服务端仍会用 D1 的 `ENCRYPTION_KEY` 重新加密保存。
+- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总 `{ file, hosts, keychain }`（export 另含 `createdAt`，import 另含 `dryRun`）。`--agent`、SFTP/转发等选项不适用于备份命令；网页端暂无导入导出界面。
+
+## 加密备份的安全边界
+
+备份文件**不是**端到端 SSH 会话记录，而是管理员凭据的全量副本：一旦文件与口令同时泄露，攻击者可获得全部主机与密钥链私钥。只在受控目录生成/存放备份，使用强随机口令并单独保管，传输后及时清理临时副本；不要提交到代码仓库或粘贴进对话。导入前建议先 `--dry-run` 并在测试工作区验证。CLI 只通过现有受认证 API 读写，不把口令发送到 Worker，也不绕过服务端主机/密钥校验与 200 主机/100 密钥/密钥链使用限制。
 
 ## 远程文件查找（find）
 
@@ -192,6 +212,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - `stat/chmod/chown/symlink/readlink/df` 复用单次 SFTP 会话完成小型元数据操作，默认超时 600 秒；不打开 PTY/Shell/监控，不新增 Durable Object 或出站 TCP；`stat` 的 `--follow` 仅在指定时跟随链接，递归遍历仍永不跟随符号链接。SFTP 元数据请求同样计入 Worker/DO 请求配额，但不读取或传输文件内容。
 - `sync push/pull` 先读取目标树做计划（`sftp_list`/`sftp_stat` 等小请求），只为新增/变化文件发起上传或下载；`--dry-run` 不写入；`--force` 覆盖变化文件；`--delete` 删除多余项且需显式确认。push 的本地树按 2 GiB、pull 的远端树按 64 MiB 限制；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；同步不是批量双向合并/差异合并工具，不保存历史基线，也不做内容哈希校验，按大小 + 秒级 mtime 判断。
 - `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
+- `export/import` 使用本地 `scrypt` + `AES-256-GCM` 加密/解密备份，输出文件权限尽量设为 0600；口令只从 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file` 读取，不进入命令行参数、配置或网络请求；导入 dry-run 不发写入请求。备份包含所有主机与密钥链凭据，访问文件即等同访问这些秘密。
 - `find` 只读遍历远端目录树：每次 `sftp_list` 都是普通 SFTP 请求，单次最多扫描 10,000 项/64 层，输出超大时返回 `truncated: true` 的部分结果；不下载文件内容、不修改远端、不跟随符号链接。`--name` 仅按 basename 的通配匹配，`--type`/`--max-depth` 可缩小扫描范围，仍计入 Worker/DO 请求配额。
 
 ```sh

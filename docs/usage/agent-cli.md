@@ -113,6 +113,21 @@ edgessh find HOST_ID /opt/app --name 'config*'
 - 最多扫描 10,000 项/64 层；超过上限或目录列表被服务器截断（>2000 项）时停止并返回部分结果，`truncated: true`。结果 JSON：`{ path, entries: [{ path, name, type, size, mtime, permissions, permissionsRaw }], scanned, skipped, truncated, filters }`。
 - 复用单条 SSH/SFTP 会话与现有重试；默认超时 21600 秒（最多 86400 秒）；只产生小型只读 SFTP/JSON 请求，计入 Worker/DO 请求配额（大目录建议用 `--max-depth`/`--type`/`--name` 缩小范围）。
 
+### 主机库加密备份（export/import）
+
+CLI **0.13.0+** 支持通过现有受认证 API 做本地加密的全量主机/凭据/密钥链备份与恢复：
+
+```sh
+export EDGESSH_BACKUP_PASSPHRASE='a-long-unique-passphrase'
+edgessh export ./hosts-backup.json
+edgessh import ./hosts-backup.json --dry-run
+edgessh import ./hosts-backup.json
+```
+
+- `export <file>` 导出全部主机（含凭据）、每跳跳板机凭据和全部密钥链私钥；本地用口令 `scrypt(N=32768,r=8,p=1)` + `AES-256-GCM` 加密后写入 `format:"edgessh-backup", version:1` JSON（POSIX 0600；已存在需 `--force`）。文件 ≤32 MiB、最多 200 主机/100 密钥链；备份文件含全部敏感凭据，必须与口令分开保存。
+- 口令必须 12..1024 字节且不能含 NUL，通过 `EDGESSH_BACKUP_PASSPHRASE` 环境变量或 `--passphrase-file <file>`（优先、去末尾一个换行）提供；不会发送给服务端或写入文件。不要放进命令行参数或提交到仓库。
+- `import <file>` 解密并校验 envelope/KDF/密文认证/字段/密钥链引用；`--dry-run` 只校验并输出数量，不写入。实际导入先重建密钥链并把主机/跳板链的 `keychainId` 重映射到新 ID，再创建主机（不覆盖已有主机）；不是事务，中途 API/额度错误可能留下部分新密钥/主机。服务端会重新校验并加密存储；不导出 CLI 令牌/cookie，也不建立 SSH/DO 会话，只计入 API 请求配额；网页端暂无导入导出界面。
+
 ### SSH Agent 认证（--agent）
 
 CLI **0.9.0+** 和配套服务端支持用本机 SSH agent 完成公钥认证，私钥不发送给 EdgeSSH：

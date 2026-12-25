@@ -5,6 +5,7 @@ import { Client } from './lib/client.mjs';
 import { compileFindNameFilter, connect, downloadDirectoryResumable, downloadResumable, execute, findRemoteEntries, hostByName, parseModeSpec, parseOwnershipSpec, sftp, syncDirectoryResumable, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
 import { parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
+import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
@@ -12,6 +13,8 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh status                             Show authenticated workspace
   edgessh logout                             Forget local CLI configuration
   edgessh hosts                              List hosts (JSON, no credentials)
+  edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
+  edgessh import <file> [--dry-run]          Restore hosts/keychain from encrypted backup
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh forward <host> -L <port>:<host>:<port>  Local TCP forwarding on 127.0.0.1 (repeatable)
@@ -43,9 +46,9 @@ Options:
   --fingerprint <SHA256:…> Verify a known target host fingerprint
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
-  --force                  Allow get/put overwrite; sync: overwrite destination files that differ
+  --force                  Allow get/put overwrite; sync: overwrite destination files that differ; export: overwrite backup file
   --delete                 sync: delete destination files/directories absent from the source (destructive)
-  --dry-run                sync: report the plan without writing or deleting anything
+  --dry-run                sync: report the plan without writing or deleting; import: validate backup without creating hosts/keys
   --retries <n>            get/put/sync: retry interrupted transfers up to n times (default 3, 0..10)
   --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively; chmod/chown: apply to tree
   --name <glob>            find: match entry basename (case-sensitive; * and ? wildcards)
@@ -56,6 +59,7 @@ Options:
   --remote, -R <[bind:]port:<localHost>:<localPort>>  forward: remote forward via SSH server (repeatable; bind defaults to 127.0.0.1; port 0 lets server choose)
   --socks5 <port>          forward: local SOCKS5 proxy on 127.0.0.1
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
+  --passphrase-file <file> export/import: read backup passphrase from file (or EDGESSH_BACKUP_PASSPHRASE env; 12+ bytes)
   --agent                  Authenticate with the local SSH agent (private key stays local)
   --agent-socket <path>    SSH agent socket (default $SSH_AUTH_SOCK / Windows OpenSSH agent pipe)
   --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
@@ -71,6 +75,10 @@ both are recursive and never follow symlinks. Forward local listeners bind only 
 and connects back to the fixed local target. Supports one SOCKS5 port and repeated -L/-R
 options per connection; Ctrl+C or --timeout stops it.
 No daemon or polling. Remote commands are not retried; get/put/sync transfers reconnect and resume automatically.
+--passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
+export/import (never sent to the server). Backups contain decrypted host credentials and keychain
+private keys encrypted locally with scrypt + AES-256-GCM; keep the file and passphrase separate.
+Import is non-transactional and creates new hosts/keys; use --dry-run to validate without writing.
 --agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
 ProxyJump hops keep using their saved credentials while the target host can use --agent. Pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
@@ -85,6 +93,7 @@ try {
     timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
+    'passphrase-file': { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
     delete: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     name: { type: 'string' }, type: { type: 'string' }, 'max-depth': { type: 'string' },
@@ -100,14 +109,16 @@ try {
   const [command, ...args] = parsed.positionals;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], find: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], find: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options.recursive && !['rm', 'get', 'put', 'chmod', 'chown'].includes(command)) throw new Error('--recursive is only valid with rm, get, put, chmod or chown');
-    if ((options.delete || options['dry-run']) && command !== 'sync') throw new Error('--delete and --dry-run are only valid with sync');
+    if (options.delete && command !== 'sync') throw new Error('--delete is only valid with sync');
+    if (options['dry-run'] && !['sync', 'import'].includes(command)) throw new Error('--dry-run is only valid with sync or import');
     if ((options.name !== undefined || options.type !== undefined || options['max-depth'] !== undefined) && command !== 'find') throw new Error('--name, --type and --max-depth are only valid with find');
     if (command === 'sync' && !['push', 'pull'].includes(args[1])) throw new Error('sync direction must be push or pull');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw new Error('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts'].includes(command)) throw new Error('--agent is only valid for host connection commands');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw new Error('--agent is only valid for host connection commands');
+    if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw new Error('--passphrase-file is only valid with export or import');
     if (options.follow && command !== 'stat') throw new Error('--follow is only valid with stat');
     if ((options.local !== undefined || options.remote !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local, -R/--remote and --socks5 are only valid with forward');
     const fileTransfer = command === 'get' || command === 'put' || command === 'sync' || command === 'find';
@@ -217,6 +228,12 @@ try {
             id, name, group, host, port, username, authMethod, hasCredential, fingerprint,
             ...(jump ? { jump } : {}),
           })) })}\n`);
+        } else if (command === 'export' || command === 'import') {
+          const passphrase = await resolveBackupPassphrase({ passphraseFile: options['passphrase-file'] });
+          const summary = command === 'export'
+            ? await createBackup(client, args[0], passphrase, { force: options.force === true })
+            : await restoreBackup(client, args[0], passphrase, { dryRun: options['dry-run'] === true });
+          process.stdout.write(`${JSON.stringify(summary)}\n`);
         } else {
           const host = await hostByName(client, args[0]);
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
