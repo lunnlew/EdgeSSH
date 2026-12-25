@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.11.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`（需要配套服务端递归 SFTP 元数据操作）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.12.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`，CLI 0.12.0 支持 ProxyJump 目标主机使用 `--agent`（跳板机链仍用各自已保存凭据）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -87,7 +87,7 @@ edgessh connect HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock
 
 - `--agent` 使用本机 SSH agent 完成 `publickey` 认证，私钥始终留在本机；默认读取 `$SSH_AUTH_SOCK`，Windows 回退到 `\\.\pipe\openssh-ssh-agent`，可用 `--agent-socket <path>` 指定。agent 只有一个受支持原始 key 时自动选择；多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，否则报错并列出指纹（避免误用）。
 - 支持 Ed25519、RSA（请求 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1 签名）和 ECDSA P-256/P-384/P-521 原始 key；agent 中的证书 key 与其他类型被忽略。Worker 只收到公钥 blob 和签名结果；CLI 会校验待签数据必须是当前用户名、所选公钥、`ssh-connection` 与所选算法构成的 `publickey` 认证请求才调用 agent，避免成为任意签名 oracle。
-- `--agent` 跳过读取主机保存的密码/私钥凭据（`/api/hosts/:id/credentials` 不下发也不发送），不修改主机记录；可用于 `exec`、`connect`、文件/同步/转发等命令，但暂不支持 ProxyJump 主机（明确报错），网页端不支持。需要 MFA/keyboard-interactive 时用交互式 `connect --agent`；非交互命令会明确失败。
+- `--agent` 跳过读取目标主机保存的密码/私钥凭据（目标 `/api/hosts/:id/credentials` 不下发也不发送），不修改主机记录；可用于 `exec`、`connect`、文件/同步/转发等命令。ProxyJump 主机链仍按各跳配置读取并使用已保存的 jump 凭据，只有目标主机使用 `--agent`；跳板机 hop 本身暂不支持 agent，网页端不支持 agent。需要 MFA/keyboard-interactive 时用交互式 `connect --agent`；非交互命令会明确失败。
 - Agent 往返仅发生在认证阶段，每次签名请求 60 秒超时、签名数据/响应大小受限；认证完成后 Worker 清除公钥引用。Agent 自身解锁/确认由本机 SSH agent 管理。
 
 ## 目录增量同步（sync）
@@ -191,7 +191,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - `get/put -r`（`--recursive`）递归传输目录：`put -r <本地目录> <远端目录>` 用 `sftp_mkdirp` 创建远端目录树并逐文件上传；`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。单次最多 10,000 项、64 层，上传合计最多 2 GiB、下载合计最多 64 MiB，跳过符号链接与特殊文件并在 JSON 结果中返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试（重试次数按当前文件计算），不是事务，中途失败不回滚已完成项；默认拒绝覆盖已存在的远端文件或本地目标，显式 `--force` 才覆盖。
 - `stat/chmod/chown/symlink/readlink/df` 复用单次 SFTP 会话完成小型元数据操作，默认超时 600 秒；不打开 PTY/Shell/监控，不新增 Durable Object 或出站 TCP；`stat` 的 `--follow` 仅在指定时跟随链接，递归遍历仍永不跟随符号链接。SFTP 元数据请求同样计入 Worker/DO 请求配额，但不读取或传输文件内容。
 - `sync push/pull` 先读取目标树做计划（`sftp_list`/`sftp_stat` 等小请求），只为新增/变化文件发起上传或下载；`--dry-run` 不写入；`--force` 覆盖变化文件；`--delete` 删除多余项且需显式确认。push 的本地树按 2 GiB、pull 的远端树按 64 MiB 限制；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；同步不是批量双向合并/差异合并工具，不保存历史基线，也不做内容哈希校验，按大小 + 秒级 mtime 判断。
-- `--agent` 不读取或上传私钥；只向 Worker/网络发送公钥 blob，并由本机 agent 对结构化 SSH 用户认证数据签名。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；ProxyJump 主机暂不支持。
+- `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
 - `find` 只读遍历远端目录树：每次 `sftp_list` 都是普通 SFTP 请求，单次最多扫描 10,000 项/64 层，输出超大时返回 `truncated: true` 的部分结果；不下载文件内容、不修改远端、不跟随符号链接。`--name` 仅按 basename 的通配匹配，`--type`/`--max-depth` 可缩小扫描范围，仍计入 Worker/DO 请求配额。
 
 ```sh

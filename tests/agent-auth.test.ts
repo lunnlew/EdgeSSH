@@ -60,9 +60,16 @@ test('parseConnectMessage validates agent authentication fields and rejects mixi
     assert.throws(() => parseConnectMessage(value), /agent|Agent|certificate/);
   }
   assert.throws(() => parseConnectMessage({ ...base, agentPublicKey }), /agent public key/);
+  const viaJump = parseConnectMessage({
+    ...base, host: '10.0.0.2', authMethod: 'agent', password: undefined, agentPublicKey,
+    jump: { host: 'jump.example.com', port: 22, username: 'jump', authMethod: 'password', password: 'jump' },
+  });
+  assert.equal(viaJump.authMethod, 'agent');
+  assert.equal(viaJump.agentPublicKey, agentPublicKey);
+  assert.equal(viaJump.jump?.password, 'jump');
   assert.throws(() => parseConnectMessage({
     ...base, host: '10.0.0.2', authMethod: 'agent', password: undefined, agentPublicKey,
-    jump: { host: '10.0.0.1', port: 22, username: 'root', authMethod: 'password', password: 'jump' },
+    jump: { host: 'jump.example.com', port: 22, username: 'jump', authMethod: 'agent', agentPublicKey },
   }), /not supported with jump/);
 });
 

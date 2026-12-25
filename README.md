@@ -74,7 +74,7 @@ edgessh forward "主机名" --socks5 1080
 edgessh forward "主机名" -R 8080:127.0.0.1:3000
 ```
 
-支持交互终端、目录查看、只读递归查找（`find --name/--type/--max-depth`，最多扫描 10,000 项、不跟随符号链接）、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`，CLI 支持 `-r` 递归且不跟随符号链接）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、只读递归查找（`find --name/--type/--max-depth`，最多扫描 10,000 项、不跟随符号链接）、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`，CLI 支持 `-r` 递归且不跟随符号链接）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -616,10 +616,10 @@ Random Encryption Key
 | Multiple Admins | ❌ |
 | SCP | ❌ |
 | ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |
-| SSH Agent | ✅ CLI `--agent` 使用本机 SSH agent 公钥认证（私钥不离开本地）；暂不支持 ProxyJump 主机与 agent 证书 key，RSA 使用 SHA-2 签名 |
+| SSH Agent | ✅ CLI `--agent` 使用本机 SSH agent 公钥认证（私钥不离开本地）；ProxyJump 目标主机可用（跳板机链仍用已保存凭据）；暂不支持 agent 证书 key 与跳板机 hop 本身使用 agent，RSA 使用 SHA-2 签名 |
 | Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
 
-加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。CLI 可用 `--agent` 通过本机 SSH agent 完成公钥认证：Worker 只接收公钥并由 CLI 本地签名，私钥不发送到服务端；不支持 ProxyJump 主机或 agent 中的证书 key，代理选择与签名数据范围校验见 CLI 文档。
+加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。CLI 可用 `--agent` 通过本机 SSH agent 完成公钥认证：Worker 只接收公钥并由 CLI 本地签名，私钥不发送到服务端；ProxyJump 目标主机可使用 agent（跳板机各跳继续使用已保存凭据），不支持 agent 中的证书 key，代理选择与签名数据范围校验见 CLI 文档。
 
 OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中，支持 Ed25519、RSA 与 ECDSA P-256/P-384/P-521，证书内嵌公钥必须与私钥匹配；CA 签名、有效期与 principal 由目标服务器校验。
 

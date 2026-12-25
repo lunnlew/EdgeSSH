@@ -20,9 +20,11 @@ async function fixture(run, options = {}) {
   const configPath = join(directory, 'config.json');
   process.env.EDGESSH_CONFIG = configPath;
   const seen = {};
+  const requests = [];
   const certificateHost = options.certificate === true;
   const caKey = options.hostCaKey ?? 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnlyhostca';
   const listener = createServer((request, response) => {
+    requests.push(request.url);
     const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
     if (request.url === '/api/hosts') return json({ hosts: [{
       id: 'h1', name: 'internal', host: '172.30.0.50', port: 2222, username: 'root', authMethod: 'publickey',
@@ -86,7 +88,7 @@ async function fixture(run, options = {}) {
   });
   listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
   const origin = `http://127.0.0.1:${listener.address().port}`;
-  try { await run({ origin, seen, configPath }); }
+  try { await run({ origin, seen, requests, configPath }); }
   finally {
     for (const socket of wss.clients) socket.terminate();
     await new Promise(resolve => wss.close(resolve));
@@ -170,6 +172,29 @@ test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins 
       assert.equal(known[`${origin}|172.30.0.50:2222`], targetFingerprint);
     } finally { channel.close(); client.close(); }
   }, { multiHop: true });
+});
+
+test('ProxyJump target can use local SSH agent while jumps keep saved credentials', async () => {
+  await fixture(async ({ origin, seen, requests }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    const publicKey = Buffer.from('agent-public-key-blob').toString('base64');
+    const agentIdentity = {
+      publicKey, blob: Buffer.from('agent-public-key-blob'), keyType: 'ssh-ed25519', fingerprint: 'SHA256:test',
+      client: { sign: async () => { throw new Error('unexpected sign'); }, close() {} },
+    };
+    const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname', agentIdentity);
+    try {
+      assert.equal(seen.connect.authMethod, 'agent');
+      assert.equal(seen.connect.agentPublicKey, publicKey);
+      assert.equal(seen.connect.password, undefined);
+      assert.equal(seen.connect.privateKey, undefined);
+      assert.equal(seen.connect.jump.authMethod, 'password');
+      assert.equal(seen.connect.jump.password, 'jump-secret');
+      assert.equal(requests.some((url) => url === '/api/hosts/h1/credentials'), false);
+      assert.equal(requests.some((url) => url === '/api/hosts/h1/jump-credentials'), true);
+    } finally { channel.close(); client.close(); }
+  });
 });
 
 test('non-interactive CLI operations reject keyboard-interactive prompts with actionable guidance', async () => {

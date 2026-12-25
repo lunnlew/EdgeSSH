@@ -72,7 +72,7 @@ and connects back to the fixed local target. Supports one SOCKS5 port and repeat
 options per connection; Ctrl+C or --timeout stops it.
 No daemon or polling. Remote commands are not retried; get/put/sync transfers reconnect and resume automatically.
 --agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
-It is not supported with ProxyJump hosts yet; pass --agent-key when the agent has multiple identities.
+ProxyJump hops keep using their saved credentials while the target host can use --agent. Pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
@@ -221,7 +221,6 @@ try {
           const host = await hostByName(client, args[0]);
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
           if (options.agent) {
-            if (host.jump) throw new Error('SSH agent authentication is not supported with ProxyJump hosts yet');
             agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] });
           }
           if (command === 'forward') {

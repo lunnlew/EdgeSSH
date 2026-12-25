@@ -54,7 +54,7 @@ https://ssh.example.com/api/auth/me
 
 指纹不一致可能意味着服务器重装、地址指向了另一台机器，或连接遭到拦截。先查明原因，不要通过删除指纹来绕过。
 
-若验证 CLI SSH Agent 认证：在本机启动 `ssh-agent` 并加载测试密钥（`ssh-add`），运行 `edgessh exec HOST_ID --agent --json -- 'true'`；如有多个身份，先用 `ssh-add -l` 取得指纹并传 `--agent-key <SHA256:...>`。确认认证成功且本地配置/服务端未出现私钥内容；测试没有可用 agent 或使用 ProxyJump 主机时应明确报错。
+若验证 CLI SSH Agent 认证：在本机启动 `ssh-agent` 并加载测试密钥（`ssh-add`），运行 `edgessh exec HOST_ID --agent --json -- 'true'`；如有多个身份，先用 `ssh-add -l` 取得指纹并传 `--agent-key <SHA256:...>`。确认认证成功且本地配置/服务端未出现私钥内容；测试没有可用 agent 时应明确报错。ProxyJump 目标主机可用 `--agent` 验证目标公钥认证，同时跳板机仍按其已保存凭据连接。
 
 ## 5. 终端
 

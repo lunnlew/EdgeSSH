@@ -94,7 +94,7 @@ CLI `sync push/pull` 在写入前先完整遍历双方目录树并计算计划�
 
 CLI 只读查找 `find` 复用同一 SFTP 列表通道：只校验并返回服务器列出的条目元数据，不读取文件内容、不修改远端；条目名称、路径、类型（file/directory/symlink/other）、大小、mtime 与权限均按既有校验解析，`--name` 模式长度上限 128 字节并转义为字面正则，不执行任意代码/正则；符号链接与特殊项只报告、不递归进入，避免目录穿越或环路；单次最多扫描 10,000 项/64 层，遇到服务器截断列表会停止并标记 `truncated: true`，不静默给出完整结果。
 
-CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签名结果带到 Worker，私钥始终留在用户本机 SSH agent 中，不写入 CLI 配置、D1 或 Worker 内存；Worker 仅发送待签名的 SSH 认证请求数据，CLI 会校验该数据必须是针对当前用户名、所选公钥、`ssh-connection` 和所选算法构造的 `publickey` 认证请求，且只能使用已选择的本机 key 签名（RSA 仅允许 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1）。CLI 不读取主机存储的密码/私钥凭据，也不把这些凭据发送给 Worker；agent 签名请求限时 60 秒、数据/签名大小有上限，非 ProxyJump 主机才可用。信任边界仍是用户自己的 EdgeSSH Worker 能够请求该 key 为当前主机的 SSH 用户公钥认证请求签名，因此只应对可信站点使用 `--agent`；本机 agent 的解锁、key 权限与用户确认由用户的 SSH agent 管理。
+CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签名结果带到 Worker，私钥始终留在用户本机 SSH agent 中，不写入 CLI 配置、D1 或 Worker 内存；Worker 仅发送待签名的 SSH 认证请求数据，CLI 会校验该数据必须是针对当前用户名、所选公钥、`ssh-connection` 和所选算法构造的 `publickey` 认证请求，且只能使用已选择的本机 key 签名（RSA 仅允许 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1）。CLI 不读取目标主机存储的密码/私钥凭据，也不把这些凭据发送给 Worker；ProxyJump 目标主机可用 agent，跳板机各 hop 仍使用其已保存的独立凭据（agent 不用于跳板机 hop），目标凭据与跳板机凭据仍是不同信任边界。agent 签名请求限时 60 秒、数据/签名大小有上限。信任边界仍是用户自己的 EdgeSSH Worker 能够请求该 key 为当前主机的 SSH 用户公钥认证请求签名，因此只应对可信站点使用 `--agent`；本机 agent 的解锁、key 权限与用户确认由用户的 SSH agent 管理。
 
 ## 会话边界
 

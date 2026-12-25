@@ -252,7 +252,6 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     if (password !== undefined || privateKey !== undefined || certificate !== undefined || keychainId !== undefined || keyPassphrase !== undefined) {
       throw new Error('Agent authentication must be the only credential');
     }
-    if (raw.jump !== undefined) throw new Error('SSH agent authentication is not supported with jump hosts');
   }
   if (raw.authMethod === 'password' && (password === undefined || password.length > 4096 || privateKey !== undefined)) throw new Error('Password is required and must be the only credential');
   if (raw.authMethod === 'publickey' && !keychainId && (!privateKey || privateKey.length > 128 * 1024 || !SUPPORTED_PRIVATE_KEY_PATTERN.test(privateKey) || password !== undefined)) throw new Error('A supported OpenSSH, PEM, or PKCS#8 private key is required and must be the only credential');

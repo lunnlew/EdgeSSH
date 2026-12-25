@@ -212,17 +212,15 @@ export async function connect(client, host, options, mode, command, agentIdentit
     const knownKey = `${client.origin}|jump${hopIndex > 1 ? hopIndex : ''}|${hop.host}:${hop.port}`;
     jumpHops.push({ hop, hopIndex, knownKey });
   }
-  if (jumpHops.length > 0 && agentIdentity) throw new Error('SSH agent authentication is not supported with ProxyJump hosts yet');
   for (const entry of jumpHops) {
     const known = config.knownHosts?.[entry.knownKey];
     entry.pinned = (entry.hopIndex === 1 ? options['jump-fingerprint'] : undefined) || known || entry.hop.fingerprint || undefined;
   }
-  const [credential, ...jumpCredentials] = agentIdentity
-    ? [{}]
-    : await Promise.all([
-      client.request(`/api/hosts/${host.id}/credentials`, {}),
-      ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
-    ]);
+  // With --agent only the target uses the local agent; jump hops keep their saved credentials.
+  const [credential, ...jumpCredentials] = await Promise.all([
+    agentIdentity ? Promise.resolve(null) : client.request(`/api/hosts/${host.id}/credentials`, {}),
+    ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
+  ]);
   let wireJump;
   for (let index = jumpHops.length - 1; index >= 0; index--) {
     const { hop, pinned: hopPinned, credential: jumpCredential } = {
