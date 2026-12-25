@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, download, execute, hostByName, sftp, terminal, upload } from './lib/operations.mjs';
+import { connect, downloadResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
@@ -13,8 +13,8 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
-  edgessh get <host> <remote> <local>         Download file (64 MiB maximum)
-  edgessh put <host> <local> <remote>         Upload file (2 GiB maximum)
+  edgessh get <host> <remote> <local>         Download file (64 MiB maximum, auto-resume on drops)
+  edgessh put <host> <local> <remote>         Upload file (2 GiB maximum, auto-resume on drops)
   edgessh mkdir <host> <path>                 Create directory
   edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
   edgessh rmdir <host> <path>                 Remove empty directory
@@ -30,11 +30,12 @@ Options:
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file
+  --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
   --recursive, -r          With rm: remove a directory and all of its contents
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
-No daemon, polling or automatic retries. Run login explicitly when the session expires.
+No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
@@ -48,6 +49,7 @@ try {
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
     recursive: { type: 'boolean', short: 'r' },
+    retries: { type: 'string' },
   } });
   const options = parsed.values;
   json = options.json || false;
@@ -60,8 +62,10 @@ try {
     const maxTimeout = fileTransfer ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : fileTransfer ? 21_600 : 600));
     options['max-output'] = Number(options['max-output'] ?? 1024 * 1024);
+    options.retries = Number(options.retries ?? 3);
     if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw new Error(`--timeout must be 1..${maxTimeout} seconds`);
     if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > 16 * 1024 * 1024) throw new Error('--max-output must be 1..16777216 bytes');
+    if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw new Error('--retries must be 0..10');
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw new Error(`Invalid ${key}`);
     }
@@ -103,22 +107,52 @@ try {
         } else {
           const host = await hostByName(client, args[0]);
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
-          const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
-          if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
-          else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
-          else {
-            const channel = await sftp(client, main);
-            let result;
-            if (command === 'get') result = await download(channel, args[1], args[2], options.force || false);
-            else if (command === 'put') result = await upload(channel, args[1], args[2], options.force || false);
+          if (command === 'get' || command === 'put') {
+            const openChannel = async () => {
+              const main = await connect(client, host, options, 'sftp');
+              try {
+                const channel = await sftp(client, main);
+                let closed = false;
+                const closeSftp = channel.close.bind(channel);
+                const closeMain = main.close.bind(main);
+                return {
+                  channel,
+                  close() {
+                    if (closed) return;
+                    closed = true;
+                    try { closeSftp(); } catch { /* already closed */ }
+                    try { closeMain(); } catch { /* already closed */ }
+                  },
+                };
+              } catch (error) {
+                try { main.close(); } catch { /* already closed */ }
+                throw error;
+              }
+            };
+            const transferOptions = {
+              retries: options.retries,
+              signal: controller.signal,
+              onRetry: (attempt, retries, error) => {
+                if (!json) process.stderr.write(`edgessh: transfer interrupted (${error.message}); reconnecting ${attempt}/${retries}\n`);
+              },
+            };
+            const result = command === 'get'
+              ? await downloadResumable(openChannel, args[1], args[2], options.force || false, transferOptions)
+              : await uploadResumable(openChannel, args[1], args[2], options.force || false, transferOptions);
+            process.stdout.write(`${JSON.stringify(result)}\n`);
+          } else {
+            const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
+            if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
+            else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
+              const channel = await sftp(client, main);
               if (options.recursive && command !== 'rm') throw new Error('--recursive is only valid with rm');
               const recursive = command === 'rm' && options.recursive;
               const action = recursive ? 'rmtree' : { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
               channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
-              result = await channel.until(`sftp_${action}_result`);
+              const result = await channel.until(`sftp_${action}_result`);
+              process.stdout.write(`${JSON.stringify(result)}\n`);
             }
-            process.stdout.write(`${JSON.stringify(result)}\n`);
           }
         }
       }

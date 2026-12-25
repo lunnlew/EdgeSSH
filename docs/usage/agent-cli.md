@@ -47,7 +47,7 @@ edgessh hosts
 - **GitHub OAuth 模式**：`login` 自动识别 `/api/health` 的 `authProvider: "github"`，打开本机浏览器完成 GitHub 授权，再经 `/cli-auth` 仅回调 `http://127.0.0.1:<随机端口>/callback`（带随机 `state`）签发 30 天有效的 CLI 专属 JWT，按站点 origin 保存在本地配置中。无需 Service Token、Access Bypass 或 cloudflared。非交互环境可由已登录浏览器访问 `/api/cli-token` 获取令牌，再执行 `edgessh login --url ... --token <JWT>` 或设置环境变量 `EDGESSH_TOKEN`。
 - **Cloudflare Access 模式**：`login` 调用 `cloudflared access login`，打开系统默认浏览器。用户完成与网页相同的 Access 验证后，cloudflared 接收并缓存应用令牌。浏览器已有登录状态不等于 CLI 已认证，仍需执行这一步。
 
-后续普通命令使用缓存令牌，不弹浏览器、不自动重新登录、不自动重试远端命令。认证过期时由用户重新执行 `login`。不要把浏览器 Cookie、CLI 令牌或 Access 令牌贴进 Agent 对话。
+后续普通命令使用缓存令牌，不弹浏览器、不自动重新登录、不自动重试远端命令；`get/put` 的文件传输在连接中断时自动重连续传（见[大文件上传](#大文件上传)）。认证过期时由用户重新执行 `login`。不要把浏览器 Cookie、CLI 令牌或 Access 令牌贴进 Agent 对话。
 
 `status` 返回当前站点、登录身份与 provider；`hosts` 返回主机元数据，不输出密码或私钥。两者成功后即可接入 Agent。
 
@@ -120,11 +120,11 @@ edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json --force
 edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 ```
 
-覆盖上传使用隐藏临时文件和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。
+覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
 
 ### 大文件上传
 
-CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。先更新服务端，再升级 CLI：
+CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。传输中断自动重试与续传需要 CLI **0.3.0+** 和配套服务端；旧 CLI 仍可单次传输。先更新服务端，再升级 CLI：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -134,7 +134,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 网页端在文件管理中选择目标目录后上传即可，无需把文件整体载入内存。两端都按 64 KiB 分块，最多 8 块（512 KiB）在途；进度以远端确认写入的字节为准，全部确认后才提交。
 
-`get/put` 默认时限为 **6 小时**，可用 `--timeout` 调到最多 **24 小时**，包含认证与建连时间。网页上传请保持页面、连接和设备运行；关闭页面、休眠或断网可能中断传输。**暂不支持断点续传或自动重试**，中断后先检查远端是否有半文件或覆盖上传的临时文件，再决定清理或重新上传。下载上限仍为 **64 MiB**，与上传上限不同。
+`get/put` 默认时限为 **6 小时**，可用 `--timeout` 调到最多 **24 小时**，包含认证、建连、自动重试和续传时间。`get/put` 遇到连接中断（WebSocket/SFTP 断开、SSH 会话重建）时自动重新建立会话并续传：上传按远端半文件已落盘大小继续，下载按本地已接收字节偏移继续并校验远端文件大小与 mtime；默认最多重试 **3** 次（`--retries 0..10`，退避 0.5/1/2/4 秒）。认证失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。网页刷新、CLI 进程退出或本地进度丢失后需要重新发起；取消或强制退出要先检查远端状态，可能残留 `.cf-webssh-upload-*` 临时文件。下载上限仍为 **64 MiB**，与上传上限不同。
 
 2 GiB 是应用的单文件限制，不绕过远端磁盘、权限及 SSH 策略；传输期间如果服务器发起会话内 rekey，连接会自动完成重新密钥交换并继续传输。
 
@@ -150,7 +150,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 4. 备份配置，上传新配置，再验证；若校验失败，显式恢复备份并复验。
 5. 将本次产物归档，通过 get 下载，在本地验证归档内容与哈希。
 6. 删除本次独立目录与临时文件，确认路径已不存在，汇报结果。
-中途出现超时或网络错误时先检查远端实际状态，不自动重放写操作。
+中途出现超时或网络错误时先检查远端实际状态，不自动重放写操作；只有 `get/put` 的文件传输层会在同一命令内自动续传。
 ```
 
 建议使用 `set -eu`、`&&` 和明确的工作目录组织 POSIX Shell 任务。不要把不可信内容直接拼入命令；复杂数据先上传文件，再由远端脚本按结构化格式读取。PowerShell 与 POSIX Shell 的本地变量/引号规则不同，复杂脚本优先用文件传输。
@@ -176,10 +176,10 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 项目 | 行为 |
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒，最多 86400 秒 |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
-| 文件大小 | 上传最多 2 GiB，下载最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；无批量同步或断点续传 |
+| 文件大小 | 上传最多 2 GiB，下载最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传与自动重试（`--retries`），无目录递归/批量同步 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；成功/失败后释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |

@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传的版本，再安装 CLI 0.2.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；新 CLI 的文件传输期限也需要配套服务端：
+服务端须先更新到支持大文件上传与传输续传的版本，再安装 CLI 0.3.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，传输中断重试与续传需要 CLI 0.3.0+ 和配套服务端：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -20,7 +20,7 @@ edgessh hosts
 
 GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...`；管理员在已登录的浏览器完成授权后，回环回调收到 CLI 专属 JWT（独立签名用途，30 天有效，退出登录即随工作区 `authRevision` 一并撤销）。令牌保存在 CLI 配置（0600），不会打印到标准输出。非交互环境可在浏览器打开 `${origin}/api/cli-token` 获取令牌后执行 `edgessh login --url <site> --token <JWT>`，或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向与随机 `state`，不开放任意跳转。
 
-令牌到期时命令直接报错，用户重新执行 `edgessh login`。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令。
+令牌到期时命令直接报错，用户重新执行 `edgessh login`。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
 
 需要 HTTP(S) 环境代理时，使用 Node.js 24.5+，设置 `HTTPS_PROXY`（以及按需设置 `HTTP_PROXY`、`NO_PROXY`），再启用 `NODE_USE_ENV_PROXY=1`。也可从源码运行 `node --use-env-proxy cli/bin.mjs <命令>`；HTTP 和 WebSocket 均沿用 Node 全局代理，不会自行改变系统网络配置。只使用可信代理。
 
@@ -87,23 +87,24 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 
 ## 资源消耗与连接释放
 
-- CLI 是本地程序，不调用模型 API，不常驻、不轮询主机、不自动重连。
+- CLI 是本地程序，不调用模型 API，不常驻、不轮询主机；除 `get/put` 在连接中断后自动重连续传外，不自动重连。
 - `hosts` 只调用现有主机列表 API，不建立 SSH 连接。该接口原有的缺失地理信息回填逻辑保持不变。
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
 - 成功、错误、超时、SIGINT/SIGTERM 都会关闭本地 WebSocket，复用 Durable Object 原有的关闭清理释放 SSH TCP。SSH 命令结束也会主动关闭服务端会话。
-- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
+- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
-- 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
+- 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
+- `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 ```
 
-大文件上传没有断点续传或自动重试；保持本地进程和网络连接。取消或强制退出后先检查远端状态，断网可能留下半文件或覆盖上传的临时文件，不能视为自动回滚。传输仍受远端磁盘、权限及 SSH 服务端策略约束；当前 SSH 会话不支持重新密钥交换（rekey），服务端主动要求 rekey 时需重新连接。
+`get/put` 在同一命令内自动重连续传；本地进程被强制终止、超时放弃或断网期间页面/进程退出的，本地进度会丢失，需要重新发起。取消或强制退出后先检查远端状态，断网可能留下半文件或覆盖上传的 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后再清理，不能视为自动回滚。传输仍受远端磁盘、权限及 SSH 服务端策略约束；传输期间服务器发起会话内 rekey 时会自动完成重新密钥交换并继续。
 
-上传覆盖要求服务器支持 `posix-rename@openssh.com` v1（OpenSSH 支持）。不支持时会报错并清理上传临时文件，保留原目标，不会先删除原文件。
+上传覆盖要求服务器支持 `posix-rename@openssh.com` v1（OpenSSH 支持）。不支持时会报错并清理上传临时文件，保留原目标，不会先删除原文件；非覆盖上传在落位前会再次确认目标不存在，避免覆盖其他进程刚创建的文件。
 
 这些上限限制 EdgeSSH 连接的存活时间，不保证终止远端通过 `nohup`、`systemd` 或其他方式脱离 SSH 的进程。此类远端任务由用户通过后续命令管理。
 

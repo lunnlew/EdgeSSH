@@ -84,6 +84,9 @@ interface UploadSource {
 interface UploadState {
   generation: number;
   requestId: string;
+  /** 客户端生成的随机标识；同一标识的中断上传可续传到同一远端半文件。 */
+  uploadId: string;
+  overwrite: boolean;
   source: UploadSource;
   path: string;
   /** 仅在编辑器保存时设置：用于 mtime 冲突校验与保存回调。 */
@@ -110,6 +113,7 @@ interface DownloadState {
   path: string;
   name: string;
   expectedSize: number | null;
+  mtime: number | null;
   received: number;
   chunks: ArrayBuffer[];
   started: boolean;
@@ -137,8 +141,9 @@ const EDITOR_LEAVE_COPY: LocalizedText = {
 };
 
 // Auto-reconnect for the file manager after an unexpected drop.
-const RECONNECT_MAX_ATTEMPTS = 3;
-const RECONNECT_DELAYS: readonly number[] = [1000, 2000, 4000];
+// 多留一次重试窗口，避免主 SSH 重连较慢时文件通道先放弃、丢失可续传状态。
+const RECONNECT_MAX_ATTEMPTS = 4;
+const RECONNECT_DELAYS: readonly number[] = [1000, 2000, 4000, 6000];
 
 function requiredElement<T extends Element>(root: ParentNode, id: string): T {
   const node = root.querySelector<T>(`#${id}`);
@@ -313,8 +318,8 @@ export class FileManager {
 
   attach(url: string): void {
     this.clearReconnectTimer();
-    // 自动重连沿用同一个页面状态：编辑器里的草稿不能因为一次断线就被丢掉。
-    this.resetConnection(true);
+    // 自动重连沿用同一个页面状态：编辑器草稿与正在进行的传输不能因为一次断线就丢掉。
+    this.resetConnection(true, true);
     this.wantConnection = true;
     this.url = url;
     let target: URL;
@@ -363,22 +368,28 @@ export class FileManager {
       console.log(
         `[WS-Reconnect] ${new Date().toISOString()} | SFTP | disconnect | code=${event.code} | reason="${event.reason}"`,
       );
+      const hadTransfer = this.uploadState !== null || this.downloadState !== null;
+      // 主 SSH 重连后服务端会关闭旧 SFTP 通道（1000）并下发新的 sftp_attach；
+      // 只有确实可能恢复会话时才保留传输状态，等待 sftp_ready 后续传。
+      const keepTransfers = this.wantConnection && hadTransfer && event.code !== 1005;
       this.socket = null;
       this.ready = false;
-      this.abortTransfers(false);
+      if (!keepTransfers) this.abortTransfers(false);
       this.pending.clear();
       this.editorRequest = null;
       this.reloadRequest = null;
       this.textRead = null;
       this.activeListRequest = null;
       this.rejectTreeLists(new Error('SFTP connection closed'));
-      if (event.code !== 1000 && event.code !== 1005) {
+      if (event.code !== 1000 && event.code !== 1005 && this.wantConnection) {
         // Unexpected drop. Auto-reconnect unless the user intentionally tore the session down.
-        if (this.wantConnection) {
-          this.scheduleReconnect();
-        } else {
-          this.renderDisconnected(true, this.describeClose(event));
-        }
+        this.scheduleReconnect();
+      } else if (keepTransfers) {
+        this.setStatus({
+          zh: '文件管理连接已断开，等待 SSH 重连后继续传输…',
+          en: 'File-management connection lost; waiting for SSH to reconnect and resume the transfer…',
+        });
+        this.updateControls();
       } else {
         this.renderDisconnected(true, this.describeClose(event));
       }
@@ -400,7 +411,7 @@ export class FileManager {
     return this.editor?.isDirty() === true || this.editor?.isSaving() === true;
   }
 
-  private resetConnection(preserveEditor: boolean): void {
+  private resetConnection(preserveEditor: boolean, preserveTransfer = false): void {
     this.wantConnection = false;
     this.clearReconnectTimer();
     this.reconnectAttempts = 0;
@@ -412,7 +423,13 @@ export class FileManager {
     this.pending.clear();
     this.activeListRequest = null;
     this.rejectTreeLists(new Error('SFTP session reset'));
-    this.abortTransfers(false);
+    if (preserveTransfer) {
+      // 新会话/新 SFTP 通道沿用同一传输状态，由 sftp_ready 后的续传流程重新协商偏移。
+      if (this.uploadState) this.uploadState.generation = this.generation;
+      if (this.downloadState) this.downloadState.generation = this.generation;
+    } else {
+      this.abortTransfers(false);
+    }
     if (socket) {
       if (socket.readyState === WebSocket.OPEN) {
         try { socket.send(JSON.stringify({ type: 'sftp_close' })); } catch { /* Socket is already unusable. */ }
@@ -596,6 +613,8 @@ export class FileManager {
     this.uploadState = {
       generation: this.generation,
       requestId,
+      uploadId: this.createUploadId(),
+      overwrite,
       source: { name: file.name, size: file.size, slice: (start, end) => file.slice(start, end).arrayBuffer() },
       path,
       sent: 0,
@@ -609,7 +628,7 @@ export class FileManager {
       cancelSent: false,
     };
     this.showProgress('upload', file.name, 0);
-    this.send({ type: 'sftp_upload_start', requestId, path, size: file.size, overwrite });
+    this.sendUploadStart(this.uploadState, false);
     this.updateControls();
   }
 
@@ -628,6 +647,7 @@ export class FileManager {
       path,
       name: entry.name,
       expectedSize: transferSize(entry.size),
+      mtime: null,
       received: 0,
       chunks: [],
       started: false,
@@ -806,6 +826,8 @@ export class FileManager {
     this.uploadState = {
       generation: this.generation,
       requestId,
+      uploadId: this.createUploadId(),
+      overwrite: true,
       source: {
         name: document.name,
         size: bytes.length,
@@ -829,10 +851,7 @@ export class FileManager {
     this.showProgress('upload', document.name, 0);
     editor.markSaving();
     this.updateControls();
-    const start: JsonRecord = { type: 'sftp_upload_start', requestId, path: document.path, size: bytes.length, overwrite: true };
-    // Explicit null means a user-approved overwrite, not a missing version.
-    start.expectedMtime = mtimeCheck;
-    this.send(start);
+    this.sendUploadStart(this.uploadState, false);
     return 'started';
   }
 
@@ -1164,6 +1183,14 @@ export class FileManager {
       return;
     }
     if (type === 'sftp_closed') {
+      const hadTransfer = this.uploadState !== null || this.downloadState !== null;
+      if (hadTransfer) {
+        this.abortTransfers(true);
+        this.showError(this.localize({
+          zh: '文件服务已关闭，传输未能完成，请重新发起。',
+          en: 'The file service closed before the transfer finished; start it again.',
+        }));
+      }
       this.socket?.close(1000, 'SFTP service closed');
       return;
     }
@@ -1182,7 +1209,71 @@ export class FileManager {
     this.historyIndex = 0;
     this.elements.path.value = cwd;
     this.updateControls();
+    this.resumeTransfers();
     void this.restoreRememberedDirectory(cwd);
+  }
+
+  /**
+   * SFTP 重连成功后，把未完成的单一传输从已确认位置继续：
+   * 上传由服务端半文件大小决定起点，下载从客户端已收到的字节偏移继续。
+   */
+  private resumeTransfers(): void {
+    const upload = this.uploadState;
+    if (upload) {
+      upload.generation = this.generation;
+      upload.readyForData = false;
+      upload.sending = false;
+      upload.pendingEnds = [];
+      upload.endSent = false;
+      upload.cancelSent = false;
+      this.showProgress('upload', upload.source.name, upload.source.size > 0
+        ? (upload.acknowledged / upload.source.size) * 100
+        : 100);
+      this.setStatus({
+        zh: `连接已恢复，正在续传 ${upload.source.name}…`,
+        en: `Connection restored; resuming ${upload.source.name}…`,
+      });
+      this.updateProgressLanguage();
+      this.sendUploadStart(upload, true);
+      return;
+    }
+    const download = this.downloadState;
+    if (!download) return;
+    download.generation = this.generation;
+    if (download.cancelling) {
+      this.completeCancelledTransfer(download);
+      return;
+    }
+    download.started = false;
+    download.cancelSent = false;
+    this.showProgress('download', download.name, download.expectedSize && download.expectedSize > 0
+      ? (download.received / download.expectedSize) * 100
+      : 0);
+    this.setStatus({
+      zh: `连接已恢复，正在续传 ${download.name}…`,
+      en: `Connection restored; resuming ${download.name}…`,
+    });
+    this.updateProgressLanguage();
+    this.send({
+      type: 'sftp_download', requestId: download.requestId, path: download.path, offset: download.received,
+      ...(download.expectedSize === null ? {} : { expectedSize: download.expectedSize }),
+      ...(download.mtime === null ? {} : { expectedMtime: download.mtime }),
+    });
+  }
+
+  private sendUploadStart(state: UploadState, resume: boolean): void {
+    const message: JsonRecord = {
+      type: 'sftp_upload_start', requestId: state.requestId, path: state.path,
+      size: state.source.size, overwrite: state.overwrite, uploadId: state.uploadId,
+      ...(resume ? { resume: true } : {}),
+    };
+    // 仅在编辑器保存时设置：undefined 表示不校验版本，null 表示用户已确认强制覆盖。
+    if (state.expectedMtime !== undefined) message.expectedMtime = state.expectedMtime;
+    this.send(message);
+  }
+
+  private createUploadId(): string {
+    return crypto.randomUUID().replaceAll('-', '');
   }
 
   /** 连上后回到该主机上次访问的目录；目录已失效时由 handleServerError 回落 /。 */
@@ -1485,9 +1576,25 @@ export class FileManager {
 
   private async handleUploadReady(message: JsonRecord): Promise<void> {
     const state = this.matchUpload(message);
-    if (!state || state.sent !== 0) return;
+    if (!state || state.readyForData) return;
+    const offset = numberValue(message.offset) ?? 0;
+    if (offset > state.source.size) {
+      // 服务端半文件大于本地来源：数据不一致，不能继续写入或提交。
+      state.readyForData = true;
+      this.sendUploadCancel(state);
+      this.failTransfer(this.localize({ zh: '远端半文件与本地文件大小不一致，无法续传。', en: 'The remote partial file does not match the local file size; the transfer cannot resume.' }));
+      return;
+    }
     state.readyForData = true;
     state.windowChunks = message.maxInFlightChunks === 8 ? 8 : 1;
+    // 以服务端实际已落盘字节为准：断线前在途但未确认的块可能已写入，也可能完全丢失。
+    state.sent = offset;
+    state.acknowledged = offset;
+    state.pendingEnds = [];
+    state.sending = false;
+    state.endSent = false;
+    state.cancelSent = false;
+    this.showProgress('upload', state.source.name, state.source.size === 0 ? 100 : (offset / state.source.size) * 100);
     if (state.cancelling) {
       this.sendUploadCancel(state);
       return;
@@ -1573,10 +1680,28 @@ export class FileManager {
 
   private handleDownloadStart(message: JsonRecord): void {
     const state = this.matchDownload(message);
-    if (!state) return;
+    if (!state || state.started) return;
     state.started = true;
     const size = numberValue(message.size);
-    state.expectedSize = size;
+    const mtime = numberValue(message.mtime);
+    if (size !== null) {
+      if (state.expectedSize !== null && state.expectedSize !== size) {
+        this.failDownloadState(state, this.localize({ zh: '远端文件大小在下载期间发生变化，无法续传。', en: 'The remote file size changed during the download; it cannot resume.' }));
+        return;
+      }
+      state.expectedSize = size;
+    }
+    if (mtime !== null) {
+      if (state.mtime !== null && state.mtime !== mtime) {
+        this.failDownloadState(state, this.localize({ zh: '远端文件在下载期间已被修改，无法续传。', en: 'The remote file changed during the download; it cannot resume.' }));
+        return;
+      }
+      state.mtime = mtime;
+    }
+    if (state.expectedSize !== null && state.received > state.expectedSize) {
+      this.failDownloadState(state, this.localize({ zh: '下载续传位置超过文件大小。', en: 'The download resume offset exceeds the file size.' }));
+      return;
+    }
     if (state.cancelling) {
       this.sendDownloadCancel(state);
       return;
@@ -1587,6 +1712,14 @@ export class FileManager {
       this.updateProgressLanguage();
       this.sendDownloadCancel(state);
     }
+  }
+
+  private failDownloadState(state: DownloadState, message: string): void {
+    if (state.started && !state.cancelSent && this.isSocketOpen()) {
+      state.cancelSent = true;
+      this.send({ type: 'sftp_download_cancel', requestId: state.requestId });
+    }
+    this.failTransfer(message);
   }
 
   private handleDownloadProgress(message: JsonRecord): void {
@@ -1703,6 +1836,16 @@ export class FileManager {
     const transfer = upload ?? (requestId === this.downloadState?.requestId ? this.downloadState : null);
     if (transfer) {
       this.abortTransfers(true);
+      if (message.conflict === true && upload?.editorContent === undefined) {
+        const detail = typeof message.message === 'string' ? message.message : '';
+        this.showError(/destination file already exists/i.test(detail)
+          ? this.localize({ zh: '远端已存在同名文件，未覆盖。', en: 'A file already exists at the destination; it was not overwritten.' })
+          : this.localize({
+            zh: '远端文件已在传输期间被修改，传输已停止，请重新发起。',
+            en: 'The remote file changed during the transfer; it stopped. Start it again.',
+          }));
+        return;
+      }
     }
     if (upload?.editorContent !== undefined) {
       if (message.conflict === true) {
@@ -1940,7 +2083,15 @@ export class FileManager {
         `[WS-Reconnect] ${new Date().toISOString()} | SFTP | give_up | attempt=${this.reconnectAttempts - 1}/${RECONNECT_MAX_ATTEMPTS}`,
       );
       this.reconnectAttempts = 0;
+      const hadTransfer = this.uploadState !== null || this.downloadState !== null;
+      this.abortTransfers(true);
       this.renderDisconnected(true, { zh: '文件管理重连失败。', en: 'File manager reconnect failed.' });
+      if (hadTransfer) {
+        this.showError(this.localize({
+          zh: '连接中断，传输未能完成，请重新发起。',
+          en: 'The connection was lost before the transfer finished; start it again.',
+        }));
+      }
       return;
     }
     const delayIndex = this.reconnectAttempts - 1;
@@ -1950,10 +2101,16 @@ export class FileManager {
     console.log(
       `[WS-Reconnect] ${new Date().toISOString()} | SFTP | reconnect_attempt | attempt=${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS}`,
     );
-    this.setStatus({
-      zh: '文件管理连接已断开，正在重连…',
-      en: 'File manager disconnected; reconnecting…',
-    });
+    const resuming = this.uploadState !== null || this.downloadState !== null;
+    this.setStatus(resuming
+      ? {
+        zh: '文件管理连接已断开，正在重连并续传…',
+        en: 'File manager disconnected; reconnecting and resuming the transfer…',
+      }
+      : {
+        zh: '文件管理连接已断开，正在重连…',
+        en: 'File manager disconnected; reconnecting…',
+      });
     const attempts = this.reconnectAttempts;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;

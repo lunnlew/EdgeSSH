@@ -12,7 +12,7 @@ const entry = (name: string, type = 'file', size = 12) => ({
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
-export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean } = {}) {
+export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean } = {}) {
   const hosts = options.noHosts ? [] : [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const directories = new Map([
     ['/', [entry('root', 'directory')]],
@@ -24,6 +24,8 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   const calls: Array<Record<string, any>> = [];
   const sshSockets: WebSocketRoute[] = [];
   const sftpSockets: WebSocketRoute[] = [];
+  const downloaded: Array<Record<string, any>> = [];
+  let upload: { requestId: string; path: string; size: number; uploadId?: string; overwrite?: boolean; resume?: boolean } | undefined;
   const uploaded: Buffer[] = [];
   const uploadStats = { bytes: 0, chunks: 0, maxChunk: 0 };
   // 在线编辑器读取/保存的远端文本文件；mtime 用于冲突校验，测试可直接改它模拟他人修改。
@@ -65,7 +67,6 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   });
   await page.routeWebSocket('**/api/sftp?*', (ws) => {
     sftpSockets.push(ws);
-    let upload: { requestId: string; path: string; size: number } | undefined;
     const send = (data: object) => ws.send(JSON.stringify(data));
     const parent = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
     const name = (path: string) => path.slice(path.lastIndexOf('/') + 1);
@@ -125,10 +126,20 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
           send({ type: 'sftp_error', requestId, operation: 'upload', conflict: true, message: 'The remote file changed since it was opened' });
           return;
         }
-        upload = message;
-        uploaded.length = 0;
-        Object.assign(uploadStats, { bytes: 0, chunks: 0, maxChunk: 0 });
-        if (!options.holdUpload) send({ type: 'sftp_upload_ready', requestId, maxInFlightChunks: options.uploadWindow });
+        const resuming = message.resume === true && upload !== undefined
+          && upload.requestId === requestId && upload.path === path && upload.size === message.size;
+        if (resuming) upload = { ...upload, ...message };
+        else {
+          upload = message;
+          uploaded.length = 0;
+          Object.assign(uploadStats, { bytes: 0, chunks: 0, maxChunk: 0 });
+        }
+        if (!options.holdUpload) {
+          send({
+            type: 'sftp_upload_ready', requestId, maxInFlightChunks: options.uploadWindow,
+            offset: resuming ? uploadStats.bytes : 0,
+          });
+        }
       }
       if (type === 'sftp_upload_cancel') send({ type: 'sftp_upload_cancelled', requestId });
       if (type === 'sftp_upload_end') {
@@ -148,16 +159,25 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         });
       }
       if (type === 'sftp_download') {
+        downloaded.push(message);
+        if (options.holdDownload) return;
         const data = Buffer.from('hello files\n');
-        send({ type: 'sftp_download_start', requestId, size: data.length });
-        ws.send(data);
-        send({ type: 'sftp_download_done', requestId, size: data.length });
+        const startOffset = Number.isSafeInteger(message.offset) && message.offset >= 0 ? message.offset : 0;
+        send({
+          type: 'sftp_download_start', requestId, filename: name(path), size: data.length,
+          offset: startOffset, mtime: 1_790_100_000,
+        });
+        if (startOffset < data.length) ws.send(data.subarray(startOffset));
+        send({
+          type: 'sftp_download_progress', requestId, loaded: data.length, total: data.length,
+        });
+        send({ type: 'sftp_download_done', requestId, filename: name(path), size: data.length });
       }
     });
   });
   await page.goto('/');
   await page.locator('#rail-files').click();
-  return { hosts, calls, sshSockets, sftpSockets, uploaded, uploadStats, directories, textFiles };
+  return { hosts, calls, sshSockets, sftpSockets, downloaded, uploaded, uploadStats, directories, textFiles };
 }
 
 export async function connectFiles(page: Page, id = 'alpha') {

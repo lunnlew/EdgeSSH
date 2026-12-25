@@ -233,59 +233,177 @@ export async function sftp(client, main) {
   await channel.until('sftp_ready');
   return channel;
 }
+const DOWNLOAD_LIMIT = 64 * 1024 * 1024;
+const UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
+const TRANSFER_CHUNK_SIZE = 64 * 1024;
+const TRANSFER_RETRY_DELAYS = [500, 1000, 2000, 4000];
+
+function isRetryableTransferError(error) {
+  return Boolean(error) && error.retryable === true;
+}
+
+function waitForRetry(ms, signal) {
+  if (signal?.aborted) return Promise.reject(signal.reason || new Error('Interrupted'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(signal.reason || new Error('Interrupted'));
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function closeTransferHandle(handle) {
+  if (!handle) return;
+  try {
+    if (typeof handle.close === 'function') handle.close();
+    else if (typeof handle.channel?.close === 'function') handle.channel.close();
+  } catch { /* best-effort cleanup */ }
+}
+
+/**
+ * 每个 attempt 通过 openChannel 获得新通道（可重新建立 SSH 会话），
+ * 只有传输/连接类错误才重试；服务端明确拒绝（权限、冲突、大小超限）不重试。
+ */
+async function withTransferRetries(openChannel, attemptTransfer, options = {}) {
+  const retries = Number.isInteger(options.retries) && options.retries >= 0 ? options.retries : 3;
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    let handle;
+    try {
+      handle = await openChannel(attempt);
+      return await attemptTransfer(handle.channel ?? handle, attempt);
+    } catch (error) {
+      lastError = error;
+      closeTransferHandle(handle);
+      handle = undefined;
+      if (!isRetryableTransferError(error) || attempt >= retries) throw error;
+      options.onRetry?.(attempt + 1, retries, error);
+      const delay = TRANSFER_RETRY_DELAYS[Math.min(attempt, TRANSFER_RETRY_DELAYS.length - 1)];
+      await waitForRetry(delay, options.signal);
+    } finally {
+      closeTransferHandle(handle);
+    }
+  }
+  throw lastError;
+}
+
+async function downloadOverChannel(channel, file, remote, state) {
+  channel.send({
+    type: 'sftp_download', requestId: 'cli', path: remote, offset: state.loaded,
+    ...(state.expected === undefined ? {} : { expectedSize: state.expected }),
+    ...(state.mtime === undefined ? {} : { expectedMtime: state.mtime }),
+  });
+  const result = await channel.until('sftp_download_done', async message => {
+    if (message.type === 'sftp_download_start') {
+      if (Number.isSafeInteger(message.size)) {
+        if (state.expected !== undefined && state.expected !== message.size) throw new Error('Remote file size changed during download');
+        state.expected = message.size;
+      }
+      if (Number.isSafeInteger(message.mtime)) {
+        if (state.mtime !== undefined && state.mtime !== message.mtime) throw new Error('Remote file changed during download');
+        state.mtime = message.mtime;
+      }
+      if (state.expected !== undefined && state.loaded > state.expected) throw new Error('Download resume offset exceeds file size');
+      return;
+    }
+    if (!Buffer.isBuffer(message)) return;
+    if (state.loaded + message.length > DOWNLOAD_LIMIT) throw new Error('File exceeds 64 MiB');
+    let offset = 0;
+    while (offset < message.length) {
+      const written = await file.write(message, offset, message.length - offset, state.loaded + offset);
+      if (!written.bytesWritten) throw new Error('Unable to write download');
+      offset += written.bytesWritten;
+    }
+    state.loaded += message.length;
+  });
+  if (typeof result.size !== 'number') throw new Error('Incomplete download');
+  if (state.loaded !== result.size || state.expected !== undefined && state.loaded !== state.expected) throw new Error('Incomplete download');
+  return { size: state.loaded };
+}
+
 export async function download(channel, remote, local, force) {
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
   try {
     // Keep the destination intact until the entire transfer succeeds.
     file = await open(temporary, 'wx', 0o600);
-    channel.send({ type: 'sftp_download', requestId: 'cli', path: remote });
-    let loaded = 0, expected;
-    const result = await channel.until('sftp_download_done', async message => {
-      if (message.type === 'sftp_download_start') expected = message.size;
-      if (!Buffer.isBuffer(message)) return;
-      if (loaded + message.length > 64 * 1024 * 1024) throw new Error('File exceeds 64 MiB');
-      let offset = 0;
-      while (offset < message.length) {
-        const written = await file.write(message, offset, message.length - offset);
-        if (!written.bytesWritten) throw new Error('Unable to write download');
-        offset += written.bytesWritten;
-      }
-      loaded += message.length;
-    });
-    if (loaded !== result.size || expected !== undefined && loaded !== expected) throw new Error('Incomplete download');
+    const state = { loaded: 0, expected: undefined, mtime: undefined };
+    const { size } = await downloadOverChannel(channel, file, remote, state);
     await file.close(); file = null;
     if (force) await rename(temporary, local);
     else { await link(temporary, local); await rm(temporary); }
-    return { path: local, size: loaded };
+    return { path: local, size };
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
+
+export async function downloadResumable(openChannel, remote, local, force, options = {}) {
+  const temporary = `${local}.${randomUUID()}.part`;
+  let file;
+  try {
+    file = await open(temporary, 'wx', 0o600);
+    const state = { loaded: 0, expected: undefined, mtime: undefined };
+    const { size } = await withTransferRetries(openChannel, channel => downloadOverChannel(channel, file, remote, state), options);
+    await file.close(); file = null;
+    if (force) await rename(temporary, local);
+    else { await link(temporary, local); await rm(temporary); }
+    return { path: local, size };
+  } finally { await file?.close(); await rm(temporary, { force: true }); }
+}
+
+async function uploadOverChannel(channel, file, localSize, remote, force, uploadId, resume) {
+  channel.send({
+    type: 'sftp_upload_start', requestId: 'cli', path: remote, size: localSize, overwrite: force,
+    uploadId, ...(resume ? { resume: true } : {}),
+  });
+  const ready = await channel.until('sftp_upload_ready');
+  const offset = Number.isSafeInteger(ready.offset) && ready.offset >= 0 ? ready.offset : 0;
+  if (offset > localSize) throw new Error('Remote partial file is larger than the local file');
+  // 旧服务端仍逐块发送；新服务端协商 8 块窗口，内存不随文件大小增长。
+  const window = ready.maxInFlightChunks === 8 ? 8 : 1;
+  const pending = [];
+  let sent = offset, acknowledged = offset;
+  while (acknowledged < localSize) {
+    while (sent < localSize && pending.length < window) {
+      const length = Math.min(TRANSFER_CHUNK_SIZE, localSize - sent);
+      // ws.send 可能尚未写完，不能复用并改写上一块的缓冲区。
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await file.read(buffer, 0, length, sent);
+      if (bytesRead !== length) throw new Error('Local file changed during upload');
+      sent += bytesRead;
+      pending.push(sent);
+      channel.send(buffer.subarray(0, bytesRead));
+    }
+    const progress = await channel.until('sftp_upload_progress');
+    if (progress.loaded !== pending.shift()) throw new Error('Upload acknowledgement mismatch');
+    acknowledged = progress.loaded;
+  }
+  channel.send({ type: 'sftp_upload_end', requestId: 'cli' });
+  return await channel.until('sftp_upload_complete');
+}
+
 export async function upload(channel, local, remote, force) {
   const file = await open(local, 'r');
   try {
     const { size } = await file.stat();
-    if (!Number.isSafeInteger(size) || size > 2 * 1024 * 1024 * 1024) throw new Error('File exceeds 2 GiB');
-    channel.send({ type: 'sftp_upload_start', requestId: 'cli', path: remote, size, overwrite: force });
-    const ready = await channel.until('sftp_upload_ready');
-    // 旧服务端仍逐块发送；新服务端协商 8 块窗口，内存不随文件大小增长。
-    const window = ready.maxInFlightChunks === 8 ? 8 : 1;
-    const pending = [];
-    let sent = 0, acknowledged = 0;
-    while (acknowledged < size) {
-      while (sent < size && pending.length < window) {
-        // ws.send 可能尚未写完，不能复用并改写上一块的缓冲区。
-        const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, size - sent));
-        const { bytesRead } = await file.read(buffer, 0, buffer.length, sent);
-        if (!bytesRead) throw new Error('Local file changed during upload');
-        sent += bytesRead;
-        pending.push(sent);
-        channel.send(buffer.subarray(0, bytesRead));
-      }
-      const progress = await channel.until('sftp_upload_progress');
-      if (progress.loaded !== pending.shift()) throw new Error('Upload acknowledgement mismatch');
-      acknowledged = progress.loaded;
-    }
-    channel.send({ type: 'sftp_upload_end', requestId: 'cli' });
-    return await channel.until('sftp_upload_complete');
+    if (!Number.isSafeInteger(size) || size > UPLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
+    return await uploadOverChannel(channel, file, size, remote, force, randomUUID().replaceAll('-', ''), false);
+  } finally { await file.close(); }
+}
+
+export async function uploadResumable(openChannel, local, remote, force, options = {}) {
+  const file = await open(local, 'r');
+  try {
+    const { size } = await file.stat();
+    if (!Number.isSafeInteger(size) || size > UPLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
+    const uploadId = randomUUID().replaceAll('-', '');
+    return await withTransferRetries(
+      openChannel,
+      (channel, attempt) => uploadOverChannel(channel, file, size, remote, force, uploadId, attempt > 0),
+      options,
+    );
   } finally { await file.close(); }
 }

@@ -28,6 +28,10 @@ class FakeClient {
   readonly renames: Array<[string, string]> = [];
   readonly removed: string[] = [];
 
+  async lstat(path: string) {
+    return this.stat(path);
+  }
+
   async stat(path: string) {
     this.statCalls.push(path);
     if (this.statError) throw this.statError;
@@ -186,12 +190,17 @@ test('不带 expectedMtime 且目标不存在时照常上传（新文件按 umas
   assert.equal(client.opened[0].attrs, undefined);
 });
 
-test('非 overwrite 上传不 stat 目标、不建临时文件', async () => {
+test('非 overwrite 上传先确认目标不存在，再写入临时文件', async () => {
   const { client, messages, handler } = setup();
+  client.statError = new SFTPStatusError(2, 6, 'No such file');
   await handler.startUpload('u6', '/root/new.txt', 5, false);
   assert.equal(messages[0].type, 'sftp_upload_ready');
-  assert.equal(client.statCalls.length, 0);
-  assert.equal(client.opened[0].path, '/root/new.txt');
+  assert.deepEqual(client.statCalls, ['/root/new.txt']);
+  assert.match(client.opened[0].path, /^\/root\/\.cf-webssh-upload-/);
+  assert.equal(
+    client.opened[0].flags,
+    SFTP_OPEN_FLAGS.WRITE | SFTP_OPEN_FLAGS.CREATE | SFTP_OPEN_FLAGS.TRUNCATE | SFTP_OPEN_FLAGS.EXCLUSIVE,
+  );
 });
 
 test('remote changes during upload are rechecked before rename', async () => {
@@ -207,10 +216,11 @@ test('remote changes during upload are rechecked before rename', async () => {
 
 test('ordinary uploads do not request editor-only post-write metadata', async () => {
   const { client, messages, handler } = setup();
+  client.statError = new SFTPStatusError(2, 9, 'No such file');
   await handler.startUpload('plain', '/root/new.txt', 1, false);
   await handler.uploadChunk(new Uint8Array([65]));
   await handler.finishUpload('plain');
-  assert.equal(client.statCalls.length, 0);
+  assert.equal(client.statCalls.length, 2);
   assert.equal(messages.at(-1)!.type, 'sftp_upload_complete');
   assert.equal(messages.at(-1)!.mtime, undefined);
 });
@@ -234,7 +244,10 @@ test('truncated text is not presented as a complete editable document', async ()
 test('large uploads accept the 2 GiB boundary with bounded chunks and cancellation cleanup', async () => {
   const { client, messages, handler } = setup();
   const limit = 2 * 1024 * 1024 * 1024;
+  client.statError = new SFTPStatusError(2, 10, 'No such file');
   await handler.startUpload('large', '/root/large.bin', limit, false);
+  const temporary = client.opened[0].path;
+  assert.match(temporary, /^\/root\/\.cf-webssh-upload-/);
   assert.equal(messages[0].type, 'sftp_upload_ready');
   assert.equal(messages[0].maxInFlightChunks, 8);
   // 不分配 2 GiB 测试内存，直接检验接近边界的 offset 和累计确认值。
@@ -243,7 +256,7 @@ test('large uploads accept the 2 GiB boundary with bounded chunks and cancellati
   assert.deepEqual(client.writes, [{ offset: limit - 64 * 1024, length: 64 * 1024 }]);
   assert.equal(messages.at(-1)!.loaded, limit);
   await handler.cancelUpload('large');
-  assert.deepEqual(client.removed, ['/root/large.bin']);
+  assert.deepEqual(client.removed, [temporary]);
   assert.equal(messages.at(-1)!.type, 'sftp_upload_cancelled');
 });
 

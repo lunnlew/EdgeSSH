@@ -1803,7 +1803,13 @@ export class SSHSession {
     const requestId = this.requestId(value.requestId);
     if (type === 'sftp_list') return this.sftpHandler.list(requestId, this.path(value.path));
     if (type === 'sftp_read_text') return this.sftpHandler.readText(requestId, this.path(value.path));
-    if (type === 'sftp_download') return this.sftpHandler.download(requestId, this.path(value.path));
+    if (type === 'sftp_download') {
+      const offset = value.offset === undefined ? 0 : value.offset;
+      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid download offset');
+      const expectedSize = this.optionalNonNegativeInteger(value.expectedSize, 'download size');
+      const expectedMtime = this.optionalNonNegativeInteger(value.expectedMtime, 'download modification time');
+      return this.sftpHandler.download(requestId, this.path(value.path), offset, expectedSize, expectedMtime);
+    }
     if (type === 'sftp_upload_start') {
       if (typeof value.size !== 'number') throw new Error('Invalid upload size');
       if (typeof value.overwrite !== 'boolean') throw new Error('Invalid upload overwrite option');
@@ -1812,7 +1818,14 @@ export class SSHSession {
         && (typeof expectedMtime !== 'number' || !Number.isSafeInteger(expectedMtime) || expectedMtime < 0)) {
         throw new Error('Invalid expected modification time');
       }
-      return this.sftpHandler.startUpload(requestId, this.path(value.path), value.size, value.overwrite, expectedMtime);
+      if (value.resume !== undefined && typeof value.resume !== 'boolean') throw new Error('Invalid upload resume option');
+      if (value.uploadId !== undefined && (typeof value.uploadId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(value.uploadId))) {
+        throw new Error('Invalid upload identifier');
+      }
+      return this.sftpHandler.startUpload(requestId, this.path(value.path), value.size, value.overwrite, expectedMtime, {
+        uploadId: value.uploadId as string | undefined,
+        resume: value.resume === true,
+      });
     }
     if (type === 'sftp_upload_end') return this.sftpHandler.finishUpload(requestId);
     if (type === 'sftp_upload_cancel') return this.sftpHandler.cancelUpload(requestId);
@@ -1934,6 +1947,12 @@ export class SSHSession {
 
   private path(value: unknown): string {
     if (typeof value !== 'string') throw new Error('Invalid remote path');
+    return value;
+  }
+
+  private optionalNonNegativeInteger(value: unknown, label: string): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid ${label}`);
     return value;
   }
 

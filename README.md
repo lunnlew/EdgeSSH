@@ -592,6 +592,7 @@ Random Encryption Key
 | OpenSSH User Certificates | ✅ Ed25519 / RSA / ECDSA P-256/P-384/P-521；证书公钥须与私钥匹配 |
 | OpenSSH Host Certificates | ✅ 配置 CA 公钥后验证 Ed25519 / ECDSA / RSA SHA-2 证书；校验签名、有效期、主机名与 critical options |
 | File Manager | ✅ |
+| 断点续传与自动重试 | ✅ 网页与 CLI 上传/下载中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`） |
 | Recursive Delete | ✅ 单次最多 10,000 项 / 64 层，不跟随符号链接（网页确认与 CLI `rm -r`） |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |
@@ -611,7 +612,7 @@ OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中
 
 单一管理员工作区,最多可以保存 **200 台主机**。
 
-SFTP 单文件上传上限为 **2 GiB**（网页与 CLI 均按 64 KiB 分块、最多 512 KiB 在途），下载上限仍为 **64 MiB**。上传不支持断点续传；大文件传输期间请保持连接。
+SFTP 单文件上传上限为 **2 GiB**（网页与 CLI 均按 64 KiB 分块、最多 512 KiB 在途），下载上限仍为 **64 MiB**。网页与 CLI 的传输中断后会自动重连并从已确认偏移继续：上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`），重连后按远端半文件已落盘大小续传；下载校验文件大小与 mtime 后从已收字节续读，远端文件变化时停止并提示重新发起。CLI `get/put` 默认自动重试 3 次（`--retries 0..10`）；页面刷新或 CLI 进程退出后需要重新发起，被放弃的覆盖上传可能留下 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后可手动清理。
 
 ---
 

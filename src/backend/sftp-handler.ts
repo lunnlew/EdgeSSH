@@ -22,6 +22,7 @@ const MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
 // 最多 512 KiB 在途，留出 session 的 1 MiB 上传队列余量。
 const UPLOAD_WINDOW_CHUNKS = 8;
+const UPLOAD_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
 type SendChannelData = (channel: SSHChannel, chunk: ChannelDataChunk) => Promise<void>;
 type SendJSON = (message: unknown) => void;
@@ -35,8 +36,13 @@ interface UploadState {
   received: number;
   handle: Uint8Array;
   handleClosed: boolean;
-  temporary: boolean;
+  overwrite: boolean;
   expectedMtime?: number | null;
+}
+
+export interface UploadResumeOptions {
+  uploadId?: string;
+  resume?: boolean;
 }
 
 interface DownloadState {
@@ -152,25 +158,43 @@ export class SFTPHandler {
     }
   }
 
-  async download(requestId: string, path: string): Promise<void> {
+  async download(
+    requestId: string,
+    path: string,
+    startOffset = 0,
+    expectedSize?: number | null,
+    expectedMtime?: number | null,
+  ): Promise<void> {
     let handle: Uint8Array | null = null;
     const download: DownloadState = { requestId, cancelled: false };
     try {
       this.assertReady();
       this.validatePath(path);
+      if (!Number.isSafeInteger(startOffset) || startOffset < 0) throw new Error('Invalid download offset');
+      if (startOffset > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
       if (this.activeDownload) throw new Error('Another download is already in progress');
       this.activeDownload = download;
       const attrs = await this.client.stat(path);
       this.assertDownloadActive(download);
       const size = this.safeSize(attrs);
       if (size !== null && size > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
+      if (expectedSize !== undefined && expectedSize !== null && (size === null || size !== expectedSize)) {
+        throw new SFTPConflictError('The remote file size changed since the download started');
+      }
+      if (expectedMtime !== undefined && expectedMtime !== null
+        && (typeof attrs.mtime !== 'number' || attrs.mtime !== expectedMtime)) {
+        throw new SFTPConflictError('The remote file was modified since the download started');
+      }
+      if (size !== null && startOffset > size) throw new Error('Invalid download offset');
       handle = await this.client.openFile(path, SFTP_OPEN_FLAGS.READ);
       this.assertDownloadActive(download);
       const filename = path.split('/').filter(Boolean).pop() || 'download';
-      this.sendJSON(size === null
-        ? { type: 'sftp_download_start', requestId, filename }
-        : { type: 'sftp_download_start', requestId, filename, size });
-      let offset = 0;
+      this.sendJSON({
+        type: 'sftp_download_start', requestId, filename, offset: startOffset,
+        ...(size === null ? {} : { size }),
+        ...(typeof attrs.mtime === 'number' ? { mtime: attrs.mtime } : {}),
+      });
+      let offset = startOffset;
       while (size === null || offset < size) {
         this.assertDownloadActive(download);
         const length = size === null ? TRANSFER_CHUNK_SIZE : Math.min(TRANSFER_CHUNK_SIZE, size - offset);
@@ -244,32 +268,58 @@ export class SFTPHandler {
     size: number,
     overwrite: boolean,
     expectedMtime?: number | null,
+    resumeOptions: UploadResumeOptions = {},
   ): Promise<void> {
     try {
       this.assertReady();
       this.validatePath(path);
       if (this.upload) throw new Error('Another upload is already in progress');
       if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_SIZE) throw new Error('Invalid upload size or file exceeds the 2 GiB upload limit');
-      const permissions = overwrite ? await this.destinationPermissions(path, expectedMtime) : undefined;
-      const uploadPath = overwrite ? this.temporaryUploadPath(path) : path;
+      const uploadId = resumeOptions.uploadId;
+      if (uploadId !== undefined && !UPLOAD_ID_PATTERN.test(uploadId)) throw new Error('Invalid upload identifier');
+      const resume = resumeOptions.resume === true;
+      let permissions: number | undefined;
+      if (overwrite) {
+        permissions = await this.destinationPermissionsForUpload(path, expectedMtime, uploadId, resume);
+      } else {
+        try {
+          await this.assertDestinationAbsent(path);
+        } catch (error) {
+          if (resume && uploadId !== undefined) {
+            await this.client.removeFile(this.uploadPath(path, uploadId)).catch(() => undefined);
+          }
+          throw error;
+        }
+      }
+      // 所有上传先写隐藏临时文件，完成时再原子落位：覆盖写用 posix-rename，
+      // 非覆盖写用 SFTP v3 RENAME（目标已存在时失败），中断后可凭同一临时文件续传。
+      const uploadPath = this.uploadPath(path, uploadId);
+      const existing = resume ? await this.existingUploadOffset(uploadPath, size) : null;
       // 覆盖写：临时文件直接按原文件权限位创建，rename 后权限与创建前一致。
-      const handle = await this.client.openFile(
-        uploadPath,
-        SFTP_OPEN_FLAGS.WRITE | SFTP_OPEN_FLAGS.CREATE | SFTP_OPEN_FLAGS.TRUNCATE | SFTP_OPEN_FLAGS.EXCLUSIVE,
-        permissions === undefined ? undefined : { permissions },
-      );
+      // 续传则只以 WRITE 打开已确认大小一致的远端半文件，不重新截断。
+      const handle = existing === null
+        ? await this.client.openFile(
+          uploadPath,
+          SFTP_OPEN_FLAGS.WRITE | SFTP_OPEN_FLAGS.CREATE | SFTP_OPEN_FLAGS.TRUNCATE | SFTP_OPEN_FLAGS.EXCLUSIVE,
+          permissions === undefined ? undefined : { permissions },
+        )
+        : await this.client.openFile(uploadPath, SFTP_OPEN_FLAGS.WRITE);
+      const offset = existing ?? 0;
       this.upload = {
         requestId,
         destinationPath: path,
         uploadPath,
         size,
-        received: 0,
+        received: offset,
         handle,
         handleClosed: false,
-        temporary: overwrite,
+        overwrite,
         expectedMtime,
       };
-      this.sendJSON({ type: 'sftp_upload_ready', requestId, path, size, maxInFlightChunks: UPLOAD_WINDOW_CHUNKS });
+      this.sendJSON({
+        type: 'sftp_upload_ready', requestId, path, size, offset,
+        maxInFlightChunks: UPLOAD_WINDOW_CHUNKS,
+      });
     } catch (error) {
       this.reportError('upload', error, requestId);
     }
@@ -302,11 +352,15 @@ export class SFTPHandler {
       if (upload.received !== upload.size) throw new Error('Upload ended before the declared size was received');
       await this.client.closeHandle(upload.handle);
       upload.handleClosed = true;
-      if (upload.temporary) {
+      if (upload.overwrite) {
         if (upload.expectedMtime !== undefined && upload.expectedMtime !== null) {
           await this.destinationPermissions(upload.destinationPath, upload.expectedMtime);
         }
         await this.client.rename(upload.uploadPath, upload.destinationPath, true);
+      } else {
+        // 先确认目标不存在；SFTP v3 RENAME 在合规服务器上也会拒绝覆盖。
+        await this.assertDestinationAbsent(upload.destinationPath);
+        await this.client.rename(upload.uploadPath, upload.destinationPath);
       }
       this.upload = null;
       let mtime: number | undefined;
@@ -437,6 +491,9 @@ export class SFTPHandler {
     if (this.disposed) return;
     this.disposed = true;
     this.ready = false;
+    // 连接中断时保留远端半文件与临时文件，供重连后按偏移续传；显式取消/错误才清理。
+    this.upload = null;
+    this.activeDownload = null;
     this.sendQueue.length = 0;
     this.client.dispose();
   }
@@ -525,6 +582,64 @@ export class SFTPHandler {
     const temporary = `${parent}.cf-webssh-upload-${suffix}`;
     this.validatePath(temporary);
     return temporary;
+  }
+
+  private uploadPath(path: string, uploadId?: string): string {
+    if (uploadId === undefined) return this.temporaryUploadPath(path);
+    const separator = path.lastIndexOf('/');
+    const parent = separator >= 0 ? path.slice(0, separator + 1) : '';
+    const temporary = `${parent}.cf-webssh-upload-${uploadId}`;
+    this.validatePath(temporary);
+    if (temporary === path) throw new Error('Upload temporary path conflicts with destination');
+    return temporary;
+  }
+
+  /**
+   * 续传覆盖上传时先校验目标是否仍满足 expectedMtime；校验失败说明本次上传无法继续，
+   * 清理已留下的临时半文件，避免冲突后残留。
+   */
+  private async destinationPermissionsForUpload(
+    path: string,
+    expectedMtime: number | null | undefined,
+    uploadId: string | undefined,
+    resume: boolean,
+  ): Promise<number | undefined> {
+    try {
+      return await this.destinationPermissions(path, expectedMtime);
+    } catch (error) {
+      if (resume && uploadId !== undefined) {
+        await this.client.removeFile(this.uploadPath(path, uploadId)).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 读取可续传的半文件现有大小；不存在返回 null。拒绝符号链接等非普通文件，
+   * 以及比声明上传大小还大的不匹配状态。
+   */
+  private async existingUploadOffset(path: string, size: number): Promise<number | null> {
+    let attrs: SFTPAttrs;
+    try {
+      attrs = await this.client.lstat(path);
+    } catch (error) {
+      if (error instanceof SFTPStatusError && error.code === SFTP_STATUS.NO_SUCH_FILE) return null;
+      throw error;
+    }
+    if (getSFTPFileKind(attrs) !== 'file') throw new Error('Remote upload path is not a regular file');
+    const existing = this.safeSize(attrs);
+    if (existing === null || existing > size) throw new Error('Remote partial upload does not match the declared size');
+    return existing;
+  }
+
+  private async assertDestinationAbsent(path: string): Promise<void> {
+    try {
+      await this.client.lstat(path);
+    } catch (error) {
+      if (error instanceof SFTPStatusError && error.code === SFTP_STATUS.NO_SUCH_FILE) return;
+      throw error;
+    }
+    throw new SFTPConflictError('The destination file already exists');
   }
 
   private formatEntry(entry: SFTPDirEntry): Record<string, unknown> {

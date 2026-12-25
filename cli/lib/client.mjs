@@ -2,6 +2,13 @@ import WebSocket from 'ws';
 import http from 'node:http';
 import https from 'node:https';
 
+/** 网络/WebSocket 传输中断可重新连接后继续；协议错误与认证失败不重试。 */
+function retryableError(message) {
+  const error = new Error(message);
+  error.retryable = true;
+  return error;
+}
+
 export class Channel {
   constructor(ws, signal) {
     this.ws = ws;
@@ -20,20 +27,20 @@ export class Channel {
         else { this.queue.push({ value, size: data.length }); if (this.bytes > 4 * 1024 * 1024) ws.pause(); }
       }
     });
-    ws.on('error', () => this.fail(new Error('WebSocket transport failed')));
+    ws.on('error', () => this.fail(retryableError('WebSocket transport failed')));
     ws.on('unexpected-response', (_request, response) => {
       response.resume();
       this.fail(new Error(`WebSocket authentication/upgrade failed (HTTP ${response.statusCode}); run edgessh login if expired`));
       ws.terminate();
     });
-    ws.on('close', code => { clearInterval(this.heartbeat); signal?.removeEventListener('abort', this.abort); this.fail(new Error(`Connection closed before completion (${code})`)); });
+    ws.on('close', code => { clearInterval(this.heartbeat); signal?.removeEventListener('abort', this.abort); this.fail(retryableError(`Connection closed before completion (${code})`)); });
     this.abort = () => { this.fail(signal.reason || new Error('Interrupted')); this.close(); };
     signal?.addEventListener('abort', this.abort, { once: true });
     if (signal?.aborted) this.abort();
     let alive = true;
     ws.on('pong', () => { alive = true; });
     this.heartbeat = setInterval(() => {
-      if (!alive) { this.fail(new Error('WebSocket heartbeat timed out')); return this.close(); }
+      if (!alive) { this.fail(retryableError('WebSocket heartbeat timed out')); return this.close(); }
       alive = false;
       if (ws.readyState === WebSocket.OPEN) ws.ping();
     }, 25_000);
@@ -47,7 +54,7 @@ export class Channel {
     return new Promise((resolve, reject) => { this.waiter = { resolve, reject }; });
   }
   send(value) {
-    if (this.ws.readyState !== WebSocket.OPEN) throw new Error('Connection is closed');
+    if (this.ws.readyState !== WebSocket.OPEN) throw retryableError('Connection is closed');
     this.ws.send(Buffer.isBuffer(value) ? value : JSON.stringify(value));
   }
   close() {

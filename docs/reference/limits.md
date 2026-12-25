@@ -12,7 +12,7 @@
 | 私钥 | OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA、ECDSA P-256/P-384/P-521 |
 | 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
 | SSH 证书 | 用户证书：OpenSSH Ed25519、RSA、ECDSA P-256/P-384/P-521，证书内嵌公钥须与私钥匹配；主机证书：在主机或跳板机配置 CA 公钥后校验 OpenSSH 主机证书（Ed25519、ECDSA P-256/P-384/P-521、RSA SHA-2 CA），校验 CA 签名、有效期、主机名 principal 与 critical options，拒绝 RSA SHA-1 证书签名 |
-| 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
+| 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB；网页与 CLI 支持中断续传与自动重试 |
 | 目录 | 浏览、新建、重命名、删除空目录；递归删除目录（网页与 CLI `rm -r`，单次最多 10,000 项、64 层，不跟随符号链接） |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
@@ -30,7 +30,6 @@
 - SSH 压缩。
 - 团队共享主机库。
 - 本地账号、密码找回或匿名访问。
-- 断点续传或自动重试。
 
 ## 行为边界
 
@@ -44,6 +43,7 @@
 - 配置主机 CA 公钥后，KEX 会优先协商主机证书算法；若服务器未提供主机证书，仍按普通主机密钥流程确认指纹。主机证书验证只在 KEX/Rekey 时执行一次签名、有效期、主机名与 critical options 检查，不增加会话时长或长期通道，适合 Workers Free 配额。
 - ProxyJump 最多 4 跳：第一跳必须是公网主机，后续跳板机与最终目标必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 域名，每跳端口独立校验并排除 25，链中不得重复 `host:port`。Worker 只拨号第一跳，后续链路都经上一跳已认证会话的 `direct-tcpip` 通道逐级转发；每跳独立进行 SSH KEX、认证、主机指纹/主机证书校验（`hopIndex` 1 起始）。每跳各占一次握手，仍只使用 1 个出站 TCP socket，不增加 DO 时长系数，适合 Workers Free 配额。
 - 递归删除目录会先完整遍历再开始删除；超过 10,000 项或 64 层时不会删除任何内容，符号链接只删除链接本身。遍历后若服务器中途报错，可能已删除部分内容，需要人工核对剩余文件。
+- 传输续传与重试：网页与 CLI 的上传/下载中断后会自动重连续传。上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`），完成时覆盖写用 `posix-rename@openssh.com` 原子替换、非覆盖写再次确认目标不存在并以 SFTP v3 RENAME 落位；下载从已收字节偏移继续并校验远端文件大小与 mtime，不一致时停止并要求重新发起。网页 SFTP 通道最多重连 4 次（约 13 秒），主 SSH 重连成功后也会尝试恢复传输；CLI `get/put` 默认重试 3 次（`--retries 0..10`，退避 0.5–4 秒）；认证/授权失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。页面刷新或 CLI 进程退出会丢失本地进度，需要重新发起；被放弃的覆盖上传可能留下 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后可手动清理。
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用 ProxyJump 或 Cloudflare Access TCP。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。
