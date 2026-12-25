@@ -210,6 +210,8 @@ const SERVER_EVENT_MESSAGES: Record<string, Translation> = {
   session_ended: ['SSH 会话已结束', 'SSH session ended'],
   idle_timeout: ['交互终端空闲超时，已自动断开', 'Interactive session closed after inactivity'],
   keepalive_timeout: ['SSH 保活响应超时', 'SSH keepalive timed out'],
+  rekey_started: ['SSH 正在重新交换密钥', 'SSH key re-exchange started'],
+  rekey_complete: ['SSH 密钥重新交换完成', 'SSH key re-exchange complete'],
 };
 
 const SERVER_MESSAGE_TRANSLATIONS: Record<string, string> = {
@@ -228,8 +230,6 @@ const SERVER_MESSAGE_TRANSLATIONS: Record<string, string> = {
   'SSH host key signature verification failed': 'SSH 主机密钥签名验证失败',
   'The server does not support SSH 2.0': '服务器不支持 SSH 2.0',
   'SSH compression is not supported': '不支持 SSH 压缩',
-  'Server-initiated SSH rekey is not supported': '不支持由服务器发起的 SSH 重新密钥交换',
-  'SSH rekey is not supported by this terminal session': '当前终端会话不支持 SSH 重新密钥交换',
   'The SSH server closed the connection': 'SSH 服务器已关闭连接',
   'SSH session ended': 'SSH 会话已结束',
   'SSH session closed after 30 minutes of inactivity': 'SSH 交互终端空闲 30 分钟，已自动断开以节省配额',

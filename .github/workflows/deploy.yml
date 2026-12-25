@@ -135,6 +135,16 @@ jobs:
         if: needs.changes.outputs.unit == 'true'
         run: npm run typecheck && npm test
 
+      - name: SSH integration tests with OpenSSH
+        if: needs.changes.outputs.unit == 'true'
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo mkdir -p -m 0755 /run/sshd
+          npm run test:ssh:kex
+
       - name: Cache Playwright browsers
         if: needs.changes.outputs.browser == 'true'
         uses: actions/cache@v4

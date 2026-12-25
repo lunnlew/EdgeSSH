@@ -7,6 +7,7 @@
 | 类别 | 支持情况 |
 | --- | --- |
 | SSH | SSH 2.0、交互式 Shell、PTY、窗口尺寸同步、Keepalive |
+| 密钥交换 | `mlkem768x25519-sha256`（运行时支持时优先）、`curve25519-sha256`、`ecdh-sha2-nistp256`；支持 strict KEX 与服务端发起的会话内 Rekey（重新校验主机密钥） |
 | 密码认证 | password 与单密码提示 keyboard-interactive |
 | 私钥 | 未加密 OpenSSH Ed25519、RSA、ECDSA P-256/P-384/P-521 |
 | 加密私钥 | OpenSSH 新格式（`-----BEGIN OPENSSH PRIVATE KEY-----`），bcrypt KDF + aes128/192/256-ctr/cbc，口令经 AES-256-GCM 加密存入 D1 |
@@ -27,7 +28,6 @@
 - 多跳 ProxyJump（仅支持单跳公网跳板机）。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。
 - SSH 压缩。
-- 会话内 rekey。
 - 团队共享主机库。
 - 本地账号、密码找回或匿名访问。
 - 递归删除非空目录。

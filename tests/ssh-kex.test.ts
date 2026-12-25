@@ -17,7 +17,7 @@ const bundle = await build({
   },
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
-const { MlKem768X25519KeyExchange: hybrid, supportsMlKem768, Curve25519KeyExchange: curve, KEXInitBuilder, parseKEXInit, filterExtInfo, negotiate } = await import(
+const { MlKem768X25519KeyExchange: hybrid, supportsMlKem768, Curve25519KeyExchange: curve, KEXInitBuilder, parseKEXInit, filterExtInfo, negotiate, isStrictKexServerMarker, KEX_STRICT_CLIENT, KEX_STRICT_SERVER, KEX_STRICT_CLIENT_PRE_STANDARD, KEX_STRICT_SERVER_PRE_STANDARD } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 );
 const hybridName = 'mlkem768x25519-sha256';
@@ -61,6 +61,19 @@ test('hybrid is preferred only when the runtime provides all required ML-KEM ope
     for (const legacy of legacyNames) assert.equal(negotiate(offered, [legacy]), legacy);
     assert.throws(() => negotiate(offered, ['unsupported-kex']), /No common/);
   });
+});
+
+test('strict KEX markers are advertised and excluded from algorithm negotiation', () => {
+  const lists = parseKEXInit(KEXInitBuilder.build(false));
+  assert.ok(lists.kexAlgorithms.includes(KEX_STRICT_CLIENT));
+  assert.ok(lists.kexAlgorithms.includes(KEX_STRICT_CLIENT_PRE_STANDARD));
+  assert.deepEqual(filterExtInfo(lists.kexAlgorithms), legacyNames);
+  for (const marker of [KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD]) {
+    assert.equal(isStrictKexServerMarker(marker), true, marker);
+    assert.equal(isStrictKexServerMarker('kex-strict-c'), false);
+    assert.deepEqual(filterExtInfo(['ext-info-s', marker, 'curve25519-sha256']), ['curve25519-sha256']);
+  }
+  assert.equal(isStrictKexServerMarker(KEX_STRICT_CLIENT_PRE_STANDARD), false);
 });
 
 test('hybrid INIT sends one SSH string containing the complete 1216-byte client blob', () => {

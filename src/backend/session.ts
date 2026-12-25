@@ -33,7 +33,7 @@ import {
 } from '../types';
 import { isSSH2Identification, SSHTransport } from '../ssh/transport';
 import { SSHPacketBuilder, SSHPacketParser, nextSequenceNumber } from '../ssh/packet';
-import { KEXInitBuilder, filterExtInfo, negotiate, parseKEXInit, parseServerSigAlgs } from '../ssh/kex';
+import { KEXInitBuilder, filterExtInfo, isStrictKexServerMarker, negotiate, parseKEXInit, parseServerSigAlgs } from '../ssh/kex';
 import {
   KEX_ALGORITHM_ECDH_NISTP256,
   KEX_ALGORITHM_MLKEM768X25519_SHA256,
@@ -118,6 +118,7 @@ const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const MAX_VERSION_BYTES = 8192;
 const MAX_QUEUED_INPUT = 1024 * 1024;
 const MAX_QUEUED_SFTP_UPLOAD = 1024 * 1024;
+const MAX_DEFERRED_OUTBOUND_BYTES = 8 * 1024 * 1024;
 const SFTP_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
 const PROCESS_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
 const PROCESS_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
@@ -168,6 +169,13 @@ export class SSHSession {
   private cipherS2C = 'aes128-gcm@openssh.com';
   private macC2S = 'none';
   private macS2C = 'none';
+  // Algorithms framing the currently active cipher objects. During a rekey the
+  // negotiated values above may already describe the next keys while packets
+  // must still be framed with the old transport until NEWKEYS is sent/received.
+  private cipherC2SActive = this.cipherC2S;
+  private cipherS2CActive = this.cipherS2C;
+  private macC2SActive = this.macC2S;
+  private macS2CActive = this.macS2C;
   private encryptor: Cipher | null = null;
   private decryptor: Cipher | null = null;
   private signer: SSHHMAC | null = null;
@@ -198,6 +206,17 @@ export class SSHSession {
   private readonly pendingProcessKillChannels = new Map<number, PendingProcessKillChannel>();
   private systemProbe: PendingSystemProbeChannel | null = null;
   private ignoreNextKexPacket = false;
+  private strictKex = false;
+  private initialKexComplete = false;
+  private firstReceivedPacketType: number | null = null;
+  private receivedPacketCount = 0;
+  private rekeying = false;
+  private kexReplyReceived = false;
+  private newKeysReceived = false;
+  private deferOutbound = false;
+  private deferredOutbound: Uint8Array[] = [];
+  private deferredOutboundBytes = 0;
+  private verifiedHostKeyFingerprint: string | null = null;
   private inputQueue: Uint8Array[] = [];
   private queueHeadOffset = 0;
   private queuedBytes = 0;
@@ -319,6 +338,16 @@ export class SSHSession {
     this.idleTimer = null;
     this.failReady(new Error('SSH session closed'));
     this.clearEphemeralKeys();
+    this.deferredOutbound = [];
+    this.deferredOutboundBytes = 0;
+    this.deferOutbound = false;
+    this.rekeying = false;
+    this.kexReplyReceived = false;
+    this.newKeysReceived = false;
+    this.strictKex = false;
+    this.initialKexComplete = false;
+    this.verifiedHostKeyFingerprint = null;
+    this.ignoreNextKexPacket = false;
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
     this.forwards.clear();
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
@@ -419,8 +448,8 @@ export class SSHSession {
     while (this.phase !== 'closed') {
       // NEWKEYS may enable inbound encryption while this same TCP chunk still
       // contains encrypted packets, so recompute framing on every iteration.
-      const spec = this.decryptor ? getCipherSpec(this.cipherS2C) : null;
-      const mac = this.decryptor ? getMacSpec(this.macS2C) : null;
+      const spec = this.decryptor ? getCipherSpec(this.cipherS2CActive) : null;
+      const mac = this.decryptor ? getMacSpec(this.macS2CActive) : null;
       const packet = await this.parser.nextPacket(
         spec?.blockSize ?? 8,
         this.decryptor ? (data, sequence, aad, commit) => this.decryptor!.decrypt(data, sequence, aad, commit) : (data) => data,
@@ -435,6 +464,16 @@ export class SSHSession {
 
   private async handlePacket(packet: SSHPacket): Promise<void> {
     const type = packet.payload[0];
+    if (this.firstReceivedPacketType === null) this.firstReceivedPacketType = type;
+    this.receivedPacketCount++;
+    if (this.strictKex && !this.initialKexComplete) {
+      if (this.receivedPacketCount > 0xffffffff) {
+        throw new SSHKeyExchangeError('Strict KEX violation: SSH sequence number wrapped during initial key exchange');
+      }
+      if (!this.isAllowedStrictInitialKexMessage(type)) {
+        throw new SSHKeyExchangeError(`Strict KEX violation: unexpected SSH message ${type} during initial key exchange`);
+      }
+    }
     if (type === SSH_MSG_DISCONNECT) {
       this.validateDisconnect(packet.payload);
       this.status('remote_closed', 'The SSH server closed the connection');
@@ -462,10 +501,56 @@ export class SSHSession {
       this.keepalivePending = 0;
       return;
     }
-    if (type === SSH_MSG_KEXINIT && this.phase !== 'kex' && this.phase !== 'host-confirm') throw new Error('Server-initiated SSH rekey is not supported');
+    if (type === SSH_MSG_KEXINIT) {
+      if (this.phase === 'kex' || this.phase === 'host-confirm') {
+        await this.handleKex(type, packet.payload);
+      } else if (this.rekeying) {
+        throw new SSHKeyExchangeError('Duplicate SSH KEXINIT during key re-exchange');
+      } else {
+        await this.beginRekey(type, packet.payload);
+      }
+      return;
+    }
+    if (this.rekeying) {
+      if (type === SSH_MSG_KEX_ECDH_REPLY || type === SSH_MSG_NEWKEYS || (type >= 30 && type <= 49)) {
+        await this.handleKex(type, packet.payload);
+        return;
+      }
+      // RFC 4253 section 7.1 forbids non-KEX messages after sending KEXINIT
+      // until NEWKEYS. Generic transport messages were handled above.
+      throw new Error(`Unexpected SSH message ${type} during key re-exchange`);
+    }
     if (this.phase === 'kex' || this.phase === 'host-confirm') await this.handleKex(type, packet.payload);
     else if (this.phase === 'auth') await this.handleAuth(type, packet.payload);
     else if (this.phase === 'pty' || this.phase === 'shell' || this.phase === 'ready') await this.handleChannel(type, packet.payload);
+  }
+
+  private isAllowedStrictInitialKexMessage(type: number): boolean {
+    if (type === SSH_MSG_KEXINIT || type === SSH_MSG_KEX_ECDH_REPLY
+      || type === SSH_MSG_NEWKEYS || type === SSH_MSG_DISCONNECT) return true;
+    // A wrong first_kex_packet_follows guess is discarded once; it may use any
+    // KEX method message number (30-49).
+    return this.ignoreNextKexPacket && type >= 30 && type <= 49;
+  }
+
+  private async beginRekey(type: number, payload: Uint8Array): Promise<void> {
+    if (!this.sessionId || !this.encryptor) {
+      throw new Error('Received SSH KEXINIT before the initial key exchange completed');
+    }
+    this.rekeying = true;
+    this.deferOutbound = true;
+    this.remoteKex = null;
+    this.localKex = null;
+    this.kexName = null;
+    this.hostKeyAlgorithm = null;
+    this.kexReplyReceived = false;
+    this.newKeysReceived = false;
+    this.ignoreNextKexPacket = false;
+    this.clearEphemeralKeys();
+    this.status('rekey_started', 'SSH key re-exchange started');
+    this.localKex = KEXInitBuilder.build();
+    await this.sendKexControlPacket(this.localKex);
+    await this.handleKex(type, payload);
   }
 
   private async handleKex(type: number, payload: Uint8Array): Promise<void> {
@@ -474,11 +559,17 @@ export class SSHSession {
       return;
     }
     if (type === SSH_MSG_KEXINIT) {
-      if (this.encryptor) throw new Error('SSH rekey is not supported by this terminal session');
       if (this.remoteKex) throw new SSHKeyExchangeError('Duplicate SSH KEXINIT');
+      if (!this.localKex) throw new Error('Missing local SSH KEXINIT');
       this.remoteKex = payload;
-      const client = parseKEXInit(this.localKex!);
+      const client = parseKEXInit(this.localKex);
       const server = parseKEXInit(payload);
+      if (!this.initialKexComplete && !this.rekeying && server.kexAlgorithms.some(isStrictKexServerMarker)) {
+        if (this.firstReceivedPacketType !== SSH_MSG_KEXINIT) {
+          throw new SSHKeyExchangeError('Strict KEX violation: server KEXINIT was not the first packet received');
+        }
+        this.strictKex = true;
+      }
       this.kexName = negotiate(filterExtInfo(client.kexAlgorithms), filterExtInfo(server.kexAlgorithms), 'key exchange algorithm');
       this.hostKeyAlgorithm = negotiate(client.hostKeyAlgorithms, server.hostKeyAlgorithms, 'host key algorithm');
       this.ignoreNextKexPacket = server.firstKexPacketFollows
@@ -494,9 +585,19 @@ export class SSHSession {
         || negotiate(client.compressionS2C, server.compressionS2C, 'server compression') !== 'none') {
         throw new Error('SSH compression is not supported');
       }
-      this.status('kex_negotiated', this.kexName);
+      if (!this.rekeying) {
+        // Initial exchange has no active cipher yet; activate immediately.
+        this.cipherC2SActive = this.cipherC2S;
+        this.cipherS2CActive = this.cipherS2C;
+        this.macC2SActive = this.macC2S;
+        this.macS2CActive = this.macS2C;
+        this.status('kex_negotiated', this.kexName);
+      }
     }
     if (type === SSH_MSG_KEXINIT || type === SSH_MSG_KEX_ECDH_REPLY) {
+      if (type === SSH_MSG_KEX_ECDH_REPLY && this.kexReplyReceived) {
+        throw new SSHKeyExchangeError('Duplicate SSH key exchange reply');
+      }
       try {
         if (type === SSH_MSG_KEXINIT) await this.sendEcdhInit();
         else await this.handleEcdhReply(payload);
@@ -506,8 +607,7 @@ export class SSHSession {
           const disconnect = concat(new Uint8Array([SSH_MSG_DISCONNECT]), encodeUint32(3),
             encodeString('SSH key exchange failed'), encodeString(''));
           try {
-            if (this.encryptor) await this.sendEncrypted(disconnect);
-            else await this.sendPlain(disconnect);
+            await this.sendKexControlPacket(disconnect);
           } catch { /* The transport may already be closed. */ }
           // A failed negotiated hybrid exchange is terminal; never reconnect
           // repeatedly or silently renegotiate a weaker algorithm.
@@ -519,35 +619,56 @@ export class SSHSession {
       } finally {
         if (type === SSH_MSG_KEX_ECDH_REPLY) this.clearEphemeralKeys();
       }
+      if (type === SSH_MSG_KEX_ECDH_REPLY) this.kexReplyReceived = true;
       return;
     }
     if (type === SSH_MSG_NEWKEYS) {
-      if (!this.keys || !this.encryptor) throw new Error('Received NEWKEYS before completing key exchange');
+      if (!this.kexReplyReceived || this.newKeysReceived || !this.keys || !this.encryptor) {
+        throw new Error('Received NEWKEYS before completing key exchange');
+      }
+      this.newKeysReceived = true;
+      this.cipherS2CActive = this.cipherS2C;
+      this.macS2CActive = this.macS2C;
       // The server's new keys apply only to subsequent inbound packets.
       await this.enableInboundEncryption();
+      if (this.strictKex) this.parser.resetSequence();
+      if (this.rekeying) {
+        this.rekeying = false;
+        this.kexReplyReceived = false;
+        this.newKeysReceived = false;
+        this.clearEphemeralKeys();
+        this.status('rekey_complete', 'SSH key re-exchange complete');
+        await this.flushDeferredOutbound();
+        return;
+      }
+      this.initialKexComplete = true;
+      this.kexReplyReceived = false;
+      this.newKeysReceived = false;
       this.phase = 'auth';
       this.status('authenticating', 'Encrypted transport established; authenticating');
       await this.sendEncrypted(new Uint8Array([SSH_MSG_SERVICE_REQUEST, ...encodeString('ssh-userauth')]));
+      return;
     }
+    if (this.rekeying) throw new SSHKeyExchangeError(`Unexpected SSH key exchange message ${type}`);
   }
 
   private async sendEcdhInit(): Promise<void> {
     if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
       this.hybridPair = await MlKem768X25519KeyExchange.generateKeyPair();
       this.clientPublic = this.hybridPair.publicKey;
-      await this.sendPlain(MlKem768X25519KeyExchange.buildInit(this.clientPublic));
+      await this.sendKexControlPacket(MlKem768X25519KeyExchange.buildInit(this.clientPublic));
       return;
     }
     if (this.kexName && isCurve25519KEXAlgorithm(this.kexName)) {
       this.curvePair = await Curve25519KeyExchange.generateKeyPair();
       this.clientPublic = await Curve25519KeyExchange.exportRawPublicKey(this.curvePair);
-      await this.sendPlain(Curve25519KeyExchange.buildInit(this.clientPublic));
+      await this.sendKexControlPacket(Curve25519KeyExchange.buildInit(this.clientPublic));
       return;
     }
     if (this.kexName === KEX_ALGORITHM_ECDH_NISTP256) {
       this.ecdhPair = await ECDHKeyExchange.generateKeyPair();
       this.clientPublic = await ECDHKeyExchange.exportRawPublicKey(this.ecdhPair);
-      await this.sendPlain(ECDHKeyExchange.buildInit(this.clientPublic));
+      await this.sendKexControlPacket(ECDHKeyExchange.buildInit(this.clientPublic));
       return;
     }
     throw new Error(`Unsupported key exchange algorithm: ${this.kexName ?? 'none'}`);
@@ -582,13 +703,20 @@ export class SSHSession {
     if (!this.isHostKeyAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
     const fingerprint = `SHA256:${this.base64(new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(hostKey))))}`;
     if (!await this.verifyHostSignature(hostKey, signature, hash)) throw new SSHAuthDefectError('SSH host key signature verification failed');
-    const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
-    if (trust === 'trusted') {
-      this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: true });
-    } else if (!await this.confirmHostKey(fingerprint, keyType, trust === 'changed' ? this.config.expectedFingerprint : undefined)) {
-      throw new SSHAuthDefectError('Host key was not accepted');
+    if (this.rekeying) {
+      if (this.verifiedHostKeyFingerprint !== fingerprint) {
+        throw new SSHKeyExchangeError('Server host key changed during SSH key re-exchange');
+      }
+    } else {
+      const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
+      if (trust === 'trusted') {
+        this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: true });
+      } else if (!await this.confirmHostKey(fingerprint, keyType, trust === 'changed' ? this.config.expectedFingerprint : undefined)) {
+        throw new SSHAuthDefectError('Host key was not accepted');
+      }
+      this.status('host_key_verified', `Host key verified (${keyType})`);
+      this.verifiedHostKeyFingerprint = fingerprint;
     }
-    this.status('host_key_verified', `Host key verified (${keyType})`);
 
     this.sessionId ??= hash;
     const c2s = getCipherSpec(this.cipherC2S);
@@ -606,7 +734,9 @@ export class SSHSession {
     );
     // Each direction switches independently at its NEWKEYS boundary. Sending
     // ours now also works with servers that wait before sending their NEWKEYS.
-    await this.sendPlain(new Uint8Array([SSH_MSG_NEWKEYS]));
+    await this.sendKexControlPacket(new Uint8Array([SSH_MSG_NEWKEYS]));
+    this.cipherC2SActive = this.cipherC2S;
+    this.macC2SActive = this.macC2S;
     await this.enableOutboundEncryption();
   }
 
@@ -693,22 +823,22 @@ export class SSHSession {
 
   private async enableOutboundEncryption(): Promise<void> {
     if (!this.keys) throw new Error('Session keys are not available');
-    const c2s = getCipherSpec(this.cipherC2S);
+    const c2s = getCipherSpec(this.cipherC2SActive);
     this.encryptor = c2s.mode === 'gcm'
       ? new SSHAESGCMCipher(this.keys.encKeyClientToServer.subarray(0, c2s.keyLength), this.keys.ivClientToServer)
       : new SSHAESCTRCipher(this.keys.encKeyClientToServer.subarray(0, c2s.keyLength), this.keys.ivClientToServer);
     await this.encryptor.init();
-    if (!c2s.aead) { this.signer = new SSHHMAC(this.macC2S, this.keys.integrityKeyC2S); await this.signer.init(); }
+    if (!c2s.aead) { this.signer = new SSHHMAC(this.macC2SActive, this.keys.integrityKeyC2S); await this.signer.init(); }
   }
 
   private async enableInboundEncryption(): Promise<void> {
     if (!this.keys) throw new Error('Session keys are not available');
-    const s2c = getCipherSpec(this.cipherS2C);
+    const s2c = getCipherSpec(this.cipherS2CActive);
     this.decryptor = s2c.mode === 'gcm'
       ? new SSHAESGCMCipher(this.keys.encKeyServerToClient.subarray(0, s2c.keyLength), this.keys.ivServerToClient)
       : new SSHAESCTRCipher(this.keys.encKeyServerToClient.subarray(0, s2c.keyLength), this.keys.ivServerToClient);
     await this.decryptor.init();
-    if (!s2c.aead) { this.verifier = new SSHHMAC(this.macS2C, this.keys.integrityKeyS2C); await this.verifier.init(); }
+    if (!s2c.aead) { this.verifier = new SSHHMAC(this.macS2CActive, this.keys.integrityKeyS2C); await this.verifier.init(); }
   }
 
   private async handleAuth(type: number, payload: Uint8Array): Promise<void> {
@@ -1755,31 +1885,75 @@ export class SSHSession {
     await this.serialSend(async () => {
       const packet = await SSHPacketBuilder.build(payload, 8, null, this.sendSequence);
       this.sendSequence = nextSequenceNumber(this.sendSequence);
+      if (this.strictKex && payload[0] === SSH_MSG_NEWKEYS) this.sendSequence = 0;
       await this.write(packet);
     });
   }
 
   private outboundPacketMode(): 'gcm' | 'etm' | 'standard' {
-    if (getCipherSpec(this.cipherC2S).aead) return 'gcm';
-    return getMacSpec(this.macC2S).etm ? 'etm' : 'standard';
+    if (getCipherSpec(this.cipherC2SActive).aead) return 'gcm';
+    return getMacSpec(this.macC2SActive).etm ? 'etm' : 'standard';
   }
 
   private async sendEncrypted(payload: Uint8Array): Promise<void> {
-    await this.serialSend(async () => {
+    if (this.deferOutbound) {
       if (!this.encryptor) throw new Error('SSH encryption is not initialized');
-      const spec = getCipherSpec(this.cipherC2S);
-      const packet = await SSHPacketBuilder.build(payload, spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
-        this.outboundPacketMode(),
-        this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
-      this.sendSequence = nextSequenceNumber(this.sendSequence);
-      await this.write(packet);
+      this.enqueueDeferredOutbound(payload.slice());
+      return;
+    }
+    await this.serialSend(() => this.sendEncryptedRaw(payload));
+  }
+
+  private async sendKexControlPacket(payload: Uint8Array): Promise<void> {
+    if (!this.encryptor) {
+      await this.sendPlain(payload);
+      return;
+    }
+    await this.serialSend(() => this.sendEncryptedRaw(payload));
+  }
+
+  private async sendEncryptedRaw(payload: Uint8Array): Promise<void> {
+    if (!this.encryptor) throw new Error('SSH encryption is not initialized');
+    const spec = getCipherSpec(this.cipherC2SActive);
+    const packet = await SSHPacketBuilder.build(payload, spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
+      this.outboundPacketMode(),
+      this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
+    this.sendSequence = nextSequenceNumber(this.sendSequence);
+    if (this.strictKex && payload[0] === SSH_MSG_NEWKEYS) this.sendSequence = 0;
+    await this.write(packet);
+  }
+
+  private enqueueDeferredOutbound(payload: Uint8Array): void {
+    if (this.deferredOutboundBytes + payload.length > MAX_DEFERRED_OUTBOUND_BYTES) {
+      this.fail(new Error('SSH deferred output limit exceeded during key re-exchange'), 'rekey_output_limit');
+      return;
+    }
+    this.deferredOutbound.push(payload);
+    this.deferredOutboundBytes += payload.length;
+  }
+
+  private async flushDeferredOutbound(): Promise<void> {
+    await this.serialSend(async () => {
+      while (this.deferredOutbound.length > 0) {
+        const payload = this.deferredOutbound.shift()!;
+        this.deferredOutboundBytes -= payload.length;
+        await this.sendEncryptedRaw(payload);
+      }
+      this.deferOutbound = false;
     });
   }
 
   private async sendChannelData(channel: SSHChannel, chunk: ChannelDataChunk): Promise<void> {
+    if (this.deferOutbound) {
+      if (!this.encryptor) throw new Error('SSH encryption is not initialized');
+      const payload = new Uint8Array(chunk.payloadLength);
+      channel.writeChannelDataPayload(payload, 0, chunk.source, chunk.sourceOffset, chunk.bytesConsumed);
+      this.enqueueDeferredOutbound(payload);
+      return;
+    }
     await this.serialSend(async () => {
       if (!this.encryptor) throw new Error('SSH encryption is not initialized');
-      const spec = getCipherSpec(this.cipherC2S);
+      const spec = getCipherSpec(this.cipherC2SActive);
       const packet = await SSHPacketBuilder.buildWithPayloadWriter(chunk.payloadLength, (target, offset) => channel.writeChannelDataPayload(target, offset, chunk.source, chunk.sourceOffset, chunk.bytesConsumed), spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
         this.outboundPacketMode(),
         this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);

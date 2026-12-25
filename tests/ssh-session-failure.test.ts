@@ -7,13 +7,13 @@ import { concat, encodeString } from '../src/ssh/utils.ts';
 // 与 Worker 构建一样解析扩展名省略的导入，在内存中测试真实会话代码。
 const result = await build({
   stdin: {
-    contents: "export * from './src/backend/session.ts'; export { KEXInitBuilder } from './src/ssh/kex.ts'; export { SSHPacketBuilder } from './src/ssh/packet.ts';",
+    contents: "export * from './src/backend/session.ts'; export { KEXInitBuilder, KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD } from './src/ssh/kex.ts'; export { SSHPacketBuilder, SSHPacketParser } from './src/ssh/packet.ts';",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
-const { KEXInitBuilder, SSHSession, SSHAuthDefectError, SSHKeyExchangeError, SSHPacketBuilder } = await import(
+const { KEXInitBuilder, KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD, SSHSession, SSHAuthDefectError, SSHKeyExchangeError, SSHPacketBuilder, SSHPacketParser } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`
 );
 
@@ -169,4 +169,101 @@ test('hybrid initialization failure stops retries before any credentials are sen
   assert.deepEqual(sent, [1]);
   assert.deepEqual(f.closes, [4001]);
   assert.equal(f.messages.at(-1).retryable, false);
+});
+
+function serverKexInit(kexAlgorithms: string[]): Uint8Array {
+  const lists = [
+    kexAlgorithms.join(','),
+    'ssh-ed25519',
+    'aes128-ctr',
+    'aes128-ctr',
+    'hmac-sha2-256',
+    'hmac-sha2-256',
+    'none',
+    'none',
+    '',
+    '',
+  ];
+  return concat(KEXInitBuilder.build(false).slice(0, 17), ...lists.map(value => encodeString(value)), new Uint8Array(5));
+}
+
+test('strict KEX rejects non-KEX messages during initial key exchange', async () => {
+  for (const marker of [KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD]) {
+    const f = fixture();
+    f.session.phase = 'kex';
+    f.session.localKex = KEXInitBuilder.build(false);
+    f.session.sendEcdhInit = async () => {};
+    await f.session.handlePacket({ payload: serverKexInit([marker, 'curve25519-sha256']) });
+    assert.equal(f.session.strictKex, true, marker);
+    await assert.rejects(
+      f.session.handlePacket({ payload: new Uint8Array([2, 0, 0, 0, 0]) }),
+      (error: unknown) => error instanceof SSHKeyExchangeError && /Strict KEX violation/.test(error.message),
+    );
+  }
+});
+
+test('strict KEX requires the server KEXINIT to be the first received packet', async () => {
+  const f = fixture();
+  f.session.phase = 'kex';
+  f.session.localKex = KEXInitBuilder.build(false);
+  f.session.sendEcdhInit = async () => {};
+  await f.session.handlePacket({ payload: new Uint8Array([2, 0, 0, 0, 0]) });
+  await assert.rejects(
+    f.session.handlePacket({ payload: serverKexInit([KEX_STRICT_SERVER, 'curve25519-sha256']) }),
+    (error: unknown) => error instanceof SSHKeyExchangeError && /was not the first packet/.test(error.message),
+  );
+});
+
+test('strict KEX resets outbound sequence numbers after NEWKEYS only when negotiated', async () => {
+  for (const strict of [false, true]) {
+    const f = fixture();
+    f.session.strictKex = strict;
+    const written: Uint8Array[] = [];
+    f.session.write = async (data: Uint8Array) => { written.push(data); };
+    await f.session.sendPlain(new Uint8Array([2]));
+    assert.equal(f.session.sendSequence, 1);
+    await f.session.sendPlain(new Uint8Array([21]));
+    assert.equal(f.session.sendSequence, strict ? 0 : 2);
+    await f.session.sendPlain(new Uint8Array([2]));
+    assert.equal(f.session.sendSequence, strict ? 1 : 3);
+  }
+});
+
+test('SSH packet parser sequence numbers can be reset for strict KEX', async () => {
+  const parser = new SSHPacketParser();
+  parser.feed(await SSHPacketBuilder.build(new Uint8Array([21]), 8, null, 0));
+  assert.ok(await parser.nextPacket(8, data => data));
+  assert.equal(parser.getSeqNum(), 1);
+  parser.resetSequence();
+  assert.equal(parser.getSeqNum(), 0);
+  parser.feed(await SSHPacketBuilder.build(new Uint8Array([2]), 8, null, 0));
+  assert.ok(await parser.nextPacket(8, data => data));
+  assert.equal(parser.getSeqNum(), 1);
+});
+
+test('outbound messages are deferred during a rekey and flushed in order afterwards', async () => {
+  const f = fixture();
+  f.session.phase = 'ready';
+  f.session.encryptor = {};
+  const sent: number[] = [];
+  f.session.sendEncryptedRaw = async (payload: Uint8Array) => { sent.push(payload[0]); };
+  f.session.deferOutbound = true;
+  await f.session.sendEncrypted(new Uint8Array([94]));
+  await f.session.sendEncrypted(new Uint8Array([93]));
+  assert.deepEqual(sent, []);
+  await f.session.flushDeferredOutbound();
+  assert.deepEqual(sent, [94, 93]);
+  assert.equal(f.session.deferOutbound, false);
+  await f.session.sendEncrypted(new Uint8Array([2]));
+  assert.deepEqual(sent, [94, 93, 2]);
+});
+
+test('unexpected non-KEX messages are rejected during key re-exchange', async () => {
+  const f = fixture();
+  f.session.phase = 'ready';
+  f.session.rekeying = true;
+  await assert.rejects(
+    f.session.handlePacket({ payload: new Uint8Array([94]) }),
+    /during key re-exchange/,
+  );
 });

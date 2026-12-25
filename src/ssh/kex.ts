@@ -9,6 +9,27 @@ import { concat } from './utils.ts';
 import { COMPOSITE_HOST_KEY, supportsCompositeHostKey } from './host-key-composite.ts';
 import { supportsMlKem768 } from './kex-mlkem768x25519.ts';
 
+// Strict KEX (draft-miller-sshm-strict-kex) marker pseudo-algorithms. Pre-standard
+// names are still sent for compatibility with OpenSSH 9.5 and older.
+export const KEX_STRICT_CLIENT = 'kex-strict-c';
+export const KEX_STRICT_SERVER = 'kex-strict-s';
+export const KEX_STRICT_CLIENT_PRE_STANDARD = 'kex-strict-c-v00@openssh.com';
+export const KEX_STRICT_SERVER_PRE_STANDARD = 'kex-strict-s-v00@openssh.com';
+
+export function isStrictKexServerMarker(name: string): boolean {
+  return name === KEX_STRICT_SERVER || name === KEX_STRICT_SERVER_PRE_STANDARD;
+}
+
+export function isStrictKexMarker(name: string): boolean {
+  return isStrictKexServerMarker(name)
+    || name === KEX_STRICT_CLIENT
+    || name === KEX_STRICT_CLIENT_PRE_STANDARD;
+}
+
+export function filterKexMarkers(list: string[]): string[] {
+  return list.filter(a => !isStrictKexMarker(a));
+}
+
 export class KEXInitBuilder {
   static build(enableMlKem768 = supportsMlKem768(), enableCompositeHostKey = supportsCompositeHostKey()): Uint8Array {
     const parts: Uint8Array[] = [];
@@ -20,7 +41,13 @@ export class KEXInitBuilder {
     parts.push(cookie);
 
     const algorithmLists = [
-      ['ext-info-c', ...(enableMlKem768 ? [KEX_ALGORITHM_MLKEM768X25519_SHA256] : []), ...SUPPORTED_KEX_ALGORITHMS].join(','),
+      [
+        'ext-info-c',
+        KEX_STRICT_CLIENT,
+        KEX_STRICT_CLIENT_PRE_STANDARD,
+        ...(enableMlKem768 ? [KEX_ALGORITHM_MLKEM768X25519_SHA256] : []),
+        ...SUPPORTED_KEX_ALGORITHMS,
+      ].join(','),
       // Keep existing host-key preferences stable for saved fingerprints.
       'ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256' +
         (enableCompositeHostKey ? `,${COMPOSITE_HOST_KEY}` : ''),
@@ -144,5 +171,5 @@ export function parseServerSigAlgs(payload: Uint8Array): string[] {
   return serverSigAlgs;
 }
 export function filterExtInfo(list: string[]): string[] {
-  return list.filter(a => !a.startsWith('ext-info-'));
+  return list.filter(a => !a.startsWith('ext-info-') && !isStrictKexMarker(a));
 }

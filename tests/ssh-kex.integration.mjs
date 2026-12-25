@@ -35,6 +35,16 @@ if (!skip && !useWorkerd && typeof crypto.subtle.decapsulateBits === 'function')
     nativeHybrid = true;
   } catch { /* Node 22 can still exercise the legacy algorithms. */ }
 }
+let serverSupportsHybrid = true;
+if (!skip) {
+  const info = spawnSync(sshd, ['-V'], { encoding: 'utf8' });
+  const match = /OpenSSH_(\d+)\.(\d+)/.exec(`${info.stdout ?? ''}${info.stderr ?? ''}`);
+  if (match) {
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    serverSupportsHybrid = major > 9 || (major === 9 && minor >= 9);
+  }
+}
 
 async function freePort() {
   const listener = createServer();
@@ -168,11 +178,11 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
     const hostBlob = Buffer.from((await readFile(`${hostKey}.pub`, 'utf8')).trim().split(/\s+/)[1], 'base64');
     const fingerprint = `SHA256:${createHash('sha256').update(hostBlob).digest('base64').replace(/=+$/, '')}`;
 
-    async function connect(server, expectedFingerprint = fingerprint) {
+    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000) {
       const config = parseConnectMessage({
         type: 'connect', host: '127.0.0.1', port: server.port,
         username: userInfo().username, authMethod: 'publickey', privateKey,
-        expectedFingerprint, mode: 'exec', command: "printf 'edgessh-kex-ok'", timeoutMs: 10_000,
+        expectedFingerprint, mode: 'exec', command, timeoutMs,
       });
       if (mf) {
         const response = await mf.dispatchFetch('http://localhost/', { method: 'POST', body: JSON.stringify(config) });
@@ -221,7 +231,7 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       ['falls back when the server offers only X25519', [legacy[0]], legacy[0]],
       ['falls back when the server offers only P-256', [legacy[1]], legacy[1]],
     ]) {
-      await t.test(description, { skip: expected === hybrid && !nativeHybrid ? 'requires Node with native ML-KEM Web Crypto' : false }, async () => {
+      await t.test(description, { skip: algorithms.includes(hybrid) && (!nativeHybrid || !serverSupportsHybrid) ? 'requires OpenSSH 9.9+ and a runtime with native ML-KEM' : false }, async () => {
         const server = await startOpenSSH(directory, algorithms, transport);
         try {
           const result = await connect(server);
@@ -235,7 +245,39 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
         } finally { await server.close(); }
       });
     }
-    await t.test('hybrid still rejects a changed host key before authentication', { skip: !nativeHybrid }, async () => {
+    for (const [description, algorithms] of [
+      ['server-initiated rekey completes mid-stream without data loss', [legacy[0]]],
+      ['server-initiated hybrid rekey completes mid-stream without data loss', [hybrid]],
+    ]) {
+      await t.test(description, {
+        skip: algorithms.includes(hybrid) && (!nativeHybrid || !serverSupportsHybrid) ? 'requires OpenSSH 9.9+ and a runtime with native ML-KEM' : false,
+      }, async () => {
+        const server = await startOpenSSH(directory, algorithms, ['RekeyLimit 256K']);
+        try {
+          const result = await connect(
+            server,
+            fingerprint,
+            "printf 'edgessh-rekey-ok'; head -c 600000 /dev/zero",
+            20_000,
+          );
+          assert.equal(result.code, 1000, JSON.stringify(result.messages.filter(message => message.type === 'error')));
+          assert.equal(result.messages.some(message => message.type === 'error'), false);
+          assert.deepEqual(result.messages.find(message => message.type === 'exec_result'), { type: 'exec_result', exitCode: 0, signal: null });
+          const stdout = Buffer.concat(result.messages
+            .filter(message => message.type === 'exec_output' && message.stream === 'stdout')
+            .map(message => Buffer.from(message.data, 'base64')));
+          assert.equal(stdout.subarray(0, 16).toString(), 'edgessh-rekey-ok');
+          assert.equal(stdout.length, 16 + 600000);
+          const kexLines = server.logs().split('\n').filter(line => line.includes(`kex: algorithm: ${algorithms[0]}`)).length;
+          assert.ok(kexLines >= 2, server.logs());
+          assert.ok(result.messages.some(message => message.type === 'status' && message.event === 'rekey_complete'),
+            JSON.stringify(result.messages.filter(message => message.type === 'status')));
+        } finally { await server.close(); }
+      });
+    }
+    await t.test('hybrid still rejects a changed host key before authentication', {
+      skip: !nativeHybrid || !serverSupportsHybrid ? 'requires OpenSSH 9.9+ and a runtime with native ML-KEM' : false,
+    }, async () => {
       const server = await startOpenSSH(directory, [hybrid]);
       try {
         const result = await connect(server, `SHA256:${'A'.repeat(43)}`);
