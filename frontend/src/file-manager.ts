@@ -3,6 +3,7 @@ import { TextReadBuffer } from './file-text-buffer';
 import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './file-language';
 import type { EditorDocument, EditorSaveResult, FileEditor } from './file-editor';
 import { expectedMtimeFor, nextMtimeBaseline } from './editor-mtime';
+import { ZipWriter } from './zip-store';
 // 按主机记住路径的模块在连接成功后才按需加载，首屏不带这段逻辑。
 import type { StorageLike } from './file-paths';
 
@@ -18,12 +19,14 @@ export interface FileManagerElements {
   home: HTMLButtonElement;
   refresh: HTMLButtonElement;
   upload: HTMLButtonElement;
+  uploadFolder: HTMLButtonElement;
   download: HTMLButtonElement;
   edit: HTMLButtonElement;
   mkdir: HTMLButtonElement;
   rename: HTMLButtonElement;
   delete: HTMLButtonElement;
   uploadInput: HTMLInputElement;
+  uploadFolderInput: HTMLInputElement;
   tableBody: HTMLTableSectionElement;
   loading: HTMLElement;
   empty: HTMLElement;
@@ -87,6 +90,8 @@ interface UploadState {
   /** 客户端生成的随机标识；同一标识的中断上传可续传到同一远端半文件。 */
   uploadId: string;
   overwrite: boolean;
+  /** 目录上传或其它场景下用于进度提示的显示名；缺省为 source.name。 */
+  displayName?: string;
   source: UploadSource;
   path: string;
   /** 仅在编辑器保存时设置：用于 mtime 冲突校验与保存回调。 */
@@ -119,6 +124,52 @@ interface DownloadState {
   started: boolean;
   cancelling: boolean;
   cancelSent: boolean;
+}
+
+interface FolderUploadEntry {
+  file: File;
+  relative: string;
+  remotePath: string;
+  size: number;
+}
+
+interface FolderUploadState {
+  generation: number;
+  rootName: string;
+  remoteBase: string;
+  directories: string[];
+  directoryIndex: number;
+  files: FolderUploadEntry[];
+  fileIndex: number;
+  overwrite: boolean;
+  promptingConflict: boolean;
+  cancelling: boolean;
+  pendingMkdirp: string | null;
+  totalSize: number;
+}
+
+interface FolderDownloadEntry {
+  relative: string;
+  remotePath: string;
+  size: number;
+  mtime: number | null;
+}
+
+interface FolderDownloadState {
+  generation: number;
+  rootName: string;
+  zip: ZipWriter;
+  scanQueue: Array<{ remotePath: string; relative: string; depth: number }>;
+  pendingList: string | null;
+  directories: string[];
+  files: FolderDownloadEntry[];
+  fileIndex: number;
+  entryCount: number;
+  skipped: number;
+  totalSize: number;
+  completedBytes: number;
+  prepared: boolean;
+  cancelling: boolean;
 }
 
 type SocketData = string | ArrayBuffer | ArrayBufferView | Blob;
@@ -160,12 +211,14 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     home: requiredElement(root, 'file-home'),
     refresh: requiredElement(root, 'file-refresh'),
     upload: requiredElement(root, 'file-upload'),
+    uploadFolder: requiredElement(root, 'file-upload-folder'),
     download: requiredElement(root, 'file-download'),
     edit: requiredElement(root, 'file-edit'),
     mkdir: requiredElement(root, 'file-mkdir'),
     rename: requiredElement(root, 'file-rename'),
     delete: requiredElement(root, 'file-delete'),
     uploadInput: requiredElement(root, 'file-upload-input'),
+    uploadFolderInput: requiredElement(root, 'file-upload-folder-input'),
     tableBody: requiredElement(root, 'file-table-body'),
     loading: requiredElement(root, 'file-manager-loading'),
     empty: requiredElement(root, 'file-manager-empty'),
@@ -194,6 +247,27 @@ function validateName(input: string): string {
 
 function joinPath(parent: string, name: string): string {
   return normalizePath(`${parent.endsWith('/') ? parent : `${parent}/`}${validateName(name)}`);
+}
+
+function splitWebkitRelativePath(path: string): string[] {
+  if (typeof path !== 'string' || path.length === 0) throw new Error('Invalid folder path');
+  const segments = path.split('/');
+  if (segments.length < 2) throw new Error('Invalid folder path');
+  for (const segment of segments) {
+    validateName(segment);
+    if (segment.includes('\\')) throw new Error('Invalid folder path');
+  }
+  return segments;
+}
+
+function remoteListingMtime(value: unknown): number | null {
+  const numeric = numberValue(value);
+  if (numeric !== null && numeric > 0) return numeric;
+  if (typeof value === 'string' && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
 }
 
 function parentPath(path: string): string {
@@ -263,6 +337,8 @@ export class FileManager {
   private activeListRequest: string | null = null;
   private uploadState: UploadState | null = null;
   private downloadState: DownloadState | null = null;
+  private folderUpload: FolderUploadState | null = null;
+  private folderDownload: FolderDownloadState | null = null;
   /** 当前打开的在线编辑器（按需动态加载）。 */
   private editor: FileEditor | null = null;
   private textRead: TextReadBuffer | null = null;
@@ -368,7 +444,8 @@ export class FileManager {
       console.log(
         `[WS-Reconnect] ${new Date().toISOString()} | SFTP | disconnect | code=${event.code} | reason="${event.reason}"`,
       );
-      const hadTransfer = this.uploadState !== null || this.downloadState !== null;
+      const hadTransfer = this.uploadState !== null || this.downloadState !== null
+        || this.folderUpload !== null || this.folderDownload !== null;
       // 主 SSH 重连后服务端会关闭旧 SFTP 通道（1000）并下发新的 sftp_attach；
       // 只有确实可能恢复会话时才保留传输状态，等待 sftp_ready 后续传。
       const keepTransfers = this.wantConnection && hadTransfer && event.code !== 1005;
@@ -427,6 +504,14 @@ export class FileManager {
       // 新会话/新 SFTP 通道沿用同一传输状态，由 sftp_ready 后的续传流程重新协商偏移。
       if (this.uploadState) this.uploadState.generation = this.generation;
       if (this.downloadState) this.downloadState.generation = this.generation;
+      if (this.folderUpload) {
+        this.folderUpload.generation = this.generation;
+        this.folderUpload.pendingMkdirp = null;
+      }
+      if (this.folderDownload) {
+        this.folderDownload.generation = this.generation;
+        this.folderDownload.pendingList = null;
+      }
     } else {
       this.abortTransfers(false);
     }
@@ -634,7 +719,12 @@ export class FileManager {
 
   downloadSelected(): void {
     const entry = this.selectedEntry();
-    if (!this.ready || !entry || entry.type !== 'file' || this.hasTransfer()) return;
+    if (!this.ready || !entry || this.hasTransfer()) return;
+    if (entry.type === 'directory') {
+      this.downloadFolder(entry);
+      return;
+    }
+    if (entry.type !== 'file') return;
     if (sizeExceedsLimit(entry.size)) {
       this.showError(this.localize({ zh: '文件不能超过 64 MiB。', en: 'Files cannot exceed 64 MiB.' }));
       return;
@@ -1064,6 +1154,13 @@ export class FileManager {
       this.elements.uploadInput.value = '';
       if (file) void this.upload(file);
     }, { signal });
+    this.elements.uploadFolder.addEventListener('click', () => this.elements.uploadFolderInput.click(), { signal });
+    this.elements.uploadFolderInput.addEventListener('change', () => {
+      const files = Array.from(this.elements.uploadFolderInput.files ?? []);
+      this.elements.uploadFolderInput.value = '';
+      if (files.length > 0) void this.uploadFolder(files);
+      else this.showError(this.localize({ zh: '所选目录中没有可上传的文件（空目录请使用 CLI `put -r`）。', en: 'The selected folder has no files to upload (use CLI `put -r` for empty folders).' }));
+    }, { signal });
     this.elements.download.addEventListener('click', () => this.downloadSelected(), { signal });
     this.elements.edit.addEventListener('click', () => this.editSelected(), { signal });
     this.elements.progressCancel.addEventListener('click', () => this.cancelTransfer(), { signal });
@@ -1127,6 +1224,11 @@ export class FileManager {
       return;
     }
     if (type === 'sftp_list_result') {
+      if (this.folderDownload && typeof message.requestId === 'string'
+        && this.folderDownload.pendingList === message.requestId) {
+        this.handleFolderListResult(message);
+        return;
+      }
       this.handleListResult(message);
       return;
     }
@@ -1183,7 +1285,8 @@ export class FileManager {
       return;
     }
     if (type === 'sftp_closed') {
-      const hadTransfer = this.uploadState !== null || this.downloadState !== null;
+      const hadTransfer = this.uploadState !== null || this.downloadState !== null
+        || this.folderUpload !== null || this.folderDownload !== null;
       if (hadTransfer) {
         this.abortTransfers(true);
         this.showError(this.localize({
@@ -1192,6 +1295,10 @@ export class FileManager {
         }));
       }
       this.socket?.close(1000, 'SFTP service closed');
+      return;
+    }
+    if (type === 'sftp_mkdirp_result') {
+      this.handleFolderMkdirpResult(message);
       return;
     }
     if (type.endsWith('_result')) this.handleMutationResult(message);
@@ -1226,39 +1333,82 @@ export class FileManager {
       upload.pendingEnds = [];
       upload.endSent = false;
       upload.cancelSent = false;
-      this.showProgress('upload', upload.source.name, upload.source.size > 0
+      const uploadName = upload.displayName ?? upload.source.name;
+      this.showProgress('upload', uploadName, upload.source.size > 0
         ? (upload.acknowledged / upload.source.size) * 100
         : 100);
       this.setStatus({
-        zh: `连接已恢复，正在续传 ${upload.source.name}…`,
-        en: `Connection restored; resuming ${upload.source.name}…`,
+        zh: `连接已恢复，正在续传 ${uploadName}…`,
+        en: `Connection restored; resuming ${uploadName}…`,
       });
       this.updateProgressLanguage();
       this.sendUploadStart(upload, true);
       return;
     }
     const download = this.downloadState;
-    if (!download) return;
-    download.generation = this.generation;
-    if (download.cancelling) {
-      this.completeCancelledTransfer(download);
+    if (download) {
+      download.generation = this.generation;
+      if (download.cancelling) {
+        this.completeCancelledTransfer(download);
+        return;
+      }
+      download.started = false;
+      download.cancelSent = false;
+      const folderDownload = this.folderDownload;
+      const downloadName = folderDownload ? `${folderDownload.rootName}.zip` : download.name;
+      const downloadPercent = folderDownload && folderDownload.totalSize > 0
+        ? ((folderDownload.completedBytes + download.received) / folderDownload.totalSize) * 100
+        : download.expectedSize && download.expectedSize > 0
+          ? (download.received / download.expectedSize) * 100
+          : 0;
+      this.showProgress('download', downloadName, downloadPercent);
+      this.setStatus({
+        zh: `连接已恢复，正在续传 ${downloadName}…`,
+        en: `Connection restored; resuming ${downloadName}…`,
+      });
+      this.updateProgressLanguage();
+      this.send({
+        type: 'sftp_download', requestId: download.requestId, path: download.path, offset: download.received,
+        ...(download.expectedSize === null ? {} : { expectedSize: download.expectedSize }),
+        ...(download.mtime === null ? {} : { expectedMtime: download.mtime }),
+      });
       return;
     }
-    download.started = false;
-    download.cancelSent = false;
-    this.showProgress('download', download.name, download.expectedSize && download.expectedSize > 0
-      ? (download.received / download.expectedSize) * 100
-      : 0);
-    this.setStatus({
-      zh: `连接已恢复，正在续传 ${download.name}…`,
-      en: `Connection restored; resuming ${download.name}…`,
-    });
-    this.updateProgressLanguage();
-    this.send({
-      type: 'sftp_download', requestId: download.requestId, path: download.path, offset: download.received,
-      ...(download.expectedSize === null ? {} : { expectedSize: download.expectedSize }),
-      ...(download.mtime === null ? {} : { expectedMtime: download.mtime }),
-    });
+    const folderUpload = this.folderUpload;
+    if (folderUpload) {
+      folderUpload.generation = this.generation;
+      folderUpload.pendingMkdirp = null;
+      if (folderUpload.cancelling) {
+        this.finishFolderUpload(true);
+        return;
+      }
+      this.showProgress('upload', folderUpload.rootName, 0);
+      this.setStatus({
+        zh: `连接已恢复，继续准备上传目录 ${folderUpload.rootName}…`,
+        en: `Connection restored; continuing folder upload ${folderUpload.rootName}…`,
+      });
+      this.updateProgressLanguage();
+      this.advanceFolderUpload();
+      return;
+    }
+    const folderDownload = this.folderDownload;
+    if (folderDownload) {
+      folderDownload.generation = this.generation;
+      folderDownload.pendingList = null;
+      if (folderDownload.cancelling) {
+        this.finishFolderDownload(true);
+        return;
+      }
+      this.showProgress('download', `${folderDownload.rootName}.zip`, folderDownload.totalSize > 0
+        ? (folderDownload.completedBytes / folderDownload.totalSize) * 100
+        : 0);
+      this.setStatus({
+        zh: `连接已恢复，继续下载目录 ${folderDownload.rootName}…`,
+        en: `Connection restored; continuing folder download ${folderDownload.rootName}…`,
+      });
+      this.updateProgressLanguage();
+      this.advanceFolderDownload();
+    }
   }
 
   private sendUploadStart(state: UploadState, resume: boolean): void {
@@ -1274,6 +1424,443 @@ export class FileManager {
 
   private createUploadId(): string {
     return crypto.randomUUID().replaceAll('-', '');
+  }
+
+  async uploadFolder(files: File[]): Promise<void> {
+    if (!this.ready || this.hasTransfer() || this.uploadConfirmationPending) return;
+    if (files.length === 0) {
+      this.showError(this.localize({ zh: '所选目录中没有可上传的文件。', en: 'The selected folder has no files to upload.' }));
+      return;
+    }
+    const generation = this.generation;
+    let rootName = '';
+    let remoteBase = '';
+    let totalSize = 0;
+    const directoryDepths = new Map<string, number>();
+    const entries: FolderUploadEntry[] = [];
+    try {
+      for (const file of files) {
+        if (!file || typeof file.name !== 'string' || typeof file.size !== 'number' || typeof file.slice !== 'function') {
+          throw new Error('Invalid folder entry');
+        }
+        const segments = splitWebkitRelativePath(file.webkitRelativePath || '');
+        if (!rootName) {
+          rootName = segments[0];
+          remoteBase = joinPath(this.cwd, rootName);
+        } else if (segments[0] !== rootName) {
+          throw new Error('All files must belong to the same folder');
+        }
+        const size = numberValue(file.size);
+        if (size === null || size > MAX_SFTP_UPLOAD_SIZE) {
+          throw new Error(this.localize({ zh: '上传文件不能超过 2 GiB。', en: 'Uploads cannot exceed 2 GiB.' }));
+        }
+        totalSize += size;
+        if (totalSize > MAX_SFTP_UPLOAD_SIZE) {
+          throw new Error(this.localize({ zh: '目录上传总大小不能超过 2 GiB。', en: 'A folder upload cannot exceed 2 GiB in total.' }));
+        }
+        const directorySegments = segments.slice(1, -1);
+        if (directorySegments.length > 64) {
+          throw new Error(this.localize({ zh: '目录层级超过 64 层，无法上传。', en: 'The folder tree is too deep to upload (maximum 64 levels).' }));
+        }
+        directoryDepths.set(remoteBase, 0);
+        let parent = remoteBase;
+        for (let depth = 1; depth <= directorySegments.length; depth++) {
+          parent = joinPath(parent, directorySegments[depth - 1]);
+          if (!directoryDepths.has(parent)) directoryDepths.set(parent, depth);
+        }
+        entries.push({
+          file,
+          relative: segments.slice(1).join('/'),
+          remotePath: joinPath(parent, segments[segments.length - 1]),
+          size,
+        });
+      }
+      const entryCount = entries.length + Math.max(0, directoryDepths.size - 1);
+      if (entryCount > 10_000) {
+        throw new Error(this.localize({ zh: '目录项超过 10000 个，拒绝上传。', en: 'The folder contains more than 10000 entries; refusing to upload.' }));
+      }
+    } catch (error) {
+      this.showError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    if (generation !== this.generation || !this.ready || this.hasTransfer() || !this.isSocketOpen()) return;
+    const directories = [...directoryDepths.entries()]
+      .sort(([leftPath, leftDepth], [rightPath, rightDepth]) => leftDepth - rightDepth || (leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0))
+      .map(([path]) => path);
+    entries.sort((left, right) => (left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0));
+    this.folderUpload = {
+      generation: this.generation, rootName, remoteBase, directories, directoryIndex: 0,
+      files: entries, fileIndex: 0, overwrite: false, promptingConflict: false, cancelling: false,
+      pendingMkdirp: null, totalSize,
+    };
+    this.showProgress('upload', rootName, 0);
+    this.setStatus({ zh: `正在准备上传目录 ${rootName}…`, en: `Preparing to upload folder ${rootName}…` });
+    this.updateControls();
+    this.advanceFolderUpload();
+  }
+
+  private advanceFolderUpload(): void {
+    const folder = this.folderUpload;
+    if (!folder || folder.generation !== this.generation) return;
+    if (folder.cancelling) {
+      this.finishFolderUpload(true);
+      return;
+    }
+    if (!this.ready || !this.isSocketOpen()) return;
+    if (folder.promptingConflict || folder.pendingMkdirp || this.uploadState) return;
+    if (folder.directoryIndex < folder.directories.length) {
+      const path = folder.directories[folder.directoryIndex];
+      const requestId = this.createRequest('mkdirp', path);
+      folder.pendingMkdirp = requestId;
+      this.setStatus({
+        zh: `正在创建远端目录（${folder.directoryIndex + 1}/${folder.directories.length}）…`,
+        en: `Creating remote folders (${folder.directoryIndex + 1}/${folder.directories.length})…`,
+      });
+      this.updateProgressLanguage();
+      this.send({ type: 'sftp_mkdirp', requestId, path });
+      return;
+    }
+    if (folder.fileIndex >= folder.files.length) {
+      this.finishFolderUpload(false);
+      return;
+    }
+    this.startFolderFileUpload(folder, folder.files[folder.fileIndex]);
+  }
+
+  private startFolderFileUpload(folder: FolderUploadState, entry: FolderUploadEntry): void {
+    if (!this.ready || !this.isSocketOpen() || this.uploadState) return;
+    const requestId = this.createRequest('upload', entry.remotePath);
+    const displayName = `${folder.rootName}/${entry.relative}`;
+    this.uploadState = {
+      generation: this.generation,
+      requestId,
+      uploadId: this.createUploadId(),
+      overwrite: folder.overwrite,
+      displayName,
+      source: {
+        name: entry.file.name,
+        size: entry.size,
+        slice: (start, end) => entry.file.slice(start, end).arrayBuffer(),
+      },
+      path: entry.remotePath,
+      sent: 0,
+      acknowledged: 0,
+      sending: false,
+      windowChunks: 1,
+      pendingEnds: [],
+      endSent: false,
+      readyForData: false,
+      cancelling: false,
+      cancelSent: false,
+    };
+    this.showProgress('upload', displayName, 0);
+    this.setStatus({
+      zh: `正在上传目录 ${folder.rootName}（${folder.fileIndex + 1}/${folder.files.length}）：${entry.relative}`,
+      en: `Uploading folder ${folder.rootName} (${folder.fileIndex + 1}/${folder.files.length}): ${entry.relative}`,
+    });
+    this.sendUploadStart(this.uploadState, false);
+    this.updateControls();
+  }
+
+  private finishFolderUpload(cancelled: boolean, notice?: LocalizedText): void {
+    const folder = this.folderUpload;
+    if (!folder) return;
+    if (folder.pendingMkdirp) this.pending.delete(folder.pendingMkdirp);
+    this.folderUpload = null;
+    this.uploadState = null;
+    this.hideProgress();
+    const copy = notice ?? (cancelled
+      ? { zh: `已取消上传目录 ${folder.rootName}`, en: `Upload of folder ${folder.rootName} cancelled` }
+      : {
+        zh: `已上传目录 ${folder.rootName}（${folder.files.length} 个文件）`,
+        en: `Uploaded folder ${folder.rootName} (${folder.files.length} files)`,
+      });
+    this.setStatus(copy);
+    this.updateControls();
+    if (this.ready && this.isSocketOpen()) {
+      this.listNotice = copy;
+      this.refresh();
+    }
+  }
+
+  private failFolderUpload(message: string): void {
+    const folder = this.folderUpload;
+    if (folder?.pendingMkdirp) this.pending.delete(folder.pendingMkdirp);
+    this.abortTransfers(true);
+    this.showError(message);
+  }
+
+  private async handleFolderUploadConflict(message: JsonRecord): Promise<void> {
+    const folder = this.folderUpload;
+    if (!folder || folder.generation !== this.generation) return;
+    const detail = typeof message.message === 'string' ? message.message : '';
+    if (!/destination file already exists/i.test(detail) || folder.overwrite || folder.promptingConflict) {
+      this.failFolderUpload(detail || this.localize({ zh: '上传目录失败。', en: 'The folder upload failed.' }));
+      return;
+    }
+    folder.promptingConflict = true;
+    this.setStatus({ zh: '等待确认是否覆盖远端同名文件…', en: 'Waiting for confirmation to overwrite remote files…' });
+    this.updateControls();
+    let overwrite = false;
+    try {
+      overwrite = await this.confirmAction(this.localize({
+        zh: `远端已存在同名文件。是否覆盖目录 ${folder.rootName} 中所有同名文件？此操作无法撤销。`,
+        en: `Files with the same name already exist remotely. Overwrite matching files in folder ${folder.rootName}? This cannot be undone.`,
+      }));
+    } catch {
+      overwrite = false;
+    }
+    if (this.folderUpload !== folder) return;
+    folder.promptingConflict = false;
+    if (folder.cancelling) {
+      this.finishFolderUpload(true);
+      return;
+    }
+    if (!overwrite) {
+      this.finishFolderUpload(true, {
+        zh: `已取消上传目录 ${folder.rootName}：远端存在同名文件。`,
+        en: `Upload of folder ${folder.rootName} cancelled: a remote file already exists.`,
+      });
+      return;
+    }
+    folder.overwrite = true;
+    this.advanceFolderUpload();
+  }
+
+  private handleFolderMkdirpResult(message: JsonRecord): void {
+    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+    const folder = this.folderUpload;
+    if (!folder || folder.pendingMkdirp !== requestId) return;
+    if (requestId) this.pending.delete(requestId);
+    folder.pendingMkdirp = null;
+    folder.directoryIndex++;
+    this.advanceFolderUpload();
+  }
+
+  private downloadFolder(entry: SFTPEntry): void {
+    if (!this.ready || !this.isSocketOpen() || this.hasTransfer()) return;
+    let rootName: string;
+    let remoteRoot: string;
+    try {
+      rootName = validateName(entry.name);
+      remoteRoot = joinPath(this.cwd, rootName);
+    } catch {
+      this.showError(this.localize({ zh: '文件夹名称无效。', en: 'The folder name is invalid.' }));
+      return;
+    }
+    this.folderDownload = {
+      generation: this.generation, rootName, zip: new ZipWriter(),
+      scanQueue: [{ remotePath: remoteRoot, relative: '', depth: 0 }], pendingList: null,
+      directories: [], files: [], fileIndex: 0, entryCount: 0, skipped: 0,
+      totalSize: 0, completedBytes: 0, prepared: false, cancelling: false,
+    };
+    this.showProgress('download', `${rootName}.zip`, 0);
+    this.setStatus({ zh: `正在扫描目录 ${rootName}…`, en: `Scanning folder ${rootName}…` });
+    this.updateControls();
+    this.advanceFolderDownload();
+  }
+
+  private advanceFolderDownload(): void {
+    const folder = this.folderDownload;
+    if (!folder || folder.generation !== this.generation) return;
+    if (folder.cancelling) {
+      this.finishFolderDownload(true);
+      return;
+    }
+    if (!this.ready || !this.isSocketOpen()) return;
+    if (folder.pendingList || this.downloadState) return;
+    if (folder.scanQueue.length > 0) {
+      const item = folder.scanQueue[0];
+      const requestId = this.createRequest('folderList', item.remotePath);
+      folder.pendingList = requestId;
+      this.send({ type: 'sftp_list', requestId, path: item.remotePath });
+      return;
+    }
+    if (!folder.prepared) {
+      folder.prepared = true;
+      folder.directories.sort((left, right) => {
+        const leftDepth = left.split('/').length;
+        const rightDepth = right.split('/').length;
+        return leftDepth - rightDepth || (left < right ? -1 : left > right ? 1 : 0);
+      });
+      folder.files.sort((left, right) => (left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0));
+      folder.zip.addDirectory(`${folder.rootName}/`);
+      for (const directory of folder.directories) {
+        folder.zip.addDirectory(`${folder.rootName}/${directory}/`);
+      }
+    }
+    if (folder.fileIndex >= folder.files.length) {
+      this.finishFolderDownload(false);
+      return;
+    }
+    this.startFolderFileDownload(folder, folder.files[folder.fileIndex]);
+  }
+
+  private handleFolderListResult(message: JsonRecord): void {
+    const folder = this.folderDownload;
+    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+    if (!folder || folder.pendingList !== requestId) return;
+    if (requestId) this.pending.delete(requestId);
+    folder.pendingList = null;
+    const item = folder.scanQueue.shift();
+    if (!item) return;
+    if (message.isTruncated === true) {
+      this.failFolderDownload(this.localize({
+        zh: '远端目录项过多，目录列表被截断，无法打包下载。',
+        en: 'The remote directory listing was truncated; it cannot be downloaded as a ZIP.',
+      }));
+      return;
+    }
+    if (!Array.isArray(message.entries)) {
+      this.failFolderDownload(this.localize({ zh: '文件服务返回了无效目录列表。', en: 'The file service returned an invalid directory listing.' }));
+      return;
+    }
+    let resolvedPath: string;
+    try {
+      resolvedPath = normalizePath(typeof message.path === 'string' ? message.path : item.remotePath);
+    } catch {
+      this.failFolderDownload(this.localize({ zh: '文件服务返回了无效路径。', en: 'The file service returned an invalid path.' }));
+      return;
+    }
+    const rawEntries = [...message.entries] as unknown[];
+    rawEntries.sort((left, right) => {
+      const leftName = isRecord(left) && typeof left.name === 'string' ? left.name : '';
+      const rightName = isRecord(right) && typeof right.name === 'string' ? right.name : '';
+      return leftName < rightName ? -1 : leftName > rightName ? 1 : 0;
+    });
+    for (const raw of rawEntries) {
+      const parsed = this.parseEntry(raw);
+      if (!parsed || parsed.name.includes('\\')) {
+        this.failFolderDownload(this.localize({ zh: '远端目录包含无效的文件名，无法打包下载。', en: 'The remote directory contains an invalid filename; it cannot be downloaded as a ZIP.' }));
+        return;
+      }
+      folder.entryCount++;
+      if (folder.entryCount > 10_000) {
+        this.failFolderDownload(this.localize({
+          zh: '远端目录项超过 10000 个，拒绝打包下载。',
+          en: 'The remote folder contains more than 10000 entries; refusing to build the ZIP.',
+        }));
+        return;
+      }
+      const relative = item.relative ? `${item.relative}/${parsed.name}` : parsed.name;
+      let remotePath: string;
+      try {
+        remotePath = joinPath(resolvedPath, parsed.name);
+      } catch {
+        this.failFolderDownload(this.localize({ zh: '远端路径无效。', en: 'The remote path is invalid.' }));
+        return;
+      }
+      if (parsed.type === 'directory') {
+        const depth = item.depth + 1;
+        if (depth > 64) {
+          this.failFolderDownload(this.localize({ zh: '远端目录层级超过 64 层，无法打包下载。', en: 'The remote folder tree is deeper than 64 levels and cannot be downloaded as a ZIP.' }));
+          return;
+        }
+        folder.directories.push(relative);
+        folder.scanQueue.push({ remotePath, relative, depth });
+      } else if (parsed.type === 'file') {
+        const rawSize = fileSizeValue(raw && isRecord(raw) ? raw.size : undefined);
+        if (rawSize === null) {
+          this.failFolderDownload(this.localize({ zh: '远端文件大小数据异常，无法打包下载。', en: 'The remote file size is invalid; it cannot be downloaded as a ZIP.' }));
+          return;
+        }
+        if (sizeExceedsLimit(rawSize)) {
+          this.failFolderDownload(this.localize({ zh: '目录中存在超过 64 MiB 的文件，无法打包下载。', en: 'The folder contains a file larger than 64 MiB; it cannot be downloaded as a ZIP.' }));
+          return;
+        }
+        const size = transferSize(rawSize);
+        if (size === null) {
+          this.failFolderDownload(this.localize({ zh: '远端文件大小数据异常，无法打包下载。', en: 'The remote file size is invalid; it cannot be downloaded as a ZIP.' }));
+          return;
+        }
+        folder.totalSize += size;
+        if (folder.totalSize > MAX_SFTP_FILE_SIZE) {
+          this.failFolderDownload(this.localize({ zh: '目录下载总大小超过 64 MiB，无法打包下载。', en: 'The folder exceeds the 64 MiB download limit and cannot be downloaded as a ZIP.' }));
+          return;
+        }
+        const rawMtime = raw && isRecord(raw) ? raw.mtime : undefined;
+        folder.files.push({ relative, remotePath, size, mtime: remoteListingMtime(rawMtime) });
+      } else {
+        folder.skipped++;
+      }
+    }
+    this.setStatus({
+      zh: `正在扫描目录 ${folder.rootName}（${folder.directories.length} 个目录，${folder.files.length} 个文件）…`,
+      en: `Scanning folder ${folder.rootName} (${folder.directories.length} folders, ${folder.files.length} files)…`,
+    });
+    this.updateProgressLanguage();
+    this.advanceFolderDownload();
+  }
+
+  private startFolderFileDownload(folder: FolderDownloadState, entry: FolderDownloadEntry): void {
+    if (!this.ready || !this.isSocketOpen() || this.downloadState) return;
+    const requestId = this.createRequest('download', entry.remotePath);
+    this.downloadState = {
+      generation: this.generation,
+      requestId,
+      path: entry.remotePath,
+      name: `${folder.rootName}/${entry.relative}`,
+      expectedSize: entry.size,
+      mtime: null,
+      received: 0,
+      chunks: [],
+      started: false,
+      cancelling: false,
+      cancelSent: false,
+    };
+    this.showProgress('download', `${folder.rootName}.zip`, folder.totalSize > 0
+      ? (folder.completedBytes / folder.totalSize) * 100
+      : 0);
+    this.setStatus({
+      zh: `正在下载目录 ${folder.rootName}（${folder.fileIndex + 1}/${folder.files.length}）：${entry.relative}`,
+      en: `Downloading folder ${folder.rootName} (${folder.fileIndex + 1}/${folder.files.length}): ${entry.relative}`,
+    });
+    this.updateProgressLanguage();
+    this.send({
+      type: 'sftp_download', requestId, path: entry.remotePath,
+      offset: 0, expectedSize: entry.size,
+      ...(entry.mtime === null ? {} : { expectedMtime: entry.mtime }),
+    });
+    this.updateControls();
+  }
+
+  private finishFolderDownload(cancelled: boolean): void {
+    const folder = this.folderDownload;
+    if (!folder) return;
+    if (folder.pendingList) this.pending.delete(folder.pendingList);
+    this.folderDownload = null;
+    this.downloadState = null;
+    this.hideProgress();
+    if (cancelled) {
+      this.setStatus({ zh: `已取消下载目录 ${folder.rootName}`, en: `Download of folder ${folder.rootName} cancelled` });
+      this.updateControls();
+      return;
+    }
+    try {
+      this.saveBlob(new Blob(folder.zip.finishParts(), { type: 'application/zip' }), `${folder.rootName}.zip`);
+      const copy: LocalizedText = {
+        zh: `已下载目录 ${folder.rootName}（${folder.files.length} 个文件，已打包为 ZIP）`,
+        en: `Downloaded folder ${folder.rootName} (${folder.files.length} files, packaged as ZIP)`,
+      };
+      this.setStatus(copy);
+      if (this.activeListRequest) this.listNotice = copy;
+    } catch (error) {
+      this.showError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    this.updateControls();
+  }
+
+  private failFolderDownload(message: string): void {
+    const folder = this.folderDownload;
+    const active = this.downloadState;
+    if (active && active.started && !active.cancelSent && this.isSocketOpen()) {
+      active.cancelSent = true;
+      this.send({ type: 'sftp_download_cancel', requestId: active.requestId });
+    }
+    if (folder?.pendingList) this.pending.delete(folder.pendingList);
+    this.abortTransfers(true);
+    this.showError(message);
   }
 
   /** 连上后回到该主机上次访问的目录；目录已失效时由 handleServerError 回落 /。 */
@@ -1594,7 +2181,7 @@ export class FileManager {
     state.sending = false;
     state.endSent = false;
     state.cancelSent = false;
-    this.showProgress('upload', state.source.name, state.source.size === 0 ? 100 : (offset / state.source.size) * 100);
+    this.showProgress('upload', state.displayName ?? state.source.name, state.source.size === 0 ? 100 : (offset / state.source.size) * 100);
     if (state.cancelling) {
       this.sendUploadCancel(state);
       return;
@@ -1613,7 +2200,7 @@ export class FileManager {
       return;
     }
     state.acknowledged = acknowledged;
-    this.showProgress('upload', state.source.name, state.source.size === 0 ? 100 : (state.acknowledged / state.source.size) * 100);
+    this.showProgress('upload', state.displayName ?? state.source.name, state.source.size === 0 ? 100 : (state.acknowledged / state.source.size) * 100);
     if (state.cancelling) {
       this.sendUploadCancel(state);
       return;
@@ -1653,6 +2240,13 @@ export class FileManager {
   private handleUploadComplete(message: JsonRecord): void {
     const state = this.matchUpload(message);
     if (!state) return;
+    if (this.folderUpload && state.editorContent === undefined) {
+      this.pending.delete(state.requestId);
+      this.uploadState = null;
+      this.folderUpload.fileIndex++;
+      this.advanceFolderUpload();
+      return;
+    }
     this.pending.delete(state.requestId);
     this.uploadState = null;
     this.hideProgress();
@@ -1727,6 +2321,14 @@ export class FileManager {
     if (!state || state.cancelling) return;
     const received = numberValue(message.loaded) ?? numberValue(message.transferred) ?? numberValue(message.sent) ?? numberValue(message.bytes) ?? state.received;
     const total = numberValue(message.total) ?? numberValue(message.size) ?? state.expectedSize;
+    const folder = this.folderDownload;
+    if (folder && this.downloadState === state) {
+      const percent = folder.totalSize > 0
+        ? Math.min(100, ((folder.completedBytes + received) / folder.totalSize) * 100)
+        : 0;
+      this.showProgress('download', `${folder.rootName}.zip`, percent);
+      return;
+    }
     const percent = total && total > 0 ? Math.min(100, (received / total) * 100) : 0;
     this.showProgress('download', state.name, percent);
   }
@@ -1761,6 +2363,13 @@ export class FileManager {
     }
     state.chunks.push(buffer);
     state.received += buffer.byteLength;
+    const folder = this.folderDownload;
+    if (folder && this.downloadState === state) {
+      this.showProgress('download', `${folder.rootName}.zip`, folder.totalSize > 0
+        ? Math.min(100, ((folder.completedBytes + state.received) / folder.totalSize) * 100)
+        : 0);
+      return;
+    }
     const total = state.expectedSize;
     this.showProgress('download', state.name, total && total > 0 ? (state.received / total) * 100 : 0);
   }
@@ -1778,6 +2387,35 @@ export class FileManager {
       this.failTransfer(this.localize({ zh: '下载未完成，文件大小不匹配。', en: 'The download is incomplete: file size mismatch.' }));
       return;
     }
+    const folder = this.folderDownload;
+    if (folder && this.downloadState === state) {
+      const entry = folder.files[folder.fileIndex];
+      if (!entry) {
+        this.failFolderDownload(this.localize({ zh: '目录下载状态不一致，请重新发起。', en: 'Folder download state is inconsistent; start it again.' }));
+        return;
+      }
+      const bytes = new Uint8Array(state.received);
+      let offset = 0;
+      for (const chunk of state.chunks) {
+        bytes.set(new Uint8Array(chunk), offset);
+        offset += chunk.byteLength;
+      }
+      folder.zip.addFile(`${folder.rootName}/${entry.relative}`, bytes, entry.mtime);
+      folder.completedBytes += state.received;
+      folder.fileIndex++;
+      this.pending.delete(state.requestId);
+      this.downloadState = null;
+      this.showProgress('download', `${folder.rootName}.zip`, folder.totalSize > 0
+        ? Math.min(100, (folder.completedBytes / folder.totalSize) * 100)
+        : 100);
+      this.setStatus({
+        zh: `正在下载目录 ${folder.rootName}（${folder.fileIndex}/${folder.files.length}）…`,
+        en: `Downloading folder ${folder.rootName} (${folder.fileIndex}/${folder.files.length})…`,
+      });
+      this.updateProgressLanguage();
+      this.advanceFolderDownload();
+      return;
+    }
     this.pending.delete(state.requestId);
     this.downloadState = null;
     this.saveBlob(new Blob(state.chunks), state.name);
@@ -1792,6 +2430,26 @@ export class FileManager {
     // === Tree-view fetch error: route to tree channel, never enter right-side error handling ===
     if (requestId.startsWith('tree-')) {
       this.rejectTreeList(message, requestId);
+      return;
+    }
+    const folderUploadPending = this.folderUpload;
+    if (requestId && folderUploadPending && folderUploadPending.pendingMkdirp === requestId) {
+      this.pending.delete(requestId);
+      folderUploadPending.pendingMkdirp = null;
+      const detail = typeof message.message === 'string' && message.message
+        ? message.message
+        : this.localize({ zh: '无法创建远端目录。', en: 'Could not create the remote folder.' });
+      this.failFolderUpload(detail);
+      return;
+    }
+    const folderDownloadPending = this.folderDownload;
+    if (requestId && folderDownloadPending && folderDownloadPending.pendingList === requestId) {
+      this.pending.delete(requestId);
+      folderDownloadPending.pendingList = null;
+      const detail = typeof message.message === 'string' && message.message
+        ? message.message
+        : this.localize({ zh: '无法读取远端目录。', en: 'Could not read the remote folder.' });
+      this.failFolderDownload(detail);
       return;
     }
     const pending = requestId ? this.pending.get(requestId) : undefined;
@@ -1833,7 +2491,25 @@ export class FileManager {
     const fallback = this.localize({ zh: '文件操作失败。', en: 'The file operation failed.' });
     const serverMessage = typeof message.message === 'string' && message.message ? message.message : fallback;
     const upload = requestId === this.uploadState?.requestId ? this.uploadState : null;
-    const transfer = upload ?? (requestId === this.downloadState?.requestId ? this.downloadState : null);
+    const download = requestId === this.downloadState?.requestId ? this.downloadState : null;
+    if (this.folderUpload && upload && upload.editorContent === undefined) {
+      this.pending.delete(requestId);
+      this.uploadState = null;
+      if (message.conflict === true) {
+        void this.handleFolderUploadConflict(message);
+        return;
+      }
+      this.failFolderUpload(serverMessage);
+      return;
+    }
+    if (this.folderDownload && download) {
+      this.pending.delete(requestId);
+      this.failFolderDownload(message.conflict === true
+        ? this.localize({ zh: '远端文件在目录下载期间发生变化，已停止，请重新发起。', en: 'A remote file changed during the folder download; it stopped. Start it again.' })
+        : serverMessage);
+      return;
+    }
+    const transfer = upload ?? download;
     if (transfer) {
       this.abortTransfers(true);
       if (message.conflict === true && upload?.editorContent === undefined) {
@@ -1931,16 +2607,34 @@ export class FileManager {
 
   private completeCancelledTransfer(state: UploadState | DownloadState): void {
     if (state !== this.uploadState && state !== this.downloadState) return;
+    const cancelledFolderUpload = this.folderUpload;
+    const cancelledFolderDownload = this.folderDownload;
     this.pending.delete(state.requestId);
     this.abortTransfers(true);
-    this.setStatus({ zh: '传输已取消', en: 'Transfer cancelled' });
+    if (cancelledFolderUpload) {
+      this.setStatus({ zh: `已取消上传目录 ${cancelledFolderUpload.rootName}`, en: `Upload of folder ${cancelledFolderUpload.rootName} cancelled` });
+    } else if (cancelledFolderDownload) {
+      this.setStatus({ zh: `已取消下载目录 ${cancelledFolderDownload.rootName}`, en: `Download of folder ${cancelledFolderDownload.rootName} cancelled` });
+    } else {
+      this.setStatus({ zh: '传输已取消', en: 'Transfer cancelled' });
+    }
   }
 
   private requestTransferCancel(): void {
+    if (this.folderUpload && !this.uploadState) {
+      this.finishFolderUpload(true);
+      return;
+    }
+    if (this.folderDownload && !this.downloadState) {
+      this.finishFolderDownload(true);
+      return;
+    }
     const upload = this.uploadState;
     const transfer = upload ?? this.downloadState;
     if (!transfer || transfer.cancelling || upload?.endSent) return;
     transfer.cancelling = true;
+    if (this.folderUpload) this.folderUpload.cancelling = true;
+    if (this.folderDownload) this.folderDownload.cancelling = true;
     this.setStatus({ zh: '正在取消传输…', en: 'Cancelling transfer…' });
     this.updateProgressLanguage();
     if (upload) this.sendUploadCancel(upload);
@@ -1990,7 +2684,9 @@ export class FileManager {
   }
 
   private hasTransfer(): boolean {
-    return this.uploadState !== null || this.downloadState !== null || this.editorRequest !== null || this.reloadRequest !== null || this.textRead !== null;
+    return this.uploadState !== null || this.downloadState !== null
+      || this.folderUpload !== null || this.folderDownload !== null
+      || this.editorRequest !== null || this.reloadRequest !== null || this.textRead !== null;
   }
 
   private selectedEntry(): SFTPEntry | null {
@@ -1998,11 +2694,15 @@ export class FileManager {
   }
 
   private abortTransfers(updateControls: boolean): void {
+    if (this.folderUpload?.pendingMkdirp) this.pending.delete(this.folderUpload.pendingMkdirp);
+    if (this.folderDownload?.pendingList) this.pending.delete(this.folderDownload.pendingList);
     // 编辑器保存被中断（断开 / 取消 / 服务端拒绝）时，必须把编辑器从「正在保存」状态里放出来。
     const interrupted = this.uploadState;
     const interruptedSave = interrupted?.editorContent !== undefined;
     this.uploadState = null;
     this.downloadState = null;
+    this.folderUpload = null;
+    this.folderDownload = null;
     this.hideProgress();
     if (interruptedSave && interrupted) {
       this.editor?.markSaveFailed(this.localize({ zh: '保存未完成，连接或传输已中断。', en: 'The save did not complete: the connection or transfer was interrupted.' }));
@@ -2012,6 +2712,14 @@ export class FileManager {
   }
 
   private failTransfer(message: string): void {
+    if (this.folderUpload && this.uploadState) {
+      this.failFolderUpload(message);
+      return;
+    }
+    if (this.folderDownload && this.downloadState) {
+      this.failFolderDownload(message);
+      return;
+    }
     const requestId = this.uploadState?.requestId ?? this.downloadState?.requestId;
     if (requestId) this.pending.delete(requestId);
     this.abortTransfers(true);
@@ -2028,8 +2736,16 @@ export class FileManager {
     this.elements.home.disabled = !this.ready || (this.cwd === this.homePath && this.elements.error.hidden);
     this.elements.refresh.disabled = !this.ready;
     this.elements.upload.disabled = !idle;
+    this.elements.uploadFolder.disabled = !idle;
     this.elements.mkdir.disabled = !idle;
-    this.elements.download.disabled = !idle || !selected || selected.type !== 'file' || sizeExceedsLimit(selected.size);
+    const downloadable = selected && (selected.type === 'file' || selected.type === 'directory');
+    this.elements.download.disabled = !idle || !downloadable
+      || (selected?.type === 'file' && sizeExceedsLimit(selected.size));
+    const downloadHint = selected?.type === 'directory'
+      ? this.localize({ zh: '下载目录（打包为 ZIP）', en: 'Download folder (as ZIP)' })
+      : this.localize({ zh: '下载', en: 'Download' });
+    this.elements.download.title = downloadHint;
+    this.elements.download.setAttribute('aria-label', downloadHint);
     const editable = selected !== null && this.canEdit(selected);
     this.elements.edit.disabled = !idle || this.editor !== null || !editable;
     const editLabel = editable || !selected
@@ -2083,7 +2799,8 @@ export class FileManager {
         `[WS-Reconnect] ${new Date().toISOString()} | SFTP | give_up | attempt=${this.reconnectAttempts - 1}/${RECONNECT_MAX_ATTEMPTS}`,
       );
       this.reconnectAttempts = 0;
-      const hadTransfer = this.uploadState !== null || this.downloadState !== null;
+      const hadTransfer = this.uploadState !== null || this.downloadState !== null
+        || this.folderUpload !== null || this.folderDownload !== null;
       this.abortTransfers(true);
       this.renderDisconnected(true, { zh: '文件管理重连失败。', en: 'File manager reconnect failed.' });
       if (hadTransfer) {
@@ -2101,7 +2818,8 @@ export class FileManager {
     console.log(
       `[WS-Reconnect] ${new Date().toISOString()} | SFTP | reconnect_attempt | attempt=${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS}`,
     );
-    const resuming = this.uploadState !== null || this.downloadState !== null;
+    const resuming = this.uploadState !== null || this.downloadState !== null
+      || this.folderUpload !== null || this.folderDownload !== null;
     this.setStatus(resuming
       ? {
         zh: '文件管理连接已断开，正在重连并续传…',
@@ -2170,15 +2888,17 @@ export class FileManager {
     if (this.elements.progress.hidden) return;
     const transfer = this.uploadState ?? this.downloadState;
     const operation = this.elements.progress.dataset.operation;
+    const folder = operation === 'upload' ? this.folderUpload : this.folderDownload;
+    const cancelling = Boolean(transfer?.cancelling || folder?.cancelling);
     const name = this.elements.progress.dataset.name ?? '';
     const verb = operation === 'upload'
       ? this.localize({ zh: '上传', en: 'Uploading' })
       : this.localize({ zh: '下载', en: 'Downloading' });
-    this.elements.progressLabel.textContent = transfer?.cancelling
+    this.elements.progressLabel.textContent = cancelling
       ? this.localize({ zh: `正在取消 ${name}…`, en: `Cancelling ${name}…` })
       : `${verb} ${name} ${Math.round(this.elements.progressBar.value)}%`;
-    this.elements.progressCancel.disabled = Boolean(transfer?.cancelling || this.uploadState?.endSent);
-    this.elements.progressCancel.textContent = transfer?.cancelling
+    this.elements.progressCancel.disabled = Boolean(cancelling || this.uploadState?.endSent);
+    this.elements.progressCancel.textContent = cancelling
       ? this.localize({ zh: '取消中…', en: 'Cancelling…' })
       : this.localize({ zh: '取消', en: 'Cancel' });
   }

@@ -475,6 +475,41 @@ export class SFTPHandler {
     }
   }
 
+  /** 递归创建目录；已存在的目录跳过，符号链接或普通文件占用路径时明确拒绝。 */
+  async mkdirp(requestId: string, path: string): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      const absolute = path.startsWith('/');
+      const segments = path.split('/').filter((segment) => segment !== '' && segment !== '.');
+      if (segments.includes('..')) throw new Error('Invalid remote path for recursive directory creation');
+      let current = '';
+      for (const segment of segments) {
+        current = current === ''
+          ? (absolute ? `/${segment}` : segment)
+          : `${current}/${segment}`;
+        this.validatePath(current);
+        try {
+          await this.client.mkdir(current, { permissions: 0o755 });
+        } catch (error) {
+          if (!(error instanceof SFTPStatusError)) throw error;
+          let attrs: SFTPAttrs;
+          try {
+            attrs = await this.client.lstat(current);
+          } catch {
+            throw error;
+          }
+          if (getSFTPFileKind(attrs) !== 'directory') {
+            throw new SFTPConflictError('A remote path component exists and is not a directory');
+          }
+        }
+      }
+      this.sendJSON({ type: 'sftp_mkdirp_result', requestId, path, success: true });
+    } catch (error) {
+      this.reportError('mkdirp', error, requestId);
+    }
+  }
+
   async rename(requestId: string, oldPath: string, newPath: string): Promise<void> {
     try {
       this.assertReady();

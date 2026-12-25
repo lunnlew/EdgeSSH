@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传与传输续传的版本，再安装 CLI 0.3.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，传输中断重试与续传需要 CLI 0.3.0+ 和配套服务端：
+服务端须先更新到支持大文件上传、传输续传与目录递归传输的版本，再安装 CLI 0.4.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，目录递归 `get/put -r` 需要 CLI 0.4.0+ 和配套服务端（`sftp_mkdirp`）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -37,6 +37,8 @@ edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
 edgessh put "日本服务器" ./config.json /opt/app/config.json --force
+edgessh put -r "日本服务器" ./config-dir /opt/app/config-dir
+edgessh get -r "日本服务器" /opt/app/config-dir ./config-dir
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh rm "日本服务器" /tmp/new.txt
@@ -96,13 +98,14 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
+- `get/put -r`（`--recursive`）递归传输目录：`put -r <本地目录> <远端目录>` 用 `sftp_mkdirp` 创建远端目录树并逐文件上传；`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。单次最多 10,000 项、64 层，上传合计最多 2 GiB、下载合计最多 64 MiB，跳过符号链接与特殊文件并在 JSON 结果中返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试（重试次数按当前文件计算），不是事务，中途失败不回滚已完成项；默认拒绝覆盖已存在的远端文件或本地目标，显式 `--force` 才覆盖。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 ```
 
-`get/put` 在同一命令内自动重连续传；本地进程被强制终止、超时放弃或断网期间页面/进程退出的，本地进度会丢失，需要重新发起。取消或强制退出后先检查远端状态，断网可能留下半文件或覆盖上传的 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后再清理，不能视为自动回滚。传输仍受远端磁盘、权限及 SSH 服务端策略约束；传输期间服务器发起会话内 rekey 时会自动完成重新密钥交换并继续。
+`get/put` 在同一命令内自动重连续传；本地进程被强制终止、超时放弃或断网期间页面/进程退出的，本地进度会丢失，需要重新发起。取消或强制退出后先检查远端状态，断网可能留下半文件或覆盖上传的 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后再清理，不能视为自动回滚。递归 `get/put -r` 中途失败也不会回滚已创建/已传输的文件，需要人工核对；浏览器文件夹选择不包含空目录，需要保留空目录时使用 CLI `put -r`。传输仍受远端磁盘、权限及 SSH 服务端策略约束；传输期间服务器发起会话内 rekey 时会自动完成重新密钥交换并继续。
 
 上传覆盖要求服务器支持 `posix-rename@openssh.com` v1（OpenSSH 支持）。不支持时会报错并清理上传临时文件，保留原目标，不会先删除原文件；非覆盖上传在落位前会再次确认目标不存在，避免覆盖其他进程刚创建的文件。
 
@@ -131,4 +134,4 @@ npx wrangler deploy --dry-run
 
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码、二进制文件往返、覆盖保护、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端只扩展现有 `connect` 消息的 `mode: exec|sftp`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp` 等），不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。

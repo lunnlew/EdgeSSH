@@ -129,7 +129,8 @@ test('常用文件图标、键盘选择和 Enter 导航', async ({ page }, testI
     await page.waitForTimeout(650);
   }
   await list.getByRole('treeitem', { name: 'backups', exact: true }).click();
-  await expect(page.locator('#file-download')).toBeDisabled();
+  await expect(page.locator('#file-download')).toBeEnabled();
+  await expect(page.locator('#file-download')).toHaveAttribute('aria-label', '下载目录（打包为 ZIP）');
   await expect(page.locator('#file-rename')).toBeEnabled();
   await page.keyboard.press('Enter');
   await expect(page.locator('#file-manager-path')).toHaveValue('/root/backups');

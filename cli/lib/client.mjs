@@ -65,11 +65,11 @@ export class Channel {
       this.ws.once('close', () => clearTimeout(timer));
     } else if (this.ws.readyState !== WebSocket.CLOSED) this.ws.terminate();
   }
-  async until(type, onMessage) {
+  async until(type, onMessage, accept) {
     for (;;) {
       const message = await this.next();
       if (message.type === 'error' || message.type === 'sftp_error') throw new Error(message.message || 'EdgeSSH operation failed');
-      if (message.type === type) return message;
+      if (message.type === type && (!accept || accept(message))) return message;
       await onMessage?.(message);
     }
   }

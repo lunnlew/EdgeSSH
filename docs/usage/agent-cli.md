@@ -106,12 +106,14 @@ edgessh ls HOST_ID /var/log
 edgessh get HOST_ID /var/log/app.log ./app.log
 edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
+edgessh put -r HOST_ID ./config-dir /tmp/my-agent-task/config-dir
+edgessh get -r HOST_ID /tmp/my-agent-task/config-dir ./config-dir
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 edgessh rm -r HOST_ID /tmp/my-agent-task
 ```
 
-每次 `get/put` 传输一个文件，不是目录同步工具。文件操作结果为 JSON。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
+`get/put` 默认传输单个文件；加 `-r`（或 `--recursive`）后递归传输目录：`put -r <本地目录> <远端目录>` 创建远端目录树并逐文件上传，`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。递归操作会跳过符号链接与特殊文件并在结果的 `skipped` 中计数，不是批量同步或差异比较工具；单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB，结果 JSON 返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试；中途失败不回滚，已完成项会保留，需要人工检查。文件操作结果为 JSON。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -120,11 +122,11 @@ edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json --force
 edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 ```
 
-覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
+覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。递归上传默认拒绝覆盖已存在的远端文件，递归下载默认拒绝已存在的本地目标目录；两者都只显式 `--force` 才覆盖，`--force` 对递归操作同样生效。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
 
 ### 大文件上传
 
-CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。传输中断自动重试与续传需要 CLI **0.3.0+** 和配套服务端；旧 CLI 仍可单次传输。先更新服务端，再升级 CLI：
+CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。传输中断自动重试与续传需要 CLI **0.3.0+** 和配套服务端；递归目录传输（`get/put -r`）需要 CLI **0.4.0+** 和配套服务端（新增 `sftp_mkdirp` 控制消息）；旧 CLI 仍可单次单文件传输。先更新服务端，再升级 CLI：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -134,7 +136,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 网页端在文件管理中选择目标目录后上传即可，无需把文件整体载入内存。两端都按 64 KiB 分块，最多 8 块（512 KiB）在途；进度以远端确认写入的字节为准，全部确认后才提交。
 
-`get/put` 默认时限为 **6 小时**，可用 `--timeout` 调到最多 **24 小时**，包含认证、建连、自动重试和续传时间。`get/put` 遇到连接中断（WebSocket/SFTP 断开、SSH 会话重建）时自动重新建立会话并续传：上传按远端半文件已落盘大小继续，下载按本地已接收字节偏移继续并校验远端文件大小与 mtime；默认最多重试 **3** 次（`--retries 0..10`，退避 0.5/1/2/4 秒）。认证失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。网页刷新、CLI 进程退出或本地进度丢失后需要重新发起；取消或强制退出要先检查远端状态，可能残留 `.cf-webssh-upload-*` 临时文件。下载上限仍为 **64 MiB**，与上传上限不同。
+`get/put` 默认时限为 **6 小时**，可用 `--timeout` 调到最多 **24 小时**，包含认证、建连、自动重试和续传时间；递归 `get/put -r` 的时限覆盖整条命令内所有文件。`get/put` 遇到连接中断（WebSocket/SFTP 断开、SSH 会话重建）时自动重新建立会话并续传：上传按远端半文件已落盘大小继续，下载按本地已接收字节偏移继续并校验远端文件大小与 mtime；默认最多重试 **3** 次（`--retries 0..10`，退避 0.5/1/2/4 秒），递归传输按当前文件的尝试次数计数。认证失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。网页刷新、CLI 进程退出或本地进度丢失后需要重新发起；取消或强制退出要先检查远端状态，可能残留 `.cf-webssh-upload-*` 临时文件。下载上限仍为 **64 MiB**，与上传上限不同；目录递归下载单次总大小也限制为 **64 MiB**，更大的目录请使用服务器已有工具或分批传输。
 
 2 GiB 是应用的单文件限制，不绕过远端磁盘、权限及 SSH 策略；传输期间如果服务器发起会话内 rekey，连接会自动完成重新密钥交换并继续传输。
 
@@ -179,8 +181,8 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
-| 文件大小 | 上传最多 2 GiB，下载最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传与自动重试（`--retries`），无目录递归/批量同步 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；成功/失败后释放 |
+| 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 复用同一 SSH/SFTP 会话逐文件传输；成功/失败后释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |
 

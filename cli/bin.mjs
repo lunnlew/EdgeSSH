@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, downloadResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
+import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, sftp, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
@@ -13,14 +13,14 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
-  edgessh get <host> <remote> <local>         Download file (64 MiB maximum, auto-resume on drops)
-  edgessh put <host> <local> <remote>         Upload file (2 GiB maximum, auto-resume on drops)
+  edgessh get <host> <remote> <local>         Download file (64 MiB max) or directory with -r
+  edgessh put <host> <local> <remote>         Upload file (2 GiB max) or directory with -r
   edgessh mkdir <host> <path>                 Create directory
   edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
 
-Host: exact ID or unique name. Mesh and single-hop ProxyJump hosts are supported.
+Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
   --timeout <seconds>      Lifetime including connection (exec:60, get/put:21600, others:600)
@@ -31,10 +31,12 @@ Options:
   --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
-  --recursive, -r          With rm: remove a directory and all of its contents
+  --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
+Recursive get/put skips symlinks and special files; max 10,000 entries, 64 levels,
+2 GiB upload total and 64 MiB download total.
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
@@ -58,6 +60,7 @@ try {
   else {
     const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
+    if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
     const fileTransfer = command === 'get' || command === 'put';
     const maxTimeout = fileTransfer ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : fileTransfer ? 21_600 : 600));
@@ -136,9 +139,15 @@ try {
                 if (!json) process.stderr.write(`edgessh: transfer interrupted (${error.message}); reconnecting ${attempt}/${retries}\n`);
               },
             };
+            const recursive = options.recursive === true;
+            const force = options.force || false;
             const result = command === 'get'
-              ? await downloadResumable(openChannel, args[1], args[2], options.force || false, transferOptions)
-              : await uploadResumable(openChannel, args[1], args[2], options.force || false, transferOptions);
+              ? (recursive
+                ? await downloadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
+                : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
+              : (recursive
+                ? await uploadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
+                : await uploadResumable(openChannel, args[1], args[2], force, transferOptions));
             process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
             const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
@@ -146,7 +155,6 @@ try {
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
               const channel = await sftp(client, main);
-              if (options.recursive && command !== 'rm') throw new Error('--recursive is only valid with rm');
               const recursive = command === 'rm' && options.recursive;
               const action = recursive ? 'rmtree' : { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
               channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });

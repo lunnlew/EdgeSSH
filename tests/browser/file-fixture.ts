@@ -12,7 +12,7 @@ const entry = (name: string, type = 'file', size = 12) => ({
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
-export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean } = {}) {
+export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; dropDownloadAt?: number } = {}) {
   const hosts = options.noHosts ? [] : [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const directories = new Map([
     ['/', [entry('root', 'directory')]],
@@ -25,6 +25,10 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   const sshSockets: WebSocketRoute[] = [];
   const sftpSockets: WebSocketRoute[] = [];
   const downloaded: Array<Record<string, any>> = [];
+  const uploadedFiles = new Map<string, Buffer>();
+  const downloadContents = new Map<string, Buffer>();
+  const downloadMtimes = new Map<string, number>();
+  const downloadRequestCount = { value: 0 };
   let upload: { requestId: string; path: string; size: number; uploadId?: string; overwrite?: boolean; resume?: boolean } | undefined;
   const uploaded: Buffer[] = [];
   const uploadStats = { bytes: 0, chunks: 0, maxChunk: 0 };
@@ -70,6 +74,15 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
     const send = (data: object) => ws.send(JSON.stringify(data));
     const parent = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
     const name = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+    const ensureDirectory = (path: string) => {
+      if (directories.has(path)) return;
+      const upper = parent(path);
+      ensureDirectory(upper);
+      const dirName = name(path);
+      const list = directories.get(upper)!;
+      if (!list.some((item) => item.name === dirName)) list.push(entry(dirName, 'directory'));
+      directories.set(path, []);
+    };
     ws.onMessage((raw) => {
       if (typeof raw !== 'string') {
         uploadStats.bytes += raw.length;
@@ -88,8 +101,16 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         else send({ type: 'sftp_list_result', requestId, path, entries: directories.get(path) ?? [] });
       }
       if (type === 'sftp_mkdir') {
-        directories.get(parent(path))!.push(entry(name(path), 'directory'));
-        directories.set(path, []);
+        const directory = parent(path);
+        const dirName = name(path);
+        if (!directories.get(directory)!.some((item) => item.name === dirName)) {
+          directories.get(directory)!.push(entry(dirName, 'directory'));
+        }
+        if (!directories.has(path)) directories.set(path, []);
+      }
+      if (type === 'sftp_mkdirp') {
+        if (message.path === '/forbidden') send({ type: 'sftp_error', requestId, message: 'Permission denied' });
+        else ensureDirectory(path);
       }
       if (type === 'sftp_rename') {
         directories.get(parent(message.oldPath))!.find((item) => item.name === name(message.oldPath))!.name = name(message.newPath);
@@ -107,7 +128,9 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         removeTree(path);
         directories.set(parent(path), (directories.get(parent(path)) ?? []).filter((item) => item.name !== name(path)));
       }
-      if (['sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_rmdir', 'sftp_rmtree'].includes(type)) send({ type: `${type}_result`, requestId });
+      if (['sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_rmdir', 'sftp_rmtree', 'sftp_mkdirp'].includes(type)) {
+        send({ type: `${type}_result`, requestId });
+      }
       if (type === 'sftp_read_text') {
         const file = textFiles.get(path);
         if (!file) send({ type: 'sftp_error', requestId, operation: 'read', message: 'No such file' });
@@ -124,6 +147,10 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         const target = textFiles.get(path);
         if (typeof message.expectedMtime === 'number' && (!target || target.mtime !== message.expectedMtime)) {
           send({ type: 'sftp_error', requestId, operation: 'upload', conflict: true, message: 'The remote file changed since it was opened' });
+          return;
+        }
+        if (message.overwrite !== true && directories.get(parent(path))?.some((item) => item.name === name(path))) {
+          send({ type: 'sftp_error', requestId, operation: 'upload', conflict: true, message: 'The destination file already exists' });
           return;
         }
         const resuming = message.resume === true && upload !== undefined
@@ -143,10 +170,13 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
       }
       if (type === 'sftp_upload_cancel') send({ type: 'sftp_upload_cancelled', requestId });
       if (type === 'sftp_upload_end') {
-        const list = directories.get(parent(upload!.path))!;
+        const directory = parent(upload!.path);
+        ensureDirectory(directory);
+        const list = directories.get(directory)!;
         const existing = list.find((item) => item.name === name(upload!.path));
         if (existing) existing.size = upload!.size;
         else list.push(entry(name(upload!.path), 'file', upload!.size));
+        uploadedFiles.set(upload!.path, Buffer.concat(uploaded));
         const target = textFiles.get(upload!.path);
         if (target) {
           target.content = Buffer.concat(uploaded).toString('utf8');
@@ -161,12 +191,21 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
       if (type === 'sftp_download') {
         downloaded.push(message);
         if (options.holdDownload) return;
-        const data = Buffer.from('hello files\n');
+        const data = downloadContents.get(path) ?? Buffer.from('hello files\n');
+        const mtime = downloadMtimes.get(path) ?? 1_790_100_000;
         const startOffset = Number.isSafeInteger(message.offset) && message.offset >= 0 ? message.offset : 0;
+        const requestIndex = downloadRequestCount.value++;
         send({
           type: 'sftp_download_start', requestId, filename: name(path), size: data.length,
-          offset: startOffset, mtime: 1_790_100_000,
+          offset: startOffset, mtime,
         });
+        if (options.dropDownloadAt === requestIndex) {
+          const half = startOffset + Math.max(1, Math.floor((data.length - startOffset) / 2));
+          if (half > startOffset) ws.send(data.subarray(startOffset, half));
+          send({ type: 'sftp_download_progress', requestId, loaded: Math.max(startOffset, half), total: data.length });
+          setTimeout(() => { void ws.close({ code: 1011, reason: 'network drop' }); }, 10);
+          return;
+        }
         if (startOffset < data.length) ws.send(data.subarray(startOffset));
         send({
           type: 'sftp_download_progress', requestId, loaded: data.length, total: data.length,
@@ -177,7 +216,10 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   });
   await page.goto('/');
   await page.locator('#rail-files').click();
-  return { hosts, calls, sshSockets, sftpSockets, downloaded, uploaded, uploadStats, directories, textFiles };
+  return {
+    hosts, calls, sshSockets, sftpSockets, downloaded, uploaded, uploadedFiles, uploadStats,
+    directories, textFiles, downloadContents, downloadMtimes,
+  };
 }
 
 export async function connectFiles(page: Page, id = 'alpha') {

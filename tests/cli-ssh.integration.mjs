@@ -1,7 +1,7 @@
 // SSH protocol integration against an independent ssh2 server (Unix + ssh-keygen).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, readFile, symlink, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, stat, symlink, writeFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,6 +116,60 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('mv', 'fixture', remote, moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rm', 'fixture', moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rmdir', 'fixture', remoteDir); assert.equal(result.code, 0, result.stderr);
+    });
+    await t.test('recursive put/get transfers directory trees, skips symlinks and enforces overwrite rules', async () => {
+      const sourceDir = join(directory, 'tree-src');
+      const recursiveBinary = Buffer.alloc(150_000);
+      for (let index = 0; index < recursiveBinary.length; index++) recursiveBinary[index] = index % 251;
+      await mkdir(join(sourceDir, 'nested', 'deep'), { recursive: true });
+      await mkdir(join(sourceDir, 'empty'), { recursive: true });
+      await writeFile(join(sourceDir, 'root.txt'), 'root-content');
+      await writeFile(join(sourceDir, 'deep.bin'), recursiveBinary);
+      await writeFile(join(sourceDir, 'nested', 'deep', 'leaf.txt'), 'leaf-content');
+      const remoteTree = join(directory, 'remote-tree');
+      let result = await cli('put', 'fixture', sourceDir, remoteTree, '--recursive');
+      assert.equal(result.code, 0, result.stderr);
+      const uploaded = JSON.parse(result.stdout);
+      assert.equal(uploaded.files, 3);
+      assert.equal(uploaded.directories, 3);
+      assert.equal(uploaded.skipped, 0);
+      assert.equal(uploaded.size, 12 + 12 + 150_000);
+      assert.equal(await readFile(join(remoteTree, 'root.txt'), 'utf8'), 'root-content');
+      assert.equal(await readFile(join(remoteTree, 'nested', 'deep', 'leaf.txt'), 'utf8'), 'leaf-content');
+      assert.deepEqual(await readFile(join(remoteTree, 'deep.bin')), recursiveBinary);
+      assert.equal((await stat(join(remoteTree, 'empty'))).isDirectory(), true);
+
+      // 递归上传默认拒绝覆盖已有文件；ssh2 测试服务不公告原子覆盖扩展，--force 也必须失败并保留原内容。
+      result = await cli('put', 'fixture', sourceDir, remoteTree, '-r');
+      assert.equal(result.code, 1);
+      assert.equal(await readFile(join(remoteTree, 'root.txt'), 'utf8'), 'root-content');
+      await writeFile(join(sourceDir, 'root.txt'), 'root-updated');
+      result = await cli('put', 'fixture', sourceDir, remoteTree, '-r', '--force');
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /atomic overwrite/);
+      assert.equal(await readFile(join(remoteTree, 'root.txt'), 'utf8'), 'root-content');
+
+      await symlink(join(remoteTree, 'root.txt'), join(remoteTree, 'link.txt'));
+      const localOut = join(directory, 'tree-out');
+      result = await cli('get', 'fixture', remoteTree, localOut, '-r');
+      assert.equal(result.code, 0, result.stderr);
+      const downloaded = JSON.parse(result.stdout);
+      assert.equal(downloaded.files, 3);
+      assert.equal(downloaded.directories, 3);
+      assert.equal(downloaded.skipped, 1);
+      assert.equal(downloaded.size, 12 + 12 + 150_000);
+      assert.equal(await readFile(join(localOut, 'root.txt'), 'utf8'), 'root-content');
+      assert.equal(await readFile(join(localOut, 'nested', 'deep', 'leaf.txt'), 'utf8'), 'leaf-content');
+      assert.deepEqual(await readFile(join(localOut, 'deep.bin')), recursiveBinary);
+      assert.equal((await stat(join(localOut, 'empty'))).isDirectory(), true);
+      assert.equal(existsSync(join(localOut, 'link.txt')), false);
+
+      // 本地目标已存在时默认拒绝，--force 允许覆盖并重写。
+      result = await cli('get', 'fixture', remoteTree, localOut, '-r');
+      assert.equal(result.code, 1);
+      result = await cli('get', 'fixture', remoteTree, localOut, '-r', '--force');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).files, 3);
     });
     await t.test('recursive rm removes nested directories without following symlinks', async () => {
       const tree = join(directory, 'tree');
