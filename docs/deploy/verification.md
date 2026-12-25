@@ -83,6 +83,7 @@ https://ssh.example.com/api/auth/me
 
 - 网页 HTTP 端口转发可在已授权主机上访问测试用的回环 HTTP 服务（Trusted 模式会显示同源风险确认；Isolated 需要单独部署预览 Worker）。
 - 在已授权的测试主机旁启动一个临时 TCP 回显服务，运行 `edgessh forward HOST_ID -L <本地端口>:127.0.0.1:<测试端口> --json`，确认输出中的监听地址为 `127.0.0.1`、本地连接可收发数据；再通过 `--socks5 <端口>` 验证 SOCKS5 CONNECT 可达该测试服务。
+- 反向转发：启动本机测试 TCP 回显服务，运行 `edgessh forward HOST_ID -R 127.0.0.1:0:127.0.0.1:<测试端口> --json`，确认启动输出的 `remote[].port` 是 SSH 服务器上实际绑定的端口；从 SSH 服务器本机连接该端口，确认流量经 `forwarded-tcpip` 回到 CLI 的本地回显服务。不要对公网暴露非回环绑定；验证结束后确认 Ctrl+C / `--timeout` 会关闭连接且服务器监听随会话释放。
 - 确认 Ctrl+C 或 `--timeout` 会关闭本地监听与连接；不要将本地监听暴露到非回环地址。隧道目标由远端 SSH 服务器发起，应使用已授权且允许转发的账号与目标，遵守其 `AllowTcpForwarding` / `PermitOpen` 策略；转发期间会占用 Workers Free 的 Durable Object 活跃时长。
 
 ## 8. 进程与系统信息

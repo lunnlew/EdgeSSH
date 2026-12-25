@@ -84,6 +84,8 @@ keyboard-interactive / MFA 的提示与用户输入只在当前会话的 Durable
 
 CLI 通用 TCP / SOCKS5 转发使用主 WebSocket 的 `tunnel` 模式：仅已认证管理员 CLI 能发送 `tcp_open`，通道 ID、目标主机（域名 / IPv4 / 裸 IPv6，拒绝控制字符、空白和区域 ID）与端口（1..65535）逐项校验；本地监听固定绑定 `127.0.0.1`，SOCKS5 仅无认证 CONNECT，不支持 BIND 或 UDP，因此不能从局域网或公网直接访问本地代理。实际目标连接由远端 SSH 服务器按 `direct-tcpip` 发起，Worker 只负责加密的信道复用与 1 MiB 窗口流控（每会话最多 24 个通道），不额外建立到目标的 Worker 出站 socket；目标范围仍受 SSH 服务器的 `AllowTcpForwarding` / `PermitOpen` 等策略约束。断线、超时或 Ctrl+C 会关闭全部本地监听和隧道 socket。
 
+CLI 反向转发（`-R`）同样复用主 WebSocket 的 `tunnel` 模式：CLI 发送 `tcp_reverse_open`（校验反向 ID、默认 `127.0.0.1` 的绑定地址、`0..65535` 端口）后，Worker 才向 SSH 服务器发送带回复标志的 `tcpip-forward` 全局请求；服务器成功绑定后记录 `boundPort`，最多 24 个注册。收到的 `forwarded-tcpip` 入站通道按已注册的服务器端口匹配，只有匹配成功且并发通道未达上限才接受并回复 `CHANNEL_OPEN_CONFIRMATION`（接收窗口 256 KiB），否则拒绝；随后 Worker 只把该通道接到 CLI 预先为该注册配置的固定本地目标，客户端连接失败或关闭会发送 `tcp_close` 并关闭对应 SSH 通道。Worker 不会把 `-R` 当作开放代理，也不在本地额外监听端口；远端监听的绑定地址和对外可达性由 SSH 服务器策略（`GatewayPorts` / `PermitListen` / `AllowTcpForwarding`）决定，默认仅请求回环地址。非回环绑定可能把 CLI 本机服务暴露给服务器所在网络，属于管理员显式选择的风险，应仅在可信服务器上使用并限制远端访问范围。
+
 SFTP 元数据操作同样走受控的远端 SFTP 通道：`sftp_chmod` 仅接受整数权限位 0..07777，`sftp_chown` 仅接受两个 32 位数值 uid/gid 并由服务端补全省略项（不解析用户名、不执行 `chown` 命令），`sftp_symlink` 的链接路径与目标都限制 4096 字节并拒绝 NUL，`sftp_stat` 默认 `lstat` 不跟随符号链接，`sftp_statvfs` 只有在 SFTP VERSION 公告 OpenSSH `statvfs` 扩展时才会发送 EXTENDED 请求。网页权限对话框只允许 3–4 位八进制权限位修改文件/目录（不提供符号链接 chmod），CLI `chmod`/`chown` 通过 SFTP SETSTAT 修改属性，是否跟随符号链接由服务器语义决定；实际能否改权限/属主/创建链接仍由远端 SSH 账号和文件系统决定；递归上传、下载和删除不跟随符号链接，避免通过元数据或链接写入目标目录之外。所有 SFTP 响应仍经过 JSON 编码与路径校验，不把远端返回值直接插入 HTML。
 
 ## 会话边界

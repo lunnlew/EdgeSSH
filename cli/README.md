@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输、SFTP 元数据与通用 TCP 隧道（`tunnel` 模式）的版本，再安装 CLI 0.6.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`（需要配套服务端的 `sftp_mkdirp`、`tunnel` 模式与元数据控制消息）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输、SFTP 元数据与通用 TCP 隧道/反向转发（`tunnel` 模式）的版本，再安装 CLI 0.7.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发（需要配套服务端的 `sftp_mkdirp`、`tunnel` 模式、元数据控制消息与 `forwarded-tcpip` 入站通道支持）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -41,6 +41,8 @@ edgessh put -r "日本服务器" ./config-dir /opt/app/config-dir
 edgessh get -r "日本服务器" /opt/app/config-dir ./config-dir
 edgessh forward "日本服务器" -L 5432:10.0.0.5:5432
 edgessh forward "日本服务器" -L 15432:10.0.0.5:5432 --socks5 1080
+edgessh forward "日本服务器" -R 8080:127.0.0.1:3000
+edgessh forward "日本服务器" -R 127.0.0.1:0:127.0.0.1:3000 --json
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh stat "日本服务器" /opt/app/config.json
@@ -78,12 +80,15 @@ edgessh df HOST_ID /tmp                   # OpenSSH statvfs 扩展；未公告�
 ```sh
 edgessh forward HOST_ID -L 5432:db.internal:5432
 edgessh forward HOST_ID -L 15432:10.0.0.5:5432 -L 16379:10.0.0.6:6379 --socks5 1080 --json
+edgessh forward HOST_ID -R 8080:127.0.0.1:3000
+edgessh forward HOST_ID -R 127.0.0.1:0:127.0.0.1:3000 --json
 ```
 
 - `-L/--local <localPort>:<targetHost>:<targetPort>` 可重复指定目标（域名、IPv4 或 `[IPv6]`，端口 1..65535）；`--socks5 <port>` 启动本地 SOCKS5 代理（仅无认证 CONNECT，地址类型支持 IPv4 / 域名 / IPv6，不支持 BIND 或 UDP）。
-- 监听**只绑定 `127.0.0.1`**；命令前台运行，Ctrl+C / SIGTERM 或 `--timeout`（默认 21600 秒，最多 86400 秒）停止；`--json` 启动后输出一行 `{"local":[{"address","port","targetHost","targetPort"}],"socks5":{"address","port"}|null}` 并保持运行，之后不再输出其他内容。
-- 每个 SSH 会话最多 24 个并发隧道通道，双向各 1 MiB 窗口流控；目标连接由远端 SSH 服务器通过 `direct-tcpip` 发起并受其转发策略约束，Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接、不额外对隧道目标做公网/私网 SSRF 校验（仅已认证管理员 CLI 可用，目标主机/端口格式仍校验）。
-- 转发期间整个 SSH/Durable Object 会话持续活跃，会计入 Workers Free duration 配额；断线、超时或 Ctrl+C 会关闭本地监听与隧道连接，不自动重连、不留下后台 daemon。
+- `-R/--remote [bindAddress:]remotePort:localHost:localPort` 可重复指定反向转发：通过 SSH `tcpip-forward` 请求让远端 SSH 服务器监听 `bindAddress`（默认 `127.0.0.1`；IPv6 加方括号）上的 `remotePort`（可为 `0` 让服务器分配并返回实际端口），入站连接经 `forwarded-tcpip` 通道回到 CLI 固定的本地 `localHost:localPort`。远端是否允许非回环绑定/转发受服务器 `AllowTcpForwarding`、`PermitListen`、`GatewayPorts` 等策略限制；非回环绑定可能把本地服务暴露给远端网络，只在可信服务器和明确授权的目标上使用。
+- `-L`/SOCKS5 的本地监听**只绑定 `127.0.0.1`**；命令前台运行，Ctrl+C / SIGTERM 或 `--timeout`（默认 21600 秒，最多 86400 秒）停止。`--json` 启动后输出一行 `{"local":[{"address","port","targetHost","targetPort"}],"socks5":{"address","port"}|null,"remote":[{"address","port","localHost","localPort"}]}` 并保持运行，之后不再输出其他内容。
+- 每个 SSH 会话最多 24 个并发隧道通道、24 个反向转发端口注册，双向各 1 MiB 窗口流控（反向转发服务端另用 256 KiB SSH 接收窗口背压）；目标连接由远端 SSH 服务器通过 `direct-tcpip` 或 `forwarded-tcpip` 发起并受其转发策略约束，Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接、不额外对隧道目标做公网/私网 SSRF 校验（仅已认证管理员 CLI 可用，目标主机/端口格式仍校验）。
+- 转发期间（含 `-R` 远端监听期间）整个 SSH/Durable Object 会话持续活跃，会计入 Workers Free duration 配额；断线、超时或 Ctrl+C 会关闭本地监听、远端注册随 SSH 连接关闭并由服务器回收，不自动重连、不留下后台 daemon。
 
 `--json` 的执行结果示例：
 
@@ -172,4 +177,4 @@ npx wrangler deploy --dry-run
 
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码、二进制文件往返、覆盖保护、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp|tunnel`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_stat/chmod/chown/symlink/readlink/statvfs` 等）与 `tunnel` 模式的 JSON 控制帧/二进制 TCP 数据帧，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp|tunnel`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_stat/chmod/chown/symlink/readlink/statvfs` 等）与 `tunnel` 模式的 JSON 控制帧（含 `tcp_reverse_open/opened/ready/connection/error`、`forwarded-tcpip` 入站通道）/二进制 TCP 数据帧，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。

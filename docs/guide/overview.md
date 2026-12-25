@@ -30,7 +30,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
 | 浏览器终端 | 交互式 Shell、窗口尺寸同步、全屏、会话日志与多种终端编码 |
 | SFTP | 浏览目录、上传/下载（连接中断后自动续传与重试）、递归上传/下载目录（网页上传目录/下载为 ZIP、CLI `-r`）、新建目录、重命名、删除空目录与递归删除、网页与 CLI 修改权限、CLI 元数据/属主/符号链接/文件系统统计操作 |
 | 进程面板 | 查看 CPU、负载、内存、Swap 与进程列表 |
-| 端口转发 | 网页提供 HTTP 端口转发的 Trusted / Isolated 预览；CLI `forward -L / --socks5` 在本机 127.0.0.1 提供通用 TCP 转发与 SOCKS5 代理 |
+| 端口转发 | 网页提供 HTTP 端口转发的 Trusted / Isolated 预览；CLI `forward -L / --socks5` 在本机 127.0.0.1 提供通用 TCP 转发与 SOCKS5 代理，`-R` 通过 SSH 服务器提供反向端口转发 |
 | 系统识别 | 通过 SSH 探测操作系统、版本与架构 |
 
 ## 凭据怎样保存

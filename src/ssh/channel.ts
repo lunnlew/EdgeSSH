@@ -1,5 +1,7 @@
 import {
   SSH_MSG_CHANNEL_OPEN,
+  SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
+  SSH_MSG_CHANNEL_OPEN_FAILURE,
   SSH_MSG_CHANNEL_WINDOW_ADJUST,
   SSH_MSG_CHANNEL_DATA,
   SSH_MSG_CHANNEL_REQUEST,
@@ -93,6 +95,64 @@ export class SSHChannel {
     writeUint32(payload, offset, port); offset += 4;
     offset = writeBytes(payload, offset, fields[2]);
     writeUint32(payload, offset, 0);
+    return payload;
+  }
+
+  /** Accept a channel opened by the SSH server (for example `forwarded-tcpip`). */
+  acceptIncoming(
+    localChannelID: number,
+    remoteChannelID: number,
+    remoteWindowSize: number,
+    remoteMaxPacketSize: number,
+    initialLocalWindowSize: number,
+  ): void {
+    if (this.openConfirmed) throw new Error('Channel is already open');
+    for (const [label, value] of [
+      ['local channel ID', localChannelID],
+      ['remote channel ID', remoteChannelID],
+      ['remote window size', remoteWindowSize],
+      ['remote maximum packet size', remoteMaxPacketSize],
+      ['local window size', initialLocalWindowSize],
+    ] as const) {
+      if (!Number.isInteger(value) || value < 0 || value > UINT32_MAX) throw new Error(`Invalid ${label}`);
+    }
+    if (remoteMaxPacketSize === 0) throw new Error('Channel maximum packet size must be positive');
+    if (initialLocalWindowSize === 0) throw new Error('Channel local window size must be positive');
+    this.localChannelID = localChannelID;
+    this.remoteChannelID = remoteChannelID;
+    this.localWindowSize = initialLocalWindowSize;
+    this.remoteWindowSize = remoteWindowSize;
+    this.remoteMaxPacketSize = remoteMaxPacketSize;
+    this.openConfirmed = true;
+  }
+
+  buildOpenConfirmation(): Uint8Array {
+    if (!this.openConfirmed) throw new Error('Incoming channel is not initialized');
+    if (this.localWindowSize > UINT32_MAX) throw new Error('Channel local window exceeds 32-bit range');
+    const payload = new Uint8Array(17);
+    payload[0] = SSH_MSG_CHANNEL_OPEN_CONFIRMATION;
+    writeUint32(payload, 1, this.remoteChannelID);
+    writeUint32(payload, 5, this.localChannelID);
+    writeUint32(payload, 9, this.localWindowSize);
+    writeUint32(payload, 13, DEFAULT_MAX_PACKET_SIZE);
+    return payload;
+  }
+
+  static buildOpenFailure(senderChannel: number, reasonCode: number, description: string): Uint8Array {
+    if (!Number.isInteger(senderChannel) || senderChannel < 0 || senderChannel > UINT32_MAX) {
+      throw new Error('Invalid channel open failure recipient');
+    }
+    if (!Number.isInteger(reasonCode) || reasonCode < 1 || reasonCode > 4) {
+      throw new Error('Invalid channel open failure reason');
+    }
+    const descriptionField = encodeString(description);
+    const languageField = encodeString('en');
+    const payload = new Uint8Array(1 + 4 + 4 + descriptionField.length + languageField.length);
+    payload[0] = SSH_MSG_CHANNEL_OPEN_FAILURE;
+    writeUint32(payload, 1, senderChannel);
+    writeUint32(payload, 5, reasonCode);
+    let offset = writeBytes(payload, 9, descriptionField);
+    writeBytes(payload, offset, languageField);
     return payload;
   }
 

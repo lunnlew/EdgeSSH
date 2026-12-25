@@ -18,6 +18,7 @@
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | 通用 TCP / SOCKS5 转发 | CLI `edgessh forward -L <localPort>:<host>:<port>`（可重复）与 `--socks5 <port>`，仅绑定 127.0.0.1，经 SSH `direct-tcpip` 转发；每会话最多 24 个并发通道 |
+| 反向端口转发 | CLI `edgessh forward -R [bindAddress:]remotePort:localHost:localPort`（可重复），通过 SSH `tcpip-forward` 让服务器监听并经 `forwarded-tcpip` 回到 CLI 固定本地目标；每会话最多 24 个反向端口注册与 24 个并发通道；默认远端绑定 127.0.0.1，端口 0 由服务器分配，受服务器 GatewayPorts / PermitListen / AllowTcpForwarding 约束 |
 | SFTP 元数据与链接 | 网页 `chmod`；CLI `stat` / `chmod` / `chown` / `symlink` / `readlink` / `df`；数值 uid/gid 与 000–7777 权限位；`df` 依赖 OpenSSH `statvfs` 扩展 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
@@ -29,7 +30,7 @@
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
 - SFTP 元数据操作：`chmod` 权限位只接受 0..07777（网页要求 3–4 位八进制数）；`chown` 只接受数值 uid/gid（0..4294967295），CLI 不解析用户名；`stat` 默认 `lstat` 不跟随符号链接，`--follow` 才读取链接目标属性；`symlink` 仅创建链接本身（不跟随、不自动创建父目录），目标字符串与链接路径同普通远端路径一样限制 4096 字节并拒绝 NUL；`readlink` 返回目标字符串；递归上传/下载/删除始终跳过符号链接；CLI `chmod`/`chown` 通过 SFTP `SETSTAT` 完成，是否跟随符号链接由远端 SFTP 服务器的 SETSTAT 语义决定（通常作用于链接目标），网页权限对话框只对文件/目录条目启用。`df` 仅在 SFTP VERSION 公告 `statvfs@openssh.com` = `2` 时发送 EXTENDED 请求，否则明确失败；字段是服务器返回的 uint64（可能以字符串返回超大值）。所有元数据操作复用当前 SFTP 会话、只产生很小的控制消息，但每次枚举或操作仍计入 DO 请求与相应命令超时；同时遵循远端文件系统与 SSH 账号权限，不绕过文件的属主/权限检查。
 - SSH Agent。
-- 反向端口转发（remote forwarding）与 UDP 转发。
+- UDP 转发。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。
 - SSH 压缩。
 - 团队共享主机库。
@@ -49,7 +50,8 @@
 - 递归删除目录会先完整遍历再开始删除；超过 10,000 项或 64 层时不会删除任何内容，符号链接只删除链接本身。遍历后若服务器中途报错，可能已删除部分内容，需要人工核对剩余文件。
 - 传输续传与重试：网页与 CLI 的上传/下载中断后会自动重连续传。上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`），完成时覆盖写用 `posix-rename@openssh.com` 原子替换、非覆盖写再次确认目标不存在并以 SFTP v3 RENAME 落位；下载从已收字节偏移继续并校验远端文件大小与 mtime，不一致时停止并要求重新发起。网页 SFTP 通道最多重连 4 次（约 13 秒），主 SSH 重连成功后也会尝试恢复传输；CLI `get/put` 默认重试 3 次（`--retries 0..10`，退避 0.5–4 秒）；认证/授权失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。页面刷新或 CLI 进程退出会丢失本地进度，需要重新发起；被放弃的覆盖上传可能留下 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后可手动清理。
 - 目录递归传输：网页「上传目录」按 `webkitRelativePath` 保留层级，在当前目录下创建以所选目录名为根的远端目录树；浏览器目录选择不包含空目录，需要保留空目录时请使用 CLI `put -r`。网页「下载」目录会在浏览器内组装不压缩的 ZIP（`<目录名>.zip`，压缩包内以所选目录名为根），保留空目录条目并跳过符号链接与特殊文件；CLI `put -r` / `get -r` 也会跳过符号链接与特殊文件，并在 JSON 结果中返回 `files` / `directories` / `skipped` / `size`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试，单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB（网页 ZIP 会占用相应的浏览器内存）。上传/下载默认拒绝覆盖已存在的远端文件或已存在的本地目标，显式 `--force` 才覆盖；递归传输不是镜像或同步工具，不会删除目标中多余的旧文件，也不是事务，中途失败不会回滚已完成的文件或目录，需人工检查并清理部分结果。CLI `-r` 依赖配套服务端的 `sftp_mkdirp` 控制消息（CLI 0.4.0+ 与服务端同步更新）。
-- CLI 通用 TCP / SOCKS5 转发：`edgessh forward <host> -L <localPort>:<targetHost>:<targetPort>` 可重复，`--socks5 <port>` 启动本地 SOCKS5（仅无认证 CONNECT，不支持 BIND/UDP），两种监听都只绑定 `127.0.0.1`。所有本地连接经主 SSH WebSocket 的 `tunnel` 模式与 SSH `direct-tcpip` 通道转发，由远端 SSH 服务器发起目标连接；因此目标可达性与 `AllowTcpForwarding` / `PermitOpen` 等限制由 SSH 服务器决定，Worker 不会像直连主机那样对隧道目标再做公网/私网 SSRF 校验（只有已认证的管理员 CLI 能创建通道，目标主机/端口仍会校验格式，会话复用同一条到 SSH 服务器的出站 TCP 连接）。每会话最多 24 个并发隧道通道，双向各 1 MiB 窗口并通过 ACK 流控限制 Durable Object 内存；每个 32 KiB 数据帧与 ACK 都作为主 WebSocket 消息传输，会计入 Workers Free 的入站消息折算、DO CPU 与会话活跃时长；命令在前台运行，Ctrl+C 或 `--timeout`（默认 21600 秒，范围 1..86400）结束，期间整个 SSH/DO 会话持续计入 Workers Free duration 配额，断线会关闭已建立的本地 TCP 连接。大流量隧道建议使用目标服务器已有工具或非免费账户。网页端仍只提供 HTTP 端口转发，不提供本地 TCP/SOCKS 监听。
+- CLI 通用 TCP / SOCKS5 转发：`edgessh forward <host> -L <localPort>:<targetHost>:<targetPort>` 可重复，`--socks5 <port>` 启动本地 SOCKS5（仅无认证 CONNECT，不支持 BIND/UDP），两种监听都只绑定 `127.0.0.1`。所有本地连接经主 SSH WebSocket 的 `tunnel` 模式与 SSH `direct-tcpip` 通道转发，由远端 SSH 服务器发起目标连接；因此目标可达性与 `AllowTcpForwarding` / `PermitOpen` 等限制由 SSH 服务器决定，Worker 不会像直连主机那样对隧道目标再做公网/私网 SSRF 校验（只有已认证的管理员 CLI 能创建通道，目标主机/端口仍会校验格式，会话复用同一条到 SSH 服务器的出站 TCP 连接）。每会话最多 24 个并发隧道通道，双向各 1 MiB 窗口并通过 ACK 流控限制 Durable Object 内存；每个 32 KiB 数据帧与 ACK 都作为主 WebSocket 消息传输，会计入 Workers Free 的入站消息折算、DO CPU 与会话活跃时长；命令在前台运行，Ctrl+C 或 `--timeout`（默认 21600 秒，范围 1..86400）结束，期间整个 SSH/DO 会话持续计入 Workers Free duration 配额，断线会关闭已建立的本地 TCP 连接。大流量隧道建议使用目标服务器已有工具或非免费账户。网页端仍只提供 HTTP 端口转发，不提供本地 TCP/SOCKS 监听或反向转发界面。
+- CLI 反向端口转发：`edgessh forward <host> -R [bindAddress:]remotePort:localHost:localPort` 可重复；`bindAddress` 默认 `127.0.0.1`，IPv6 使用方括号，`remotePort` 可为 `0` 由 SSH 服务器分配并在启动 JSON 的 `remote[].port` 返回；`localPort` 必须为 1..65535，`localHost` 支持域名/IPv4/裸 IPv6。重复的非零 `remotePort` 会被拒绝；每会话最多 24 个反向转发注册、24 个并发通道；未实现的 `cancel-tcpip-forward` 单端口解绑只有整个命令/会话退出时由 SSH 连接关闭回收。入站 `forwarded-tcpip` 通道只按已注册的服务器端口匹配并桥接到 CLI 预先配置的固定本地目标，不会让远端把 CLI 当任意代理；服务端为每个反向通道使用 256 KiB SSH 接收窗口 + 1 MiB WebSocket ACK 流控限制 DO 内存（每个 32 KiB 数据帧与 ACK 同样计入 Workers Free 入站消息折算和 DO 活跃时长）。远端监听地址是否允许非回环、以及端口访问范围由 SSH 服务器的 `AllowTcpForwarding`、`PermitListen`、`GatewayPorts` 等策略决定；非回环绑定可能将本地服务暴露给远端网络，只在可信服务器上使用。启动/请求超时为 15 秒（客户端注册请求保护 20 秒），断线或 `--timeout` 会关闭已建立连接。
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用 ProxyJump 或 Cloudflare Access TCP。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

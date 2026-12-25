@@ -1,5 +1,6 @@
 import {
   SSH_MSG_CHANNEL_CLOSE,
+  SSH_MSG_CHANNEL_OPEN,
   SSH_MSG_CHANNEL_REQUEST,
   SSH_MSG_CHANNEL_DATA,
   SSH_MSG_CHANNEL_EOF,
@@ -156,6 +157,52 @@ const TUNNEL_MAX_DATA = 32 * 1024;
 const TUNNEL_MAX_FRAME = 4 + TUNNEL_MAX_DATA;
 const TUNNEL_MAX_QUEUED = TUNNEL_WINDOW + 2 * TUNNEL_MAX_DATA;
 const TUNNEL_MAX_CHANNELS = 24;
+const REVERSE_CHANNEL_WINDOW = 256 * 1024;
+const REVERSE_GLOBAL_TIMEOUT_MS = 15_000;
+const REVERSE_READY_TIMEOUT_MS = 15_000;
+const SSH_OPEN_ADMINISTRATIVELY_PROHIBITED = 1;
+const SSH_OPEN_CONNECT_FAILED = 2;
+const SSH_OPEN_UNKNOWN_CHANNEL_TYPE = 3;
+const SSH_OPEN_RESOURCE_SHORTAGE = 4;
+
+interface PendingGlobalRequest {
+  kind: 'keepalive' | 'tcpip-forward';
+  resolve?: (payload: Uint8Array) => void;
+  reject?: (error: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+  settled: boolean;
+}
+
+interface ReverseForwardState {
+  readonly id: number;
+  readonly bindHost: string;
+  readonly requestedPort: number;
+  boundPort: number | null;
+}
+
+interface ReverseChannelState {
+  readonly id: number;
+  readonly forwardId: number;
+  readonly channel: SSHChannel;
+  readonly originHost: string;
+  readonly originPort: number;
+  ready: boolean;
+  credit: number;
+  wake?: () => void;
+  writeChain: Promise<void>;
+  writeQueuedBytes: number;
+  writeWake?: () => void;
+  closed: boolean;
+  remoteEof: boolean;
+  eofSent: boolean;
+  remoteClosed: boolean;
+  clientEof: boolean;
+  pumping: boolean;
+  queue: Uint8Array[];
+  queueOffset: number;
+  queuedBytes: number;
+  readyTimer: ReturnType<typeof setTimeout> | null;
+}
 
 interface TunnelChannelState {
   readonly id: number;
@@ -179,6 +226,10 @@ export class SSHSession {
   private readonly channels = new Map<number, SSHChannel>([[0, this.shellChannel]]);
   private readonly forwards = new Map<number, ForwardChannel>();
   private readonly tunnelChannels = new Map<number, TunnelChannelState>();
+  private readonly reverseForwards = new Map<number, ReverseForwardState>();
+  private readonly reverseChannels = new Map<number, ReverseChannelState>();
+  private reverseChannelNextId = 0x80000000;
+  private readonly pendingGlobalRequests: PendingGlobalRequest[] = [];
   private readonly config: SSHConnectionConfig;
   private readonly ws: WebSocket | null;
   private readonly socket: SSHByteStream;
@@ -388,8 +439,68 @@ export class SSHSession {
       }
       return;
     }
+    if (value.type === 'tcp_reverse_open') {
+      if (!this.validTunnelId(value.id)) {
+        this.sendJson({ type: 'tcp_reverse_error', message: 'Invalid remote forwarding identifier' });
+        return;
+      }
+      const id = value.id;
+      if (!isValidTunnelHost(value.host) || typeof value.port !== 'number'
+        || !Number.isInteger(value.port) || value.port < 0 || value.port > 65535) {
+        this.sendJson({ type: 'tcp_reverse_error', id, message: 'Invalid remote forwarding target' });
+        return;
+      }
+      if (this.reverseForwards.has(id)) {
+        this.sendJson({ type: 'tcp_reverse_error', id, message: 'Duplicate remote forwarding identifier' });
+        return;
+      }
+      if (this.reverseForwards.size >= TUNNEL_MAX_CHANNELS) {
+        this.sendJson({ type: 'tcp_reverse_error', id, message: 'Too many remote forwarding ports' });
+        return;
+      }
+      const bindHost = value.host;
+      const requestedPort = value.port;
+      if (requestedPort !== 0 && [...this.reverseForwards.values()].some((entry) => entry.requestedPort === requestedPort
+        || entry.boundPort === requestedPort)) {
+        this.sendJson({ type: 'tcp_reverse_error', id, message: 'Duplicate remote forwarding port' });
+        return;
+      }
+      const state: ReverseForwardState = { id, bindHost, requestedPort, boundPort: null };
+      this.reverseForwards.set(id, state);
+      try {
+        const boundPort = await this.requestTcpForward(bindHost, requestedPort);
+        if (this.isClosedPhase() || this.ws?.readyState !== WebSocket.OPEN) {
+          this.reverseForwards.delete(id);
+          return;
+        }
+        if ([...this.reverseForwards.values()].some((entry) => entry !== state && entry.boundPort === boundPort)) {
+          this.reverseForwards.delete(id);
+          throw new Error('SSH server assigned a duplicate forwarded port');
+        }
+        state.boundPort = boundPort;
+        this.sendJson({ type: 'tcp_reverse_opened', id, port: boundPort, host: bindHost });
+      } catch (error) {
+        this.reverseForwards.delete(id);
+        if (!this.isClosedPhase()) {
+          this.sendJson({ type: 'tcp_reverse_error', id, message: error instanceof Error ? error.message : 'Unable to bind remote port' });
+        }
+      }
+      return;
+    }
+    if (value.type === 'tcp_reverse_ready') {
+      if (!this.validTunnelId(value.id)) return;
+      const state = this.reverseChannels.get(value.id);
+      if (!state || state.closed || state.ready) return;
+      state.ready = true;
+      if (state.readyTimer) clearTimeout(state.readyTimer);
+      state.readyTimer = null;
+      void this.pumpReverseOutput(state);
+      return;
+    }
     if (value.type === 'tcp_close') {
       if (!this.validTunnelId(value.id)) return;
+      const reverse = this.reverseChannels.get(value.id);
+      if (reverse) { await this.closeReverseFromClient(reverse); return; }
       const state = this.tunnelChannels.get(value.id);
       if (!state) return;
       state.cancelled = true;
@@ -398,6 +509,15 @@ export class SSHSession {
     }
     if (value.type === 'tcp_eof') {
       if (!this.validTunnelId(value.id)) return;
+      const reverse = this.reverseChannels.get(value.id);
+      if (reverse) {
+        if (reverse.closed || reverse.clientEof) return;
+        reverse.clientEof = true;
+        if (reverse.channel.isOpen()) {
+          try { await this.sendEncrypted(reverse.channel.buildEof()); } catch { /* channel may be closing */ }
+        }
+        return;
+      }
       const state = this.tunnelChannels.get(value.id);
       if (!state || !state.forward || state.localEof || state.closed) return;
       state.localEof = true;
@@ -412,9 +532,18 @@ export class SSHSession {
     }
     if (value.type === 'tcp_ack') {
       if (!this.validTunnelId(value.id)) return;
-      const state = this.tunnelChannels.get(value.id);
       const bytes = value.bytes;
-      if (!state || state.closed || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > TUNNEL_WINDOW) return;
+      if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > TUNNEL_WINDOW) return;
+      const reverse = this.reverseChannels.get(value.id);
+      if (reverse && !reverse.closed) {
+        reverse.credit = Math.min(TUNNEL_WINDOW, reverse.credit + bytes);
+        const wake = reverse.wake;
+        reverse.wake = undefined;
+        wake?.();
+        return;
+      }
+      const state = this.tunnelChannels.get(value.id);
+      if (!state || state.closed) return;
       state.credit = Math.min(TUNNEL_WINDOW, state.credit + bytes);
       const wake = state.wake;
       state.wake = undefined;
@@ -429,6 +558,11 @@ export class SSHSession {
       throw new Error('Invalid tunnel data frame');
     }
     const id = new DataView(message).getUint32(0, false);
+    const reverse = this.reverseChannels.get(id);
+    if (reverse) {
+      await this.handleReverseBinary(reverse, message);
+      return;
+    }
     const state = this.tunnelChannels.get(id);
     if (!state || state.closed || !state.forward) return;
     const length = message.byteLength - 4;
@@ -458,12 +592,12 @@ export class SSHSession {
     await task;
   }
 
-  private waitForTunnelCredit(state: TunnelChannelState): Promise<void> {
+  private waitForTunnelCredit(state: { closed: boolean; wake?: () => void }): Promise<void> {
     if (state.closed) return Promise.resolve();
     return new Promise((resolve) => { state.wake = resolve; });
   }
 
-  private sendTunnelFrame(state: TunnelChannelState, data: Uint8Array, offset: number, length: number): boolean {
+  private sendTunnelFrame(state: { id: number; closed: boolean }, data: Uint8Array, offset: number, length: number): boolean {
     if (state.closed || this.ws?.readyState !== WebSocket.OPEN) return false;
     const frame = new Uint8Array(4 + length);
     new DataView(frame.buffer).setUint32(0, state.id, false);
@@ -527,6 +661,356 @@ export class SSHSession {
     if (this.tunnelChannels.get(state.id) === state) this.tunnelChannels.delete(state.id);
     void state.forward?.close().catch(() => undefined);
     if (notifyClosed) this.sendJson({ type: 'tcp_closed', id: state.id });
+  }
+
+  private async requestGlobal(payload: Uint8Array, timeoutMs: number): Promise<Uint8Array> {
+    if (!this.encryptor || this.phase !== 'ready') throw new Error('SSH connection is not ready');
+    return new Promise((resolve, reject) => {
+      const entry: PendingGlobalRequest = {
+        kind: 'tcpip-forward', settled: false,
+        resolve: (value) => resolve(value),
+        reject: (error) => reject(error),
+      };
+      entry.timer = setTimeout(() => {
+        if (entry.settled) return;
+        entry.settled = true;
+        reject(new Error('SSH server did not answer the remote forwarding request'));
+      }, timeoutMs);
+      this.pendingGlobalRequests.push(entry);
+      void this.sendEncrypted(payload).catch((error: unknown) => {
+        if (entry.settled) return;
+        entry.settled = true;
+        if (entry.timer) clearTimeout(entry.timer);
+        const index = this.pendingGlobalRequests.indexOf(entry);
+        if (index >= 0) this.pendingGlobalRequests.splice(index, 1);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      });
+    });
+  }
+
+  private async requestTcpForward(bindHost: string, port: number): Promise<number> {
+    const payload = concat(
+      new Uint8Array([SSH_MSG_GLOBAL_REQUEST]),
+      encodeString('tcpip-forward'),
+      new Uint8Array([1]),
+      encodeString(bindHost),
+      encodeUint32(port),
+    );
+    const response = await this.requestGlobal(payload, REVERSE_GLOBAL_TIMEOUT_MS);
+    let boundPort = port;
+    if (response.length === 5) boundPort = readUint32(response, 1);
+    else if (response.length !== 1) throw new Error('Malformed tcpip-forward response');
+    if (!Number.isInteger(boundPort) || boundPort < 1 || boundPort > 65535) {
+      throw new Error('SSH server returned an invalid forwarded port');
+    }
+    return boundPort;
+  }
+
+  private allocateReverseChannelId(): number | null {
+    for (let tries = 0; tries < 65536; tries++) {
+      const id = this.reverseChannelNextId;
+      this.reverseChannelNextId = id >= 0xffffffff ? 0x80000000 : id + 1;
+      if (!this.channels.has(id) && !this.tunnelChannels.has(id) && !this.reverseChannels.has(id)
+        && !this.reverseForwards.has(id)) return id;
+    }
+    return null;
+  }
+
+  private async rejectIncomingChannel(senderChannel: number, reason: number, description: string): Promise<void> {
+    try {
+      await this.sendEncrypted(SSHChannel.buildOpenFailure(senderChannel, reason, description));
+    } catch { /* SSH session may already be closing */ }
+  }
+
+  private async handleChannelOpen(payload: Uint8Array): Promise<void> {
+    if (payload.length < 5) throw new Error('Malformed SSH channel open');
+    const typeField = this.readString(payload, 1);
+    let offset = typeField.next;
+    if (offset + 12 > payload.length) throw new Error('Malformed SSH channel open');
+    const senderChannel = readUint32(payload, offset); offset += 4;
+    const initialWindow = readUint32(payload, offset); offset += 4;
+    const maxPacket = readUint32(payload, offset); offset += 4;
+    if (maxPacket === 0) throw new Error('Malformed SSH channel open: zero maximum packet size');
+    if (typeField.value !== 'forwarded-tcpip') {
+      await this.rejectIncomingChannel(senderChannel, SSH_OPEN_UNKNOWN_CHANNEL_TYPE, 'Unsupported channel type');
+      return;
+    }
+    if (this.config.mode !== 'tunnel') {
+      await this.rejectIncomingChannel(senderChannel, SSH_OPEN_ADMINISTRATIVELY_PROHIBITED, 'Remote forwarding is disabled');
+      return;
+    }
+    const connectedField = this.readString(payload, offset); offset = connectedField.next;
+    if (offset + 4 > payload.length) throw new Error('Malformed forwarded-tcpip channel open');
+    const connectedPort = readUint32(payload, offset); offset += 4;
+    const originField = this.readString(payload, offset); offset = originField.next;
+    if (offset + 4 !== payload.length) throw new Error('Malformed forwarded-tcpip channel open');
+    const originPort = readUint32(payload, offset);
+    if (connectedPort < 1 || connectedPort > 65535 || originPort > 65535) {
+      throw new Error('Malformed forwarded-tcpip channel open');
+    }
+    const forward = [...this.reverseForwards.values()].find((entry) => entry.boundPort === connectedPort);
+    if (!forward) {
+      await this.rejectIncomingChannel(senderChannel, SSH_OPEN_CONNECT_FAILED, 'Remote forwarding is not registered');
+      return;
+    }
+    if (this.reverseChannels.size >= TUNNEL_MAX_CHANNELS) {
+      await this.rejectIncomingChannel(senderChannel, SSH_OPEN_RESOURCE_SHORTAGE, 'Too many remote forwarding channels');
+      return;
+    }
+    const id = this.allocateReverseChannelId();
+    if (id === null) {
+      await this.rejectIncomingChannel(senderChannel, SSH_OPEN_RESOURCE_SHORTAGE, 'No remote forwarding channel identifiers available');
+      return;
+    }
+    const channel = new SSHChannel();
+    channel.acceptIncoming(id, senderChannel, initialWindow, maxPacket, REVERSE_CHANNEL_WINDOW);
+    this.channels.set(id, channel);
+    const state: ReverseChannelState = {
+      id, forwardId: forward.id, channel,
+      originHost: originField.value.slice(0, 255), originPort,
+      ready: false, credit: TUNNEL_WINDOW, writeChain: Promise.resolve(), writeQueuedBytes: 0,
+      closed: false, remoteEof: false, eofSent: false, remoteClosed: false, clientEof: false,
+      pumping: false, queue: [], queueOffset: 0, queuedBytes: 0, readyTimer: null,
+    };
+    state.readyTimer = setTimeout(() => {
+      if (!state.ready && !state.closed && this.reverseChannels.get(id) === state) {
+        this.sendJson({ type: 'tcp_error', id, message: 'Remote forwarding setup timed out' });
+        void this.closeReverseChannelState(state, false);
+      }
+    }, REVERSE_READY_TIMEOUT_MS);
+    this.reverseChannels.set(id, state);
+    try {
+      await this.sendEncrypted(channel.buildOpenConfirmation());
+      this.sendJson({
+        type: 'tcp_reverse_connection', id, reverseId: forward.id,
+        originHost: state.originHost, originPort,
+      });
+    } catch (error) {
+      this.dropReverseChannel(state, true);
+      throw error;
+    }
+  }
+
+  private dropReverseChannel(state: ReverseChannelState, deleteChannel: boolean): void {
+    state.closed = true;
+    if (state.readyTimer) clearTimeout(state.readyTimer);
+    state.readyTimer = null;
+    if (this.reverseChannels.get(state.id) === state) this.reverseChannels.delete(state.id);
+    const wake = state.wake;
+    state.wake = undefined;
+    wake?.();
+    const writeWake = state.writeWake;
+    state.writeWake = undefined;
+    writeWake?.();
+    state.queue.length = 0;
+    state.queueOffset = 0;
+    state.queuedBytes = 0;
+    if (deleteChannel) this.channels.delete(state.id);
+  }
+
+  private async closeReverseChannelState(state: ReverseChannelState, sendEof: boolean): Promise<void> {
+    if (state.closed) return;
+    this.dropReverseChannel(state, false);
+    const channel = state.channel;
+    if (!channel.isOpen() || channel.hasSentClose()) return;
+    try {
+      if (sendEof && !state.clientEof) {
+        state.clientEof = true;
+        await this.sendEncrypted(channel.buildEof());
+      }
+    } catch { /* channel may already be closing */ }
+    try { await this.sendEncrypted(channel.buildClose()); } catch { /* channel may already be closing */ }
+  }
+
+  private async closeReverseFromClient(state: ReverseChannelState): Promise<void> {
+    if (state.closed) return;
+    state.closed = true;
+    if (state.readyTimer) clearTimeout(state.readyTimer);
+    state.readyTimer = null;
+    const wake = state.wake;
+    state.wake = undefined;
+    wake?.();
+    const writeWake = state.writeWake;
+    state.writeWake = undefined;
+    writeWake?.();
+    state.queue.length = 0;
+    state.queueOffset = 0;
+    state.queuedBytes = 0;
+    const channel = state.channel;
+    if (!channel.isOpen() || channel.hasSentClose()) {
+      if (state.remoteClosed) this.dropReverseChannel(state, false);
+      return;
+    }
+    try {
+      if (!state.clientEof) {
+        state.clientEof = true;
+        await this.sendEncrypted(channel.buildEof());
+      }
+    } catch { /* channel may already be closing */ }
+    try { await this.sendEncrypted(channel.buildClose()); } catch { /* channel may already be closing */ }
+    if (state.remoteClosed) this.dropReverseChannel(state, false);
+  }
+
+  private queueReverseOutput(state: ReverseChannelState, output: Uint8Array): void {
+    if (state.closed || output.length === 0) return;
+    if (state.queuedBytes + output.length > REVERSE_CHANNEL_WINDOW + TUNNEL_MAX_DATA) {
+      this.sendJson({ type: 'tcp_error', id: state.id, message: 'Remote forwarding receive queue limit exceeded' });
+      void this.closeReverseChannelState(state, true);
+      return;
+    }
+    state.queue.push(output.slice());
+    state.queuedBytes += output.length;
+    if (state.ready) void this.pumpReverseOutput(state);
+  }
+
+  private async pumpReverseOutput(state: ReverseChannelState): Promise<void> {
+    if (state.pumping || state.closed || !state.ready) return;
+    state.pumping = true;
+    try {
+      while (!state.closed && state.queue.length > 0) {
+        if (state.credit <= 0) {
+          await this.waitForTunnelCredit(state);
+          continue;
+        }
+        const chunk = state.queue[0];
+        const remaining = chunk.length - state.queueOffset;
+        const length = Math.min(TUNNEL_MAX_DATA, remaining, state.credit);
+        if (length <= 0) {
+          await this.waitForTunnelCredit(state);
+          continue;
+        }
+        if (!this.sendTunnelFrame(state, chunk, state.queueOffset, length)) {
+          this.sendJson({ type: 'tcp_error', id: state.id, message: 'Tunnel is unavailable' });
+          await this.closeReverseChannelState(state, true);
+          return;
+        }
+        state.credit -= length;
+        state.queueOffset += length;
+        state.queuedBytes = Math.max(0, state.queuedBytes - length);
+        if (state.queueOffset === chunk.length) {
+          state.queue.shift();
+          state.queueOffset = 0;
+        }
+      }
+      if (state.closed) return;
+      if (state.queue.length === 0) {
+        const amount = state.channel.takeLocalWindowAdjustment(1);
+        if (amount !== null && state.channel.isOpen() && !state.channel.hasSentClose()) {
+          try {
+            await this.sendEncrypted(state.channel.buildWindowAdjust(amount));
+          } catch {
+            await this.closeReverseChannelState(state, false);
+            return;
+          }
+        }
+        if (state.remoteEof && !state.eofSent) {
+          state.eofSent = true;
+          this.sendJson({ type: 'tcp_eof', id: state.id });
+        }
+        if (state.remoteClosed) {
+          this.sendJson({ type: 'tcp_closed', id: state.id });
+          this.dropReverseChannel(state, false);
+        }
+      }
+    } catch (error) {
+      if (!state.closed) {
+        this.sendJson({ type: 'tcp_error', id: state.id, message: error instanceof Error ? error.message : 'Remote forwarding channel failed' });
+        await this.closeReverseChannelState(state, false);
+      }
+    } finally {
+      state.pumping = false;
+    }
+  }
+
+  private waitForReverseWriteWindow(state: ReverseChannelState): Promise<void> {
+    if (state.closed) return Promise.resolve();
+    return new Promise((resolve) => { state.writeWake = resolve; });
+  }
+
+  private async handleReverseBinary(state: ReverseChannelState, message: ArrayBuffer): Promise<void> {
+    if (state.closed || !state.ready) return;
+    const length = message.byteLength - 4;
+    if (length <= 0) return;
+    if (state.writeQueuedBytes + length > TUNNEL_MAX_QUEUED) {
+      this.sendJson({ type: 'tcp_error', id: state.id, message: 'Remote forwarding write queue limit exceeded' });
+      await this.closeReverseChannelState(state, true);
+      return;
+    }
+    const data = new Uint8Array(message, 4, length).slice();
+    state.writeQueuedBytes += length;
+    const task = state.writeChain.then(async () => {
+      try {
+        if (state.closed) return;
+        let offset = 0;
+        while (offset < data.length && !state.closed) {
+          const chunk = state.channel.takeChannelDataChunk(data, offset);
+          if (!chunk) {
+            await this.waitForReverseWriteWindow(state);
+            continue;
+          }
+          await this.sendChannelData(state.channel, chunk);
+          offset += chunk.bytesConsumed;
+        }
+        if (!state.closed) this.sendJson({ type: 'tcp_ack', id: state.id, bytes: length });
+      } finally {
+        state.writeQueuedBytes = Math.max(0, state.writeQueuedBytes - length);
+      }
+    }).catch(async (error: unknown) => {
+      if (!state.closed) {
+        this.sendJson({ type: 'tcp_error', id: state.id, message: error instanceof Error ? error.message : 'Remote forwarding write failed' });
+        await this.closeReverseChannelState(state, true);
+      }
+    });
+    state.writeChain = task;
+    await task;
+  }
+
+  private async handleReverseChannelMessage(type: number, payload: Uint8Array, state: ReverseChannelState): Promise<void> {
+    if (state.closed) {
+      if (type === SSH_MSG_CHANNEL_CLOSE) {
+        state.channel.handleClose(payload);
+        if (!state.channel.hasSentClose()) await this.sendEncrypted(state.channel.buildClose());
+        this.channels.delete(state.id);
+        this.dropReverseChannel(state, false);
+      }
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_DATA) {
+      const output = state.channel.handleChannelData(payload);
+      this.queueReverseOutput(state, output);
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_EXTENDED_DATA) {
+      this.sendJson({ type: 'tcp_error', id: state.id, message: 'Unexpected extended data on a remote forwarding channel' });
+      await this.closeReverseChannelState(state, true);
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_WINDOW_ADJUST) {
+      state.channel.handleWindowAdjust(payload);
+      const wake = state.writeWake;
+      state.writeWake = undefined;
+      wake?.();
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_EOF) {
+      state.channel.handleEof(payload);
+      state.remoteEof = true;
+      if (state.ready) void this.pumpReverseOutput(state);
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_CLOSE) {
+      state.channel.handleClose(payload);
+      if (!state.channel.hasSentClose()) await this.sendEncrypted(state.channel.buildClose());
+      this.channels.delete(state.id);
+      state.remoteClosed = true;
+      if (!state.ready) {
+        this.sendJson({ type: 'tcp_closed', id: state.id });
+        this.dropReverseChannel(state, false);
+        return;
+      }
+      void this.pumpReverseOutput(state);
+      return;
+    }
   }
 
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
@@ -606,6 +1090,27 @@ export class SSHSession {
       state.wake = undefined;
     }
     this.tunnelChannels.clear();
+    for (const state of this.reverseChannels.values()) {
+      state.closed = true;
+      if (state.readyTimer) clearTimeout(state.readyTimer);
+      state.readyTimer = null;
+      const wake = state.wake;
+      state.wake = undefined;
+      wake?.();
+      const writeWake = state.writeWake;
+      state.writeWake = undefined;
+      writeWake?.();
+    }
+    this.reverseChannels.clear();
+    this.reverseForwards.clear();
+    for (const request of this.pendingGlobalRequests) {
+      if (request.timer) clearTimeout(request.timer);
+      if (request.kind === 'tcpip-forward' && !request.settled) {
+        request.settled = true;
+        request.reject?.(new Error('SSH session closed'));
+      }
+    }
+    this.pendingGlobalRequests.length = 0;
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
     this.forwards.clear();
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
@@ -759,6 +1264,18 @@ export class SSHSession {
     }
     if (type === SSH_MSG_REQUEST_SUCCESS || type === SSH_MSG_REQUEST_FAILURE) {
       this.keepalivePending = 0;
+      const pending = this.pendingGlobalRequests.shift();
+      if (!pending) return;
+      if (pending.kind === 'keepalive') {
+        this.keepalivePending = Math.max(0, this.keepalivePending - 1);
+        return;
+      }
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = undefined;
+      if (pending.settled) return;
+      pending.settled = true;
+      if (type === SSH_MSG_REQUEST_SUCCESS) pending.resolve?.(packet.payload);
+      else pending.reject?.(new Error('SSH server rejected remote port forwarding'));
       return;
     }
     if (type === SSH_MSG_KEXINIT) {
@@ -1284,8 +1801,17 @@ export class SSHSession {
   }
 
   private async handleChannel(type: number, payload: Uint8Array): Promise<void> {
+    if (type === SSH_MSG_CHANNEL_OPEN) {
+      await this.handleChannelOpen(payload);
+      return;
+    }
     if (payload.length < 5) throw new Error('Malformed SSH channel message');
     const channelID = readUint32(payload, 1);
+    const reverse = this.reverseChannels.get(channelID);
+    if (reverse) {
+      await this.handleReverseChannelMessage(type, payload, reverse);
+      return;
+    }
     const forward = this.forwards.get(channelID);
     if (forward) { await forward.handle(type, payload); return; }
     const channel = this.channels.get(channelID);
@@ -2282,6 +2808,7 @@ export class SSHSession {
         return;
       }
       this.keepalivePending++;
+      this.pendingGlobalRequests.push({ kind: 'keepalive', settled: false });
       const payload = new Uint8Array(1 + 4 + KEEPALIVE_NAME.length + 1);
       payload[0] = SSH_MSG_GLOBAL_REQUEST;
       new DataView(payload.buffer).setUint32(1, KEEPALIVE_NAME.length, false);

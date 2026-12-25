@@ -171,7 +171,7 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(result.code, 0, result.stderr);
       assert.equal(JSON.parse(result.stdout).files, 3);
     });
-    await t.test('local TCP forward and SOCKS5 proxy reach a TCP service through the tunnel', { timeout: 40_000 }, async () => {
+    await t.test('local TCP forward, SOCKS5 proxy and remote forwarding reach a TCP service through the tunnel', { timeout: 40_000 }, async () => {
       async function freeTcpPort() {
         const server = createNetServer();
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -194,6 +194,7 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       const child = spawn(process.execPath, [
         join(root, 'cli/bin.mjs'), '--url', origin, 'forward', 'fixture',
         '-L', `${localPort}:127.0.0.1:${echoPort}`, '--socks5', String(socksPort),
+        '-R', `127.0.0.1:0:127.0.0.1:${echoPort}`,
         '--json', '--timeout', '30',
       ], { env: environment });
       let stdout = '', stderr = '';
@@ -223,6 +224,11 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
         const startup = JSON.parse(stdout.slice(0, stdout.indexOf('\n')));
         assert.equal(startup.socks5.port, socksPort);
         assert.equal(startup.local[0].port, localPort);
+        assert.equal(startup.remote.length, 1);
+        assert.equal(startup.remote[0].address, '127.0.0.1');
+        assert.equal(startup.remote[0].localHost, '127.0.0.1');
+        assert.equal(startup.remote[0].localPort, echoPort);
+        assert.ok(startup.remote[0].port > 0);
 
         const direct = await connect(localPort);
         const directRead = readExact(direct, 13);
@@ -240,6 +246,12 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
         socks.write('hello-socks');
         assert.equal((await socksRead).toString(), 'hello-socks');
         socks.destroy();
+
+        const reverse = await connect(startup.remote[0].port);
+        const reverseRead = readExact(reverse, 15);
+        reverse.write('hello-reverse!!');
+        assert.equal((await reverseRead).toString(), 'hello-reverse!!');
+        reverse.destroy();
       } finally {
         child.kill('SIGTERM');
         const [code] = await once(child, 'close');

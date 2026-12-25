@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createConnection, createServer } from 'node:net';
 import {
-  isValidTunnelTargetHost, parseLocalForwardSpec, parseSocks5Port, runForwardCommand,
+  isValidTunnelTargetHost, parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand,
   TUNNEL_MAX_DATA, TUNNEL_WINDOW,
 } from '../lib/tunnel.mjs';
 
@@ -195,6 +195,13 @@ test('local forward and SOCKS5 option parsers validate targets and ports', () =>
   assert.deepEqual(parseLocalForwardSpec('8080:db.internal:5432'), { localPort: 8080, targetHost: 'db.internal', targetPort: 5432 });
   assert.deepEqual(parseLocalForwardSpec('15432:[::1]:5432'), { localPort: 15432, targetHost: '::1', targetPort: 5432 });
   assert.equal(parseSocks5Port('1080'), 1080);
+  assert.deepEqual(parseRemoteForwardSpec('8080:localhost:3000'), { bindHost: '127.0.0.1', remotePort: 8080, localHost: 'localhost', localPort: 3000 });
+  assert.deepEqual(parseRemoteForwardSpec('0:127.0.0.1:3000'), { bindHost: '127.0.0.1', remotePort: 0, localHost: '127.0.0.1', localPort: 3000 });
+  assert.deepEqual(parseRemoteForwardSpec('0.0.0.0:8080:127.0.0.1:3000'), { bindHost: '0.0.0.0', remotePort: 8080, localHost: '127.0.0.1', localPort: 3000 });
+  assert.deepEqual(parseRemoteForwardSpec('[::1]:8080:[::1]:3000'), { bindHost: '::1', remotePort: 8080, localHost: '::1', localPort: 3000 });
+  for (const invalid of ['', '8080', '8080:host', ':8080:host:80', '8080::80', '8080:bad host:80', '8080:host:0', '8080:host:70000', '70000:host:80', 'a:b:c:d:e', '[::1:8080:host:80', '8080:[::1:80', '[::1]:bad:host:80', '*:8080:host:80']) {
+    assert.throws(() => parseRemoteForwardSpec(invalid), /-R\/--remote|Remote port|Local target|bind address|local target host/);
+  }
   for (const invalid of ['', '8080', '8080:host', '8080:host:0', '8080:host:65536', '0:host:80', '8080:bad host:80', '8080:bad_host:80', '8080:host:80:extra']) {
     assert.throws(() => parseLocalForwardSpec(invalid), /--local|-L\/--local/);
   }

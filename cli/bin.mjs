@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
 import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, parseModeSpec, parseOwnershipSpec, sftp, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
-import { parseLocalForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
+import { parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
@@ -14,6 +14,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh forward <host> -L <port>:<host>:<port>  Local TCP forwarding on 127.0.0.1 (repeatable)
+  edgessh forward <host> -R [bind:]port:<localHost>:<localPort>  Remote forwarding via SSH server (repeatable)
   edgessh forward <host> --socks5 <port>     Local SOCKS5 proxy on 127.0.0.1
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (64 MiB max) or directory with -r
@@ -43,13 +44,16 @@ Options:
   --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively
   --follow                 stat: follow symbolic links instead of inspecting the link itself
   --local, -L <port>:<host>:<port>  forward: local TCP forward on 127.0.0.1 (repeatable)
+  --remote, -R <[bind:]port:<localHost>:<localPort>>  forward: remote forward via SSH server (repeatable; bind defaults to 127.0.0.1; port 0 lets server choose)
   --socks5 <port>          forward: local SOCKS5 proxy on 127.0.0.1
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
 Recursive get/put skips symlinks and special files; max 10,000 entries, 64 levels,
-2 GiB upload total and 64 MiB download total. Forward binds only 127.0.0.1, supports one
-SOCKS5 port and repeated -L options per connection; Ctrl+C or --timeout stops it.
+2 GiB upload total and 64 MiB download total. Forward local listeners bind only 127.0.0.1;
+-R listens on the SSH server at bind address (default 127.0.0.1, subject to its forwarding policy)
+and connects back to the fixed local target. Supports one SOCKS5 port and repeated -L/-R
+options per connection; Ctrl+C or --timeout stops it.
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
@@ -66,6 +70,7 @@ try {
     recursive: { type: 'boolean', short: 'r' },
     follow: { type: 'boolean' },
     local: { type: 'string', short: 'L', multiple: true },
+    remote: { type: 'string', short: 'R', multiple: true },
     socks5: { type: 'string' },
     retries: { type: 'string' },
   } });
@@ -78,7 +83,7 @@ try {
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
     if (options.follow && command !== 'stat') throw new Error('--follow is only valid with stat');
-    if ((options.local !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local and --socks5 are only valid with forward');
+    if ((options.local !== undefined || options.remote !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local, -R/--remote and --socks5 are only valid with forward');
     const fileTransfer = command === 'get' || command === 'put';
     const longLived = fileTransfer || command === 'forward';
     const maxTimeout = longLived ? 86_400 : 600;
@@ -90,16 +95,24 @@ try {
     if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw new Error('--retries must be 0..10');
     if (command === 'forward') {
       const localSpecs = options.local === undefined ? [] : (Array.isArray(options.local) ? options.local : [options.local]);
+      const remoteSpecs = options.remote === undefined ? [] : (Array.isArray(options.remote) ? options.remote : [options.remote]);
       const local = localSpecs.map(parseLocalForwardSpec);
+      const remote = remoteSpecs.map(parseRemoteForwardSpec);
       const socksPort = options.socks5 === undefined ? undefined : parseSocks5Port(options.socks5);
-      if (local.length === 0 && socksPort === undefined) throw new Error('forward requires at least one -L/--local or --socks5');
+      if (local.length === 0 && remote.length === 0 && socksPort === undefined) throw new Error('forward requires at least one -L/--local, -R/--remote or --socks5');
       const ports = new Set();
       for (const entry of local) {
         if (ports.has(entry.localPort)) throw new Error(`Duplicate local forward port ${entry.localPort}`);
         ports.add(entry.localPort);
       }
       if (socksPort !== undefined && ports.has(socksPort)) throw new Error('SOCKS5 port conflicts with a local forward port');
-      forwardConfig = { local, socksPort };
+      const remotePorts = new Set();
+      for (const entry of remote) {
+        if (entry.remotePort === 0) continue;
+        if (remotePorts.has(entry.remotePort)) throw new Error(`Duplicate remote forward port ${entry.remotePort}`);
+        remotePorts.add(entry.remotePort);
+      }
+      forwardConfig = { local, socksPort, remote };
     }
     if (command === 'chmod') {
       sftpConfig = { type: 'sftp_chmod', path: args[2], mode: parseModeSpec(args[1]) };
@@ -162,7 +175,7 @@ try {
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
           if (command === 'forward') {
             const main = await connect(client, host, options, 'tunnel');
-            await runForwardCommand(main, { local: forwardConfig.local, socksPort: forwardConfig.socksPort, hostName: host.name }, {
+            await runForwardCommand(main, { local: forwardConfig.local, socksPort: forwardConfig.socksPort, remote: forwardConfig.remote, hostName: host.name }, {
               signal: controller.signal, json, stdout: process.stdout, stderr: process.stderr,
             });
           } else if (command === 'get' || command === 'put') {
