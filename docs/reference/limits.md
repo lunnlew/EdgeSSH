@@ -1,0 +1,46 @@
+# 支持范围与限制
+
+部署前先核对下表。未支持的能力不会因为调整 Cloudflare 权限或增大超时而出现。
+
+## 当前支持
+
+| 类别 | 支持情况 |
+| --- | --- |
+| SSH | SSH 2.0、交互式 Shell、PTY、窗口尺寸同步、Keepalive |
+| 密码认证 | password 与单密码提示 keyboard-interactive |
+| 私钥 | 未加密 OpenSSH Ed25519、RSA、ECDSA P-256/P-384/P-521 |
+| 加密私钥 | OpenSSH 新格式（`-----BEGIN OPENSSH PRIVATE KEY-----`），bcrypt KDF + aes128/192/256-ctr/cbc，口令经 AES-256-GCM 加密存入 D1 |
+| 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
+| 目录 | 浏览、新建、重命名、删除空目录 |
+| 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
+| 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或单跳公网跳板机 ProxyJump |
+| HTTP 端口转发 | Trusted / Isolated 两种模式 |
+| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机 |
+| 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
+| 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经公网跳板机转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
+
+## 暂不支持
+
+- PEM 或 PKCS#8 私钥。
+- SSH Agent。
+- 多因素或多轮 keyboard-interactive。
+- 多跳 ProxyJump（仅支持单跳公网跳板机）。
+- SCP 与原生 `ssh` / `scp` / `rsync` 命令。
+- SSH 压缩。
+- 会话内 rekey。
+- 团队共享主机库。
+- 本地账号、密码找回或匿名访问。
+- 递归删除非空目录。
+- 断点续传或自动重试。
+
+## 行为边界
+
+- 地球位置不表示在线状态，也不显示伪造的延迟或在线数。
+- 同一城市的多个点位可能接近，主机列表始终是完整入口。
+- Worker 处理明文 SSH 凭据，因此不是端到端加密。
+- `workers.dev` 和自定义域名均可作为正式入口，使用所选模式的认证保护。
+- 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
+- 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
+- 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用单跳 ProxyJump 或 Cloudflare Access TCP。
+
+需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

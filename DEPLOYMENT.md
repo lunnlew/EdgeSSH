@@ -1,5 +1,7 @@
 # EdgeSSH 部署与验收
 
+完整产品与使用文档：[https://lunnlew.github.io/EdgeSSH/](https://lunnlew.github.io/EdgeSSH/)（由 GitHub Actions 自动发布）。
+
 ## 终端复制与 CPU 监控验收
 
 - 终端选中文字后，在终端内任意位置右键，使用独立菜单的“复制”；菜单打开后新增输出不应改变本次待复制的文本。无选区时“复制”禁用，可使用“全选”。

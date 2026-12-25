@@ -21,7 +21,7 @@ test('Agent CLI 页面提供站点专属接入命令，可复制且不会读取�
   expect(copied[0]).toBe(await page.locator('[data-command="login"]').textContent());
   await page.locator('[data-copy="agent"]').click();
   expect(copied[1]).toContain('do not use --accept-new on your own');
-  await expect(page.locator('.agent-cli-page [data-docs]')).toHaveAttribute('href', 'https://edgessh-docs.pages.dev/usage/agent-cli');
+  await expect(page.locator('.agent-cli-page [data-docs]')).toHaveAttribute('href', 'https://lunnlew.github.io/EdgeSSH/usage/agent-cli');
   await expect(page.locator('[data-provider-warning]')).toBeHidden();
   expect(credentials).toEqual([]);
   await page.locator('#rail-snippets').click();

@@ -16,17 +16,17 @@
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&amp;logoColor=white" alt="Cloudflare Workers" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&amp;logoColor=white" alt="TypeScript" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-546E7A" alt="Apache License 2.0" /></a>
-  <a href="https://edgessh-docs.pages.dev/"><img src="https://img.shields.io/badge/Docs-EdgeSSH-0B84F3" alt="EdgeSSH 产品与使用文档" /></a>
+  <a href="https://lunnlew.github.io/EdgeSSH/"><img src="https://img.shields.io/badge/Docs-EdgeSSH-0B84F3" alt="EdgeSSH 产品与使用文档" /></a>
 </p>
 
 <br />
 
 <p>
-  <strong><a href="https://edgessh-docs.pages.dev/deploy/actions">快速部署</a></strong> ·
+  <strong><a href="https://lunnlew.github.io/EdgeSSH/deploy/actions">快速部署</a></strong> ·
   <a href="#功能特性">功能特性</a> ·
   <a href="#安全设计">安全设计</a> ·
   <a href="#本地开发">本地开发</a> ·
-  <a href="https://edgessh-docs.pages.dev/">文档站 →</a>
+  <a href="https://lunnlew.github.io/EdgeSSH/">文档站 →</a>
 </p>
 
 <br />
@@ -45,7 +45,7 @@
 <summary><strong>快速导航 · 功能、部署与技术说明</strong></summary>
 
 - **了解产品**：[为什么是 EdgeSSH](#为什么是-edgessh) · [功能特性](#功能特性) · [当前支持](#当前支持)
-- **开始使用**：[快速部署](#快速部署) · [认证方式](#认证) · [完整部署指南](https://edgessh-docs.pages.dev/deploy/actions)
+- **开始使用**：[快速部署](#快速部署) · [认证方式](#认证) · [完整部署指南](https://lunnlew.github.io/EdgeSSH/deploy/actions)
 - **了解边界**：[安全设计](#安全设计) · [信任边界](#信任边界) · [端口转发安全](#端口转发安全)
 - **参与开发**：[本地开发](#本地开发) · [项目结构](#项目结构) · [Contributing](#contributing)
 
@@ -565,7 +565,7 @@ Random Encryption Key
 
 <div align="center">
 
-### [查看完整部署指南 →](https://edgessh-docs.pages.dev/deploy/actions)
+### [查看完整部署指南 →](https://lunnlew.github.io/EdgeSSH/deploy/actions)
 
 认证配置、API Token 权限、自定义域名、Preview Worker、升级与迁移,都在文档站里有详细说明。
 
@@ -629,7 +629,7 @@ Preview Worker 和 EdgeSSH 主界面运行在不同的 Origin 上,能减少被�
 
 完整的安全模型、生命周期、Cookie 处理和当前的代理兼容范围,请看:
 
-**[EdgeSSH 文档站 →](https://edgessh-docs.pages.dev/)**
+**[EdgeSSH 文档站 →](https://lunnlew.github.io/EdgeSSH/)**
 
 ---
 
@@ -646,7 +646,7 @@ Cloudflare Wrangler
 Clone:
 
 ```bash
-git clone https://github.com/aozorae/EdgeSSH.git
+git clone https://github.com/lunnlew/EdgeSSH.git
 cd EdgeSSH
 
 npm ci
@@ -765,6 +765,6 @@ EdgeSSH is licensed under the [Apache License 2.0](LICENSE).
 
 <br />
 
-**[Deploy EdgeSSH →](https://edgessh-docs.pages.dev/deploy/actions)** · [📚 完整文档](https://edgessh-docs.pages.dev/)
+**[Deploy EdgeSSH →](https://lunnlew.github.io/EdgeSSH/deploy/actions)** · [📚 完整文档](https://lunnlew.github.io/EdgeSSH/)
 
 </div>

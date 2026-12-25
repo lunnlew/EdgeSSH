@@ -1,12 +1,12 @@
 # Cloudflare Zero Trust Access 配置
 
-> 本页仅适用于 `AUTH_PROVIDER=cloudflare`。使用原生 `AUTH_PROVIDER=github` 时不需要 Zero Trust，按[部署指南](../DEPLOYMENT.md#github-模式准备)配置 GitHub OAuth App 即可。两种认证互斥，切换不会更改管理员主机资料。
+> 本页仅适用于 `AUTH_PROVIDER=cloudflare`。使用原生 `AUTH_PROVIDER=github` 时不需要 Zero Trust，按[部署指南](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#github-模式准备)配置 GitHub OAuth App 即可。两种认证互斥，切换不会更改管理员主机资料。
 
-> **普通部署无需手工执行本页步骤。** 启用 Zero Trust 后，保存 Cloudflare API Token，在 **Actions > Deploy > Run workflow** 输入管理员邮箱，工作流会自动创建/复用 Access 应用、邮箱 Allow 策略、OTP，并获取团队域与 AUD、保存 Worker Secrets。详见[自动部署指南](../DEPLOYMENT.md)。
+> **普通部署无需手工执行本页步骤。** 启用 Zero Trust 后，保存 Cloudflare API Token，在 **Actions > Deploy > Run workflow** 输入管理员邮箱，工作流会自动创建/复用 Access 应用、邮箱 Allow 策略、OTP，并获取团队域与 AUD、保存 Worker Secrets。详见[自动部署指南](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md)。
 >
 > 本页保留控制台操作，供排障、维护既有应用或扩展 GitHub 等登录方式使用。部署脚本不会覆盖已有应用的 IdP 配置。
 
-> **内网主机不需要 Access TCP 应用**：若目标服务器没有公网 IP，使用 Cloudflare Mesh + Workers VPC 绑定让 Worker 直连 Mesh 地址即可，详见 [Cloudflare Mesh 私有节点](../DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。EdgeSSH 的 SSH 连接走原始 TCP，不携带 Access JWT；另外 Free 套餐开启 Bot Fight Mode 可能导致 EdgeSSH 请求被质询拦截。
+> **内网主机不需要 Access TCP 应用**：若目标服务器没有公网 IP，使用 Cloudflare Mesh + Workers VPC 绑定让 Worker 直连 Mesh 地址即可，详见 [Cloudflare Mesh 私有节点](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。EdgeSSH 的 SSH 连接走原始 TCP，不携带 Access JWT；另外 Free 套餐开启 Bot Fight Mode 可能导致 EdgeSSH 请求被质询拦截。
 
 EdgeSSH **不提供本地用户名 / 密码登录**。为了避免任何人直接打开你的 WebSSH，生产环境必须把访问入口放在 Cloudflare Zero Trust Access 后面。
 
@@ -135,7 +135,7 @@ https://developers.cloudflare.com/cloudflare-one/access-controls/applications/ht
 
 `Deploy` 通过标准输入写入机密，后续保留 Worker 中的加密密钥。它们不会写入 `wrangler.toml`、临时文件、普通变量或提交记录。同为 Cloudflare 模式的普通重部署会实际确认入口仍受 Access 保护并保留已有 Team Domain/AUD；首次启用或从 GitHub 切回时才通过 Access API 核对应用与策略。部署不会仅凭旧 Secret 名称假定入口有效，也不会覆盖人工维护的 IdP 或明确身份策略。
 
-`ENCRYPTION_KEY` 的生成要求和保管注意事项见[部署指南](../DEPLOYMENT.md#worker-runtime-secrets)。生产部署不需要在本地执行 Wrangler 机密（Secret）或 Worker 部署命令。
+`ENCRYPTION_KEY` 的生成要求和保管注意事项见[部署指南](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#worker-runtime-secrets)。生产部署不需要在本地执行 Wrangler 机密（Secret）或 Worker 部署命令。
 
 ## 验证配置
 
