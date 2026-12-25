@@ -8,6 +8,7 @@ import { hostsRoute } from './accounts/hosts';
 import { snippetsRoute } from './accounts/snippets';
 import { keychainRoute } from './accounts/keychain';
 import { forwardRulesRoute } from './accounts/forward-rules';
+import { meshRoute } from './accounts/mesh';
 import { apiFailure, json } from './accounts/http';
 import { locateHost } from './accounts/location';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
@@ -163,6 +164,7 @@ export default {
       if (url.pathname.startsWith('/api/snippets')) return await snippetsRoute(request, env, account!.id, url.pathname);
       if (url.pathname.startsWith('/api/keychain')) return await keychainRoute(request, env, account!.id, url.pathname);
       if (url.pathname.startsWith('/api/forward-rules')) return await forwardRulesRoute(request, env, account!.id, url.pathname);
+      if (url.pathname.startsWith('/api/mesh/')) return corsResponse(await meshRoute(request, env, url.pathname));
       if (url.pathname === '/api/forwarding') return await forwardingRoute(request, env, account!.id);
       if (url.pathname === '/api/session') {
         if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));

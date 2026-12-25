@@ -78,3 +78,10 @@ export const removeKeychainKey = (id: string): Promise<{ ok: boolean }> => api(`
 /** 导出私钥：加密私钥会附带口令，否则下载的文件无法使用。 */
 export const exportKeychainKey = (id: string): Promise<{ privateKey: string; passphrase?: string }> => api(`/api/keychain/${id}/private-key`, 'POST');
 export const generateKeychainKey = (): Promise<{ privateKey: string; publicKey: string }> => api('/api/keychain/generate', 'POST', {});
+
+export interface MeshNodeCreated { id: string; token: string; command: string }
+export interface MeshNodeStatus { status: string; meshIp: string | null }
+export const meshConfig = (): Promise<{ enabled: boolean }> => api('/api/mesh/config');
+export const createMeshNode = (name: string): Promise<MeshNodeCreated> => api('/api/mesh/nodes', 'POST', { name });
+export const getMeshNodeStatus = (id: string): Promise<MeshNodeStatus> => api(`/api/mesh/nodes/${id}`);
+export const deleteMeshNode = (id: string): Promise<{ ok: boolean }> => api(`/api/mesh/nodes/${id}`, 'DELETE');

@@ -73,7 +73,11 @@ async function main(): Promise<void> {
     fixedGithubAdminId: deployedGitHubId,
     previousProvider: deployedProvider,
   });
-  const secrets = { ...authentication.secrets, ...await prepareEncryptionSecret(api, settings, database, existingSecrets) };
+  const secrets = {
+    ...authentication.secrets,
+    ...await prepareEncryptionSecret(api, settings, database, existingSecrets),
+    ...(process.env.MESH_API_TOKEN ? { MESH_API_TOKEN: process.env.MESH_API_TOKEN } : {}),
+  };
   maskSecrets(secrets);
   const config = createDeploymentConfig(template, settings, database, {
     hostname, ...(preview ? { previewOrigin: preview } : {}), githubAdminId: authentication.githubAdminId,

@@ -132,6 +132,7 @@ export function createDeploymentConfig(
     vars: {
       ...template.vars as TomlTable,
       AUTH_PROVIDER: settings.authProvider,
+      CLOUDFLARE_ACCOUNT_ID: settings.accountId,
       ...(runtime ? { APP_ORIGIN: `https://${runtime.hostname}` } : {}),
       ...(runtime?.previewOrigin ? { PREVIEW_ORIGIN: runtime.previewOrigin } : {}),
       ...(settings.authProvider === 'github' ? {

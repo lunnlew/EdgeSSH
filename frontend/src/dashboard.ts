@@ -1,4 +1,4 @@
-import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, type CloudHost, type HostInput } from './cloud-api';
+import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type CloudHost, type HostInput } from './cloud-api';
 import type { HostGlobe } from './globe';
 import type { FilePage } from './file-page';
 import type { Snippets } from './snippets';
@@ -53,6 +53,10 @@ export class Dashboard {
   private readonly form: HTMLFormElement;
   private readonly forwarding = new ForwardPage();
   private readonly agentCli = new AgentCliPage();
+  private meshAvailable = false;
+  private meshNodeId: string | null = null;
+  private meshPoll: ReturnType<typeof setInterval> | null = null;
+  private meshIp: string | null = null;
 
   constructor(private readonly actions: DashboardActions) {
     this.root.id = 'dashboard';
@@ -106,6 +110,7 @@ export class Dashboard {
           <div class="dialog-heading"><div><p class="home-eyebrow">ENCRYPTED HOST</p><h2 id="host-dialog-title">添加主机</h2></div><button type="button" class="home-button close-dialog" aria-label="关闭">×</button></div>
           <p class="dialog-intro">保存到你的云端主机库，不会写入浏览器本地存储。</p>
           <div class="host-form-grid">
+            <label class="wide" id="cloud-mode-field" hidden>连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option></select></label>
             <label>名称<input name="name" maxlength="80" placeholder="例如：Tokyo VPS" required></label>
             <label>分组<input name="group" maxlength="40" value="个人" list="host-groups"><datalist id="host-groups"></datalist></label>
             <label class="wide">主机地址<input name="host" maxlength="253" placeholder="IP 地址或域名" required spellcheck="false"></label>
@@ -117,6 +122,14 @@ export class Dashboard {
             <label class="wide" id="cloud-key-file-field" hidden>私钥文件<input name="privateKeyFile" type="file" accept=".pem,.key,.openssh,text/plain"></label>
             <label class="wide" id="cloud-keychain-field" hidden>已有密钥<select name="keychainId"><option value="">选择密钥</option></select></label>
             <label class="wide" id="cloud-key-passphrase-field" hidden>私钥口令<input name="keyPassphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help">私钥带口令时填写，与凭据一起加密保存；未加密则留空。</small></label>
+          </div>
+          <div id="mesh-onboarding" hidden>
+            <div class="host-form-grid">
+              <label class="wide">Mesh 节点名称<input name="meshNodeName" maxlength="60" placeholder="例如：home-server" spellcheck="false"></label>
+            </div>
+            <div class="dialog-actions"><button class="home-button" id="create-mesh-node" type="button">创建 Mesh 节点并生成命令</button><button class="home-button" id="copy-mesh-command" type="button" hidden>复制命令</button><button class="home-button" id="cleanup-mesh-node" type="button" hidden>清理节点</button></div>
+            <label class="wide" id="mesh-command-field" hidden>在目标 Linux 服务器执行以下命令<textarea id="mesh-command" rows="5" readonly spellcheck="false"></textarea><small class="credential-help">目标机需 Debian 12/13、Ubuntu 22.04+ 或 RHEL 9+（≥3 vCPU）；执行完成后界面会自动等待节点上线。</small></label>
+            <p id="mesh-status" class="host-form-disclosure" hidden></p>
           </div>
           <details class="host-advanced"><summary>高级设置</summary><div class="host-form-grid">
             <label class="wide">主机指纹<input name="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
@@ -153,7 +166,7 @@ export class Dashboard {
     this.root.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((button) => button.addEventListener('click', () => this.openEditor()));
     this.root.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => this.closeEditor()));
     this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
-    this.dialog.addEventListener('close', () => { this.form.reset(); this.editing = undefined; this.returnFocus?.focus(); });
+    this.dialog.addEventListener('close', () => { this.stopMeshPoll(); this.form.reset(); this.editing = undefined; this.returnFocus?.focus(); });
     this.get('#host-search').addEventListener('input', () => this.renderList());
     this.get('#refresh-hosts').addEventListener('click', () => void this.refresh());
     this.get('#rail-overview').addEventListener('click', async () => {
@@ -172,6 +185,19 @@ export class Dashboard {
       this.openWorkspace(); this.actions.quickConnect();
     });
     this.field('authMethod').addEventListener('change', () => this.updateCredentialFields());
+    this.field('onboardingMode').addEventListener('change', () => this.updateMeshFields());
+    this.field('name').addEventListener('input', () => {
+      if (this.field('onboardingMode').value === 'mesh' && !this.meshNodeId) {
+        this.field('meshNodeName').value = this.field('name').value.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+/, '').slice(0, 60);
+      }
+    });
+    this.get('#create-mesh-node').addEventListener('click', () => void this.createNode());
+    this.get('#copy-mesh-command').addEventListener('click', () => void this.copyMeshCommand());
+    this.get('#cleanup-mesh-node').addEventListener('click', () => void this.cleanupMeshNode());
+    void meshConfig().then(({ enabled }) => {
+      this.meshAvailable = enabled;
+      this.get('#cloud-mode-field').hidden = !enabled;
+    }).catch(() => { this.meshAvailable = false; });
     this.field('privateKeyFile').addEventListener('change', async () => {
       const input = this.field('privateKeyFile') as HTMLInputElement;
       const file = input.files?.[0]; input.setCustomValidity(''); if (!file) return;
@@ -519,8 +545,11 @@ export class Dashboard {
 
   private openEditor(host?: CloudHost): void {
     if (this.busy) return;
+    this.stopMeshPoll();
+    this.meshNodeId = null; this.meshIp = null;
     this.returnFocus = document.activeElement as HTMLElement;
     this.editing = host; this.form.reset();
+    this.field('onboardingMode').value = 'direct';
     (this.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
     this.get('#host-dialog-title').textContent = host ? '编辑主机' : '添加主机';
     for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'initialCommand', 'termType', 'encoding'] as const) {
@@ -537,7 +566,90 @@ export class Dashboard {
     this.updateCredentialFields(); this.dialog.showModal(); this.field('name').focus();
   }
 
-  private closeEditor(): void { if (!this.busy) this.dialog.close(); }
+  private closeEditor(): void {
+    if (this.busy) return;
+    void this.cleanupMeshNode();
+    this.dialog.close();
+  }
+  private stopMeshPoll(): void {
+    if (this.meshPoll) { clearInterval(this.meshPoll); this.meshPoll = null; }
+  }
+  private showMeshStatus(message: string, ok = false): void {
+    const node = this.get('#mesh-status');
+    node.textContent = message;
+    node.classList.toggle('is-success', ok);
+    node.hidden = false;
+  }
+  private updateMeshFields(): void {
+    const mesh = this.meshAvailable && this.field('onboardingMode').value === 'mesh' && !this.editing;
+    this.get('#mesh-onboarding').hidden = !mesh;
+    this.field('meshNodeName').required = mesh;
+    const hostField = this.field('host').closest('label');
+    if (hostField) hostField.hidden = mesh;
+    this.field('host').required = !mesh;
+    if (mesh && !this.meshNodeId) this.field('meshNodeName').value = this.field('name').value.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+/, '').slice(0, 60);
+    if (!mesh) this.stopMeshPoll();
+  }
+  private async copyMeshCommand(): Promise<void> {
+    const text = this.get<HTMLTextAreaElement>('#mesh-command').value;
+    try { await navigator.clipboard.writeText(text); this.showMeshStatus('命令已复制，请在目标服务器执行。'); }
+    catch { this.showMeshStatus('复制失败，请手动选中命令复制。'); }
+  }
+  private async createNode(): Promise<void> {
+    if (this.busy || !this.form.reportValidity()) return;
+    const name = this.field('meshNodeName').value.trim();
+    if (!name) { this.showMeshStatus('请先填写 Mesh 节点名称。'); return; }
+    this.busy = true;
+    const button = this.get<HTMLButtonElement>('#create-mesh-node');
+    button.disabled = true; button.textContent = '创建中…';
+    try {
+      const { id, command } = await createMeshNode(name);
+      this.meshNodeId = id; this.meshIp = null;
+      this.stopMeshPoll();
+      this.get<HTMLTextAreaElement>('#mesh-command').value = command;
+      this.get('#mesh-command-field').hidden = false;
+      this.get('#copy-mesh-command').hidden = false;
+      this.get('#cleanup-mesh-node').hidden = false;
+      button.hidden = true;
+      this.showMeshStatus('节点已创建，等待在目标服务器执行安装命令…');
+      this.meshPoll = setInterval(() => void this.pollMeshNode(), 4000);
+      void this.pollMeshNode();
+    } catch (error) {
+      this.showMeshStatus(error instanceof Error ? error.message : '创建 Mesh 节点失败。');
+    } finally {
+      this.busy = false; button.disabled = false; button.textContent = '创建 Mesh 节点并生成命令';
+    }
+  }
+  private async pollMeshNode(): Promise<void> {
+    const id = this.meshNodeId;
+    if (!id) return;
+    try {
+      const { status, meshIp } = await getMeshNodeStatus(id);
+      if (status === 'down' || status === 'inactive') {
+        this.get('#mesh-status').hidden = false;
+        this.get('#mesh-status').textContent = '节点尚未连接，等待执行安装命令…';
+        return;
+      }
+      if (meshIp) {
+        this.meshIp = meshIp;
+        this.stopMeshPoll();
+        this.field('host').value = meshIp;
+        this.showMeshStatus(`节点已上线，Mesh IP：${meshIp}。请填写 SSH 凭据并测试连接后保存。`, true);
+      } else {
+        this.showMeshStatus(`节点状态：${status}，正在获取 Mesh IP…`);
+      }
+    } catch (error) {
+      this.showMeshStatus(error instanceof Error ? error.message : '查询节点状态失败。');
+    }
+  }
+  private async cleanupMeshNode(): Promise<void> {
+    this.stopMeshPoll();
+    const id = this.meshNodeId;
+    this.meshNodeId = null; this.meshIp = null;
+    if (!id) return;
+    try { await deleteMeshNode(id); }
+    catch { /* best-effort cleanup */ }
+  }
   private updateCredentialFields(): void {
     const method = this.field('authMethod').value;
     this.get('#cloud-password-field').hidden = method !== 'password';
@@ -560,6 +672,9 @@ export class Dashboard {
 
   private async test(): Promise<void> {
     if (this.busy || !this.form.reportValidity()) return;
+    if (this.field('onboardingMode').value === 'mesh' && !this.meshIp) {
+      this.showMeshStatus('请先创建 Mesh 节点并等待其上线。'); return;
+    }
     const value = (name: string) => this.field(name).value;
     const selection = value('authMethod');
     const method: 'password' | 'publickey' = selection === 'password' ? 'password' : 'publickey';
@@ -607,6 +722,9 @@ export class Dashboard {
 
   private async save(): Promise<void> {
     if (this.busy || !this.form.reportValidity()) return;
+    if (this.field('onboardingMode').value === 'mesh' && !this.meshIp) {
+      this.showMeshStatus('请先创建 Mesh 节点并等待其上线。'); return;
+    }
     this.busy = true;
     const button = this.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = '加密保存中…';
     const value = (name: string) => this.field(name).value;
@@ -627,6 +745,7 @@ export class Dashboard {
     }
     try {
       await saveHost(input, this.editing?.id);
+      this.meshNodeId = null; this.meshIp = null;
       this.dialog.close(); await this.refresh();
     } catch (error) {
       this.get('#host-form-error').textContent = error instanceof Error ? error.message : '保存失败。';

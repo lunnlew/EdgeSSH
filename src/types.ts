@@ -66,6 +66,8 @@ export interface Env {
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
   MESH?: { connect(address: string): Promise<Socket> };
+  MESH_API_TOKEN?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
 }
 
 export const SSH_MSG_DISCONNECT = 1;
