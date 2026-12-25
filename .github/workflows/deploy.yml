@@ -76,7 +76,7 @@ jobs:
         run: npm run deploy:validate
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
-      MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
+          MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
 
       - name: Check project
         run: npm run check
@@ -91,4 +91,4 @@ jobs:
         run: npm run deploy
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
-      MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
+          MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
