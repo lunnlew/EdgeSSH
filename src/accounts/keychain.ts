@@ -4,7 +4,7 @@ import { decryptHost, encryptHost } from './crypto.ts';
 import { generatePrivateKey } from './key-generation.ts';
 import { APIError, json, readJSON } from './http.ts';
 
-interface KeyPayload { name: string; publicKey: string; privateKey: string; fingerprint: string; passphrase?: string }
+interface KeyPayload { name: string; publicKey: string; privateKey: string; fingerprint: string; passphrase?: string; certificate?: string }
 interface KeyRow { id: string; encrypted_payload: string; updated_at: number }
 
 export async function readKeychainKey(env: Env, accountId: string, id: string): Promise<KeyPayload> {
@@ -42,7 +42,8 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
   // 私钥只在用户明确导出时返回；列表、保存响应和主机凭据接口均只提供引用。
   // 导出的若是加密私钥，必须连同口令一起返回，否则用户拿到的文件无法使用。
   if (action === 'private-key' && request.method === 'POST') {
-    return json({ privateKey: previous!.privateKey, ...(previous!.passphrase ? { passphrase: previous!.passphrase } : {}) });
+    return json({ privateKey: previous!.privateKey, ...(previous!.passphrase ? { passphrase: previous!.passphrase } : {}),
+      ...(previous!.certificate ? { certificate: previous!.certificate } : {}) });
   }
   if (action) throw new APIError('不支持此请求方法。', 405);
   if (id && request.method === 'DELETE') {
@@ -56,12 +57,17 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
   if (id ? request.method !== 'PUT' : request.method !== 'POST') throw new APIError('不支持此请求方法。', 405);
   const body = await readJSON(request);
   if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 80 || /[\x00-\x1f\x7f]/.test(body.name)) throw new APIError('密钥名称不能为空，且不能超过 80 个字符或包含控制字符。');
-  if (body.generate !== undefined && (body.generate !== true || id || body.privateKey || body.publicKey)) throw new APIError('生成密钥的请求无效。');
+  if (body.certificate !== undefined && typeof body.certificate !== 'string') throw new APIError('SSH 证书格式无效。');
+  if (body.generate !== undefined && (body.generate !== true || id || body.privateKey || body.publicKey || body.certificate)) throw new APIError('生成密钥的请求无效。');
   const privateKey = body.generate ? await generatePrivateKey() : body.privateKey ?? previous?.privateKey;
   if (typeof privateKey !== 'string' || !privateKey.trim() || privateKey.length > 65536) throw new APIError('请填写不超过 64 KiB 的 OpenSSH、PEM 或 PKCS#8 私钥。');
   // 保存时用口令就地解一次私钥：能校验通过才允许入库，避免存下永远连不上的凭据。
   const passphrase = typeof body.passphrase === 'string' ? body.passphrase : previous?.passphrase;
   if (passphrase !== undefined && passphrase.length > 1024) throw new APIError('私钥口令不能超过 1024 个字符。');
+  const certificate = body.certificate !== undefined
+    ? (typeof body.certificate === 'string' ? body.certificate.trim() || undefined : undefined)
+    : (typeof body.privateKey === 'string' && previous && body.privateKey.trim() !== previous.privateKey.trim() ? undefined : previous?.certificate);
+  if (certificate !== undefined && certificate.length > 65536) throw new APIError('SSH 证书不能超过 64 KiB。');
   let info;
   try {
     // bcrypt 派生在 DO 执行，避免普通 Worker 的免费 CPU 限额。
@@ -69,18 +75,21 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
       const object = env.SSH_SESSIONS.get(env.SSH_SESSIONS.idFromName(`keychain-validation:${accountId}`));
       const response = await object.fetch(new Request('https://session.internal/keychain-key-info', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'x-account-id': accountId },
-        body: JSON.stringify({ privateKey, passphrase }),
+        body: JSON.stringify({ privateKey, passphrase, ...(certificate ? { certificate } : {}) }),
       }));
       if (!response.ok) throw new Error((await response.json<{ error: string }>()).error);
       info = await response.json<{ publicKey: string; fingerprint: string }>();
     } else {
-      info = await SSHAuth.publicKeyInfo(privateKey, passphrase);
+      info = await SSHAuth.publicKeyInfo(privateKey, passphrase, certificate);
     }
   }
   catch (error) {
-    throw new APIError(error instanceof Error && error.message.startsWith('Incorrect private key passphrase')
+    const message = error instanceof Error ? error.message : '';
+    throw new APIError(message.startsWith('Incorrect private key passphrase')
       ? '私钥口令不正确。'
-      : '私钥无效，仅支持 OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA 或 ECDSA 私钥。');
+      : message.toLowerCase().includes('certificate')
+        ? 'SSH 证书无效或与私钥不匹配。'
+        : '私钥无效，仅支持 OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA 或 ECDSA 私钥。');
   }
   if (body.publicKey !== undefined && typeof body.publicKey !== 'string') throw new APIError('公钥格式无效。');
   const suppliedPublicKey = typeof body.publicKey === 'string' ? body.publicKey.trim() : '';
@@ -88,7 +97,8 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
     throw new APIError('公钥与私钥不匹配。留空可从私钥自动提取公钥。');
   }
   const payload: KeyPayload = { name: body.name.trim(), privateKey: privateKey.trim(), ...info,
-    publicKey: suppliedPublicKey || info.publicKey, ...(passphrase ? { passphrase } : {}) };
+    publicKey: suppliedPublicKey || info.publicKey, ...(passphrase ? { passphrase } : {}),
+    ...(certificate ? { certificate } : {}) };
   const keyId = id ?? crypto.randomUUID();
   const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, `keychain:${keyId}`);
   const now = Date.now();

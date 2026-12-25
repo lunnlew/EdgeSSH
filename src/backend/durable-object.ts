@@ -99,9 +99,9 @@ export class SSHSessionDO implements DurableObject {
     if (!accountId) return Response.json({ error: 'Authentication required' }, { status: 401 });
     // 已认证的密钥库 API 通过 binding 调用，不创建 SSH 会话或写入存储。
     if (url.pathname === '/keychain-key-info' && request.method === 'POST') {
-      const { privateKey, passphrase } = await request.json<{ privateKey: string; passphrase: string }>();
+      const { privateKey, passphrase, certificate } = await request.json<{ privateKey: string; passphrase: string; certificate?: string }>();
       try {
-        return Response.json(await SSHAuth.publicKeyInfo(privateKey, passphrase));
+        return Response.json(await SSHAuth.publicKeyInfo(privateKey, passphrase, certificate));
       } catch (error) {
         return Response.json({ error: error instanceof Error ? error.message : 'Invalid private key' }, { status: 400 });
       }
@@ -285,6 +285,7 @@ export class SSHSessionDO implements DurableObject {
           username: jump.username, authMethod: jump.authMethod,
           ...(jump.password !== undefined ? { password: jump.password } : {}),
           ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
+          ...(jump.certificate !== undefined ? { certificate: jump.certificate } : {}),
           ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
           expectedFingerprint: jump.expectedFingerprint,
           cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
@@ -364,15 +365,16 @@ export class SSHSessionDO implements DurableObject {
   }
 
   private async resolveKeychain(
-    config: { keychainId?: string; privateKey?: string; keyPassphrase?: string },
+    config: { keychainId?: string; privateKey?: string; certificate?: string; keyPassphrase?: string },
     accountId: string,
   ): Promise<void> {
     if (!config.keychainId) return;
     try {
       const entry = await readKeychainKey(this.env, accountId, config.keychainId);
       config.privateKey = entry.privateKey;
-      // 密钥链里存的口令作为缺省值，连接消息里显式带的口令优先。
+      // 密钥链里存的口令与证书作为缺省值，连接消息里显式带的值优先。
       if (!config.keyPassphrase && entry.passphrase) config.keyPassphrase = entry.passphrase;
+      if (!config.certificate && entry.certificate) config.certificate = entry.certificate;
     } catch (error) {
       if (error instanceof APIError && error.status === 404) throw new SSHAuthDefectError('密钥不存在，请重新选择密钥链。');
       throw new Error('密钥链读取失败，请稍后重试。');

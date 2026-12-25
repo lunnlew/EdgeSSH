@@ -11,6 +11,7 @@
 | 密码认证 | password 与单密码提示 keyboard-interactive |
 | 私钥 | OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA、ECDSA P-256/P-384/P-521 |
 | 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
+| SSH 证书 | OpenSSH 用户证书：Ed25519、RSA、ECDSA P-256/P-384/P-521；证书内嵌公钥须与私钥匹配；主机证书不支持 |
 | 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
 | 目录 | 浏览、新建、重命名、删除空目录 |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
@@ -24,6 +25,7 @@
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
+- OpenSSH 主机证书（host certificate）。
 - SSH Agent。
 - 多因素或多轮 keyboard-interactive。
 - 多跳 ProxyJump（仅支持单跳公网跳板机）。

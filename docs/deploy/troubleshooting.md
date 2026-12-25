@@ -73,10 +73,15 @@
 - PKCS#1 RSA（`-----BEGIN RSA PRIVATE KEY-----`）与 SEC1 EC（`-----BEGIN EC PRIVATE KEY-----`）。
 - PKCS#8（`-----BEGIN PRIVATE KEY-----`）与加密 PKCS#8（`-----BEGIN ENCRYPTED PRIVATE KEY-----`，PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）。
 
-带口令的加密私钥需填写「私钥口令」。不支持：
+带口令的加密私钥需填写「私钥口令」。
+
+如需证书登录，请额外填写「SSH 证书」：仅支持 OpenSSH 用户证书（类型名以 `-cert-v01@openssh.com` 结尾），证书内嵌公钥必须与私钥匹配；CA 签名、有效期与 principal 由服务端校验，客户端不上送不匹配的证书。
+
+不支持：
 
 - 旧式 OpenSSL 加密 PEM（带 `Proc-Type` / `DEK-Info` 头，EVP_BytesToKey）；请先执行 `openssl pkcs8 -topk8 -v2 aes-256-cbc` 转成加密 PKCS#8。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
+- OpenSSH 主机证书（host certificate）与证书内嵌公钥不匹配的证书。
 - SSH Agent。
 - 需要多轮交互的 MFA 登录。
 

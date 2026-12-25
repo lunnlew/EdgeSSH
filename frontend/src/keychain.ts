@@ -37,6 +37,7 @@ export class Keychain extends EventTarget {
           <label class="wide">私钥<textarea name="privateKey" rows="6" maxlength="65536" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
           <label class="wide">私钥文件<input name="file" type="file" accept=".pem,.key,.openssh,text/plain"></label>
           <label class="wide">私钥口令<input name="passphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help">私钥若用口令加密，请在此填写口令；未加密则留空。</small></label>
+          <label class="wide">SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help">OpenSSH 用户证书（*.pub），需与私钥匹配；不使用时留空。</small></label>
           <label class="wide">公钥<textarea name="publicKey" rows="3" maxlength="16384" spellcheck="false" placeholder="ssh-ed25519 …"></textarea></label>
         </div>
         <p class="credential-help" data-key-help></p>
@@ -110,11 +111,12 @@ export class Keychain extends EventTarget {
       const name = document.createElement('strong'); name.textContent = key.name;
       const fingerprint = document.createElement('code'); fingerprint.textContent = key.fingerprint;
       const publicKey = document.createElement('textarea'); publicKey.readOnly = true; publicKey.rows = 2; publicKey.value = key.publicKey; publicKey.setAttribute('aria-label', `${key.name} 公钥`);
-      const meta = document.createElement('small'); meta.textContent = `${key.publicKey.split(' ')[0]} · ${new Date(key.updatedAt).toLocaleDateString()}`;
+      const meta = document.createElement('small'); meta.textContent = `${key.publicKey.split(' ')[0]}${key.certificate ? ' · 含证书' : ''} · ${new Date(key.updatedAt).toLocaleDateString()}`;
       details.append(name, meta, fingerprint, publicKey);
       const actions = document.createElement('div'); actions.className = 'keychain-actions';
       const commands = [
         ['复制公钥', Copy, async () => { await navigator.clipboard.writeText(key.publicKey); this.message('公钥已复制。'); }],
+        ...(key.certificate ? [['复制证书', Copy, async () => { await navigator.clipboard.writeText(key.certificate!); this.message('SSH 证书已复制。'); }] as const] : []),
         ['下载私钥', Download, async () => {
           if (!confirm(`下载「${key.name}」的私钥？若该私钥带口令，下载后会一并显示口令，请妥善保管。`)) return;
           const generation = this.generation;
@@ -153,12 +155,13 @@ export class Keychain extends EventTarget {
     (this.field('file') as HTMLInputElement).setCustomValidity('');
     this.field('name').value = key?.name ?? '';
     this.field('privateKey').required = !key;
+    this.field('certificate').value = key?.certificate ?? '';
     this.field('publicKey').value = key?.publicKey ?? '';
     this.dialog.querySelector('h2')!.textContent = key ? '编辑密钥' : '新建密钥';
     this.dialog.querySelector<HTMLElement>('[role="alert"]')!.hidden = true;
     this.dialog.querySelector('[data-key-help]')!.textContent = this.editing
-      ? '私钥留空保留原值；更换私钥时请更新公钥或将公钥留空。'
-      : '支持未加密与带口令的 OpenSSH、PEM、PKCS#8 私钥 · 公钥留空时自动提取 · 私钥加密保存。';
+      ? '私钥留空保留原值；更换私钥时请更新公钥或将公钥留空；证书留空表示不使用证书。'
+      : '支持未加密与带口令的 OpenSSH、PEM、PKCS#8 私钥 · 公钥留空时自动提取 · 可附加 OpenSSH 用户证书 · 私钥加密保存。';
     this.dialog.showModal(); this.field('name').focus();
   }
 
@@ -170,19 +173,20 @@ export class Keychain extends EventTarget {
     const generation = this.generation, editorGeneration = this.editorGeneration;
     this.busy = true; button.disabled = true; submit.disabled = true;
     button.lastChild!.textContent = '生成中…';
-    for (const name of ['privateKey', 'publicKey', 'file', 'passphrase']) this.field(name).disabled = true;
+    for (const name of ['privateKey', 'publicKey', 'file', 'passphrase', 'certificate']) this.field(name).disabled = true;
     this.dialog.querySelector<HTMLElement>('[role="alert"]')!.hidden = true;
     try {
       const pair = await generateKeychainKey();
       if (generation !== this.generation || editorGeneration !== this.editorGeneration) return;
       this.field('privateKey').value = pair.privateKey; this.field('publicKey').value = pair.publicKey;
       this.field('file').value = ''; this.field('file').setCustomValidity('');
-      // 生成的密钥没有口令，清掉可能残留的旧口令输入。
+      // 生成的密钥没有口令，清掉可能残留的旧口令输入；旧证书也不再匹配。
       this.field('passphrase').value = '';
+      this.field('certificate').value = '';
     } catch (error) { if (generation === this.generation && editorGeneration === this.editorGeneration) this.formError(error); }
     finally {
       this.busy = false; button.disabled = false; submit.disabled = false; button.lastChild!.textContent = '生成';
-      for (const name of ['privateKey', 'publicKey', 'file', 'passphrase']) this.field(name).disabled = false;
+      for (const name of ['privateKey', 'publicKey', 'file', 'passphrase', 'certificate']) this.field(name).disabled = false;
     }
   }
 
@@ -213,8 +217,11 @@ export class Keychain extends EventTarget {
     try {
       const privateKey = this.field('privateKey').value;
       const passphrase = this.field('passphrase').value;
+      const certificate = this.field('certificate').value.trim();
       await saveKeychainKey({ name: this.field('name').value,
         privateKey: privateKey || undefined, publicKey: this.field('publicKey').value,
+        // 新建时没有证书不发字段；编辑时始终发送，空值表示清除旧证书。
+        ...(certificate || this.editing ? { certificate } : {}),
         // 口令留空的语义取决于有没有旧值可沿用：更换私钥时留空表示「新私钥未加密」，必须显式发出
         // 空口令去清掉旧口令；不换私钥时留空表示沿用原口令，干脆不带这个字段。新建本就没有旧
         // 口令，发出空字段只是噪声。

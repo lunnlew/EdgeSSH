@@ -3,6 +3,7 @@ import { encodeString, concat, readUint32, toBufferSource } from './utils.ts';
 import { bcryptPbkdf } from './bcrypt-pbkdf.ts';
 import { aes } from './aes.ts';
 import { parsePEMPrivateKey, readPEMLabel } from './pem-key.ts';
+import { parseSSHCertificate, SSH_RSA_SHA2_256_CERT, SSH_RSA_SHA2_512_CERT } from './certificate.ts';
 import {
   buildKeyboardInteractiveAuthRequest,
   buildKeyboardInteractiveResponse,
@@ -58,8 +59,9 @@ interface ParsedKey {
 }
 
 export class SSHAuth {
-  static async publicKeyInfo(privateKey: string, passphrase?: string): Promise<{ publicKey: string; fingerprint: string }> {
+  static async publicKeyInfo(privateKey: string, passphrase?: string, certificate?: string): Promise<{ publicKey: string; fingerprint: string }> {
     const { keyType, publicKeyBlob } = await this.parsePrivateKey(privateKey, passphrase);
+    if (certificate) this.validateCertificate(certificate, publicKeyBlob);
     const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
     const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(publicKeyBlob)));
     return { publicKey: `${keyType} ${encode(publicKeyBlob)}`, fingerprint: `SHA256:${encode(hash).replace(/=+$/, '')}` };
@@ -103,13 +105,28 @@ export class SSHAuth {
     sessionID: Uint8Array,
     serverSigAlgs?: string[],
     passphrase?: string,
+    certificate?: string,
   ): Promise<Uint8Array> {
     const { signingKey, publicKeyBlob, keyType, rsaPkcs8 } = await this.parsePrivateKey(privateKeyPEM, passphrase);
+    const parsedCertificate = certificate ? this.validateCertificate(certificate, publicKeyBlob) : undefined;
 
     let requestAlgo = keyType;
     let signatureAlgo = keyType;
+    let authPublicKeyBlob = publicKeyBlob;
 
-    if (keyType === SSH_RSA) {
+    if (parsedCertificate) {
+      // 认证请求里的 public key blob 是完整证书，而不是被证书绑定的普通公钥。
+      authPublicKeyBlob = parsedCertificate.blob;
+      if (keyType === SSH_RSA) {
+        // RSA 证书的请求算法编码了签名哈希，必须与内层签名算法保持一致。
+        const chosen = this.selectRsaSigAlgorithm(serverSigAlgs);
+        requestAlgo = chosen === 'rsa-sha2-512' ? SSH_RSA_SHA2_512_CERT : SSH_RSA_SHA2_256_CERT;
+        signatureAlgo = chosen;
+      } else {
+        requestAlgo = parsedCertificate.certType;
+        signatureAlgo = keyType;
+      }
+    } else if (keyType === SSH_RSA) {
       const chosen = this.selectRsaSigAlgorithm(serverSigAlgs);
       requestAlgo = chosen;
       signatureAlgo = chosen;
@@ -123,7 +140,7 @@ export class SSHAuth {
       encodeString('publickey'),
       new Uint8Array([0x01]), // TRUE = has signature
       encodeString(requestAlgo),
-      encodeString(publicKeyBlob),
+      encodeString(authPublicKeyBlob),
     );
 
     // Data to sign: session_id_string || request_body
@@ -771,6 +788,14 @@ export class SSHAuth {
     let difference = 0;
     for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
     return difference === 0;
+  }
+
+  private static validateCertificate(certificate: string, publicKeyBlob: Uint8Array) {
+    const parsed = parseSSHCertificate(certificate);
+    if (!this.bytesEqual(parsed.publicKeyBlob, publicKeyBlob)) {
+      throw new Error('SSH certificate does not match the private key');
+    }
+    return parsed;
   }
 
   private static validateRSAComponents(

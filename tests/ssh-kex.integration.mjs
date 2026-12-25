@@ -121,6 +121,8 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-kex-'));
   const key = join(directory, 'user-key');
   const pemKey = join(directory, 'user-pem-key');
+  const ecdsaKey = join(directory, 'user-ecdsa-key');
+  const caKey = join(directory, 'ca-key');
   const hostKey = join(directory, 'host-key');
   let mf;
   try {
@@ -173,21 +175,30 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
       await mf.ready;
     }
-    for (const path of [key, hostKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
+    for (const path of [key, hostKey, caKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
     execFileSync('ssh-keygen', ['-q', '-t', 'rsa', '-b', '2048', '-N', '', '-f', pemKey]);
     execFileSync('ssh-keygen', ['-q', '-p', '-m', 'PKCS8', '-P', '', '-N', '', '-f', pemKey]);
+    execFileSync('ssh-keygen', ['-q', '-t', 'ecdsa', '-b', '256', '-N', '', '-f', ecdsaKey]);
+    for (const target of [key, pemKey, ecdsaKey]) {
+      execFileSync('ssh-keygen', ['-q', '-s', caKey, '-I', 'edgessh-test', '-n', userInfo().username, `${target}.pub`]);
+    }
     await writeFile(join(directory, 'authorized_keys'),
-      `restrict ${await readFile(`${key}.pub`, 'utf8')}restrict ${await readFile(`${pemKey}.pub`, 'utf8')}`);
+      `restrict ${await readFile(`${key}.pub`, 'utf8')}restrict ${await readFile(`${pemKey}.pub`, 'utf8')}cert-authority ${await readFile(`${caKey}.pub`, 'utf8')}`);
     const privateKey = await readFile(key, 'utf8');
     const pemPrivateKey = await readFile(pemKey, 'utf8');
+    const ecdsaPrivateKey = await readFile(ecdsaKey, 'utf8');
+    const ed25519Cert = await readFile(`${key}-cert.pub`, 'utf8');
+    const rsaCert = await readFile(`${pemKey}-cert.pub`, 'utf8');
+    const ecdsaCert = await readFile(`${ecdsaKey}-cert.pub`, 'utf8');
     assert.match(pemPrivateKey, /BEGIN PRIVATE KEY/);
     const hostBlob = Buffer.from((await readFile(`${hostKey}.pub`, 'utf8')).trim().split(/\s+/)[1], 'base64');
     const fingerprint = `SHA256:${createHash('sha256').update(hostBlob).digest('base64').replace(/=+$/, '')}`;
 
-    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000, keyOverride = privateKey) {
+    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000, keyOverride = privateKey, certificateOverride) {
       const config = parseConnectMessage({
         type: 'connect', host: '127.0.0.1', port: server.port,
         username: userInfo().username, authMethod: 'publickey', privateKey: keyOverride,
+        ...(certificateOverride ? { certificate: certificateOverride } : {}),
         expectedFingerprint, mode: 'exec', command, timeoutMs,
       });
       if (mf) {
@@ -293,6 +304,24 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
         assert.equal(stdout, 'edgessh-pem-ok');
       } finally { await server.close(); }
     });
+    for (const [description, keyOverride, certificate] of [
+      ['Ed25519', privateKey, ed25519Cert],
+      ['ECDSA P-256', ecdsaPrivateKey, ecdsaCert],
+      ['RSA', pemPrivateKey, rsaCert],
+    ]) {
+      await t.test(`authenticates with an OpenSSH ${description} user certificate`, async () => {
+        const server = await startOpenSSH(directory, [legacy[0]]);
+        try {
+          const result = await connect(server, fingerprint, "printf 'edgessh-cert-ok'", 10_000, keyOverride, certificate);
+          assert.equal(result.code, 1000, JSON.stringify(result.messages));
+          assert.equal(result.messages.some(message => message.type === 'error'), false, JSON.stringify(result.messages));
+          assert.deepEqual(result.messages.find(message => message.type === 'exec_result'), { type: 'exec_result', exitCode: 0, signal: null });
+          const stdout = result.messages.filter(message => message.type === 'exec_output' && message.stream === 'stdout')
+            .map(message => Buffer.from(message.data, 'base64').toString()).join('');
+          assert.equal(stdout, 'edgessh-cert-ok');
+        } finally { await server.close(); }
+      });
+    }
     await t.test('hybrid still rejects a changed host key before authentication', {
       skip: !nativeHybrid || !serverSupportsHybrid ? 'requires OpenSSH 9.9+ and a runtime with native ML-KEM' : false,
     }, async () => {

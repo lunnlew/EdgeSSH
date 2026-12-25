@@ -13,6 +13,7 @@ export interface JumpPayload {
   authMethod: 'password' | 'publickey';
   password?: string;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
@@ -27,6 +28,7 @@ export interface HostPayload {
   authMethod: 'password' | 'publickey';
   password?: string;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   initialCommand: string;
@@ -49,6 +51,7 @@ function metadata(id: string, payload: HostPayload, updatedAt: number) {
   const safeJump = jump ? {
     host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
     ...(jump.keychainId ? { keychainId: jump.keychainId } : {}),
+    ...(jump.certificate ? { certificate: jump.certificate } : {}),
     fingerprint: jump.fingerprint ?? '',
     hasCredential: jump.password !== undefined || Boolean(jump.privateKey) || Boolean(jump.keychainId),
   } : undefined;
@@ -90,6 +93,7 @@ function toJumpPayload(jump: JumpConnectionConfig): JumpPayload {
     host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
     ...(jump.password !== undefined ? { password: jump.password } : {}),
     ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
+    ...(jump.certificate !== undefined ? { certificate: jump.certificate } : {}),
     ...(jump.keychainId !== undefined ? { keychainId: jump.keychainId } : {}),
     ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
     fingerprint: jump.expectedFingerprint ?? '',
@@ -104,9 +108,12 @@ function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
     const parsed = parseConnectMessage({
       type: 'connect', host: j.host, port: j.port, username: j.username, authMethod: j.authMethod,
       ...(j.authMethod === 'publickey'
-        ? j.keychainId !== undefined ? { keychainId: j.keychainId }
-          : { privateKey: j.privateKey, ...(j.keyPassphrase !== undefined ? { keyPassphrase: j.keyPassphrase } : {}) }
-        : { password: j.password }),
+        ? {
+          ...(j.keychainId !== undefined ? { keychainId: j.keychainId }
+            : { privateKey: j.privateKey, ...(j.keyPassphrase !== undefined ? { keyPassphrase: j.keyPassphrase } : {}) }),
+          ...(j.certificate !== undefined ? { certificate: j.certificate } : {}),
+        }
+        : { password: j.password, ...(j.certificate !== undefined ? { certificate: j.certificate } : {}) }),
       term: 'xterm-256color', expectedFingerprint: j.fingerprint || undefined,
     });
     if (parsed.port === 25 || isPrivateAddress(parsed.host)) throw new Error('Invalid jump host');
@@ -128,11 +135,18 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
   const keyPassphrase = authMethod === 'publickey'
     ? ((typeof body.keyPassphrase === 'string' ? body.keyPassphrase : sameCredential ? previous?.keyPassphrase : undefined) || undefined)
     : undefined;
+  if (body.certificate !== undefined && typeof body.certificate !== 'string') throw new APIError('SSH 证书格式无效。');
+  const submittedCertificate = typeof body.certificate === 'string' ? body.certificate.trim() || undefined : undefined;
+  if (authMethod === 'password' && submittedCertificate !== undefined) throw new APIError('SSH 证书只能用于公钥认证。');
+  const certificate = authMethod === 'publickey'
+    ? (typeof body.certificate === 'string' ? submittedCertificate : sameCredential ? previous?.certificate : undefined)
+    : undefined;
   const jumpConfig = parseJumpInput(body.jump);
   let connection;
   try {
     connection = parseConnectMessage({
       type: 'connect', host: body.host, port: body.port, username: body.username, authMethod, ...credential,
+      ...(certificate !== undefined ? { certificate } : {}),
       ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
       term: body.termType, expectedFingerprint: body.fingerprint || undefined,
       ...(jumpConfig ? { jump: jumpConfig } : {}),
@@ -140,6 +154,9 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
   } catch (error) {
     if (jumpConfig && error instanceof Error && error.message.includes('private internal target')) {
       throw new APIError('使用跳板机时，内网主机必须是私网 IP 或内部域名。');
+    }
+    if (error instanceof Error && error.message.toLowerCase().includes('certificate')) {
+      throw new APIError('SSH 证书格式无效，请填写用户证书公钥行。');
     }
     throw new APIError('请检查主机地址、端口、用户名、凭据和指纹格式。');
   }
@@ -155,6 +172,7 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     group: text(body, 'group', 40, '个人').trim() || '个人',
     host: connection.host, port: connection.port, username: connection.username,
     authMethod: connection.authMethod, password: connection.password, privateKey: connection.privateKey,
+    certificate: connection.certificate,
     keychainId: connection.keychainId,
     keyPassphrase: connection.keyPassphrase,
     initialCommand: text(body, 'initialCommand', 4096), termType: connection.term,
@@ -203,12 +221,14 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     }
     previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
     if (action === 'credentials' && request.method === 'POST') {
-      return json({ password: previous.password, privateKey: previous.privateKey, keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
+      return json({ password: previous.password, privateKey: previous.privateKey, certificate: previous.certificate,
+        keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
     if (action === 'jump-credentials' && request.method === 'POST') {
       const jump = previous.jump;
       return json(jump
-        ? { password: jump.password, privateKey: jump.privateKey, keychainId: jump.keychainId, keyPassphrase: jump.keyPassphrase }
+        ? { password: jump.password, privateKey: jump.privateKey, certificate: jump.certificate,
+          keychainId: jump.keychainId, keyPassphrase: jump.keyPassphrase }
         : {});
     }
     if (action === 'location' && request.method === 'POST') {

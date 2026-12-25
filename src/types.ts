@@ -37,6 +37,7 @@ export interface SSHConnectionConfig {
   authMethod: 'password' | 'publickey';
   password?: string;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   cols: number;
@@ -56,6 +57,7 @@ export interface JumpConnectionConfig {
   authMethod: 'password' | 'publickey';
   password?: string;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   expectedFingerprint?: string;
@@ -132,6 +134,7 @@ export const SSH_MSG_CHANNEL_FAILURE = 100;
 const HOST_RE = /^(?=.{1,253}$)(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const SUPPORTED_PRIVATE_KEY_PATTERN = /-----BEGIN (?:OPENSSH PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|PRIVATE KEY)-----/;
+const SSH_CERTIFICATE_PATTERN = /^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521))-cert-v01@openssh\.com[ \t]+\S+(?:[ \t]+[^\r\n]*)?$/;
 
 export function normalizeTerminalSize(cols: unknown, rows: unknown): TerminalSize | null {
   if (typeof cols !== 'number' || typeof rows !== 'number' || !Number.isFinite(cols) || !Number.isFinite(rows)) {
@@ -167,6 +170,7 @@ function parseJumpConfig(value: unknown): JumpConnectionConfig {
     host: base.host, port: base.port, username: base.username, authMethod: base.authMethod,
     ...(base.password !== undefined ? { password: base.password } : {}),
     ...(base.privateKey !== undefined ? { privateKey: base.privateKey } : {}),
+    ...(base.certificate !== undefined ? { certificate: base.certificate } : {}),
     ...(base.keychainId !== undefined ? { keychainId: base.keychainId } : {}),
     ...(base.keyPassphrase !== undefined ? { keyPassphrase: base.keyPassphrase } : {}),
     ...(base.expectedFingerprint !== undefined ? { expectedFingerprint: base.expectedFingerprint } : {}),
@@ -181,7 +185,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'mode', 'command', 'timeoutMs', 'jump']);
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'mode', 'command', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
@@ -192,6 +196,12 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
 
   const password = typeof raw.password === 'string' ? raw.password : undefined;
   const privateKey = typeof raw.privateKey === 'string' ? raw.privateKey : undefined;
+  if (raw.certificate !== undefined && typeof raw.certificate !== 'string') throw new Error('Invalid SSH certificate');
+  const certificate = typeof raw.certificate === 'string' ? raw.certificate.trim() || undefined : undefined;
+  if (certificate !== undefined) {
+    if (certificate.length > 64 * 1024 || !SSH_CERTIFICATE_PATTERN.test(certificate)) throw new Error('Invalid SSH certificate');
+    if (raw.authMethod !== 'publickey') throw new Error('An SSH certificate requires public-key authentication');
+  }
   const keychainId = raw.keychainId;
   if (keychainId !== undefined && (typeof keychainId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(keychainId)
     || raw.authMethod !== 'publickey' || raw.privateKey !== undefined || raw.password !== undefined)) throw new Error('Invalid keychain reference');
@@ -214,6 +224,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   return {
     type: 'connect', host, port: raw.port,
     username: raw.username, authMethod: raw.authMethod, password, privateKey,
+    ...(certificate !== undefined ? { certificate } : {}),
     ...(keychainId ? { keychainId: keychainId as string } : {}),
     ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
     cols: size.cols, rows: size.rows, term, expectedFingerprint: raw.expectedFingerprint as string | undefined,

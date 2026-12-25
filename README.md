@@ -148,7 +148,7 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 - 搜索与整理主机
 - 记录系统类型与服务器所在地
 - 从 Dashboard 直接跳进 SSH
-- 用密码、上传的 SSH 私钥或密钥链中的已有密钥认证
+- 用密码、上传的 SSH 私钥（可附加 OpenSSH 用户证书）或密钥链中的已有密钥认证
 - 在不同设备间访问同一份工作区
 
 主机资料与连接凭据会先用 **AES-256-GCM** 加密，再写入 D1。
@@ -180,7 +180,8 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 
 ### 密钥链
 
-- 直接粘贴或上传未设口令的 OpenSSH / PEM / PKCS#8 Ed25519 / RSA / ECDSA 私钥；也可点击「生成」将 Ed25519 公私钥填入输入框，确认后保存
+- 直接粘贴或上传 OpenSSH / PEM / PKCS#8 的 Ed25519 / RSA / ECDSA 私钥（含带口令的加密私钥）；也可点击「生成」将 Ed25519 公私钥填入输入框，确认后保存
+- 可选附加 OpenSSH 用户证书（Ed25519 / RSA / ECDSA P-256/P-384/P-521）；保存与连接时自动校验证书内嵌公钥与私钥匹配
 - 公钥可填写并校验，也可从私钥自动提取；支持复制公钥和按需下载私钥
 - 私钥加密保存在 D1，列表不返回私钥；主机只保存密钥引用，连接时由 Worker 解密
 - 同一密钥可用于多台主机，以及终端、文件管理和端口转发；仍被主机引用时不可删除
@@ -206,6 +207,7 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 - 密码认证
 - keyboard-interactive
 - OpenSSH / PEM / PKCS#8 私钥认证
+- OpenSSH 用户证书认证（`*-cert-v01@openssh.com`，需与私钥匹配）
 
 ![EdgeSSH 终端命令工作流](docs/images/showcase/03-terminal-command-workflow.png)
 
@@ -584,6 +586,7 @@ Random Encryption Key
 | Ed25519 | ✅ |
 | RSA | ✅ |
 | ECDSA | ✅ P-256 / P-384 / P-521 |
+| OpenSSH User Certificates | ✅ Ed25519 / RSA / ECDSA P-256/P-384/P-521；证书公钥须与私钥匹配 |
 | File Manager | ✅ |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |
@@ -596,6 +599,8 @@ Random Encryption Key
 | Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
 
 加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）与 SSH Agent。
+
+OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中，支持 Ed25519、RSA 与 ECDSA P-256/P-384/P-521，证书内嵌公钥必须与私钥匹配；仅支持用户证书，主机证书（host certificate）不能用于登录，CA 签名、有效期与 principal 由目标服务器校验。
 
 单一管理员工作区,最多可以保存 **200 台主机**。
 

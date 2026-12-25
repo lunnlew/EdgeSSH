@@ -179,6 +179,15 @@
                   <small id="key-file-name">未选择文件</small>
                 </label>
               </div>
+              <div id="certificate-field" class="field" hidden>
+                <label class="field">
+                  <span>
+                    <span data-i18n-zh="SSH 证书（可选）" data-i18n-en="SSH certificate (optional)">SSH 证书（可选）</span>
+                    <small data-i18n-zh="OpenSSH 用户证书，与私钥配对" data-i18n-en="OpenSSH user certificate paired with the key">OpenSSH 用户证书，与私钥配对</small>
+                  </span>
+                  <textarea id="certificate" name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea>
+                </label>
+              </div>
               <div id="key-passphrase-field" class="field" hidden>
                 <label class="field">
                   <span>

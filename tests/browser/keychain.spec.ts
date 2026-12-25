@@ -133,6 +133,20 @@ test('导入私钥文件与公钥，导出需用户确认', async ({ page }, tes
   expect((await downloaded).suggestedFilename()).toBe('Production_Ed25519.key');
 });
 
+test('新建密钥时可附带 SSH 用户证书并随保存提交', async ({ page }) => {
+  const f = await fixture(page, true);
+  const certificate = 'ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnly-cert test';
+  await page.locator('#rail-keychain').click();
+  await page.getByRole('button', { name: '新建密钥', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '新建密钥', exact: true });
+  await dialog.getByLabel('名称', { exact: true }).fill('证书密钥');
+  await dialog.getByLabel('私钥', { exact: true }).fill('test-only-private-key');
+  await dialog.locator('[name="certificate"]').fill(certificate);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(f.writes.find((call) => call.path === '/api/keychain')!.body.certificate).toBe(certificate);
+});
+
 test('保存错误保持输入，关联删除错误在页面显示', async ({ page }) => {
   await fixture(page);
   await page.route('**/api/keychain', (route) => route.request().method() === 'POST'

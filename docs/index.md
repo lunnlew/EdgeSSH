@@ -35,7 +35,7 @@ hero:
     <div>
       <span>SSH TERMINAL</span>
       <h3>浏览器 SSH 终端</h3>
-      <p>基于 xterm.js 的交互式终端，支持密码、OpenSSH / PEM / PKCS#8 私钥（含带口令的加密私钥）、全屏和多种终端编码。首次连接先确认主机指纹。</p>
+      <p>基于 xterm.js 的交互式终端，支持密码、OpenSSH / PEM / PKCS#8 私钥（含带口令的加密私钥与可选 OpenSSH 用户证书）、全屏和多种终端编码。首次连接先确认主机指纹。</p>
       <a class="home-link" href="/usage/terminal">了解终端功能</a>
     </div>
     <div>

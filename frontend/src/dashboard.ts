@@ -122,6 +122,7 @@ export class Dashboard {
             <label class="wide" id="cloud-key-field" hidden>私钥<textarea name="privateKey" rows="5" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea><small class="credential-help">OpenSSH、PEM、PKCS#8 私钥；若设了口令，请在下方填写。</small></label>
             <label class="wide" id="cloud-key-file-field" hidden>私钥文件<input name="privateKeyFile" type="file" accept=".pem,.key,.openssh,text/plain"></label>
             <label class="wide" id="cloud-keychain-field" hidden>已有密钥<select name="keychainId"><option value="">选择密钥</option></select></label>
+            <label class="wide" id="cloud-certificate-field" hidden>SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help">OpenSSH 用户证书（*.pub），需与私钥或密钥链中的私钥配对。</small></label>
             <label class="wide" id="cloud-key-passphrase-field" hidden>私钥口令<input name="keyPassphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help">私钥带口令时填写，与凭据一起加密保存；未加密则留空。</small></label>
           </div>
           <div id="mesh-onboarding" hidden>
@@ -142,6 +143,7 @@ export class Dashboard {
               <label class="wide" id="jump-password-field" hidden>跳板机密码<input name="jumpPassword" type="password" maxlength="4096" autocomplete="new-password"></label>
               <label class="wide" id="jump-key-field" hidden>跳板机私钥<textarea name="jumpPrivateKey" rows="4" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
               <label class="wide" id="jump-keychain-field" hidden>跳板机密钥<select name="jumpKeychainId"><option value="">选择密钥</option></select></label>
+              <label class="wide" id="jump-certificate-field" hidden>跳板机 SSH 证书（可选）<textarea name="jumpCertificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
               <label class="wide" id="jump-key-passphrase-field" hidden>跳板机私钥口令<input name="jumpKeyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
               <label class="wide">跳板机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
               <small class="credential-help wide">内网主机请填私网 IP（如 10.0.0.5）或 .internal / .local 域名，端口可自行指定。</small>
@@ -583,9 +585,11 @@ export class Dashboard {
       this.field('jumpUsername').value = host.jump.username;
       this.field('jumpAuthMethod').value = host.jump.keychainId ? 'keychain' : host.jump.authMethod;
       this.field('jumpFingerprint').value = host.jump.fingerprint ?? '';
+      this.field('jumpCertificate').value = host.jump.certificate ?? '';
       fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys, host.jump.keychainId ?? '');
       void this.loadJumpCredentials(host);
     }
+    this.field('certificate').value = host?.certificate ?? '';
     this.root.querySelectorAll('.credential-help').forEach((node) => { node.textContent = host ? '留空保留已保存的凭据；切换认证方式时需填写新凭据。' : '凭据仅由 Worker 加密后存入 D1。'; });
     const groups = this.get('#host-groups'); groups.replaceChildren();
     for (const group of new Set(this.hosts.map((item) => item.group))) {
@@ -604,6 +608,7 @@ export class Dashboard {
       this.field('jumpPassword').value = saved.password ?? '';
       this.field('jumpPrivateKey').value = saved.privateKey ?? '';
       this.field('jumpKeyPassphrase').value = saved.keyPassphrase ?? '';
+      this.field('jumpCertificate').value = saved.certificate ?? '';
       if (saved.keychainId) this.field('jumpKeychainId').value = saved.keychainId;
     } catch { /* 凭据取回失败时保持表单为空，由用户重新填写 */ }
   }
@@ -724,8 +729,9 @@ export class Dashboard {
     this.get('#cloud-key-file-field').hidden = method !== 'publickey';
     this.field('privateKeyFile').disabled = method !== 'publickey';
     this.get('#cloud-keychain-field').hidden = method !== 'keychain';
-    // 「上传私钥」与「密钥链」两种公钥方式都要能填口令
+    // 「上传私钥」与「密钥链」两种公钥方式都要能填口令和可选证书
     this.get('#cloud-key-passphrase-field').hidden = method !== 'publickey' && method !== 'keychain';
+    this.get('#cloud-certificate-field').hidden = method !== 'publickey' && method !== 'keychain';
     this.field('keychainId').required = method === 'keychain';
     if (method === 'keychain') void this.actions.keychain.load();
   }
@@ -745,6 +751,7 @@ export class Dashboard {
     this.get('#jump-key-field').hidden = method !== 'publickey';
     this.get('#jump-keychain-field').hidden = method !== 'keychain';
     this.get('#jump-key-passphrase-field').hidden = method === 'password';
+    this.get('#jump-certificate-field').hidden = method === 'password';
     this.field('jumpPassword').required = jump && method === 'password' && !this.editing;
     this.field('jumpPrivateKey').required = jump && method === 'publickey' && !this.editing;
     this.field('jumpKeychainId').required = jump && method === 'keychain';
@@ -776,6 +783,7 @@ export class Dashboard {
       host: value('jumpHost').trim(), port: Number(value('jumpPort')), username: value('jumpUsername').trim(),
       authMethod,
       ...(authMethod === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
+      ...(authMethod !== 'password' ? { certificate: value('jumpCertificate').trim() } : {}),
       ...(authMethod === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
       fingerprint: value('jumpFingerprint').trim(),
     };
@@ -800,6 +808,7 @@ export class Dashboard {
     let privateKey = selection === 'publickey' ? value('privateKey').trim() : '';
     const keychainId = selection === 'keychain' ? value('keychainId') : '';
     let keyPassphrase = method === 'publickey' ? value('keyPassphrase') : '';
+    const certificate = method === 'publickey' ? value('certificate').trim() : '';
 
     this.busy = true;
     const testButton = this.get<HTMLButtonElement>('#test-cloud-host');
@@ -826,6 +835,7 @@ export class Dashboard {
         host: value('host').trim(), port: Number(value('port')), username: value('username').trim(),
         authMethod: method, fingerprint: value('fingerprint').trim(),
         ...(method === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
+        ...(method === 'publickey' && certificate ? { certificate } : {}),
         ...(method === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
         ...(jump ? { jump } : {}),
       });
@@ -865,6 +875,8 @@ export class Dashboard {
     if (input.authMethod === 'publickey') {
       const passphrase = value('keyPassphrase');
       if (passphrase || input.privateKey !== undefined) input.keyPassphrase = passphrase;
+      // 证书字段在编辑时已回填，始终显式提交，空值表示清除。
+      input.certificate = value('certificate').trim();
     }
     try {
       await saveHost(input, this.editing?.id);

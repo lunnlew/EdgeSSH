@@ -7,6 +7,7 @@ export interface TestConnectionInput {
   authMethod: 'password' | 'publickey';
   password?: string;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
@@ -58,6 +59,9 @@ function describeFailure(message: ServerMessage): string {
   if (lower.includes('provide its passphrase')) {
     return '私钥已加密：请填写「私钥口令」。';
   }
+  if (lower.includes('certificate')) {
+    return `SSH 证书无效或与私钥不匹配：${raw}`;
+  }
   if (lower.includes('private key') || lower.includes('unsupported')) {
     return `凭据格式不正确：${raw}`;
   }
@@ -101,6 +105,7 @@ export async function testConnection(
   if (input.authMethod === 'password') config.password = input.password ?? '';
   else if (input.keychainId) config.keychainId = input.keychainId;
   else config.privateKey = input.privateKey ?? '';
+  if (input.authMethod === 'publickey' && input.certificate) config.certificate = input.certificate;
   if (input.authMethod === 'publickey' && input.keyPassphrase) config.keyPassphrase = input.keyPassphrase;
   if (input.fingerprint) config.expectedFingerprint = input.fingerprint;
   if (input.jump) config.jump = toWireJump(input.jump);

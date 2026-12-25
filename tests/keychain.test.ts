@@ -8,6 +8,7 @@ import { Miniflare } from 'miniflare';
 import { decryptHost, encryptHost } from '../src/accounts/crypto.ts';
 import { MISSING_SSH_KEYGEN, encryptedKeyFixture, hasSshKeygen } from './fixtures/encrypted-keys.ts';
 import { pemKeyFixture } from './fixtures/pem-keys.ts';
+import { sshCertificateFixture } from './fixtures/ssh-certificates.ts';
 
 const bundle = await build({
   stdin: { contents: `export * from './src/accounts/keychain.ts'; export * from './src/accounts/hosts.ts';
@@ -308,4 +309,101 @@ test('密钥链接受 PEM / PKCS#8 私钥并沿用 DO 口令校验', async (cont
   assert.equal((await readKeychainKey(f.env, 'owner', saved.id)).privateKey, key.pem.trim());
   await assert.rejects(f.request('POST', '', { name: '错误口令', privateKey: key.pem, passphrase: 'definitely-wrong' }), /私钥口令不正确/);
   await assert.rejects(f.request('POST', '', { name: '错误格式', privateKey: 'not a key', passphrase: 'x' }), /仅支持 OpenSSH、PEM 或 PKCS#8/);
+});
+
+test('密钥链支持附带 OpenSSH 用户证书并校验与私钥匹配', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const cert = sshCertificateFixture('ed25519');
+  const created = await f.request('POST', '', { name: '证书密钥', privateKey: cert.privateKeyPem, certificate: cert.certificate });
+  const { key } = await created.json();
+  assert.equal(key.certificate, cert.certificate);
+  assert.equal(key.publicKey, cert.publicKey);
+  assert.equal(key.fingerprint, cert.fingerprint);
+  assert.equal((await readKeychainKey(f.env, 'owner', key.id)).certificate, cert.certificate);
+  const exported = await exportKey(f.env, key.id);
+  assert.equal(exported.certificate, cert.certificate);
+  assert.equal((await (await f.request('GET')).json()).keys[0].certificate, cert.certificate);
+
+  // 只改名称时保留证书；显式传空字符串才清除证书。
+  await f.request('PUT', key.id, { name: '重命名证书密钥' });
+  assert.equal((await readKeychainKey(f.env, 'owner', key.id)).certificate, cert.certificate);
+  await f.request('PUT', key.id, { name: '清除证书', certificate: '' });
+  assert.equal((await readKeychainKey(f.env, 'owner', key.id)).certificate, undefined);
+
+  const encrypted = sshCertificateFixture('ed25519Encrypted');
+  const encryptedCreated = await f.request('POST', '', {
+    name: '加密证书密钥', privateKey: encrypted.privateKeyPem, passphrase: encrypted.passphrase, certificate: encrypted.certificate,
+  });
+  const encryptedSaved = (await encryptedCreated.json()).key;
+  assert.equal(encryptedSaved.certificate, encrypted.certificate);
+  const savedEncrypted = await readKeychainKey(f.env, 'owner', encryptedSaved.id);
+  assert.equal(savedEncrypted.certificate, encrypted.certificate);
+  assert.equal(savedEncrypted.passphrase, encrypted.passphrase);
+
+  const other = sshCertificateFixture('ecdsaP256');
+  const hostCert = sshCertificateFixture('ed25519Host');
+  for (const certificate of [other.certificate, hostCert.certificate, 'not a cert', 'ssh-ed25519 AAAA']) {
+    await assert.rejects(
+      f.request('POST', '', { name: '不匹配证书', privateKey: cert.privateKeyPem, certificate }),
+      /SSH 证书无效或与私钥不匹配/,
+    );
+  }
+});
+
+test('主机与跳板机保存可选 SSH 证书并从凭据接口返回', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const cert = sshCertificateFixture('ed25519');
+  const route = async (method: string, path: string, body?: unknown) => hostsRoute(new Request(`https://example.com${path}`, {
+    method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+  }), f.env, 'owner', path);
+  const base = {
+    name: '证书主机', group: '个人', host: '8.8.8.8', port: 22, username: 'root',
+    authMethod: 'publickey', privateKey: cert.privateKeyPem, certificate: cert.certificate,
+    initialCommand: '', termType: 'xterm', encoding: 'utf-8', fingerprint: '', location: { country: 'Test' },
+  };
+  const created = await route('POST', '/api/hosts', base);
+  assert.equal(created.status, 201);
+  const host = (await created.json()).host;
+  assert.equal(host.certificate, cert.certificate);
+  assert.equal(host.privateKey, undefined);
+  assert.equal((await (await route('POST', `/api/hosts/${host.id}/credentials`)).json()).certificate, cert.certificate);
+
+  // 未提交证书字段且沿用同一私钥时保留旧证书；显式空字符串则清除。
+  const retained = await route('PUT', `/api/hosts/${host.id}`, { ...base, certificate: undefined });
+  assert.equal((await retained.json()).host.certificate, cert.certificate);
+  const cleared = await route('PUT', `/api/hosts/${host.id}`, { ...base, certificate: '' });
+  assert.equal((await cleared.json()).host.certificate, undefined);
+
+  const jump = {
+    host: 'jump.example.com', port: 22, username: 'jump', authMethod: 'publickey',
+    privateKey: cert.privateKeyPem, certificate: cert.certificate,
+  };
+  const withJump = await route('PUT', `/api/hosts/${host.id}`, { ...base, host: '10.0.0.5', jump });
+  const jumpHost = (await withJump.json()).host;
+  assert.equal(jumpHost.jump.certificate, cert.certificate);
+  assert.equal((await (await route('POST', `/api/hosts/${host.id}/jump-credentials`)).json()).certificate, cert.certificate);
+
+  await assert.rejects(route('PUT', `/api/hosts/${host.id}`, { ...base, certificate: 'not a cert' }), /SSH 证书格式无效/);
+  await assert.rejects(route('PUT', `/api/hosts/${host.id}`, { ...base, certificate: 'ssh-ed25519 AAAA' }), /SSH 证书格式无效/);
+  await assert.rejects(route('POST', '/api/hosts', {
+    ...base, host: '8.8.4.4', authMethod: 'password', password: 'secret', privateKey: undefined, certificate: cert.certificate,
+  }), /证书只能用于公钥认证/);
+});
+
+test('DO 解析密钥链时补齐证书并交给 SSH 会话', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const cert = sshCertificateFixture('ed25519');
+  const key = (await (await f.request('POST', '', { name: '证书密钥', privateKey: cert.privateKeyPem, certificate: cert.certificate })).json()).key;
+  const originalStart = SSHSession.prototype.start;
+  const configs: any[] = [];
+  SSHSession.prototype.start = async function() { configs.push(this.config); };
+  context.after(() => { SSHSession.prototype.start = originalStart; });
+  const object = new SSHSessionDO({ getWebSockets: () => [], storage: { get: async () => 'owner' } }, f.env);
+  object.openVerifiedAddress = async () => ({});
+  const messages: any[] = [];
+  const ws = { readyState: WebSocket.OPEN, deserializeAttachment: () => ({ role: 'main', phase: 'waiting' }), serializeAttachment: () => {}, send: (message: string) => messages.push(JSON.parse(message)), close: () => {} };
+  await object.webSocketMessage(ws, JSON.stringify({ type: 'connect', host: '8.8.8.8', port: 22, username: 'root', authMethod: 'publickey', keychainId: key.id }));
+  assert.equal(messages.some((message) => message.type === 'error'), false, JSON.stringify(messages));
+  assert.equal(configs.length, 1);
+  assert.equal(configs[0].certificate, cert.certificate);
 });

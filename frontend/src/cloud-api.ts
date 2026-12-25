@@ -18,6 +18,7 @@ export interface CloudHostJump {
   username: string;
   authMethod: 'password' | 'publickey';
   keychainId?: string;
+  certificate?: string;
   fingerprint: string;
   hasCredential: boolean;
 }
@@ -29,6 +30,7 @@ export interface JumpHostInput {
   authMethod: 'password' | 'publickey';
   password?: string;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
@@ -43,6 +45,7 @@ export interface CloudHost {
   username: string;
   authMethod: 'password' | 'publickey';
   keychainId?: string;
+  certificate?: string;
   initialCommand: string;
   termType: string;
   encoding: string;
@@ -60,13 +63,14 @@ export function toWireJump(jump: JumpHostInput): Record<string, unknown> {
     host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
     ...(jump.password !== undefined ? { password: jump.password } : {}),
     ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
+    ...(jump.certificate !== undefined ? { certificate: jump.certificate } : {}),
     ...(jump.keychainId !== undefined ? { keychainId: jump.keychainId } : {}),
     ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
     ...(jump.fingerprint ? { expectedFingerprint: jump.fingerprint } : {}),
   };
 }
 
-export interface Credentials { password?: string; privateKey?: string; keychainId?: string; keyPassphrase?: string }
+export interface Credentials { password?: string; privateKey?: string; certificate?: string; keychainId?: string; keyPassphrase?: string }
 export type HostInput = Omit<CloudHost, 'id' | 'location' | 'system' | 'hasCredential' | 'updatedAt' | 'jump'> & Credentials & {
   locationHost?: string;
   jump?: JumpHostInput;
@@ -108,14 +112,14 @@ export const saveHost = async (input: HostInput, id?: string): Promise<CloudHost
   (await api<{ host: CloudHost }>(id ? `/api/hosts/${id}` : '/api/hosts', id ? 'PUT' : 'POST', input)).host;
 export const removeHost = (id: string): Promise<{ ok: boolean }> => api(`/api/hosts/${id}`, 'DELETE');
 
-export interface KeychainKey { id: string; name: string; publicKey: string; fingerprint: string; updatedAt: number }
-export interface KeychainInput { name: string; privateKey?: string; publicKey?: string; generate?: boolean; passphrase?: string }
+export interface KeychainKey { id: string; name: string; publicKey: string; fingerprint: string; certificate?: string; updatedAt: number }
+export interface KeychainInput { name: string; privateKey?: string; publicKey?: string; generate?: boolean; passphrase?: string; certificate?: string }
 export const listKeychain = async (): Promise<KeychainKey[]> => (await api<{ keys: KeychainKey[] }>('/api/keychain')).keys;
 export const saveKeychainKey = async (input: KeychainInput, id?: string): Promise<KeychainKey> =>
   (await api<{ key: KeychainKey }>(id ? `/api/keychain/${id}` : '/api/keychain', id ? 'PUT' : 'POST', input)).key;
 export const removeKeychainKey = (id: string): Promise<{ ok: boolean }> => api(`/api/keychain/${id}`, 'DELETE');
 /** 导出私钥：加密私钥会附带口令，否则下载的文件无法使用。 */
-export const exportKeychainKey = (id: string): Promise<{ privateKey: string; passphrase?: string }> => api(`/api/keychain/${id}/private-key`, 'POST');
+export const exportKeychainKey = (id: string): Promise<{ privateKey: string; passphrase?: string; certificate?: string }> => api(`/api/keychain/${id}/private-key`, 'POST');
 export const generateKeychainKey = (): Promise<{ privateKey: string; publicKey: string }> => api('/api/keychain/generate', 'POST', {});
 
 export interface MeshNodeCreated { id: string; token: string; command: string }

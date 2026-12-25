@@ -57,6 +57,7 @@ interface ConnectionConfig {
   password?: string;
   authMethod: AuthMethod;
   privateKey?: string;
+  certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
   cols: number;
@@ -92,6 +93,7 @@ interface WSSHOptions {
   password?: string;
   privatekey?: string;
   privateKey?: string;
+  certificate?: string;
   command?: string;
   term?: string;
   encoding?: string;
@@ -118,6 +120,7 @@ const THEME_STORAGE_KEY = 'workers-webssh.theme';
 const LANGUAGE_STORAGE_KEY = 'workers-webssh.language';
 const MAX_KEY_BYTES = 65_536;
 const SUPPORTED_PRIVATE_KEY_PATTERN = /-----BEGIN (?:OPENSSH PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|PRIVATE KEY)-----/;
+const SSH_CERTIFICATE_PATTERN = /^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521))-cert-v01@openssh\.com[ \t]+\S+(?:[ \t]+[^\r\n]*)?$/;
 const PING_INTERVAL_MS = 25_000;
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
 const SERVER_CLOSE_AUTH_DEFECT = 4001;
@@ -277,6 +280,8 @@ const ui = {
   keychainId: element<HTMLSelectElement>('keychain-id'),
   privateKey: element<HTMLTextAreaElement>('private-key'),
   keyFile: element<HTMLInputElement>('key-file'),
+  certificateField: element<HTMLElement>('certificate-field'),
+  certificate: element<HTMLTextAreaElement>('certificate'),
   keyPassphraseField: element<HTMLElement>('key-passphrase-field'),
   keyPassphrase: element<HTMLInputElement>('key-passphrase'),
   keyFileName: element<HTMLElement>('key-file-name'),
@@ -437,7 +442,7 @@ let terminalTools: TerminalToolsController | undefined;
 let sshReconnectManager: WebSocketReconnectManager | null = null;
 let reconnectParams: {
   host: string; port: number; username: string; authMethod: string;
-  password?: string; privateKey?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
+  password?: string; privateKey?: string; certificate?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
   jump?: JumpHostInput;
   term: string; encoding: string;
 } | null = null;
@@ -840,8 +845,9 @@ function setAuthMethod(method: AuthMethod | 'keychain'): void {
   ui.passwordField.hidden = method !== 'password';
   ui.keyField.hidden = method !== 'publickey';
   ui.keychainField.hidden = method !== 'keychain';
-  // 「上传私钥」与「密钥链」两种公钥方式都要能填口令
+  // 「上传私钥」与「密钥链」两种公钥方式都要能填口令和可选证书
   ui.keyPassphraseField.hidden = method !== 'publickey' && method !== 'keychain';
+  ui.certificateField.hidden = method !== 'publickey' && method !== 'keychain';
   ui.keychainId.required = method === 'keychain';
 }
 
@@ -872,6 +878,7 @@ function clearCredentials(): void {
   ui.keychainId.value = '';
   // 不同主机的口令必须隔离，否则切到未加密/其他口令的主机会带着上一个主机的口令发出去。
   ui.keyPassphrase.value = '';
+  ui.certificate.value = '';
 }
 
 // A stale async history-password decrypt must never overwrite the form. The
@@ -928,7 +935,10 @@ function readProfileFromForm(password: string): Promise<SavedProfile> {
   if (profile.authMethod === 'password') profile.password = password;
   else if (usesKeychain()) profile.keychainId = ui.keychainId.value;
   else profile.privateKey = ui.privateKey.value;
-  if (profile.authMethod === 'publickey') profile.keyPassphrase = ui.keyPassphrase.value;
+  if (profile.authMethod === 'publickey') {
+    profile.keyPassphrase = ui.keyPassphrase.value;
+    profile.certificate = ui.certificate.value.trim();
+  }
   return Promise.resolve(profile);
 }
 
@@ -955,6 +965,15 @@ function validateConnection(): string | null {
     if (!key) return bilingual('请粘贴或选择私钥。', 'Paste or choose a private key.');
     if (new TextEncoder().encode(key).length > MAX_KEY_BYTES) return bilingual('私钥大于 64 KiB。', 'The private key is larger than 64 KiB.');
     if (!SUPPORTED_PRIVATE_KEY_PATTERN.test(key)) return bilingual('仅支持 OpenSSH、PEM 或 PKCS#8 私钥。', 'Only OpenSSH, PEM, or PKCS#8 private keys are supported.');
+  }
+  if (usesKeychain() || authMethod() === 'publickey') {
+    const certificate = ui.certificate.value.trim();
+    if (certificate && new TextEncoder().encode(certificate).length > MAX_KEY_BYTES) {
+      return bilingual('SSH 证书大于 64 KiB。', 'The SSH certificate is larger than 64 KiB.');
+    }
+    if (certificate && !SSH_CERTIFICATE_PATTERN.test(certificate)) {
+      return bilingual('SSH 证书格式无效，请填写用户证书公钥行。', 'Invalid SSH certificate; provide a user certificate public key line.');
+    }
   }
   return null;
 }
@@ -1013,6 +1032,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
       ...(profile.jump.keychainId ? { keychainId: profile.jump.keychainId } : {}),
       ...(jumpCredentials.password !== undefined ? { password: jumpCredentials.password } : {}),
       ...(jumpCredentials.privateKey !== undefined ? { privateKey: jumpCredentials.privateKey } : {}),
+      ...(jumpCredentials.certificate !== undefined ? { certificate: jumpCredentials.certificate } : {}),
       ...(jumpCredentials.keyPassphrase !== undefined ? { keyPassphrase: jumpCredentials.keyPassphrase } : {}),
       ...(profile.jump.fingerprint ? { fingerprint: profile.jump.fingerprint } : {}),
     };
@@ -1028,6 +1048,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
     // 口令必须一并回填：终端页只对服务端发送私钥/密钥链引用，口令单独走 keyPassphrase 字段。
     // 漏掉这一项时加密私钥能保存也能「连接测试」通过，正式进终端却报「私钥已加密，请提供口令」。
     ui.keyPassphrase.value = credentials.keyPassphrase ?? '';
+    ui.certificate.value = credentials.certificate ?? '';
   }
   setState(connectionState);
 }
@@ -1768,6 +1789,7 @@ function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
       if (params.authMethod === 'password') config.password = params.password;
       else if (params.keychainId) config.keychainId = params.keychainId;
       else config.privateKey = params.privateKey;
+      if (params.authMethod === 'publickey' && params.certificate) config.certificate = params.certificate;
       // 重连时口令必须一并回传，否则加密私钥会在第二次握手上解不开。
       if (params.authMethod === 'publickey' && params.keyPassphrase) config.keyPassphrase = params.keyPassphrase;
       if (params.pinnedKey) config.expectedFingerprint = params.pinnedKey;
@@ -1895,6 +1917,7 @@ async function connect(): Promise<void> {
     const keychainId = usesKeychain() ? ui.keychainId.value : undefined;
     const method = authMethod();
     const keyPassphrase = method === 'password' ? '' : ui.keyPassphrase.value;
+    const certificate = method === 'password' ? '' : ui.certificate.value.trim();
     const term = ui.termType.value;
     const historyProfile = readProfileFromForm(password);
     // Resolve encryption during the SSH handshake so ready can usually save synchronously.
@@ -1920,6 +1943,7 @@ async function connect(): Promise<void> {
     if (method === 'password') reconnectParams.password = password;
     else if (keychainId) reconnectParams.keychainId = keychainId;
     else reconnectParams.privateKey = privateKey;
+    if (method === 'publickey' && certificate) reconnectParams.certificate = certificate;
     if (keychainId || privateKey) reconnectParams.keyPassphrase = keyPassphrase;
     if (pinnedKey) reconnectParams.pinnedKey = pinnedKey;
     if (activeJump) reconnectParams.jump = activeJump;
@@ -1953,6 +1977,7 @@ async function connect(): Promise<void> {
       if (method === 'password') config.password = password;
       else if (keychainId) config.keychainId = keychainId;
       else config.privateKey = privateKey;
+      if (method === 'publickey' && certificate) config.certificate = certificate;
       if (method === 'publickey' && keyPassphrase) config.keyPassphrase = keyPassphrase;
       if (activeJump) config.jump = toWireJump(activeJump);
       if (pinnedKey) config.expectedFingerprint = pinnedKey;
@@ -2162,6 +2187,10 @@ function applyWSSHOptions(options: WSSHOptions): void {
   if (key !== undefined) {
     setAuthMethod('publickey');
     ui.privateKey.value = key;
+  }
+  if (options.certificate !== undefined) {
+    setAuthMethod('publickey');
+    ui.certificate.value = options.certificate;
   }
   if (options.command !== undefined) ui.initialCommand.value = options.command;
   if (options.term !== undefined) ui.termType.value = options.term;
