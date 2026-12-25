@@ -8,6 +8,7 @@ import {
   type SFTPClientOptions,
   type SFTPDirEntry,
   type SFTPExtendedAttribute,
+  type SFTPFilesystemStats,
   type SFTPHandle,
   type SFTPOpenFlags,
   type SFTPSize,
@@ -34,6 +35,11 @@ const KNOWN_ATTR_FLAGS = (
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const STATVFS_EXTENSION = 'statvfs@openssh.com';
+const STATVFS_FIELDS = [
+  'f_bsize', 'f_frsize', 'f_blocks', 'f_bfree', 'f_bavail', 'f_files',
+  'f_ffree', 'f_favail', 'f_fsid', 'f_flag', 'f_namemax',
+] as const;
 
 export class SFTPProtocolError extends Error {
   constructor(message: string) {
@@ -307,9 +313,11 @@ export class SFTPClient {
   private readonly maxExtendedAttributes: number;
   private readonly maxVersionExtensions: number;
   private readonly requestTimeoutMs: number;
+  private readonly openSshSftp: boolean;
   private readonly pending = new Map<number, PendingRequest<unknown>>();
   private state: ClientState = 'new';
   private supportsPosixRename = false;
+  private extensions = new Map<string, string>();
   private nextRequestId: number;
   private header = new Uint8Array(4);
   private headerLength = 0;
@@ -341,6 +349,7 @@ export class SFTPClient {
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       'requestTimeoutMs',
     );
+    this.openSshSftp = /OpenSSH/i.test(options.serverIdentification ?? '');
     this.nextRequestId = uint32(options.initialRequestId ?? 1, 'initialRequestId');
     if (this.nextRequestId === 0) throw new RangeError('initialRequestId must not be zero');
   }
@@ -552,6 +561,50 @@ export class SFTPClient {
     ]);
   }
 
+  setstat(path: string, attrs: SFTPAttrsInput): Promise<void> {
+    return this.statusRequest(SFTP_PACKET_TYPES.SETSTAT, [
+      encodeString(path, 'path'),
+      encodeAttrs(attrs, this.maxExtendedAttributes),
+    ]);
+  }
+
+  readlink(path: string): Promise<string> {
+    return this.request(SFTP_PACKET_TYPES.READLINK, [encodeString(path, 'path')], (type, reader, id) => {
+      this.throwStatusOrUnexpected(type, reader, id, SFTP_PACKET_TYPES.NAME);
+      const entries = this.parseName(reader);
+      if (entries.length !== 1) throw new SFTPProtocolError('Malformed SFTP READLINK response: expected one name');
+      const target = entries[0].filename;
+      if (target.length === 0 || encoder.encode(target).length > 4096) {
+        throw new SFTPProtocolError('Malformed SFTP READLINK response: invalid target');
+      }
+      return target;
+    });
+  }
+
+  async symlink(targetPath: string, linkPath: string): Promise<void> {
+    // OpenSSH sftp-server expects targetpath before linkpath; other v3 servers use spec order.
+    const fields = this.openSshSftp
+      ? [encodeString(targetPath, 'target path'), encodeString(linkPath, 'link path')]
+      : [encodeString(linkPath, 'link path'), encodeString(targetPath, 'target path')];
+    return this.statusRequest(SFTP_PACKET_TYPES.SYMLINK, fields);
+  }
+
+  statvfs(path: string): Promise<SFTPFilesystemStats> {
+    if (this.extensions.get(STATVFS_EXTENSION) !== '2') {
+      throw new Error('SFTP server does not support statvfs');
+    }
+    return this.request(SFTP_PACKET_TYPES.EXTENDED, [
+      encodeString(STATVFS_EXTENSION, 'extension name'),
+      encodeString(path, 'path'),
+    ], (type, reader, id) => {
+      this.throwStatusOrUnexpected(type, reader, id, SFTP_PACKET_TYPES.EXTENDED_REPLY);
+      const stats: Record<string, SFTPSize> = {};
+      for (const field of STATVFS_FIELDS) stats[field] = displayUint64(reader.readUint64(field));
+      reader.assertEnd('EXTENDED_REPLY packet');
+      return stats as unknown as SFTPFilesystemStats;
+    });
+  }
+
   private request<T>(
     type: number,
     fields: readonly Uint8Array[],
@@ -627,6 +680,7 @@ export class SFTPClient {
       extensions.set(name, data);
     }
     reader.assertEnd('VERSION packet');
+    this.extensions = extensions;
     this.supportsPosixRename = extensions.get('posix-rename@openssh.com') === '1';
     this.state = 'ready';
     if (this.initializationTimer) clearTimeout(this.initializationTimer);

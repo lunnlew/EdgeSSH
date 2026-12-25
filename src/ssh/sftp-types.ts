@@ -120,6 +120,20 @@ export interface SFTPVersionInfo {
   readonly extensions: ReadonlyMap<string, string>;
 }
 
+export interface SFTPFilesystemStats {
+  readonly f_bsize: SFTPSize;
+  readonly f_frsize: SFTPSize;
+  readonly f_blocks: SFTPSize;
+  readonly f_bfree: SFTPSize;
+  readonly f_bavail: SFTPSize;
+  readonly f_files: SFTPSize;
+  readonly f_ffree: SFTPSize;
+  readonly f_favail: SFTPSize;
+  readonly f_fsid: SFTPSize;
+  readonly f_flag: SFTPSize;
+  readonly f_namemax: SFTPSize;
+}
+
 export interface SFTPClientOptions {
   /** Maximum packet length, excluding the four-byte packet length field. */
   readonly maxPacketLength?: number;
@@ -131,6 +145,8 @@ export interface SFTPClientOptions {
   readonly requestTimeoutMs?: number;
   /** Primarily useful for deterministic request-ID rollover tests. */
   readonly initialRequestId?: number;
+  /** SSH server identification banner; OpenSSH uses reversed SFTP v3 SYMLINK argument order. */
+  readonly serverIdentification?: string;
 }
 
 export type SFTPFileKind =

@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, sftp, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
+import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, parseModeSpec, parseOwnershipSpec, sftp, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
 import { parseLocalForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -22,6 +22,12 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
+  edgessh stat <host> <path>                 Show file metadata (--follow dereferences symlinks)
+  edgessh chmod <host> <mode> <path>         Change permissions (octal, e.g. 644 / 755)
+  edgessh chown <host> <uid[:gid]> <path>    Change numeric owner/group IDs
+  edgessh symlink <host> <target> <path>     Create a symbolic link at path
+  edgessh readlink <host> <path>             Read symbolic link target
+  edgessh df <host> [path]                   Show filesystem stats (OpenSSH statvfs extension)
 
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
@@ -35,6 +41,7 @@ Options:
   --force                  Allow get/put to replace an existing file
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
   --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively
+  --follow                 stat: follow symbolic links instead of inspecting the link itself
   --local, -L <port>:<host>:<port>  forward: local TCP forward on 127.0.0.1 (repeatable)
   --socks5 <port>          forward: local SOCKS5 proxy on 127.0.0.1
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
@@ -48,7 +55,7 @@ logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
-let client, timer, forwardConfig = null;
+let client, timer, forwardConfig = null, sftpConfig = null;
 let json = false;
 try {
   const parsed = parseArgs({ allowPositionals: true, options: {
@@ -57,6 +64,7 @@ try {
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
     recursive: { type: 'boolean', short: 'r' },
+    follow: { type: 'boolean' },
     local: { type: 'string', short: 'L', multiple: true },
     socks5: { type: 'string' },
     retries: { type: 'string' },
@@ -66,9 +74,10 @@ try {
   const [command, ...args] = parsed.positionals;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
+    if (options.follow && command !== 'stat') throw new Error('--follow is only valid with stat');
     if ((options.local !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local and --socks5 are only valid with forward');
     const fileTransfer = command === 'get' || command === 'put';
     const longLived = fileTransfer || command === 'forward';
@@ -91,6 +100,24 @@ try {
       }
       if (socksPort !== undefined && ports.has(socksPort)) throw new Error('SOCKS5 port conflicts with a local forward port');
       forwardConfig = { local, socksPort };
+    }
+    if (command === 'chmod') {
+      sftpConfig = { type: 'sftp_chmod', path: args[2], mode: parseModeSpec(args[1]) };
+    } else if (command === 'chown') {
+      const { uid, gid } = parseOwnershipSpec(args[1]);
+      sftpConfig = {
+        type: 'sftp_chown', path: args[2],
+        ...(uid === undefined ? {} : { uid }), ...(gid === undefined ? {} : { gid }),
+      };
+    } else if (command === 'symlink') {
+      if (!args[1]) throw new Error('Symlink target cannot be empty');
+      sftpConfig = { type: 'sftp_symlink', target: args[1], path: args[2] };
+    } else if (command === 'readlink') {
+      sftpConfig = { type: 'sftp_readlink', path: args[1] };
+    } else if (command === 'stat') {
+      sftpConfig = { type: 'sftp_stat', path: args[1], followSymlink: options.follow === true };
+    } else if (command === 'df') {
+      sftpConfig = { type: 'sftp_statvfs', path: args[1] || '.' };
     }
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw new Error(`Invalid ${key}`);
@@ -183,11 +210,17 @@ try {
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
               const channel = await sftp(client, main);
-              const recursive = command === 'rm' && options.recursive;
-              const action = recursive ? 'rmtree' : { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
-              channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
-              const result = await channel.until(`sftp_${action}_result`);
-              process.stdout.write(`${JSON.stringify(result)}\n`);
+              if (sftpConfig) {
+                channel.send({ ...sftpConfig, requestId: 'cli' });
+                const result = await channel.until(`${sftpConfig.type}_result`);
+                process.stdout.write(`${JSON.stringify(result)}\n`);
+              } else {
+                const recursive = command === 'rm' && options.recursive;
+                const action = recursive ? 'rmtree' : { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
+                channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
+                const result = await channel.until(`sftp_${action}_result`);
+                process.stdout.write(`${JSON.stringify(result)}\n`);
+              }
             }
           }
         }

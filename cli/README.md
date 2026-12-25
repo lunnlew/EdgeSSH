@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输与通用 TCP 隧道（`tunnel` 模式）的版本，再安装 CLI 0.5.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`（需要配套服务端的 `sftp_mkdirp` 与 `tunnel` 模式）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输、SFTP 元数据与通用 TCP 隧道（`tunnel` 模式）的版本，再安装 CLI 0.6.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`（需要配套服务端的 `sftp_mkdirp`、`tunnel` 模式与元数据控制消息）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -43,12 +43,35 @@ edgessh forward "日本服务器" -L 5432:10.0.0.5:5432
 edgessh forward "日本服务器" -L 15432:10.0.0.5:5432 --socks5 1080
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
+edgessh stat "日本服务器" /opt/app/config.json
+edgessh chmod "日本服务器" 640 /opt/app/config.json
+edgessh chown "日本服务器" 1000:1000 /opt/app/config.json
+edgessh symlink "日本服务器" /opt/app/config.json /opt/app/config-link.json
+edgessh readlink "日本服务器" /opt/app/config-link.json
+edgessh df "日本服务器" /opt/app
 edgessh rm "日本服务器" /tmp/new.txt
 edgessh rm -r "日本服务器" /opt/app/old-directory
 edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP / `forward` 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+
+## SFTP 元数据与链接
+
+```sh
+edgessh stat HOST_ID /tmp/file            # 默认 lstat，不跟随符号链接；符号链接会返回 target
+edgessh stat HOST_ID /tmp/file --follow   # 读取符号链接指向目标本身的属性
+edgessh chmod HOST_ID 644 /tmp/file       # 1-4 位八进制权限（0..7777）
+edgessh chown HOST_ID 1000:1000 /tmp/file # 数值 uid 或 uid:gid；省略一侧时服务端补全另一侧
+edgessh symlink HOST_ID /tmp/file /tmp/link
+edgessh readlink HOST_ID /tmp/link
+edgessh df HOST_ID /tmp                   # OpenSSH statvfs 扩展；未公告时明确失败
+```
+
+- 元数据操作通过已经在用的 SFTP 会话发送小型控制消息，不建立额外 SSH/DO 会话；结果仍为 JSON。
+- `stat` 默认返回链接本身信息（`fileType: "symlink"` 时附带 `target`），`--follow` 使用 `stat` 跟随；`chmod` 使用 SFTP `SETSTAT`，仅接受 0..07777 的权限位；`chown` 只接受数值数字 ID（0..4294967295），不解析用户名，也不执行远端 `chown` 命令。
+- `symlink` 只创建符号链接本身，不跟随、不自动创建父目录；目标与链接路径都限制 4096 字节并拒绝 NUL；OpenSSH 与非 OpenSSH 服务器的 SFTP SYMLINK 参数顺序差异已自动处理。现有递归上传、下载、删除仍跳过符号链接。
+- `df` 仅在 SFTP VERSION 公告 OpenSSH `statvfs@openssh.com` v2 扩展时发送；uint64 超出 JS 安全整数范围时以字符串返回。实际权限、属主和链接创建仍由远端 SSH 账号/文件系统决定；网页文件管理器仅提供 `chmod` 权限对话框，不提供 chown/symlink/readlink/df 图形界面。
 
 ## 通用 TCP 转发与 SOCKS5
 
@@ -113,6 +136,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
 - `get/put -r`（`--recursive`）递归传输目录：`put -r <本地目录> <远端目录>` 用 `sftp_mkdirp` 创建远端目录树并逐文件上传；`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。单次最多 10,000 项、64 层，上传合计最多 2 GiB、下载合计最多 64 MiB，跳过符号链接与特殊文件并在 JSON 结果中返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试（重试次数按当前文件计算），不是事务，中途失败不回滚已完成项；默认拒绝覆盖已存在的远端文件或本地目标，显式 `--force` 才覆盖。
+- `stat/chmod/chown/symlink/readlink/df` 复用单次 SFTP 会话完成小型元数据操作，默认超时 600 秒；不打开 PTY/Shell/监控，不新增 Durable Object 或出站 TCP；`stat` 的 `--follow` 仅在指定时跟随链接，递归遍历仍永不跟随符号链接。SFTP 元数据请求同样计入 Worker/DO 请求配额，但不读取或传输文件内容。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar
@@ -148,4 +172,4 @@ npx wrangler deploy --dry-run
 
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码、二进制文件往返、覆盖保护、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp|tunnel`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp` 等）与 `tunnel` 模式的 JSON 控制帧/二进制 TCP 数据帧，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp|tunnel`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_stat/chmod/chown/symlink/readlink/statvfs` 等）与 `tunnel` 模式的 JSON 控制帧/二进制 TCP 数据帧，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。

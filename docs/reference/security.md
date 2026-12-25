@@ -84,6 +84,8 @@ keyboard-interactive / MFA 的提示与用户输入只在当前会话的 Durable
 
 CLI 通用 TCP / SOCKS5 转发使用主 WebSocket 的 `tunnel` 模式：仅已认证管理员 CLI 能发送 `tcp_open`，通道 ID、目标主机（域名 / IPv4 / 裸 IPv6，拒绝控制字符、空白和区域 ID）与端口（1..65535）逐项校验；本地监听固定绑定 `127.0.0.1`，SOCKS5 仅无认证 CONNECT，不支持 BIND 或 UDP，因此不能从局域网或公网直接访问本地代理。实际目标连接由远端 SSH 服务器按 `direct-tcpip` 发起，Worker 只负责加密的信道复用与 1 MiB 窗口流控（每会话最多 24 个通道），不额外建立到目标的 Worker 出站 socket；目标范围仍受 SSH 服务器的 `AllowTcpForwarding` / `PermitOpen` 等策略约束。断线、超时或 Ctrl+C 会关闭全部本地监听和隧道 socket。
 
+SFTP 元数据操作同样走受控的远端 SFTP 通道：`sftp_chmod` 仅接受整数权限位 0..07777，`sftp_chown` 仅接受两个 32 位数值 uid/gid 并由服务端补全省略项（不解析用户名、不执行 `chown` 命令），`sftp_symlink` 的链接路径与目标都限制 4096 字节并拒绝 NUL，`sftp_stat` 默认 `lstat` 不跟随符号链接，`sftp_statvfs` 只有在 SFTP VERSION 公告 OpenSSH `statvfs` 扩展时才会发送 EXTENDED 请求。网页权限对话框只允许 3–4 位八进制权限位修改文件/目录（不提供符号链接 chmod），CLI `chmod`/`chown` 通过 SFTP SETSTAT 修改属性，是否跟随符号链接由服务器语义决定；实际能否改权限/属主/创建链接仍由远端 SSH 账号和文件系统决定；递归上传、下载和删除不跟随符号链接，避免通过元数据或链接写入目标目录之外。所有 SFTP 响应仍经过 JSON 编码与路径校验，不把远端返回值直接插入 HTML。
+
 ## 会话边界
 
 每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/跳板机内部转发会话不受此限制。

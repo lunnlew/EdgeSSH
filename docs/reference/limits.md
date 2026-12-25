@@ -18,6 +18,7 @@
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | 通用 TCP / SOCKS5 转发 | CLI `edgessh forward -L <localPort>:<host>:<port>`（可重复）与 `--socks5 <port>`，仅绑定 127.0.0.1，经 SSH `direct-tcpip` 转发；每会话最多 24 个并发通道 |
+| SFTP 元数据与链接 | 网页 `chmod`；CLI `stat` / `chmod` / `chown` / `symlink` / `readlink` / `df`；数值 uid/gid 与 000–7777 权限位；`df` 依赖 OpenSSH `statvfs` 扩展 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
 | 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
@@ -26,6 +27,7 @@
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
+- SFTP 元数据操作：`chmod` 权限位只接受 0..07777（网页要求 3–4 位八进制数）；`chown` 只接受数值 uid/gid（0..4294967295），CLI 不解析用户名；`stat` 默认 `lstat` 不跟随符号链接，`--follow` 才读取链接目标属性；`symlink` 仅创建链接本身（不跟随、不自动创建父目录），目标字符串与链接路径同普通远端路径一样限制 4096 字节并拒绝 NUL；`readlink` 返回目标字符串；递归上传/下载/删除始终跳过符号链接；CLI `chmod`/`chown` 通过 SFTP `SETSTAT` 完成，是否跟随符号链接由远端 SFTP 服务器的 SETSTAT 语义决定（通常作用于链接目标），网页权限对话框只对文件/目录条目启用。`df` 仅在 SFTP VERSION 公告 `statvfs@openssh.com` = `2` 时发送 EXTENDED 请求，否则明确失败；字段是服务器返回的 uint64（可能以字符串返回超大值）。所有元数据操作复用当前 SFTP 会话、只产生很小的控制消息，但每次枚举或操作仍计入 DO 请求与相应命令超时；同时遵循远端文件系统与 SSH 账号权限，不绕过文件的属主/权限检查。
 - SSH Agent。
 - 反向端口转发（remote forwarding）与 UDP 转发。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。

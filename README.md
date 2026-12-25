@@ -69,7 +69,7 @@ edgessh forward "主机名" -L 5432:db.internal:5432
 edgessh forward "主机名" --socks5 1080
 ```
 
-支持交互终端、目录查看、上传下载、递归目录传输、创建目录、重命名和删除，以及仅绑定本机 127.0.0.1 的通用 TCP 转发（`-L` 可重复）与 SOCKS5 代理。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、上传下载、递归目录传输、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`）和符号链接创建（`symlink`），以及仅绑定本机 127.0.0.1 的通用 TCP 转发（`-L` 可重复）与 SOCKS5 代理。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -234,6 +234,7 @@ EdgeSSH 内置了一个基于 SFTP 的文件管理器：
 - 上传与下载（中断自动重试与续传）
 - 上传目录、下载目录为 ZIP（保留层级，跳过符号链接）
 - 新建文件夹
+- 修改文件/目录权限（八进制，如 644 / 755）；权限对话框只修改所选路径，不跟随符号链接操作
 - 重命名
 - 删除文件
 - 递归删除目录（不跟随符号链接）
@@ -588,6 +589,7 @@ Random Encryption Key
 | --- | --- |
 | SSH | SSH 2.0 / Shell / PTY / Resize / Keepalive |
 | SFTP | SFTP v3 |
+| SFTP 元数据 | ✅ 网页 chmod；CLI `stat` / `chmod` / `chown` / `symlink` / `readlink` / `df`（数值 uid/gid；`df` 使用 OpenSSH `statvfs` 扩展，服务器未公告时明确失败） |
 | Password | ✅ |
 | keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |

@@ -2061,6 +2061,25 @@ export class SSHSession {
     if (type === 'sftp_mkdir') return this.sftpHandler.mkdir(requestId, this.path(value.path));
     if (type === 'sftp_mkdirp') return this.sftpHandler.mkdirp(requestId, this.path(value.path));
     if (type === 'sftp_rename') return this.sftpHandler.rename(requestId, this.path(value.oldPath), this.path(value.newPath));
+    if (type === 'sftp_stat') {
+      if (value.followSymlink !== undefined && typeof value.followSymlink !== 'boolean') throw new Error('Invalid stat follow option');
+      return this.sftpHandler.stat(requestId, this.path(value.path), value.followSymlink === true);
+    }
+    if (type === 'sftp_chmod') {
+      if (typeof value.mode !== 'number') throw new Error('Invalid permission mode');
+      return this.sftpHandler.chmod(requestId, this.path(value.path), value.mode);
+    }
+    if (type === 'sftp_chown') {
+      const uid = this.optionalUnsigned32(value.uid, 'uid');
+      const gid = this.optionalUnsigned32(value.gid, 'gid');
+      return this.sftpHandler.chown(requestId, this.path(value.path), uid, gid);
+    }
+    if (type === 'sftp_readlink') return this.sftpHandler.readlink(requestId, this.path(value.path));
+    if (type === 'sftp_symlink') {
+      if (typeof value.target !== 'string') throw new Error('Invalid symlink target');
+      return this.sftpHandler.symlink(requestId, value.target, this.path(value.path));
+    }
+    if (type === 'sftp_statvfs') return this.sftpHandler.statvfs(requestId, this.path(value.path));
     throw new Error('Unsupported SFTP control message');
   }
 
@@ -2081,6 +2100,7 @@ export class SSHSession {
       (target, chunk) => this.sendChannelData(target, chunk),
       (message) => this.sendSFTPJson(message),
       (data) => this.sendSFTPBinary(data),
+      { serverVersion: this.transport.getRemoteVersion() },
     );
     const pending: PendingSFTPChannelOpen = {
       channelID,
@@ -2180,6 +2200,14 @@ export class SSHSession {
   private optionalNonNegativeInteger(value: unknown, label: string): number | undefined {
     if (value === undefined || value === null) return undefined;
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid ${label}`);
+    return value;
+  }
+
+  private optionalUnsigned32(value: unknown, label: string): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new Error(`Invalid ${label}`);
+    }
     return value;
   }
 

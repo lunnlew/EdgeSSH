@@ -58,6 +58,11 @@ export class SFTPConflictError extends Error {
   }
 }
 
+export interface SftpHandlerOptions {
+  /** SSH server identification banner, used to match OpenSSH SFTP wire quirks. */
+  serverVersion?: string;
+}
+
 export class SFTPHandler {
   private readonly channel: SSHChannel;
   private readonly client: SFTPClient;
@@ -71,12 +76,20 @@ export class SFTPHandler {
   private activeDownload: DownloadState | null = null;
   private upload: UploadState | null = null;
 
-  constructor(channel: SSHChannel, sendChannelData: SendChannelData, sendJSON: SendJSON, sendBinary: SendBinary) {
+  constructor(
+    channel: SSHChannel,
+    sendChannelData: SendChannelData,
+    sendJSON: SendJSON,
+    sendBinary: SendBinary,
+    options: SftpHandlerOptions = {},
+  ) {
     this.channel = channel;
     this.sendChannelData = sendChannelData;
     this.sendJSON = sendJSON;
     this.sendBinary = sendBinary;
-    this.client = new SFTPClient((data: Uint8Array) => this.enqueue(data));
+    this.client = new SFTPClient((data: Uint8Array) => this.enqueue(data), {
+      serverIdentification: options.serverVersion,
+    });
   }
 
   isReady(): boolean {
@@ -519,6 +532,115 @@ export class SFTPHandler {
       this.sendJSON({ type: 'sftp_rename_result', requestId, oldPath, newPath, success: true });
     } catch (error) {
       this.reportError('rename', error, requestId);
+    }
+  }
+
+  async stat(requestId: string, path: string, followSymlink = false): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      const attrs = followSymlink ? await this.client.stat(path) : await this.client.lstat(path);
+      let target: string | undefined;
+      if (!followSymlink && getSFTPFileKind(attrs) === 'symlink') {
+        try { target = await this.client.readlink(path); } catch { /* info remains usable even without readlink support */ }
+      }
+      this.sendJSON({
+        type: 'sftp_stat_result', requestId, path, followSymlink,
+        fileType: getSFTPFileKind(attrs),
+        size: attrs.size ?? null,
+        mode: attrs.permissions ?? null,
+        permissions: formatSFTPPermissions(attrs),
+        uid: attrs.uid ?? null,
+        gid: attrs.gid ?? null,
+        atime: attrs.atime ?? null,
+        mtime: attrs.mtime ?? null,
+        ...(target === undefined ? {} : { target }),
+      });
+    } catch (error) {
+      this.reportError('stat', error, requestId);
+    }
+  }
+
+  async chmod(requestId: string, path: string, mode: number): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      if (typeof mode !== 'number' || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+        throw new Error('Invalid permission mode');
+      }
+      await this.client.setstat(path, { permissions: mode });
+      this.sendJSON({ type: 'sftp_chmod_result', requestId, path, mode, success: true });
+    } catch (error) {
+      this.reportError('chmod', error, requestId);
+    }
+  }
+
+  async chown(requestId: string, path: string, uid?: number, gid?: number): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      const validateId = (value: number | undefined, label: string): void => {
+        if (value === undefined) return;
+        if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new Error(`Invalid ${label}`);
+      };
+      validateId(uid, 'uid');
+      validateId(gid, 'gid');
+      if (uid === undefined && gid === undefined) throw new Error('A uid or gid is required');
+      let targetUid = uid;
+      let targetGid = gid;
+      if (targetUid === undefined || targetGid === undefined) {
+        const attrs = await this.client.stat(path);
+        if (targetUid === undefined) {
+          if (typeof attrs.uid !== 'number') throw new Error('Remote server did not report a numeric uid');
+          targetUid = attrs.uid;
+        }
+        if (targetGid === undefined) {
+          if (typeof attrs.gid !== 'number') throw new Error('Remote server did not report a numeric gid');
+          targetGid = attrs.gid;
+        }
+      }
+      await this.client.setstat(path, { uid: targetUid, gid: targetGid });
+      this.sendJSON({
+        type: 'sftp_chown_result', requestId, path, uid: targetUid, gid: targetGid, success: true,
+      });
+    } catch (error) {
+      this.reportError('chown', error, requestId);
+    }
+  }
+
+  async readlink(requestId: string, path: string): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      const target = await this.client.readlink(path);
+      this.validatePath(target);
+      this.sendJSON({ type: 'sftp_readlink_result', requestId, path, target });
+    } catch (error) {
+      this.reportError('readlink', error, requestId);
+    }
+  }
+
+  async symlink(requestId: string, target: string, linkPath: string): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(target);
+      this.validatePath(linkPath);
+      if (target === linkPath) throw new Error('Symlink target and link path must differ');
+      await this.client.symlink(target, linkPath);
+      this.sendJSON({ type: 'sftp_symlink_result', requestId, path: linkPath, target, success: true });
+    } catch (error) {
+      this.reportError('symlink', error, requestId);
+    }
+  }
+
+  async statvfs(requestId: string, path: string): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      const stats = await this.client.statvfs(path);
+      this.sendJSON({ type: 'sftp_statvfs_result', requestId, path, ...stats });
+    } catch (error) {
+      this.reportError('statvfs', error, requestId);
     }
   }
 

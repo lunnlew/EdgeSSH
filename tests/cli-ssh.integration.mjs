@@ -1,7 +1,7 @@
 // SSH protocol integration against an independent ssh2 server (Unix + ssh-keygen).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, readFile, stat, symlink, writeFile, rm } from 'node:fs/promises';
+import { lstat as fsLstat, mkdtemp, mkdir, readFile, stat, symlink, writeFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -250,6 +250,55 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
         assert.equal(code, 143, stderr);
         assert.equal(stdout.trim().split('\n').length, 1, stderr);
       }
+    });
+    await t.test('metadata commands stat/chmod/symlink/readlink/chown work over SFTP', async () => {
+      const target = join(directory, 'meta-target.txt');
+      await writeFile(target, 'metadata-content');
+      let result = await cli('stat', 'fixture', target);
+      assert.equal(result.code, 0, result.stderr);
+      const initial = JSON.parse(result.stdout);
+      assert.equal(initial.type, 'sftp_stat_result');
+      assert.equal(initial.fileType, 'file');
+      assert.equal(initial.size, 16);
+      assert.equal(initial.permissions, '-rw-r--r--');
+
+      result = await cli('chmod', 'fixture', '640', target);
+      assert.equal(result.code, 0, result.stderr);
+      const chmodResult = JSON.parse(result.stdout);
+      assert.equal(chmodResult.type, 'sftp_chmod_result');
+      assert.equal(chmodResult.mode, 0o640);
+      assert.equal((await stat(target)).mode & 0o777, 0o640);
+
+      const link = join(directory, 'meta-link');
+      result = await cli('symlink', 'fixture', target, link);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).target, target);
+      assert.equal((await fsLstat(link)).isSymbolicLink(), true);
+
+      result = await cli('readlink', 'fixture', link);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).target, target);
+      result = await cli('stat', 'fixture', link);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).fileType, 'symlink');
+      assert.equal(JSON.parse(result.stdout).target, target);
+      result = await cli('stat', 'fixture', link, '--follow');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).fileType, 'file');
+      assert.equal(JSON.parse(result.stdout).permissions, '-rw-r-----');
+
+      const metadata = await stat(target);
+      result = await cli('chown', 'fixture', `${metadata.uid}:${metadata.gid}`, target);
+      assert.equal(result.code, 0, result.stderr);
+      const chownResult = JSON.parse(result.stdout);
+      assert.equal(chownResult.type, 'sftp_chown_result');
+      assert.equal(chownResult.uid, metadata.uid);
+      assert.equal(chownResult.gid, metadata.gid);
+
+      result = await cli('chmod', 'fixture', '999', target);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /Invalid mode/);
+      assert.equal((await stat(target)).mode & 0o777, 0o640);
     });
     await t.test('recursive rm removes nested directories without following symlinks', async () => {
       const tree = join(directory, 'tree');

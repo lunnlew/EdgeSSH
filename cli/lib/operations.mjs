@@ -105,6 +105,38 @@ export async function hostByName(client, selector) {
   if (matches.length !== 1) throw new Error(matches.length ? 'Host name is ambiguous; use its ID' : `Host not found: ${selector}`);
   return matches[0];
 }
+
+export function parseModeSpec(value) {
+  if (typeof value !== 'string' || !/^[0-7]{1,4}$/.test(value)) {
+    throw new Error('Invalid mode; use 1-4 octal digits (0-7777)');
+  }
+  const mode = Number.parseInt(value, 8);
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) throw new Error('Invalid mode; use 1-4 octal digits (0-7777)');
+  return mode;
+}
+
+export function parseOwnershipSpec(value) {
+  if (typeof value !== 'string') throw new Error('Invalid ownership; use uid, uid:gid or :gid');
+  const parts = value.split(':');
+  if (parts.length > 2) throw new Error('Invalid ownership; use uid, uid:gid or :gid');
+  const parseId = (part, label) => {
+    if (!/^\d{1,10}$/.test(part)) throw new Error(`Invalid ${label}; expected a numeric ID`);
+    const id = Number(part);
+    if (!Number.isSafeInteger(id) || id < 0 || id > 0xffffffff) throw new Error(`Invalid ${label}; expected 0..4294967295`);
+    return id;
+  };
+  let uid;
+  let gid;
+  if (parts.length === 1) {
+    if (parts[0] === '') throw new Error('Invalid ownership; use uid, uid:gid or :gid');
+    uid = parseId(parts[0], 'uid');
+  } else {
+    if (parts[0] !== '') uid = parseId(parts[0], 'uid');
+    if (parts[1] !== '') gid = parseId(parts[1], 'gid');
+    if (uid === undefined && gid === undefined) throw new Error('Invalid ownership; use uid, uid:gid or :gid');
+  }
+  return { uid, gid };
+}
 export async function connect(client, host, options, mode, command) {
   const key = `${client.origin}|${host.host}:${host.port}`;
   const config = await loadConfig();

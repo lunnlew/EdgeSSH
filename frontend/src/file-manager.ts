@@ -22,6 +22,7 @@ export interface FileManagerElements {
   uploadFolder: HTMLButtonElement;
   download: HTMLButtonElement;
   edit: HTMLButtonElement;
+  chmod: HTMLButtonElement;
   mkdir: HTMLButtonElement;
   rename: HTMLButtonElement;
   delete: HTMLButtonElement;
@@ -53,6 +54,7 @@ export interface SFTPEntry {
   size: number | string;
   mtime: string | number;
   permissions: string | number;
+  permissionsRaw?: string | number;
   uid?: string | number;
   gid?: string | number;
   owner?: string;
@@ -214,6 +216,7 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     uploadFolder: requiredElement(root, 'file-upload-folder'),
     download: requiredElement(root, 'file-download'),
     edit: requiredElement(root, 'file-edit'),
+    chmod: requiredElement(root, 'file-chmod'),
     mkdir: requiredElement(root, 'file-mkdir'),
     rename: requiredElement(root, 'file-rename'),
     delete: requiredElement(root, 'file-delete'),
@@ -1166,6 +1169,7 @@ export class FileManager {
     this.elements.progressCancel.addEventListener('click', () => this.cancelTransfer(), { signal });
     this.elements.mkdir.addEventListener('click', () => void this.createDirectory(), { signal });
     this.elements.rename.addEventListener('click', () => void this.renameSelected(), { signal });
+    this.elements.chmod.addEventListener('click', () => void this.chmodSelected(), { signal });
     this.elements.delete.addEventListener('click', () => void this.deleteSelected(), { signal });
     this.elements.tableBody.addEventListener('click', (event) => {
       const target = this.rowFromEvent(event);
@@ -1996,6 +2000,7 @@ export class FileManager {
       size: fileSizeValue(value.size) ?? 0,
       mtime: typeof value.mtime === 'string' || typeof value.mtime === 'number' ? value.mtime : '',
       permissions: typeof value.permissions === 'string' || typeof value.permissions === 'number' ? value.permissions : '',
+      permissionsRaw: typeof value.permissionsRaw === 'string' || typeof value.permissionsRaw === 'number' ? value.permissionsRaw : undefined,
       uid: typeof value.uid === 'string' || typeof value.uid === 'number' ? value.uid : undefined,
       gid: typeof value.gid === 'string' || typeof value.gid === 'number' ? value.gid : undefined,
       owner: typeof value.owner === 'string' ? value.owner : undefined,
@@ -2152,10 +2157,35 @@ export class FileManager {
     this.setStatus({ zh: '正在删除…', en: 'Deleting…' });
   }
 
+  private async chmodSelected(): Promise<void> {
+    const entry = this.selectedEntry();
+    if (!this.ready || !entry || this.hasTransfer() || (entry.type !== 'file' && entry.type !== 'directory')) return;
+    const raw = typeof entry.permissionsRaw === 'number'
+      ? entry.permissionsRaw & 0o7777
+      : typeof entry.permissionsRaw === 'string' && /^\d+$/.test(entry.permissionsRaw)
+        ? Number(entry.permissionsRaw) & 0o7777
+        : 0o644;
+    const input = await this.promptAction(this.localize({
+      zh: `输入“${entry.name}”的新权限（八进制，例如 644 或 755）`,
+      en: `Enter the new permissions for “${entry.name}” (octal, e.g. 644 or 755)`,
+    }), raw.toString(8).padStart(3, '0'));
+    if (input === null) return;
+    const trimmed = input.trim();
+    if (!/^[0-7]{3,4}$/.test(trimmed) || Number.parseInt(trimmed, 8) > 0o7777) {
+      this.showError(this.localize({ zh: '权限必须是 3 到 4 位八进制数（000–7777）。', en: 'Permissions must be a 3–4 digit octal mode (000–7777).' }));
+      return;
+    }
+    const mode = Number.parseInt(trimmed, 8);
+    const path = joinPath(this.cwd, entry.name);
+    const requestId = this.createRequest('chmod', path);
+    this.send({ type: 'sftp_chmod', requestId, path, mode });
+    this.setStatus({ zh: '正在修改权限…', en: 'Updating permissions…' });
+  }
+
   private handleMutationResult(message: JsonRecord): void {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
     const pending = this.pending.get(requestId);
-    if (!pending || pending.generation !== this.generation || !['mkdir', 'rename', 'delete', 'rmdir', 'rmtree'].includes(pending.operation)) return;
+    if (!pending || pending.generation !== this.generation || !['mkdir', 'rename', 'delete', 'rmdir', 'rmtree', 'chmod'].includes(pending.operation)) return;
     this.pending.delete(requestId);
     this.setStatus({ zh: '操作完成', en: 'Operation completed' });
     this.refresh();
@@ -2738,6 +2768,7 @@ export class FileManager {
     this.elements.upload.disabled = !idle;
     this.elements.uploadFolder.disabled = !idle;
     this.elements.mkdir.disabled = !idle;
+    this.elements.chmod.disabled = !idle || !selected || (selected.type !== 'file' && selected.type !== 'directory');
     const downloadable = selected && (selected.type === 'file' || selected.type === 'directory');
     this.elements.download.disabled = !idle || !downloadable
       || (selected?.type === 'file' && sizeExceedsLimit(selected.size));

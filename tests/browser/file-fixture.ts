@@ -8,7 +8,8 @@ const host = (id: string, name: string, address: string) => ({
   location: null, system: null, hasCredential: true, updatedAt: Date.now(),
 });
 const entry = (name: string, type = 'file', size = 12) => ({
-  name, type, size, mtime: 1_790_100_000, permissions: type === 'directory' ? '0755' : '0644', owner: 'root', group: 'root',
+  name, type, size, mtime: 1_790_100_000, permissions: type === 'directory' ? '0755' : '0644',
+  permissionsRaw: type === 'directory' ? 0o040755 : 0o100644, owner: 'root', group: 'root',
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
@@ -112,6 +113,14 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         if (message.path === '/forbidden') send({ type: 'sftp_error', requestId, message: 'Permission denied' });
         else ensureDirectory(path);
       }
+      if (type === 'sftp_chmod') {
+        const target = directories.get(parent(path))?.find((item) => item.name === name(path));
+        if (!target) send({ type: 'sftp_error', requestId, operation: 'chmod', message: 'No such file' });
+        else {
+          target.permissionsRaw = (Number(target.permissionsRaw ?? (target.type === 'directory' ? 0o040755 : 0o100644)) & ~0o7777) | Number(message.mode);
+          target.permissions = (Number(message.mode) & 0o7777).toString(8).padStart(4, '0');
+        }
+      }
       if (type === 'sftp_rename') {
         directories.get(parent(message.oldPath))!.find((item) => item.name === name(message.oldPath))!.name = name(message.newPath);
       }
@@ -128,7 +137,7 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         removeTree(path);
         directories.set(parent(path), (directories.get(parent(path)) ?? []).filter((item) => item.name !== name(path)));
       }
-      if (['sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_rmdir', 'sftp_rmtree', 'sftp_mkdirp'].includes(type)) {
+      if (['sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_rmdir', 'sftp_rmtree', 'sftp_mkdirp', 'sftp_chmod'].includes(type)) {
         send({ type: `${type}_result`, requestId });
       }
       if (type === 'sftp_read_text') {

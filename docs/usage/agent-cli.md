@@ -10,7 +10,7 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输和通用 TCP / SOCKS5 隧道支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输、通用 TCP / SOCKS5 隧道和 SFTP 元数据操作支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -109,6 +109,12 @@ edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh put -r HOST_ID ./config-dir /tmp/my-agent-task/config-dir
 edgessh get -r HOST_ID /tmp/my-agent-task/config-dir ./config-dir
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
+edgessh stat HOST_ID /tmp/my-agent-task/config.json
+edgessh chmod HOST_ID 640 /tmp/my-agent-task/config.json
+edgessh chown HOST_ID 1000:1000 /tmp/my-agent-task/config.json
+edgessh symlink HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config-link.json
+edgessh readlink HOST_ID /tmp/my-agent-task/config-link.json
+edgessh df HOST_ID /tmp/my-agent-task
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 edgessh rm -r HOST_ID /tmp/my-agent-task
 ```
@@ -123,6 +129,25 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 ```
 
 覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。递归上传默认拒绝覆盖已存在的远端文件，递归下载默认拒绝已存在的本地目标目录；两者都只显式 `--force` 才覆盖，`--force` 对递归操作同样生效。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
+
+### SFTP 元数据与符号链接
+
+CLI **0.6.0+** 和配套服务端支持在现有 SFTP 会话上进行只读元数据查询与受控修改：
+
+```sh
+edgessh stat HOST_ID /tmp/file             # 默认 lstat；符号链接附带 target
+edgessh stat HOST_ID /tmp/file --follow    # 跟随符号链接读取目标属性
+edgessh chmod HOST_ID 644 /tmp/file        # 3-4 位八进制（000–7777）
+edgessh chown HOST_ID 1000:1000 /tmp/file  # 数值 uid 或 uid:gid
+edgessh symlink HOST_ID /tmp/file /tmp/link
+edgessh readlink HOST_ID /tmp/link
+edgessh df HOST_ID /tmp                    # 依赖 OpenSSH statvfs 扩展
+```
+
+- `stat` 默认使用 `lstat`，不跟随符号链接；`--follow` 才会读取目标属性。`chmod` 只接受 0..7777 的八进制权限位；`chown` 只接受数值 uid/gid（0..4294967295），不解析用户名，也不执行远端命令。省略 uid 或 gid 时会从远端当前属性补全另一侧后一起发送。
+- `symlink` 只创建链接本身、不跟随、不自动创建父目录；目标与链接路径限制 4096 字节并拒绝 NUL；兼容 OpenSSH 反向的 SYMLINK 参数顺序。`readlink` 返回目标字符串。
+- `df` 仅在 SFTP VERSION 公告 OpenSSH `statvfs@openssh.com` v2 扩展时发送 EXTENDED 请求，服务器未公告时明确失败；uint64 超出 JS 安全整数范围时以字符串返回。
+- 这些操作只产生小型 SFTP/JSON 控制消息，复用单次 SSH/SFTP 会话，不建立额外出站连接或 Durable Object，默认超时 600 秒；实际权限与链接创建仍由远端 SSH 账号和文件系统决定。网页文件管理器只提供 `chmod` 权限对话框；递归上传/下载/删除继续跳过符号链接。
 
 ### 通用 TCP 转发与 SOCKS5
 
@@ -193,7 +218,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 项目 | 行为 |
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/forward 默认 21600 秒（get/put 含重试与续传），最多 86400 秒 |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/forward 默认 21600 秒（get/put 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |

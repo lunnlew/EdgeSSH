@@ -61,6 +61,23 @@ export async function sshFixture(hostKey, directory, options = {}) {
         task('RMDIR', async (id, value) => { await fs.rmdir(path(value)); status(id); });
         task('REMOVE', async (id, value) => { await fs.unlink(path(value)); status(id); });
         task('RENAME', async (id, oldPath, newPath) => { await fs.rename(path(oldPath), path(newPath)); status(id); });
+        task('SETSTAT', async (id, value, attrs) => {
+          const target = path(value);
+          if (attrs.mode !== undefined) await fs.chmod(target, attrs.mode & 0o7777);
+          if (attrs.uid !== undefined && attrs.gid !== undefined) await fs.chown(target, attrs.uid, attrs.gid);
+          if (attrs.atime !== undefined && attrs.mtime !== undefined) await fs.utimes(target, attrs.atime, attrs.mtime);
+          if (attrs.size !== undefined) await fs.truncate(target, Number(attrs.size));
+          status(id);
+        });
+        task('READLINK', async (id, value) => {
+          const target = await fs.readlink(path(value));
+          stream.name(id, [{ filename: target, longname: target, attrs: attrs(await fs.lstat(path(value))) }]);
+        });
+        task('SYMLINK', async (id, linkPath, targetPath) => {
+          // 本项目客户端连接非 OpenSSH 服务时按 SFTP v3 规范顺序发送 linkpath、targetpath。
+          await fs.symlink(targetPath, path(linkPath));
+          status(id);
+        });
         stream.on('close', () => { for (const value of handles.values()) void value.file?.close().catch(() => {}); handles.clear(); });
       });
     }));
