@@ -193,11 +193,18 @@ test('复用新建文件夹、重命名和删除协议', async ({ page }) => {
   page.once('dialog', (dialog) => dialog.accept());
   await page.locator('#file-delete').click();
   await expect(page.locator('.files-list')).not.toContainText('README.md');
+  await page.locator('.files-list [role="treeitem"]').filter({ hasText: 'deploy' }).click();
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.locator('#file-delete').click();
+  await expect(page.locator('.files-list')).not.toContainText('deploy');
+  expect(fixture.directories.has('/root/deploy')).toBe(false);
+  expect(fixture.directories.has('/root/deploy/releases')).toBe(false);
   expect(fixture.calls).toEqual(expect.arrayContaining([
     expect.objectContaining({ type: 'sftp_mkdir', path: '/root/test-folder' }),
     expect.objectContaining({ type: 'sftp_rename', oldPath: '/root/test-folder', newPath: '/root/renamed-folder' }),
-    expect.objectContaining({ type: 'sftp_rmdir', path: '/root/renamed-folder' }),
+    expect.objectContaining({ type: 'sftp_rmtree', path: '/root/renamed-folder' }),
     expect.objectContaining({ type: 'sftp_delete', path: '/root/README.md' }),
+    expect.objectContaining({ type: 'sftp_rmtree', path: '/root/deploy' }),
   ]));
 });
 

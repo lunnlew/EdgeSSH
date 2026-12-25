@@ -40,6 +40,7 @@ edgessh put "日本服务器" ./config.json /opt/app/config.json --force
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh rm "日本服务器" /tmp/new.txt
+edgessh rm -r "日本服务器" /opt/app/old-directory
 edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 

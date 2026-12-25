@@ -18,7 +18,8 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
     ['/', [entry('root', 'directory')]],
     ['/root', [entry('backups', 'directory'), entry('deploy', 'directory'), entry('README.md'), entry('nginx.conf', 'file', 2480)]],
     ['/root/backups', []],
-    ['/root/deploy', []],
+    ['/root/deploy', [entry('app.conf', 'file', 64), entry('releases', 'directory')]],
+    ['/root/deploy/releases', [entry('v1.log', 'file', 128)]],
   ]);
   const calls: Array<Record<string, any>> = [];
   const sshSockets: WebSocketRoute[] = [];
@@ -95,7 +96,17 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
       if (type === 'sftp_delete' || type === 'sftp_rmdir') {
         directories.set(parent(path), directories.get(parent(path))!.filter((item) => item.name !== name(path)));
       }
-      if (['sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_rmdir'].includes(type)) send({ type: `${type}_result`, requestId });
+      if (type === 'sftp_rmtree') {
+        const removeTree = (target: string) => {
+          for (const child of directories.get(target) ?? []) {
+            if (child.type === 'directory') removeTree(`${target === '/' ? '' : target}/${child.name}`);
+          }
+          directories.delete(target);
+        };
+        removeTree(path);
+        directories.set(parent(path), (directories.get(parent(path)) ?? []).filter((item) => item.name !== name(path)));
+      }
+      if (['sftp_mkdir', 'sftp_rename', 'sftp_delete', 'sftp_rmdir', 'sftp_rmtree'].includes(type)) send({ type: `${type}_result`, requestId });
       if (type === 'sftp_read_text') {
         const file = textFiles.get(path);
         if (!file) send({ type: 'sftp_error', requestId, operation: 'read', message: 'No such file' });

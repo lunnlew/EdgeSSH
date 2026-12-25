@@ -13,7 +13,7 @@
 | 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
 | SSH 证书 | OpenSSH 用户证书：Ed25519、RSA、ECDSA P-256/P-384/P-521；证书内嵌公钥须与私钥匹配；主机证书不支持 |
 | 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
-| 目录 | 浏览、新建、重命名、删除空目录 |
+| 目录 | 浏览、新建、重命名、删除空目录；递归删除目录（网页与 CLI `rm -r`，单次最多 10,000 项、64 层，不跟随符号链接） |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或单跳公网跳板机 ProxyJump |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
@@ -32,7 +32,6 @@
 - SSH 压缩。
 - 团队共享主机库。
 - 本地账号、密码找回或匿名访问。
-- 递归删除非空目录。
 - 断点续传或自动重试。
 
 ## 行为边界
@@ -44,6 +43,7 @@
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
 - keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
+- 递归删除目录会先完整遍历再开始删除；超过 10,000 项或 64 层时不会删除任何内容，符号链接只删除链接本身。遍历后若服务器中途报错，可能已删除部分内容，需要人工核对剩余文件。
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用单跳 ProxyJump 或 Cloudflare Access TCP。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

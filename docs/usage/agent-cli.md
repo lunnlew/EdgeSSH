@@ -108,10 +108,10 @@ edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
-edgessh rmdir HOST_ID /tmp/my-agent-task
+edgessh rm -r HOST_ID /tmp/my-agent-task
 ```
 
-每次 `get/put` 传输一个文件，不是目录同步工具。文件操作结果为 JSON。`rmdir` 只删除空目录，`mv` 不覆盖已存在的目标。
+每次 `get/put` 传输一个文件，不是目录同步工具。文件操作结果为 JSON。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 

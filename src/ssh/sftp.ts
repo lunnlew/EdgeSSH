@@ -485,6 +485,13 @@ export class SFTPClient {
     });
   }
 
+  lstat(path: string): Promise<SFTPAttrs> {
+    return this.request(SFTP_PACKET_TYPES.LSTAT, [encodeString(path, 'path')], (type, reader, id) => {
+      this.throwStatusOrUnexpected(type, reader, id, SFTP_PACKET_TYPES.ATTRS);
+      return parseAttrs(reader, this.maxExtendedAttributes);
+    });
+  }
+
   openFile(path: string, flags: SFTPOpenFlags, attrs?: SFTPAttrsInput): Promise<SFTPHandle> {
     return this.request(SFTP_PACKET_TYPES.OPEN, [
       encodeString(path, 'path'),

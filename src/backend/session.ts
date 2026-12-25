@@ -1777,6 +1777,7 @@ export class SSHSession {
     if (type === 'sftp_upload_cancel') return this.sftpHandler.cancelUpload(requestId);
     if (type === 'sftp_delete') return this.sftpHandler.remove(requestId, this.path(value.path), false);
     if (type === 'sftp_rmdir') return this.sftpHandler.remove(requestId, this.path(value.path), true);
+    if (type === 'sftp_rmtree') return this.sftpHandler.rmtree(requestId, this.path(value.path));
     if (type === 'sftp_mkdir') return this.sftpHandler.mkdir(requestId, this.path(value.path));
     if (type === 'sftp_rename') return this.sftpHandler.rename(requestId, this.path(value.oldPath), this.path(value.newPath));
     throw new Error('Unsupported SFTP control message');

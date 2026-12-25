@@ -1,7 +1,8 @@
 // SSH protocol integration against an independent ssh2 server (Unix + ssh-keygen).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, symlink, writeFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,9 +31,13 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
   const host = { id, name: 'fixture', host: '127.0.0.1', port: sshPort, username: 'root', authMethod: 'publickey', termType: 'xterm', fingerprint: '', hasCredential: true };
   const server = createServer((request, response) => {
     const origin = `http://127.0.0.1:${server.address().port}`;
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/api/health') {
+      response.end(JSON.stringify({ authProvider: 'cloudflare' }));
+      return;
+    }
     assert.equal(request.headers.origin, origin);
     assert.equal(request.headers.cookie, 'CF_Authorization=test.token.value');
-    response.setHeader('content-type', 'application/json');
     const value = request.url === '/api/hosts' ? { hosts: [host] }
       : request.url === `/api/hosts/${id}/credentials` ? { privateKey }
       : request.url === '/api/session' ? { sessionId: 'test', ticket: 'test' }
@@ -111,6 +116,25 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('mv', 'fixture', remote, moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rm', 'fixture', moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rmdir', 'fixture', remoteDir); assert.equal(result.code, 0, result.stderr);
+    });
+    await t.test('recursive rm removes nested directories without following symlinks', async () => {
+      const tree = join(directory, 'tree');
+      await mkdir(join(tree, 'sub'), { recursive: true });
+      await writeFile(join(tree, 'a.txt'), 'a');
+      await writeFile(join(tree, 'sub', 'b.txt'), 'b');
+      const outside = join(directory, 'outside');
+      await mkdir(outside);
+      await writeFile(join(outside, 'keep.txt'), 'keep');
+      await symlink(outside, join(tree, 'link'));
+      let result = await cli('rm', 'fixture', tree);
+      assert.equal(result.code, 1);
+      assert.equal(existsSync(join(tree, 'a.txt')), true);
+      result = await cli('rm', 'fixture', '--recursive', tree);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(existsSync(tree), false);
+      assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'keep');
+      result = await cli('rm', '--recursive', 'fixture', outside);
+      assert.equal(result.code, 0, result.stderr);
     });
     await t.test('timeout and output cap fail and release the SSH socket', async () => {
       const timeout = await cli('exec', 'fixture', '--json', '--timeout', '1', '--', 'sleep 10'); assert.equal(timeout.code, 1); assert.match(timeout.stderr, /timed out/);

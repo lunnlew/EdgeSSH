@@ -15,6 +15,8 @@ const MAX_PATH_BYTES = 4096;
 const MAX_DIRECTORY_ENTRIES = 2000;
 const MAX_DIRECTORY_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_FILENAME_BYTES = 1024;
+const MAX_RMTREE_ENTRIES = 10_000;
+const MAX_RMTREE_DEPTH = 64;
 const MAX_DOWNLOAD_SIZE = 64 * 1024 * 1024;
 const MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
@@ -339,6 +341,72 @@ export class SFTPHandler {
       this.sendJSON({ type: `sftp_${operation}_result`, requestId, path, success: true });
     } catch (error) {
       this.reportError(operation, error, requestId);
+    }
+  }
+
+  /**
+   * 递归删除目录。先遍历收集全部子项，超过上限时不删除任何内容；
+   * 删除阶段不跟随符号链接，目录按由深到浅的顺序移除。
+   */
+  async rmtree(requestId: string, path: string): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      const target = path.replace(/\/+$/, '');
+      if (!target) throw new Error('Refusing to delete the remote root directory');
+      const segments = target.split('/');
+      if (segments.includes('.') || segments.includes('..')) throw new Error('Invalid remote path for recursive delete');
+      this.validatePath(target);
+      if (getSFTPFileKind(await this.client.lstat(target)) !== 'directory') {
+        throw new Error('Recursive delete requires a directory');
+      }
+      if (/^\/+$/.test(await this.client.realpath(target))) throw new Error('Refusing to delete the remote root directory');
+      const encoder = new TextEncoder();
+      const files: string[] = [];
+      const directories: string[] = [];
+      let count = 0;
+      const walk = async (directory: string, depth: number): Promise<void> => {
+        if (depth > MAX_RMTREE_DEPTH) throw new Error('Directory tree is too deep to delete recursively');
+        if (getSFTPFileKind(await this.client.lstat(directory)) !== 'directory') {
+          throw new Error('Remote directory changed during recursive delete');
+        }
+        const handle = await this.client.openDir(directory);
+        try {
+          for (;;) {
+            const batch = await this.client.readDir(handle);
+            if (batch === null || batch.length === 0) break;
+            for (const entry of batch) {
+              if (entry.filename === '.' || entry.filename === '..') continue;
+              const filenameBytes = encoder.encode(entry.filename).length;
+              if (filenameBytes < 1 || filenameBytes > MAX_FILENAME_BYTES || entry.filename.includes('\0') || entry.filename.includes('/')) {
+                throw new Error('SFTP server returned an invalid filename');
+              }
+              if (++count > MAX_RMTREE_ENTRIES) {
+                throw new Error(`Directory contains more than ${MAX_RMTREE_ENTRIES} entries; refusing to delete recursively`);
+              }
+              const child = directory.endsWith('/') ? `${directory}${entry.filename}` : `${directory}/${entry.filename}`;
+              this.validatePath(child);
+              let kind = getSFTPFileKind(entry.attrs);
+              if (kind === 'unknown') kind = getSFTPFileKind(await this.client.lstat(child));
+              if (kind === 'directory') {
+                directories.push(child);
+                await walk(child, depth + 1);
+              } else {
+                files.push(child);
+              }
+            }
+          }
+        } finally {
+          await this.client.closeHandle(handle).catch(() => undefined);
+        }
+      };
+      await walk(target, 0);
+      for (const file of files) await this.client.removeFile(file);
+      for (const directory of directories.reverse()) await this.client.rmdir(directory);
+      await this.client.rmdir(target);
+      this.sendJSON({ type: 'sftp_rmtree_result', requestId, path: target, success: true, deleted: count });
+    } catch (error) {
+      this.reportError('rmtree', error, requestId);
     }
   }
 

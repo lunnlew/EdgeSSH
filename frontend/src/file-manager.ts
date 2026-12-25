@@ -1458,22 +1458,26 @@ export class FileManager {
   private async deleteSelected(): Promise<void> {
     const entry = this.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer()) return;
-    const confirmed = await this.confirmAction(this.localize({
+    const directory = entry.type === 'directory';
+    const confirmed = await this.confirmAction(directory ? this.localize({
+      zh: `确定要删除目录“${entry.name}”及其中的所有内容吗？此操作无法撤销。`,
+      en: `Delete the folder “${entry.name}” and everything inside it? This cannot be undone.`,
+    }) : this.localize({
       zh: `确定要删除“${entry.name}”吗？此操作无法撤销。`,
       en: `Delete “${entry.name}”? This cannot be undone.`,
     }));
     if (!confirmed) return;
     const path = joinPath(this.cwd, entry.name);
-    const operation = entry.type === 'directory' ? 'rmdir' : 'delete';
+    const operation = directory ? 'rmtree' : 'delete';
     const requestId = this.createRequest(operation, path);
-    this.send({ type: operation === 'rmdir' ? 'sftp_rmdir' : 'sftp_delete', requestId, path });
+    this.send({ type: directory ? 'sftp_rmtree' : 'sftp_delete', requestId, path });
     this.setStatus({ zh: '正在删除…', en: 'Deleting…' });
   }
 
   private handleMutationResult(message: JsonRecord): void {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
     const pending = this.pending.get(requestId);
-    if (!pending || pending.generation !== this.generation || !['mkdir', 'rename', 'delete', 'rmdir'].includes(pending.operation)) return;
+    if (!pending || pending.generation !== this.generation || !['mkdir', 'rename', 'delete', 'rmdir', 'rmtree'].includes(pending.operation)) return;
     this.pending.delete(requestId);
     this.setStatus({ zh: '操作完成', en: 'Operation completed' });
     this.refresh();

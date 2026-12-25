@@ -230,6 +230,7 @@ EdgeSSH 内置了一个基于 SFTP 的文件管理器：
 - 新建文件夹
 - 重命名
 - 删除文件
+- 递归删除目录（不跟随符号链接）
 - 键盘导航
 - 文件类型图标
 - 在线编辑文本文件（代码高亮、Markdown 预览、自动保存）
@@ -588,6 +589,7 @@ Random Encryption Key
 | ECDSA | ✅ P-256 / P-384 / P-521 |
 | OpenSSH User Certificates | ✅ Ed25519 / RSA / ECDSA P-256/P-384/P-521；证书公钥须与私钥匹配 |
 | File Manager | ✅ |
+| Recursive Delete | ✅ 单次最多 10,000 项 / 64 层，不跟随符号链接（网页确认与 CLI `rm -r`） |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |
 | Code Snippets | ✅ |

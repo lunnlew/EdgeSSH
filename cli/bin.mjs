@@ -16,7 +16,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh get <host> <remote> <local>         Download file (64 MiB maximum)
   edgessh put <host> <local> <remote>         Upload file (2 GiB maximum)
   edgessh mkdir <host> <path>                 Create directory
-  edgessh rm <host> <path>                    Remove file
+  edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
 
@@ -30,6 +30,7 @@ Options:
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file
+  --recursive, -r          With rm: remove a directory and all of its contents
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
@@ -46,6 +47,7 @@ try {
     timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
+    recursive: { type: 'boolean', short: 'r' },
   } });
   const options = parsed.values;
   json = options.json || false;
@@ -110,7 +112,9 @@ try {
             if (command === 'get') result = await download(channel, args[1], args[2], options.force || false);
             else if (command === 'put') result = await upload(channel, args[1], args[2], options.force || false);
             else {
-              const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
+              if (options.recursive && command !== 'rm') throw new Error('--recursive is only valid with rm');
+              const recursive = command === 'rm' && options.recursive;
+              const action = recursive ? 'rmtree' : { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
               channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
               result = await channel.until(`sftp_${action}_result`);
             }

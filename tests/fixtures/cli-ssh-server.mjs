@@ -46,14 +46,14 @@ export async function sshFixture(hostKey, directory, options = {}) {
         const entry = buffer => handles.get(buffer.toString('hex'));
         const task = (name, operation) => stream.on(name, (id, ...args) => { Promise.resolve().then(() => operation(id, ...args)).catch(error => status(id, error)); });
         task('REALPATH', async (id, value) => { const filename = await fs.realpath(path(value)); stream.name(id, [{ filename, longname: filename, attrs: attrs(await fs.stat(filename)) }]); });
-        for (const name of ['STAT', 'LSTAT']) task(name, async (id, value) => stream.attrs(id, attrs(await fs.stat(path(value)))));
+        for (const name of ['STAT', 'LSTAT']) task(name, async (id, value) => stream.attrs(id, attrs(await (name === 'LSTAT' ? fs.lstat : fs.stat)(path(value)))));
         task('OPEN', async (id, value, flags) => handle(id, { file: await fs.open(path(value), utils.sftp.flagsToString(flags)) }));
         task('CLOSE', async (id, buffer) => { const value = entry(buffer); await value.file?.close(); handles.delete(buffer.toString('hex')); status(id); });
         task('READ', async (id, buffer, offset, length) => { const result = Buffer.alloc(length); const { bytesRead } = await entry(buffer).file.read(result, 0, length, offset); if (bytesRead) stream.data(id, result.subarray(0, bytesRead)); else stream.status(id, 1); });
         task('WRITE', async (id, buffer, offset, bytes) => { await entry(buffer).file.write(bytes, 0, bytes.length, offset); status(id); });
         task('OPENDIR', async (id, value) => {
           const location = path(value), names = await fs.readdir(location);
-          const entries = await Promise.all(names.map(async filename => ({ filename, longname: filename, attrs: attrs(await fs.stat(resolve(location, filename))) })));
+          const entries = await Promise.all(names.map(async filename => ({ filename, longname: filename, attrs: attrs(await fs.lstat(resolve(location, filename))) })));
           handle(id, { entries });
         });
         task('READDIR', async (id, buffer) => { const value = entry(buffer); if (value.entries.length) { stream.name(id, value.entries); value.entries = []; } else stream.status(id, 1); });
