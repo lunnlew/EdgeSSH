@@ -162,6 +162,14 @@ export async function resolvePublicAddresses(host: string, mode: 'strict' | 'bes
   return addresses;
 }
 
+// Cloudflare Mesh 为节点与设备分配 100.96.0.0/12 内的地址，只能通过
+// Workers VPC 网络绑定拨号；这类地址不经过公网 SSRF 校验。
+export function isMeshAddress(host: string): boolean {
+  if (!isIPv4(host)) return false;
+  const [a, b] = host.split('.').map(Number);
+  return a === 100 && b >= 96 && b <= 111;
+}
+
 export async function assertPublicTarget(host: string): Promise<string[]> {
   if (isPrivateAddress(host)) throw new Error('Private and reserved SSH targets are disabled');
   const addresses = await resolvePublicAddresses(host);

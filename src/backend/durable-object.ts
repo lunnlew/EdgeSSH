@@ -1,6 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 import { parseConnectMessage, type Env } from '../types';
-import { assertPublicTarget, toSocketHostname } from './security';
+import { assertPublicTarget, isMeshAddress, toSocketHostname } from './security';
 import { createTicket, verifyTicket } from './security';
 import { SSHSession, SSHAuthDefectError } from './session';
 import { SSHAuth } from '../ssh/auth';
@@ -226,7 +226,8 @@ export class SSHSessionDO implements DurableObject {
         }
         this.assertConnectionActive(ws, pending);
       }
-      const verifiedAddresses = await assertPublicTarget(config.host);
+      const viaMesh = Boolean(this.env.MESH) && isMeshAddress(config.host);
+      const verifiedAddresses = viaMesh ? [config.host] : await assertPublicTarget(config.host);
       this.assertConnectionActive(ws, pending);
       ws.send(JSON.stringify({
         type: 'status',
@@ -236,7 +237,7 @@ export class SSHSessionDO implements DurableObject {
 
       // Connect to the exact address that passed SSRF validation. Keeping the
       // original hostname only for host-key pinning prevents DNS rebinding.
-      const socket = await this.openVerifiedAddress(verifiedAddresses, config.port, pending);
+      const socket = await this.openVerifiedAddress(verifiedAddresses, config.port, pending, viaMesh);
       this.assertConnectionActive(ws, pending, socket);
 
       const ssh = new SSHSession(ws, socket, config);
@@ -458,10 +459,29 @@ export class SSHSessionDO implements DurableObject {
     }
   }
 
-  private async openVerifiedAddress(addresses: string[], port: number, pending: PendingConnection): Promise<Socket> {
+  private async openVerifiedAddress(addresses: string[], port: number, pending: PendingConnection, viaMesh = false): Promise<Socket> {
     let lastError: unknown = new Error('No verified target address is available');
     for (const address of addresses) {
       if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+      if (viaMesh) {
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const socket = await Promise.race([
+            this.env.MESH!.connect(`${address}:${port}`),
+            new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TCP connection timed out')), this.connectTimeout()); }),
+          ]);
+          pending.socket = socket;
+          if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+          return socket;
+        } catch (error) {
+          lastError = error;
+          this.closePendingSocket(pending);
+          if (pending.cancelled) throw error;
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+        continue;
+      }
       const socket = connect({ hostname: toSocketHostname(address), port }, { secureTransport: 'off', allowHalfOpen: false });
       pending.socket = socket;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;

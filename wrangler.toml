@@ -49,3 +49,9 @@ binding = "DB"
 database_name = "edgessh-accounts"
 # 部署脚本在目标账户中查找或创建数据库，不把账户专属 ID 留在模板里。
 migrations_dir = "migrations"
+
+# Cloudflare Mesh 私有网络：允许控制台直接连接 100.96.0.0/12 内的 Mesh 节点。
+[[vpc_networks]]
+binding = "MESH"
+network_id = "cf1:network"
+remote = true

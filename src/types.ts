@@ -65,6 +65,7 @@ export interface Env {
   SSH_SESSIONS: DurableObjectNamespace;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
+  MESH?: { connect(address: string): Promise<Socket> };
 }
 
 export const SSH_MSG_DISCONNECT = 1;
