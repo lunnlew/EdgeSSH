@@ -14,7 +14,7 @@ import { connect } from '../lib/operations.mjs';
 const jumpFingerprint = `SHA256:${'A'.repeat(43)}`;
 const targetFingerprint = `SHA256:${'B'.repeat(43)}`;
 
-async function fixture(run) {
+async function fixture(run, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-jump-'));
   const configPath = join(directory, 'config.json');
   process.env.EDGESSH_CONFIG = configPath;
@@ -43,7 +43,14 @@ async function fixture(run) {
         if (!seen.jumpDone) {
           seen.jumpDone = true;
           socket.send(JSON.stringify({ type: 'host_key', fingerprint: targetFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+        } else if (options.authPrompt) {
+          socket.send(JSON.stringify({
+            type: 'auth_prompt', id: 'cli-1', name: 'MFA', instruction: 'Enter code',
+            prompts: [{ text: 'OTP: ', echo: false }],
+          }));
         } else socket.send(JSON.stringify({ type: 'ready' }));
+      } else if (message.type === 'auth_response') {
+        seen.authResponses = [...(seen.authResponses ?? []), message];
       }
     });
   });
@@ -110,6 +117,18 @@ test('ProxyJump host fetches jump credentials, confirms both host keys and pins 
       assert.equal(known[`${origin}|172.30.0.50:2222`], targetFingerprint);
     } finally { channel.close(); client.close(); }
   });
+});
+
+test('non-interactive CLI operations reject keyboard-interactive prompts with actionable guidance', async () => {
+  await fixture(async ({ origin }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    await assert.rejects(
+      connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname'),
+      /Interactive SSH authentication is required by internal; use "edgessh connect" in a terminal or the web terminal/,
+    );
+    client.close();
+  }, { authPrompt: true });
 });
 
 test('a mismatched --jump-fingerprint rejects the jump host key', async () => {

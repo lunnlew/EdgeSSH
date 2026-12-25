@@ -76,6 +76,8 @@ Worker 是 SSH 客户端，需要在内存中处理明文连接凭据。以下�
 
 加密私钥（OpenSSH 新格式 bcrypt KDF + AES-CTR/CBC，或 PKCS#8 PBES2/PBKDF2 + AES-CBC）的口令与私钥一并经 AES-256-GCM 加密存 D1，认证后从内存清零；可选 OpenSSH 用户证书随主机或密钥链凭据保存，使用时会先校验证书内嵌公钥与私钥匹配；不支持旧式 OpenSSL 加密 PEM、主机证书与 SSH Agent。
 
+keyboard-interactive / MFA 的提示与用户输入只在当前会话的 Durable Object 内存中处理，不写入 D1 或事件日志；网关下发与回传的控制帧会校验提示 ID、数量、类型与长度。单次提示 5 分钟无响应或会话关闭即中止，最多 16 轮；已保存密码仅在无附加上下文的单密码提示中自动复用一次，partial success 后的后续因素必须由用户输入。
+
 ## 会话边界
 
 每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/跳板机内部转发会话不受此限制。

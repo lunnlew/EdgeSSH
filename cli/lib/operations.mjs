@@ -1,7 +1,88 @@
 import { open, rename, rm, link } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { StringDecoder } from 'node:string_decoder';
 import { loadConfig, saveConfig } from './config.mjs';
+
+function safePromptText(value) {
+  return String(value)
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+}
+
+function validateAuthPrompt(message) {
+  if (!message || typeof message !== 'object' || typeof message.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(message.id)
+    || !Array.isArray(message.prompts) || message.prompts.length < 1 || message.prompts.length > 16) {
+    throw new Error('Invalid SSH authentication prompt');
+  }
+  for (const value of [message.name, message.instruction]) {
+    if (value !== undefined && (typeof value !== 'string' || value.length > 4096)) throw new Error('Invalid SSH authentication prompt');
+  }
+  const prompts = message.prompts.map(prompt => {
+    if (!prompt || typeof prompt !== 'object' || typeof prompt.text !== 'string' || prompt.text.length < 1
+      || prompt.text.length > 4096 || typeof prompt.echo !== 'boolean') {
+      throw new Error('Invalid SSH authentication prompt');
+    }
+    return { text: prompt.text, echo: prompt.echo };
+  });
+  return { id: message.id, name: message.name || '', instruction: message.instruction || '', prompts };
+}
+
+function readPromptLine(label, echo, stdin, stderr) {
+  stderr.write(safePromptText(label));
+  return new Promise((resolve, reject) => {
+    const wasRaw = stdin.isRaw;
+    const decoder = new StringDecoder('utf8');
+    let value = '';
+    let escape = false;
+    const cleanup = () => {
+      stdin.off('data', onData);
+      try { stdin.setRawMode(wasRaw); } catch { /* stdin lost TTY */ }
+      stdin.pause();
+    };
+    const onData = chunk => {
+      const text = decoder.write(chunk);
+      for (const char of text) {
+        if (escape) { if (/[A-Za-z~]/.test(char)) escape = false; continue; }
+        if (char === '\x1b') { escape = true; continue; }
+        if (char === '\r' || char === '\n') {
+          stderr.write('\n'); cleanup(); resolve(value); return;
+        }
+        if (char === '\x03') {
+          stderr.write('\n'); cleanup(); reject(new Error('Interrupted')); return;
+        }
+        if (char === '\x7f' || char === '\b') {
+          if (value) { value = value.slice(0, -1); if (echo) stderr.write('\b \x1b[K'); }
+          continue;
+        }
+        if (char < ' ') continue;
+        value += char;
+        if (echo) stderr.write(char);
+      }
+    };
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.on('data', onData);
+  });
+}
+
+export async function answerAuthPrompt(channel, message, mode, host, jump, io = {}) {
+  const stdin = io.stdin ?? process.stdin;
+  const stderr = io.stderr ?? process.stderr;
+  const challenge = validateAuthPrompt(message);
+  const label = message.hop === 'jump'
+    ? `jump host ${jump?.host ?? ''}:${jump?.port ?? ''} (${host.name})`
+    : host.name;
+  if (mode !== undefined || !stdin.isTTY || !stderr.isTTY) {
+    throw new Error(`Interactive SSH authentication is required by ${label}; use "edgessh connect" in a terminal or the web terminal`);
+  }
+  stderr.write(`\n${label} requires additional SSH authentication.\n`);
+  if (challenge.name) stderr.write(`${safePromptText(challenge.name)}\n`);
+  if (challenge.instruction) stderr.write(`${safePromptText(challenge.instruction)}\n`);
+  const responses = [];
+  for (const prompt of challenge.prompts) responses.push(await readPromptLine(prompt.text, prompt.echo, stdin, stderr));
+  channel.send({ type: 'auth_response', id: challenge.id, responses });
+}
 
 export async function hostByName(client, selector) {
   const { hosts } = await client.request('/api/hosts');
@@ -51,7 +132,10 @@ export async function connect(client, host, options, mode, command) {
     current.knownHosts = { ...current.knownHosts, [knownKey]: message.fingerprint };
     await saveConfig(current);
   };
-  await channel.until('ready', trust);
+  await channel.until('ready', async message => {
+    if (message.type === 'auth_prompt') { await answerAuthPrompt(channel, message, mode, host, jump); return; }
+    await trust(message);
+  });
   return channel;
 }
 export async function execute(channel, options) {

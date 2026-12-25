@@ -83,7 +83,8 @@
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
 - OpenSSH 主机证书（host certificate）与证书内嵌公钥不匹配的证书。
 - SSH Agent。
-- 需要多轮交互的 MFA 登录。
+
+需要多轮交互的 MFA 登录（keyboard-interactive）由网页终端、连接测试、端口转发弹窗和 CLI `connect` 支持；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 
 加密私钥口令错误会明确提示 `Incorrect private key passphrase`；先在受信任终端用同一账号和密钥验证目标，再核对私钥格式与口令。
 

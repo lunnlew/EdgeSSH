@@ -47,6 +47,12 @@ import { MlKem768X25519KeyExchange, type MlKem768X25519KeyPair } from '../ssh/ke
 import { KeyDerivation } from '../ssh/keys';
 import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from '../ssh/crypto';
 import { SSHAuth } from '../ssh/auth';
+import {
+  MAX_KEYBOARD_INTERACTIVE_RESPONSE_LENGTH,
+  MAX_KEYBOARD_INTERACTIVE_TOTAL_RESPONSE_LENGTH,
+  parseKeyboardInteractiveResponse,
+  type KeyboardInteractiveChallenge,
+} from '../ssh/auth-password';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
 import { classifyHostKey } from '../ssh/host-key';
@@ -129,6 +135,8 @@ const PROCESS_KILL_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
 const PROCESS_KILL_MAX_BUFFER_BYTES = 4 * 1024;
 const SYSTEM_PROBE_TIMEOUT_MS = 10_000;
 const SYSTEM_PROBE_MAX_BUFFER_BYTES = 16 * 1024;
+const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
+const MAX_KEYBOARD_INTERACTIVE_ROUNDS = 16;
 const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
 // Workers Free 的 DO duration 按活跃会话全时长计费；交互终端无输入且无输出 30 分钟后自动断开，
 // 避免浏览器标签页长期挂着耗尽 13,000 GB-s/天配额。心跳 ping 不算活动。
@@ -185,6 +193,13 @@ export class SSHSession {
   private passwordAuthMethod: 'password' | 'keyboard-interactive' = 'password';
   private keyboardInteractiveRounds = 0;
   private keyboardInteractivePasswordSent = false;
+  private pendingAuthPrompt: {
+    id: string;
+    promptCount: number;
+    timeout: ReturnType<typeof setTimeout>;
+    resolve: (responses: string[] | null) => void;
+  } | null = null;
+  private nextAuthPromptId = 0;
   private pendingChannelRequest: 'pty' | 'shell' | 'exec' | null = null;
   private nextChannelID = 1;
   private sftpChannel: SSHChannel | null = null;
@@ -302,6 +317,13 @@ export class SSHSession {
     try { frame = JSON.parse(message); } catch { throw new Error('Invalid WebSocket control JSON'); }
     if (!frame || typeof frame !== 'object' || Array.isArray(frame)) throw new Error('Invalid WebSocket control message');
     const value = frame as Record<string, unknown>;
+    if (value.type === 'auth_response') {
+      const pending = this.pendingAuthPrompt;
+      if (!pending) throw new Error('Unexpected SSH authentication response');
+      const responses = parseKeyboardInteractiveResponse(value, pending.id, pending.promptCount);
+      this.settleAuthPrompt(responses);
+      return;
+    }
     if (value.type === 'host_key_decision') {
       const pending = this.pendingHostConfirmation;
       if (!pending || typeof value.accept !== 'boolean' || value.fingerprint !== pending.fingerprint) throw new Error('Invalid host key decision');
@@ -379,6 +401,7 @@ export class SSHSession {
     this.processWebSocket = null;
     this.pendingHostConfirmation?.resolve(false);
     this.pendingHostConfirmation = null;
+    this.settleAuthPrompt(null);
     this.config.password = undefined;
     this.config.privateKey = undefined;
     this.config.certificate = undefined;
@@ -862,30 +885,33 @@ export class SSHSession {
       return;
     }
     if (type === SSH_MSG_USERAUTH_INFO_REQUEST) {
-      if (this.config.authMethod !== 'password' || this.passwordAuthMethod !== 'keyboard-interactive' || !this.authRequestSent) {
+      if (this.passwordAuthMethod !== 'keyboard-interactive' || !this.authRequestSent) {
         throw new Error('Unexpected SSH keyboard-interactive challenge');
       }
       this.keyboardInteractiveRounds++;
-      if (this.keyboardInteractiveRounds > 16) throw new Error('Too many SSH keyboard-interactive challenge rounds');
+      if (this.keyboardInteractiveRounds > MAX_KEYBOARD_INTERACTIVE_ROUNDS) {
+        throw new SSHAuthDefectError('Too many SSH keyboard-interactive challenge rounds');
+      }
       const challenge = SSHAuth.parseKeyboardInteractiveChallenge(payload);
       let responses: string[];
       if (challenge.prompts.length === 0) {
         responses = [];
-      } else {
-        if (this.keyboardInteractivePasswordSent || this.config.password === undefined) {
-          throw new Error('SSH keyboard-interactive requested credentials more than once');
-        }
-        responses = SSHAuth.passwordResponsesForChallenge(challenge, this.config.password, {
-          username: this.config.username,
-          host: this.config.host,
-        });
-      }
-      const response = SSHAuth.buildKeyboardInteractiveResponse(responses);
-      if (responses.length > 0) {
+      } else if (!this.keyboardInteractivePasswordSent
+        && this.config.password !== undefined
+        && SSHAuth.isSupportedPasswordPrompt(challenge, { username: this.config.username, host: this.config.host })) {
+        responses = [this.config.password];
         this.keyboardInteractivePasswordSent = true;
         this.config.password = undefined;
+      } else {
+        // 首次交互提示出现后，不再自动复用已保存口令，全部改为用户输入。
+        this.keyboardInteractivePasswordSent = true;
+        this.config.password = undefined;
+        const answers = await this.promptKeyboardInteractive(challenge);
+        if (this.phase === 'closed') return;
+        if (answers === null) throw new SSHAuthDefectError('SSH keyboard-interactive authentication was cancelled or timed out');
+        responses = this.validateKeyboardInteractiveAnswers(answers, challenge.prompts.length);
       }
-      await this.sendEncrypted(response);
+      await this.sendEncrypted(SSHAuth.buildKeyboardInteractiveResponse(responses));
       return;
     }
     if (type === SSH_MSG_USERAUTH_SUCCESS) {
@@ -910,7 +936,23 @@ export class SSHSession {
     }
     if (type === SSH_MSG_USERAUTH_FAILURE) {
       if (!this.authRequestSent) throw new Error('SSH authentication failed before credentials were sent');
-      const methods = this.validateAuthFailure(payload);
+      const { methods, partialSuccess } = this.validateAuthFailure(payload);
+      if (partialSuccess) {
+        if (methods.includes('keyboard-interactive')) {
+          if (this.keyboardInteractiveRounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS) {
+            throw new SSHAuthDefectError('Too many SSH keyboard-interactive authentication rounds');
+          }
+          this.keyboardInteractiveRounds++;
+          this.passwordAuthMethod = 'keyboard-interactive';
+          // 已通过前一因素的凭据不再保留或自动复用，后续提示必须由用户输入。
+          this.config.password = undefined;
+          this.keyboardInteractivePasswordSent = true;
+          await this.sendEncrypted(SSHAuth.buildKeyboardInteractiveAuthRequest(this.config.username));
+          return;
+        }
+        this.config.password = undefined;
+        throw new SSHAuthDefectError('SSH authentication requires an unsupported additional factor');
+      }
       if (this.config.authMethod === 'password'
         && this.passwordAuthMethod === 'password'
         && this.config.password !== undefined
@@ -922,6 +964,56 @@ export class SSHSession {
       this.config.password = undefined;
       throw new SSHAuthDefectError('SSH authentication failed');
     }
+  }
+
+  private async promptKeyboardInteractive(challenge: KeyboardInteractiveChallenge): Promise<string[] | null> {
+    if (this.hooks?.promptKeyboardInteractive) return await this.hooks.promptKeyboardInteractive(challenge);
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || (this.config.mode && this.config.mode !== 'forward')) {
+      throw new SSHAuthDefectError('Interactive SSH keyboard-interactive authentication requires the interactive terminal');
+    }
+    if (this.pendingAuthPrompt) throw new Error('Duplicate SSH keyboard-interactive challenge');
+    const id = String(++this.nextAuthPromptId);
+    this.status('auth_interactive', 'Waiting for SSH keyboard-interactive authentication input');
+    return await new Promise<string[] | null>((resolve) => {
+      const timeout = setTimeout(() => {
+        if (this.pendingAuthPrompt?.id === id) this.settleAuthPrompt(null);
+      }, AUTH_PROMPT_TIMEOUT_MS);
+      this.pendingAuthPrompt = { id, promptCount: challenge.prompts.length, timeout, resolve };
+      try {
+        this.ws!.send(JSON.stringify({
+          type: 'auth_prompt',
+          id,
+          name: challenge.name,
+          instruction: challenge.instruction,
+          prompts: challenge.prompts.map((prompt) => ({ text: prompt.text, echo: prompt.echo })),
+        }));
+      } catch {
+        this.settleAuthPrompt(null);
+      }
+    });
+  }
+
+  private settleAuthPrompt(responses: string[] | null): void {
+    const pending = this.pendingAuthPrompt;
+    if (!pending) return;
+    this.pendingAuthPrompt = null;
+    clearTimeout(pending.timeout);
+    pending.resolve(responses);
+  }
+
+  private validateKeyboardInteractiveAnswers(value: unknown, promptCount: number): string[] {
+    if (!Array.isArray(value) || value.length !== promptCount) throw new Error('Invalid SSH keyboard-interactive responses');
+    let total = 0;
+    const answers: string[] = [];
+    for (const answer of value) {
+      if (typeof answer !== 'string' || answer.length > MAX_KEYBOARD_INTERACTIVE_RESPONSE_LENGTH) {
+        throw new Error('Invalid SSH keyboard-interactive responses');
+      }
+      total += answer.length;
+      if (total > MAX_KEYBOARD_INTERACTIVE_TOTAL_RESPONSE_LENGTH) throw new Error('Invalid SSH keyboard-interactive responses');
+      answers.push(answer);
+    }
+    return answers;
   }
 
   private async handleChannel(type: number, payload: Uint8Array): Promise<void> {
@@ -2039,7 +2131,7 @@ export class SSHSession {
     if (offset !== payload.length) throw new Error('Malformed SSH debug message');
   }
 
-  private validateAuthFailure(payload: Uint8Array): string[] {
+  private validateAuthFailure(payload: Uint8Array): { methods: string[]; partialSuccess: boolean } {
     if (payload.length < 6) throw new Error('Malformed SSH authentication failure');
     const methodsLength = readUint32(payload, 1);
     if (methodsLength > payload.length - 6 || methodsLength + 6 !== payload.length) {
@@ -2047,14 +2139,13 @@ export class SSHSession {
     }
     const partialSuccess = payload[payload.length - 1];
     if (partialSuccess > 1) throw new Error('Malformed SSH authentication partial-success flag');
-    if (partialSuccess === 1) throw new Error('Multi-factor SSH authentication is not supported');
     let methods: string;
     try { methods = new TextDecoder('utf-8', { fatal: true }).decode(payload.subarray(5, 5 + methodsLength)); }
     catch { throw new Error('Malformed SSH authentication methods'); }
     if (methods && methods.split(',').some((method) => method.length === 0 || !/^[A-Za-z0-9@._+-]+$/.test(method))) {
       throw new Error('Malformed SSH authentication methods');
     }
-    return methods ? methods.split(',') : [];
+    return { methods: methods ? methods.split(',') : [], partialSuccess: partialSuccess === 1 };
   }
 
   private isHostKeyAlgorithmCompatible(negotiated: string | null, keyType: string): boolean {
@@ -2102,10 +2193,14 @@ export class SSHSession {
       ? { ...value, hop: label } : value));
   }
   private fail(error: unknown, event: string): void {
-    const message = error instanceof Error ? error.message : String(error);
+    if (this.phase === 'closed') return;
+    const failure = error instanceof Error ? error : new Error(String(error));
+    const message = failure.message;
     // 握手由 readLoop 异步推进，必须在这里分类，start() 的调用方无法捕获这些失败。
-    const retryable = !(error instanceof SSHAuthDefectError || error instanceof SSHKeyExchangeError);
+    const retryable = !(failure instanceof SSHAuthDefectError || failure instanceof SSHKeyExchangeError);
     this.sendJson({ type: 'error', event, message, ...(retryable ? {} : { retryable: false }) });
+    // 跳板机会话由调用方 await ready；必须先以原始错误拒绝，否则只能看到通用关闭消息。
+    this.failReady(failure);
     this.close(false, retryable ? 1011 : 4001);
   }
 }

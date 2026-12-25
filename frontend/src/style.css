@@ -2672,7 +2672,8 @@ button:disabled {
   color: var(--danger);
 }
 
-.host-key-dialog {
+.host-key-dialog,
+.auth-prompt-dialog {
   width: min(520px, calc(100vw - 28px));
   max-height: calc(100dvh - 28px);
   overflow-y: auto;
@@ -2684,13 +2685,15 @@ button:disabled {
   color: var(--text);
 }
 
-.host-key-dialog::backdrop {
+.host-key-dialog::backdrop,
+.auth-prompt-dialog::backdrop {
   background: rgba(2, 6, 9, 0.76);
   -webkit-backdrop-filter: blur(5px);
   backdrop-filter: blur(5px);
 }
 
-.host-key-dialog form {
+.host-key-dialog form,
+.auth-prompt-dialog form {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 14px 16px;
@@ -2738,16 +2741,67 @@ button:disabled {
   color: #fff;
 }
 
-.host-key-dialog h2 {
+.host-key-dialog h2,
+.auth-prompt-dialog h2 {
   margin: 0 0 7px;
   font-size: 18px;
 }
 
-.host-key-dialog p:not(.eyebrow) {
+.host-key-dialog p:not(.eyebrow),
+.auth-prompt-dialog p:not(.eyebrow) {
   margin: 0;
   color: var(--muted);
   font-size: 11px;
   line-height: 1.55;
+}
+
+.auth-prompt-dialog .auth-prompt-target {
+  margin-bottom: 8px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.auth-prompt-dialog #auth-prompt-description {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.auth-prompt-fields {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 10px;
+}
+
+.auth-prompt-field {
+  display: grid;
+  gap: 5px;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.auth-prompt-field span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.auth-prompt-field input {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.auth-prompt-field input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  outline-offset: 1px;
 }
 
 .host-key-dialog dl,

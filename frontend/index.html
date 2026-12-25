@@ -608,6 +608,23 @@
         </form>
       </dialog>
 
+      <dialog id="auth-prompt-dialog" class="auth-prompt-dialog" aria-labelledby="auth-prompt-title">
+        <form id="auth-prompt-form" autocomplete="off">
+          <span class="dialog-icon" aria-hidden="true">验证</span>
+          <div>
+            <p class="eyebrow" data-i18n-zh="SSH 身份验证" data-i18n-en="SSH AUTHENTICATION">SSH 身份验证</p>
+            <h2 id="auth-prompt-title">SSH 需要额外验证</h2>
+            <p id="auth-prompt-target" class="auth-prompt-target">--</p>
+            <p id="auth-prompt-description" hidden></p>
+          </div>
+          <div id="auth-prompt-fields" class="auth-prompt-fields"></div>
+          <div class="dialog-actions">
+            <button id="auth-prompt-cancel" class="secondary-button" type="button" data-auth-prompt-cancel data-i18n-zh="取消连接" data-i18n-en="Cancel">取消连接</button>
+            <button id="auth-prompt-submit" class="primary-button" type="submit" data-i18n-zh="提交" data-i18n-en="Submit">提交</button>
+          </div>
+        </form>
+      </dialog>
+
       <dialog id="process-kill-dialog" class="process-kill-dialog" aria-labelledby="process-kill-title">
         <form method="dialog">
           <span class="dialog-icon" aria-hidden="true">!</span>

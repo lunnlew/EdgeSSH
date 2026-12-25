@@ -1,4 +1,5 @@
 import { api, toWireJump, type JumpHostInput } from './cloud-api';
+import { cancelAuthPrompt, promptAuth, readAuthPrompt } from './auth-prompt';
 
 export interface TestConnectionInput {
   host: string;
@@ -27,6 +28,10 @@ interface ServerMessage {
   trusted?: boolean;
   expectedFingerprint?: string;
   hop?: 'jump' | 'target';
+  id?: string;
+  name?: string;
+  instruction?: string;
+  prompts?: unknown;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -38,6 +43,12 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 function describeFailure(message: ServerMessage): string {
   const raw = message.message ?? '';
   const lower = raw.toLowerCase();
+  if (lower.includes('keyboard-interactive')) {
+    if (lower.includes('cancelled or timed out')) return '交互式验证已取消或超时。';
+    if (lower.includes('too many')) return 'SSH 交互验证轮次过多，已停止连接。';
+    if (lower.includes('requires the interactive terminal')) return '服务器要求交互式验证（如 MFA），当前连接方式无法完成。';
+    return `SSH 交互式验证失败：${raw}`;
+  }
   if (lower.includes('authentication failed')) {
     return '认证失败：请检查用户名、凭据，以及服务器是否启用了对应的认证方式。';
   }
@@ -114,19 +125,24 @@ export async function testConnection(
     const socket = new WebSocket(url);
     let settled = false;
     let serverFingerprint: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (result: TestConnectionResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      cancelAuthPrompt();
       try { socket.close(1000, 'Connection test finished'); } catch { /* already closed */ }
       resolve(result);
     };
-
-    const timer = setTimeout(
-      () => finish({ ok: false, message: `连接测试超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络可达性与防火墙设置。` }),
-      timeoutMs,
-    );
+    const armTimer = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(
+        () => finish({ ok: false, message: `连接测试超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络可达性与防火墙设置。` }),
+        timeoutMs,
+      );
+    };
+    armTimer();
 
     socket.addEventListener('open', () => {
       socket.send(JSON.stringify(config));
@@ -137,6 +153,34 @@ export async function testConnection(
       let message: ServerMessage;
       try { message = JSON.parse(event.data) as ServerMessage; } catch { return; }
 
+      if (message.type === 'auth_prompt') {
+        const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
+        if (!challenge) {
+          finish({ ok: false, message: '收到无效的 SSH 验证请求。', fingerprint: serverFingerprint });
+          return;
+        }
+        if (timer !== undefined) clearTimeout(timer);
+        const targetLabel = challenge.hop === 'jump'
+          ? `${input.jump?.host ?? '跳板机'}:${input.jump?.port ?? 22}（跳板机）`
+          : `${input.host}:${input.port}`;
+        void promptAuth(challenge, targetLabel).then((responses) => {
+          if (settled) return;
+          if (socket.readyState !== WebSocket.OPEN) {
+            finish({ ok: false, message: 'SSH 连接在验证完成前已关闭。', fingerprint: serverFingerprint });
+            return;
+          }
+          if (responses === null) {
+            socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
+            finish({ ok: false, message: '交互式验证已取消。', fingerprint: serverFingerprint });
+            return;
+          }
+          socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, responses }));
+          armTimer();
+        }).catch(() => {
+          if (!settled) finish({ ok: false, message: '交互式验证失败，请重试。', fingerprint: serverFingerprint });
+        });
+        return;
+      }
       if (message.type === 'host_key') {
         const isJump = message.hop === 'jump';
         const pinned = isJump ? input.jump?.fingerprint : input.fingerprint;

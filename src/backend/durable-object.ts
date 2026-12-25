@@ -4,6 +4,7 @@ import { assertPublicTarget, isInternalTarget, isMeshAddress, toSocketHostname }
 import { createTicket, verifyTicket } from './security';
 import { SSHSession, SSHAuthDefectError } from './session';
 import { SSHAuth } from '../ssh/auth';
+import { parseKeyboardInteractiveResponse, type KeyboardInteractiveChallenge } from '../ssh/auth-password';
 import { readKeychainKey } from '../accounts/keychain';
 import { APIError } from '../accounts/http';
 import { ForwardingState } from '../forwarding/state';
@@ -37,6 +38,13 @@ interface PendingJumpHostKey {
   timeout: ReturnType<typeof setTimeout>;
   resolve: (accepted: boolean) => void;
 }
+interface PendingJumpAuthPrompt {
+  id: string;
+  promptCount: number;
+  timeout: ReturnType<typeof setTimeout>;
+  resolve: (responses: string[] | null) => void;
+}
+const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
 
 /** 把跳板机的 direct-tcpip 通道包装成目标 SSH 的双向字节流。 */
 class ChannelByteStream implements SSHByteStream {
@@ -61,6 +69,8 @@ export class SSHSessionDO implements DurableObject {
   private readonly sessions = new Map<WebSocket, SSHSession>();
   private readonly jumpSessions = new Map<WebSocket, SSHSession>();
   private readonly pendingJumpHostKeys = new Map<WebSocket, PendingJumpHostKey>();
+  private readonly pendingJumpAuthPrompts = new Map<WebSocket, PendingJumpAuthPrompt>();
+  private nextJumpAuthPromptId = 0;
   private readonly forwarding = new ForwardingState();
   private readonly pendingConnections = new Map<WebSocket, PendingConnection>();
   private readonly deadlines = new Map<WebSocket, ReturnType<typeof setTimeout>>();
@@ -220,6 +230,21 @@ export class SSHSessionDO implements DurableObject {
         await session.handleClientMessage(message);
         return;
       }
+      const jumpPrompt = this.pendingJumpAuthPrompts.get(ws);
+      if (jumpPrompt) {
+        if (typeof message !== 'string' || message.length > 160 * 1024) throw new Error('Invalid SSH authentication response');
+        let answer: unknown;
+        try { answer = JSON.parse(message); } catch { throw new Error('Invalid SSH authentication response'); }
+        if (answer && typeof answer === 'object' && (answer as { type?: unknown }).type === 'ping') {
+          try { ws.send(JSON.stringify({ type: 'pong' })); } catch { /* already closed */ }
+          return;
+        }
+        const responses = parseKeyboardInteractiveResponse(answer, jumpPrompt.id, jumpPrompt.promptCount);
+        this.pendingJumpAuthPrompts.delete(ws);
+        clearTimeout(jumpPrompt.timeout);
+        jumpPrompt.resolve(responses);
+        return;
+      }
       const jumpKey = this.pendingJumpHostKeys.get(ws);
       if (jumpKey) {
         if (typeof message !== 'string' || message.length > 4096) throw new Error('Invalid host key decision');
@@ -295,6 +320,7 @@ export class SSHSessionDO implements DurableObject {
           status: (event, message) => this.sendStatus(ws, event, message, 'jump'),
           confirmHostKey: (fingerprint, keyType, expectedFingerprint) =>
             this.confirmJumpHostKey(ws, fingerprint, keyType, expectedFingerprint),
+          promptKeyboardInteractive: (challenge) => this.promptJumpKeyboardInteractive(ws, challenge),
         };
         const jumpSession = new SSHSession(null, jumpSocket, jumpConfig, jumpHooks);
         this.jumpSessions.set(ws, jumpSession);
@@ -407,6 +433,38 @@ export class SSHSessionDO implements DurableObject {
         ws.send(JSON.stringify({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint, hop: 'jump' }));
       } catch {
         finish(false);
+      }
+    });
+  }
+
+  private promptJumpKeyboardInteractive(
+    ws: WebSocket,
+    challenge: KeyboardInteractiveChallenge,
+  ): Promise<string[] | null> {
+    if (this.pendingJumpAuthPrompts.has(ws)) return Promise.resolve(null);
+    return new Promise<string[] | null>((resolve) => {
+      const id = `jump-${++this.nextJumpAuthPromptId}`;
+      const finish = (responses: string[] | null): void => {
+        const current = this.pendingJumpAuthPrompts.get(ws);
+        if (current?.id === id) {
+          clearTimeout(current.timeout);
+          this.pendingJumpAuthPrompts.delete(ws);
+        }
+        resolve(responses);
+      };
+      const timeout = setTimeout(() => finish(null), AUTH_PROMPT_TIMEOUT_MS);
+      this.pendingJumpAuthPrompts.set(ws, { id, promptCount: challenge.prompts.length, timeout, resolve: finish });
+      try {
+        ws.send(JSON.stringify({
+          type: 'auth_prompt',
+          id,
+          name: challenge.name,
+          instruction: challenge.instruction,
+          prompts: challenge.prompts.map((prompt) => ({ text: prompt.text, echo: prompt.echo })),
+          hop: 'jump',
+        }));
+      } catch {
+        finish(null);
       }
     });
   }
@@ -680,6 +738,12 @@ export class SSHSessionDO implements DurableObject {
       clearTimeout(pendingJumpKey.timeout);
       this.pendingJumpHostKeys.delete(ws);
       pendingJumpKey.resolve(false);
+    }
+    const pendingJumpAuth = this.pendingJumpAuthPrompts.get(ws);
+    if (pendingJumpAuth) {
+      clearTimeout(pendingJumpAuth.timeout);
+      this.pendingJumpAuthPrompts.delete(ws);
+      pendingJumpAuth.resolve(null);
     }
     // 先关闭内层会话（经 direct-tcpip 发 CHANNEL_CLOSE），再关闭跳板机连接。
     this.sessions.get(ws)?.close(true);

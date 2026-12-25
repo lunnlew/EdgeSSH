@@ -1,6 +1,10 @@
 const SSH_MSG_USERAUTH_REQUEST = 50;
 const SSH_MSG_USERAUTH_INFO_RESPONSE = 61;
 const MAX_KEYBOARD_INTERACTIVE_PROMPTS = 16;
+const MAX_KEYBOARD_INTERACTIVE_TEXT_BYTES = 4096;
+const MAX_KEYBOARD_INTERACTIVE_LANGUAGE_BYTES = 64;
+export const MAX_KEYBOARD_INTERACTIVE_RESPONSE_LENGTH = 4096;
+export const MAX_KEYBOARD_INTERACTIVE_TOTAL_RESPONSE_LENGTH = 64 * 1024;
 
 export interface KeyboardInteractivePrompt {
   text: string;
@@ -41,10 +45,10 @@ function readUint32(data: Uint8Array, offset: number): number {
   return new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(offset, false);
 }
 
-function readString(data: Uint8Array, offset: number): { value: string; next: number } {
+function readString(data: Uint8Array, offset: number, maxBytes: number): { value: string; next: number } {
   const length = readUint32(data, offset);
   const start = offset + 4;
-  if (length > data.length - start) throw new Error('Malformed SSH keyboard-interactive challenge');
+  if (length > data.length - start || length > maxBytes) throw new Error('Malformed SSH keyboard-interactive challenge');
   try {
     return {
       value: new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(start, start + length)),
@@ -80,16 +84,16 @@ export function buildKeyboardInteractiveAuthRequest(username: string): Uint8Arra
 export function parseKeyboardInteractiveChallenge(payload: Uint8Array): KeyboardInteractiveChallenge {
   if (payload[0] !== 60) throw new Error('Malformed SSH keyboard-interactive message type');
   let offset = 1;
-  const name = readString(payload, offset); offset = name.next;
-  const instruction = readString(payload, offset); offset = instruction.next;
-  const language = readString(payload, offset); offset = language.next;
+  const name = readString(payload, offset, MAX_KEYBOARD_INTERACTIVE_TEXT_BYTES); offset = name.next;
+  const instruction = readString(payload, offset, MAX_KEYBOARD_INTERACTIVE_TEXT_BYTES); offset = instruction.next;
+  const language = readString(payload, offset, MAX_KEYBOARD_INTERACTIVE_LANGUAGE_BYTES); offset = language.next;
   const promptCount = readUint32(payload, offset); offset += 4;
   if (promptCount > MAX_KEYBOARD_INTERACTIVE_PROMPTS) {
     throw new Error('SSH keyboard-interactive challenge has too many prompts');
   }
   const prompts: KeyboardInteractivePrompt[] = [];
   for (let index = 0; index < promptCount; index++) {
-    const prompt = readString(payload, offset); offset = prompt.next;
+    const prompt = readString(payload, offset, MAX_KEYBOARD_INTERACTIVE_TEXT_BYTES); offset = prompt.next;
     if (prompt.value.length === 0 || offset >= payload.length || payload[offset] > 1) {
       throw new Error('Malformed SSH keyboard-interactive prompt');
     }
@@ -120,6 +124,39 @@ export function buildKeyboardInteractiveResponse(responses: string[]): Uint8Arra
     count,
     ...responses.map(encodeString),
   );
+}
+
+/**
+ * 校验浏览器/CLI 回传的 auth_response 控制帧；cancelled 返回 null。
+ * 帧来自不可信客户端，必须在写入 SSH 协议前限制数量和长度。
+ */
+export function parseKeyboardInteractiveResponse(
+  value: unknown,
+  expectedId: string,
+  promptCount: number,
+): string[] | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid SSH authentication response');
+  const raw = value as Record<string, unknown>;
+  if (raw.type !== 'auth_response' || raw.id !== expectedId) throw new Error('Invalid SSH authentication response');
+  if (raw.cancelled !== undefined && typeof raw.cancelled !== 'boolean') throw new Error('Invalid SSH authentication response');
+  if (raw.cancelled === true) {
+    if (raw.responses !== undefined) throw new Error('Invalid SSH authentication response');
+    return null;
+  }
+  if (!Array.isArray(raw.responses) || raw.responses.length !== promptCount) {
+    throw new Error('Invalid SSH authentication response');
+  }
+  let total = 0;
+  const responses: string[] = [];
+  for (const response of raw.responses) {
+    if (typeof response !== 'string' || response.length > MAX_KEYBOARD_INTERACTIVE_RESPONSE_LENGTH) {
+      throw new Error('Invalid SSH authentication response');
+    }
+    total += response.length;
+    if (total > MAX_KEYBOARD_INTERACTIVE_TOTAL_RESPONSE_LENGTH) throw new Error('Invalid SSH authentication response');
+    responses.push(response);
+  }
+  return responses;
 }
 
 export function isSupportedPasswordPrompt(

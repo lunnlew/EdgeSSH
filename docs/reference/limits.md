@@ -8,7 +8,7 @@
 | --- | --- |
 | SSH | SSH 2.0、交互式 Shell、PTY、窗口尺寸同步、Keepalive |
 | 密钥交换 | `mlkem768x25519-sha256`（运行时支持时优先）、`curve25519-sha256`、`ecdh-sha2-nistp256`；支持 strict KEX 与服务端发起的会话内 Rekey（重新校验主机密钥） |
-| 密码认证 | password 与单密码提示 keyboard-interactive |
+| 密码认证 | password 与 keyboard-interactive：支持单密码提示自动复用、多轮交互与 MFA（partial success）；网页终端、连接测试、端口转发与 CLI `connect` 提供交互提示 |
 | 私钥 | OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA、ECDSA P-256/P-384/P-521 |
 | 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
 | SSH 证书 | OpenSSH 用户证书：Ed25519、RSA、ECDSA P-256/P-384/P-521；证书内嵌公钥须与私钥匹配；主机证书不支持 |
@@ -27,7 +27,6 @@
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
 - OpenSSH 主机证书（host certificate）。
 - SSH Agent。
-- 多因素或多轮 keyboard-interactive。
 - 多跳 ProxyJump（仅支持单跳公网跳板机）。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。
 - SSH 压缩。
@@ -44,6 +43,7 @@
 - `workers.dev` 和自定义域名均可作为正式入口，使用所选模式的认证保护。
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
+- keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用单跳 ProxyJump 或 Cloudflare Access TCP。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

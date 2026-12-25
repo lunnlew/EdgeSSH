@@ -1,4 +1,5 @@
 import { isInternalTarget, isMeshAddress } from './backend/security.ts';
+import type { KeyboardInteractiveChallenge } from './ssh/auth-password.ts';
 
 export interface SSHPacket {
   length: number;
@@ -70,11 +71,12 @@ export interface SSHByteStream {
   close(): void;
 }
 
-/** 无头跳板机会话将状态与主机密钥确认交还给浏览器。 */
+/** 无头跳板机会话将状态、主机密钥确认与交互验证交还给浏览器。 */
 export interface SSHSessionHooks {
   label?: 'jump' | 'target';
   status?: (event: string, message: string) => void;
   confirmHostKey?: (fingerprint: string, keyType: string, expectedFingerprint?: string) => Promise<boolean>;
+  promptKeyboardInteractive?: (challenge: KeyboardInteractiveChallenge) => Promise<string[] | null>;
 }
 
 export interface TerminalSize {

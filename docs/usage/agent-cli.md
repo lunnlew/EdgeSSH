@@ -88,7 +88,7 @@ edgessh exec HOST_ID --json --timeout 120 --max-output 2097152 -- 'tail -n 200 /
 
 `--` 后是**一个完整命令参数**，按远端用户默认 Shell 解释，不在本地执行。每次 `exec` 都是新的 SSH 连接，不保留上次的 `cd`、变量或 Shell 状态。依赖同一上下文的步骤放进同一个命令，例如 `cd /opt/app && ./check.sh`。
 
-`exec` 不申请 PTY，stdin 立即 EOF，适合 Agent 非交互调用。命令必须为单行，UTF-8 编码后最多 4096 字节，不接受 NUL、回车或换行；多行或较长的脚本先通过 `put` 上传，再执行脚本文件。不适用于需要输入密码、确认或持续从 stdin 读取内容的程序。交互式 `edgessh connect HOST_ID` 仅供用户在真实终端使用，`Ctrl+]` 退出。
+`exec` 不申请 PTY，stdin 立即 EOF，适合 Agent 非交互调用。命令必须为单行，UTF-8 编码后最多 4096 字节，不接受 NUL、回车或换行；多行或较长的脚本先通过 `put` 上传，再执行脚本文件。不适用于需要输入密码、确认或持续从 stdin 读取内容的程序。服务器要求 keyboard-interactive / MFA 交互验证时，`exec` / SFTP 会明确失败，不会等待输入；请让用户在真实终端运行交互式 `edgessh connect HOST_ID`（`Ctrl+]` 退出）或在网页终端完成验证。
 
 ```json
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}

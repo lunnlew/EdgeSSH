@@ -205,7 +205,7 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 - 全屏终端
 - UTF-8 / GB18030 / Big5
 - 密码认证
-- keyboard-interactive
+- keyboard-interactive（含多轮 / MFA 交互验证）
 - OpenSSH / PEM / PKCS#8 私钥认证
 - OpenSSH 用户证书认证（`*-cert-v01@openssh.com`，需与私钥匹配）
 
@@ -582,7 +582,7 @@ Random Encryption Key
 | SSH | SSH 2.0 / Shell / PTY / Resize / Keepalive |
 | SFTP | SFTP v3 |
 | Password | ✅ |
-| keyboard-interactive | ✅ 单密码提示 |
+| keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |
 | RSA | ✅ |
 | ECDSA | ✅ P-256 / P-384 / P-521 |

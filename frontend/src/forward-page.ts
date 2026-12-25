@@ -1,4 +1,5 @@
 import { api, hostCredentials, hostJumpCredentials, toWireJump, type CloudHost, type Credentials, type JumpHostInput } from './cloud-api';
+import { cancelAuthPrompt, promptAuth, readAuthPrompt } from './auth-prompt';
 import './forward-page.css';
 
 const FORWARD_SESSION_STORAGE_KEY = 'edgessh.forwarding-session';
@@ -348,6 +349,7 @@ export class ForwardPage {
         ...(host.jump.keychainId ? { keychainId: host.jump.keychainId } : {}),
         ...(jumpCredentials.password !== undefined ? { password: jumpCredentials.password } : {}),
         ...(jumpCredentials.privateKey !== undefined ? { privateKey: jumpCredentials.privateKey } : {}),
+        ...(jumpCredentials.certificate !== undefined ? { certificate: jumpCredentials.certificate } : {}),
         ...(jumpCredentials.keyPassphrase !== undefined ? { keyPassphrase: jumpCredentials.keyPassphrase } : {}),
         ...(host.jump.fingerprint ? { fingerprint: host.jump.fingerprint } : {}),
       } : undefined;
@@ -372,7 +374,34 @@ export class ForwardPage {
       });
       socket.addEventListener('message', (event) => {
         if (generation !== this.generation || typeof event.data !== 'string') return;
-        const message = JSON.parse(event.data) as { type: string; trusted?: boolean; fingerprint?: string; expectedFingerprint?: string; hop?: 'jump' | 'target' };
+        const message = JSON.parse(event.data) as {
+          type: string; trusted?: boolean; fingerprint?: string; expectedFingerprint?: string;
+          hop?: 'jump' | 'target'; id?: string; name?: string; instruction?: string; prompts?: unknown;
+        };
+        if (message.type === 'auth_prompt') {
+          const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
+          if (!challenge) { this.stop('收到无效的 SSH 验证请求，请重新连接。'); return; }
+          clearTimeout(this.deadline);
+          const isJump = challenge.hop === 'jump';
+          const label = isJump
+            ? `${host.jump?.host ?? '跳板机'}:${host.jump?.port ?? 22}（跳板机）`
+            : `${host.name} (${host.host})`;
+          this.message('等待完成 SSH 交互验证…');
+          void promptAuth(challenge, label).then((responses) => {
+            if (generation !== this.generation || socket.readyState !== WebSocket.OPEN) return;
+            if (responses === null) {
+              socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
+              this.stop('已取消 SSH 交互验证。');
+              return;
+            }
+            socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, responses }));
+            this.message('正在连接 SSH，首次连接请核对主机指纹…');
+            this.deadline = setTimeout(() => this.stop('连接超时，请检查主机后重试。'), 60_000);
+          }).catch(() => {
+            if (generation === this.generation) this.stop('SSH 交互验证失败，请重新连接。');
+          });
+          return;
+        }
         if (message.type === 'host_key' && !message.trusted) {
           if (!message.fingerprint || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(message.fingerprint)) {
             this.stop('收到无效的主机指纹，请重新连接。'); return;
@@ -430,6 +459,7 @@ export class ForwardPage {
     clearTimeout(this.retentionTimer);
     this.retentionTimer = undefined; this.retentionDeadline = undefined;
     this.pendingKey = undefined; this.keyDialog.close();
+    cancelAuthPrompt();
     this.popup?.close(); this.popup = null;
     this.socket?.close(); this.socket = undefined;
     this.sessionId = undefined; this.busy = false; this.ready = false;
@@ -450,6 +480,7 @@ export class ForwardPage {
     this.generation++;
     clearTimeout(this.deadline);
     this.pendingKey = undefined; this.keyDialog.close();
+    cancelAuthPrompt();
     this.popup?.close(); this.popup = null;
     this.socket?.close(); this.socket = undefined;
     this.busy = false;

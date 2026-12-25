@@ -20,6 +20,7 @@ import { attachTerminalHighlights } from './terminal-highlights';
 import { createTerminalTools, type TerminalToolsController } from './terminal-tools';
 import { WebSocketReconnectManager } from './ws-reconnect';
 import type { ReconnectLogEntry } from './ws-reconnect';
+import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from './auth-prompt';
 import './style.css';
 
 type AuthMethod = 'password' | 'publickey';
@@ -83,6 +84,10 @@ interface ServerMessage {
   algorithms?: Record<string, string>;
   url?: string;
   system?: unknown;
+  id?: string;
+  name?: string;
+  instruction?: string;
+  prompts?: unknown;
 }
 
 interface WSSHOptions {
@@ -196,6 +201,7 @@ const EVENT_LABELS: Record<string, Translation> = {
   error: ['错误', 'error'],
   debug: ['调试', 'debug'],
   'host-key': ['主机密钥', 'host key'],
+  auth: ['交互验证', 'auth'],
   sftp: ['文件管理', 'files'],
   system: ['系统', 'system'],
 };
@@ -216,6 +222,7 @@ const SERVER_EVENT_MESSAGES: Record<string, Translation> = {
   keepalive_timeout: ['SSH 保活响应超时', 'SSH keepalive timed out'],
   rekey_started: ['SSH 正在重新交换密钥', 'SSH key re-exchange started'],
   rekey_complete: ['SSH 密钥重新交换完成', 'SSH key re-exchange complete'],
+  auth_interactive: ['等待完成 SSH 交互验证', 'Waiting for SSH interactive verification'],
 };
 
 const SERVER_MESSAGE_TRANSLATIONS: Record<string, string> = {
@@ -230,6 +237,12 @@ const SERVER_MESSAGE_TRANSLATIONS: Record<string, string> = {
   'Invalid terminal size': '终端尺寸无效',
   'Invalid host key fingerprint': '主机密钥指纹无效',
   'SSH authentication failed': 'SSH 认证失败',
+  'Waiting for SSH keyboard-interactive authentication input': '等待用户完成 SSH 交互验证',
+  'SSH keyboard-interactive authentication was cancelled or timed out': 'SSH 交互验证已取消或超时',
+  'Interactive SSH keyboard-interactive authentication requires the interactive terminal': '当前连接方式无法完成 SSH 交互验证，请使用交互式终端',
+  'Too many SSH keyboard-interactive challenge rounds': 'SSH 交互验证轮次过多，已停止连接',
+  'Too many SSH keyboard-interactive authentication rounds': 'SSH 交互验证轮次过多，已停止连接',
+  'SSH authentication requires an unsupported additional factor': '服务器要求不支持的额外认证方式',
   'Host key was not accepted': '主机密钥未被接受',
   'SSH host key signature verification failed': 'SSH 主机密钥签名验证失败',
   'The server does not support SSH 2.0': '服务器不支持 SSH 2.0',
@@ -339,7 +352,17 @@ const ui = {
   rememberHostKeyLabel: element<HTMLElement>('remember-host-key-label'),
   rejectHostKey: element<HTMLButtonElement>('reject-host-key'),
   acceptHostKey: element<HTMLButtonElement>('accept-host-key'),
+  authPromptDialog: element<HTMLDialogElement>('auth-prompt-dialog'),
+  authPromptForm: element<HTMLFormElement>('auth-prompt-form'),
+  authPromptTitle: element<HTMLElement>('auth-prompt-title'),
+  authPromptTarget: element<HTMLElement>('auth-prompt-target'),
+  authPromptDescription: element<HTMLElement>('auth-prompt-description'),
+  authPromptFields: element<HTMLElement>('auth-prompt-fields'),
 };
+
+initAuthPromptDialog(new AuthPromptDialog(
+  ui.authPromptDialog, ui.authPromptForm, ui.authPromptTitle, ui.authPromptTarget, ui.authPromptDescription, ui.authPromptFields,
+));
 
 function updateRevealPasswordButton(): void {
   const revealed = ui.password.type === 'text';
@@ -418,6 +441,8 @@ let initialCommandSent = false;
 let decoder = new TextDecoder('utf-8');
 let resizeFrame = 0;
 let awaitingHostKeyDecision = false;
+let pendingAuthPrompt: { token: number; id: string; socket: WebSocket; generation: number } | null = null;
+let authPromptToken = 0;
 let connectGeneration = 0;
 let authorizationAbort: AbortController | null = null;
 let currentExpectedFingerprint = '';
@@ -1533,12 +1558,18 @@ function configureHostKeyDialog(hostKey: HostKeyPrompt): void {
     : bilingual('信任并继续', 'Trust & continue');
 }
 
+function clearAuthPrompt(): void {
+  pendingAuthPrompt = null;
+  cancelAuthPrompt();
+}
+
 function clearHostKeyPrompt(): void {
   awaitingHostKeyDecision = false;
   pendingHostKey = null;
   pendingHostKeyHop = undefined;
   if (ui.hostKeyDialog.open) ui.hostKeyDialog.close('reject');
   ui.hostKeyDialog.returnValue = '';
+  clearAuthPrompt();
 }
 
 function handleServerMessage(message: ServerMessage): void {
@@ -1581,6 +1612,47 @@ function handleServerMessage(message: ServerMessage): void {
       return;
     }
     event(bilingual('进程监控通道已可用。', 'Process monitor channel is available.'), 'process');
+    return;
+  }
+  if (type === 'auth_prompt') {
+    const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
+    if (!challenge) {
+      event(bilingual('收到无效的 SSH 验证请求。', 'Received an invalid SSH authentication prompt.'), 'protocol', true);
+      socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, 'Invalid authentication prompt');
+      return;
+    }
+    if (pendingAuthPrompt) {
+      event(bilingual('收到重复的 SSH 验证请求。', 'Received a duplicate SSH authentication prompt.'), 'protocol', true);
+      clearAuthPrompt();
+    }
+    const activeSocket = socket;
+    if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return;
+    const token = ++authPromptToken;
+    const isJump = challenge.hop === 'jump';
+    const label = isJump
+      ? (activeJump ? `${activeJump.host}:${activeJump.port}（跳板机）` : '跳板机')
+      : (currentTargetLabel || ui.sessionTitle.textContent || currentTargetKey || 'SSH 目标');
+    pendingAuthPrompt = { token, id: challenge.id, socket: activeSocket, generation: connectGeneration };
+    event(bilingual('服务器要求 SSH 交互验证，请在弹窗中填写。', 'The SSH server requested interactive verification; complete the prompt.'), 'auth');
+    updateConnectionStatus(localized('等待完成 SSH 交互验证…', 'Waiting for SSH interactive verification…'));
+    void promptAuth(challenge, label).then((responses) => {
+      const pending = pendingAuthPrompt;
+      if (!pending || pending.token !== token || pending.socket !== activeSocket) return;
+      pendingAuthPrompt = null;
+      if (activeSocket.readyState !== WebSocket.OPEN) return;
+      if (responses === null) {
+        activeSocket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
+        event(bilingual('已取消 SSH 交互验证。', 'SSH interactive verification cancelled.'), 'auth', true);
+        return;
+      }
+      activeSocket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, responses }));
+      event(bilingual('已提交 SSH 交互验证响应。', 'Submitted SSH interactive verification response.'), 'auth');
+    }).catch(() => {
+      const pending = pendingAuthPrompt;
+      if (!pending || pending.token !== token) return;
+      pendingAuthPrompt = null;
+      event(bilingual('SSH 交互验证失败。', 'SSH interactive verification failed.'), 'auth', true);
+    });
     return;
   }
   if (type === 'host_key') {
@@ -1905,6 +1977,7 @@ async function connect(): Promise<void> {
   initialCommandSent = false;
   pendingHostKey = null;
   awaitingHostKeyDecision = false;
+  clearAuthPrompt();
   decoder = createDecoder(ui.encoding.value);
   ui.sessionTitle.textContent = currentTargetLabel;
   updateConnectionStatus(localized('正在授权 Worker 会话...', 'Authorizing Worker session...'));
@@ -2420,8 +2493,8 @@ async function initialize(): Promise<void> {
   ui.eventMessage.textContent = bilingual('Worker 运行时待命', 'Worker runtime standing by');
   initializeCompatibilityAPI();
   applyURLParameters();
-  // 两个视图共用指纹确认与通知，不能随隐藏的终端容器一起消失。
-  document.body.append(ui.hostKeyDialog, ui.toastRegion);
+  // 两个视图共用指纹确认、交互验证与通知，不能随隐藏的终端容器一起消失。
+  document.body.append(ui.hostKeyDialog, ui.authPromptDialog, ui.toastRegion);
   filePage = new FilePage(ui.fileManagerPanel, {
     connect: async (host) => {
       const loading = applyProfile(host);
