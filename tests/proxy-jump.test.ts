@@ -54,10 +54,41 @@ test('parseConnectMessage rejects unsupported jump shapes', () => {
   const base = { type: 'connect', ...target };
   assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, port: 25 } }));
   assert.throws(() => parseConnectMessage({ ...base, port: 25, jump }));
-  assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, jump } }));
+  assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, jump } }),
+    /Nested jump hosts must be private internal targets/);
   assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, password: undefined } }));
   assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, expectedFingerprint: 'bad' } }));
   assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, authMethod: 'publickey' } }));
+  assert.throws(() => parseConnectMessage({ ...base, host: '8.8.8.8', jump: { ...jump, jump: { ...jump, host: '10.0.0.6' } } }));
+  assert.throws(() => parseConnectMessage({ ...base, jump: { ...jump, host: '10.0.0.6' } }));
+});
+
+const innerJump = {
+  host: '10.0.0.6', port: 2222, username: 'inner', authMethod: 'password',
+  password: 'inner-secret', expectedFingerprint: 'SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
+};
+
+test('parseConnectMessage accepts bounded multi-hop jump chains with private inner hops', () => {
+  const config = parseConnectMessage({ type: 'connect', ...target, jump: { ...jump, jump: innerJump } });
+  assert.equal(config.jump?.host, jump.host);
+  assert.equal(config.jump?.jump?.host, '10.0.0.6');
+  assert.equal(config.jump?.jump?.password, 'inner-secret');
+  assert.equal(config.jump?.jump?.port, 2222);
+  assert.equal(config.jump?.jump?.jump, undefined);
+
+  assert.throws(() => parseConnectMessage({
+    ...{ type: 'connect', ...target },
+    jump: { ...jump, jump: { ...innerJump, host: '100.96.0.2' } },
+  }), /Nested jump hosts must be private internal targets/);
+  assert.throws(() => parseConnectMessage({
+    ...{ type: 'connect', ...target },
+    jump: { ...jump, jump: { ...innerJump, host: '10.0.0.5', port: 2200 } },
+  }), /loop/);
+
+  let chain: any = innerJump;
+  for (let depth = 0; depth < 3; depth++) chain = { ...innerJump, host: `10.0.0.${7 + depth}`, port: 2200 + depth, jump: chain };
+  assert.throws(() => parseConnectMessage({ type: 'connect', ...target, jump: { ...jump, jump: chain } }),
+    /Too many jump hosts/);
 });
 
 function fixture() {
@@ -75,10 +106,12 @@ function fixture() {
     return statement;
   };
   const env = { ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'), DB: { prepare } };
-  const request = async (method: string, path: string, body?: unknown) =>
-    hostsRoute(new Request(`https://example.com${path}`, {
+  const request = async (method: string, path: string, body?: unknown) => {
+    const url = new URL(`https://example.com${path}`);
+    return hostsRoute(new Request(url, {
       method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
-    }), env, 'owner', path);
+    }), env, 'owner', url.pathname);
+  };
   return { env, request };
 }
 
@@ -110,4 +143,44 @@ test('hostsRoute stores jump credentials encrypted and never exposes them in met
 
   await assert.rejects(() => request('POST', '/api/hosts', { ...payload, host: '8.8.8.8' }),
     /使用跳板机时，内网主机必须是私网 IP 或内部域名/);
+});
+
+test('hostsRoute stores and resolves multi-hop jump credentials per hop', async () => {
+  const { request } = fixture();
+  const payload = {
+    name: '深层内网', group: '家庭', host: '10.0.0.5', port: 2200, username: 'ubuntu',
+    authMethod: 'publickey', privateKey: target.privateKey, fingerprint: target.expectedFingerprint,
+    jump: {
+      host: 'jump.example.com', port: 2222, username: 'ops', authMethod: 'password',
+      password: 'outer-secret', fingerprint: jump.expectedFingerprint,
+      jump: {
+        host: '10.0.0.6', port: 2223, username: 'inner', authMethod: 'password',
+        password: 'inner-secret', fingerprint: innerJump.expectedFingerprint,
+      },
+    },
+  };
+  const created = await request('POST', '/api/hosts', payload);
+  assert.equal(created.status, 201);
+  const { host } = await created.json() as any;
+  assert.equal(host.jump.host, 'jump.example.com');
+  assert.equal(host.jump.jump.host, '10.0.0.6');
+  assert.equal(host.jump.jump.hasCredential, true);
+  assert.equal('password' in host.jump, false);
+  assert.equal('password' in host.jump.jump, false);
+  assert.equal(JSON.stringify(host).includes('secret'), false);
+
+  const list = await (await request('GET', '/api/hosts')).json() as any;
+  assert.equal(list.hosts[0].jump.jump.host, '10.0.0.6');
+  assert.equal(JSON.stringify(list).includes('secret'), false);
+
+  assert.equal((await (await request('POST', `/api/hosts/${host.id}/jump-credentials`)).json()).password, 'outer-secret');
+  assert.equal((await (await request('POST', `/api/hosts/${host.id}/jump-credentials?hop=1`)).json()).password, 'inner-secret');
+  assert.deepEqual(await (await request('POST', `/api/hosts/${host.id}/jump-credentials?hop=9`)).json(), {});
+
+  await assert.rejects(() => request('POST', '/api/hosts', {
+    ...payload, jump: { ...payload.jump, jump: { ...payload.jump.jump, host: '8.8.8.8' } },
+  }), /上游跳板机必须是私网 IP 或内部域名/);
+  await assert.rejects(() => request('POST', '/api/hosts', {
+    ...payload, jump: { ...payload.jump, host: '10.0.0.7' },
+  }), /第一跳跳板机必须是公网主机/);
 });

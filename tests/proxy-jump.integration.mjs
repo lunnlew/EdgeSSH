@@ -112,3 +112,111 @@ test('single-hop ProxyJump: headless jump SSH carries target SSH over direct-tcp
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+
+test('multi-hop ProxyJump: two jump SSH sessions chain direct-tcpip channels to the target', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-multihop-'));
+  const outerKey = join(directory, 'outer-jump-key');
+  const innerKey = join(directory, 'inner-jump-key');
+  const targetKey = join(directory, 'target-host-key');
+  const userKey = join(directory, 'user-key');
+  for (const key of [outerKey, innerKey, targetKey, userKey]) {
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
+  }
+  const privateKey = await readFile(userKey, 'utf8');
+  const outerServer = await sshFixture(await readFile(outerKey), directory, { forwardToLoopback: true });
+  const innerServer = await sshFixture(await readFile(innerKey), directory, { forwardToLoopback: true });
+  const targetServer = await sshFixture(await readFile(targetKey), directory);
+
+  const messages = [];
+  const ws = {
+    readyState: WebSocket.OPEN,
+    send(value) { messages.push(typeof value === 'string' ? JSON.parse(value) : value); },
+    close() { this.readyState = WebSocket.CLOSED; },
+  };
+  const outerEvents = [];
+  const innerEvents = [];
+  let outerSocket;
+  let outerSession;
+  let innerSession;
+  let targetSession;
+  try {
+    const outerConfig = parseConnectMessage({
+      type: 'connect', host: 'jump.example.com', port: outerServer.port, username: 'ops',
+      authMethod: 'publickey', privateKey, expectedFingerprint: fingerprintOf(outerKey),
+      cols: 120, rows: 40, mode: 'forward',
+    });
+    const innerConfig = parseConnectMessage({
+      type: 'connect', host: '172.30.0.20', port: innerServer.port, username: 'ops',
+      authMethod: 'publickey', privateKey, expectedFingerprint: fingerprintOf(innerKey),
+      cols: 120, rows: 40, mode: 'forward',
+    });
+    const targetConfig = parseConnectMessage({
+      type: 'connect', host: '172.30.0.50', port: targetServer.port, username: 'root',
+      authMethod: 'publickey', privateKey, expectedFingerprint: fingerprintOf(targetKey),
+      cols: 120, rows: 40, mode: 'exec', command: 'echo multihop-ok',
+      jump: {
+        host: 'jump.example.com', port: outerServer.port, username: 'ops', authMethod: 'publickey', privateKey,
+        expectedFingerprint: fingerprintOf(outerKey),
+        jump: {
+          host: '172.30.0.20', port: innerServer.port, username: 'ops', authMethod: 'publickey', privateKey,
+          expectedFingerprint: fingerprintOf(innerKey),
+        },
+      },
+    });
+    assert.equal(targetConfig.jump?.jump?.host, '172.30.0.20');
+
+    outerSocket = createConnection(outerServer.port, '127.0.0.1');
+    await once(outerSocket, 'connect');
+    const outerStream = {
+      readable: Readable.toWeb(outerSocket),
+      writable: Writable.toWeb(outerSocket),
+      close() { outerSocket.destroy(); },
+    };
+    outerSession = new SSHSession(null, outerStream, outerConfig, {
+      label: 'jump', hopIndex: 1,
+      status: (event, message) => outerEvents.push({ event, message }),
+      confirmHostKey: async () => true,
+    });
+    await outerSession.start();
+    await outerSession.ready;
+    assert.equal(outerEvents.some((item) => item.event === 'authenticating'), true);
+
+    const innerForward = await outerSession.openForward(innerServer.port, '172.30.0.20', { idleTimeoutMs: 0 });
+    innerSession = new SSHSession(null, new ChannelByteStream(innerForward), innerConfig, {
+      label: 'jump', hopIndex: 2,
+      status: (event, message) => innerEvents.push({ event, message }),
+      confirmHostKey: async () => true,
+    });
+    await innerSession.start();
+    await innerSession.ready;
+    assert.equal(innerEvents.some((item) => item.event === 'authenticating'), true);
+
+    const targetForward = await innerSession.openForward(targetServer.port, '172.30.0.50', { idleTimeoutMs: 0 });
+    const { jump: _jump1, ...targetConnect } = targetConfig;
+    const { jump: _jump2, ...targetSessionConfig } = targetConnect;
+    targetSession = new SSHSession(ws, new ChannelByteStream(targetForward), targetSessionConfig);
+    await targetSession.start();
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('multi-hop ProxyJump exec timed out')), 20_000);
+      const check = () => {
+        if (messages.some((item) => item.type === 'exec_result')) { clearTimeout(timer); resolve(); }
+        else if (messages.some((item) => item.type === 'error')) { clearTimeout(timer); reject(new Error(JSON.stringify(messages.find((item) => item.type === 'error')))); }
+        else setTimeout(check, 20);
+      };
+      check();
+    });
+    const stdout = messages.filter((item) => item.type === 'exec_output' && item.stream === 'stdout')
+      .map((item) => Buffer.from(item.data, 'base64').toString()).join('');
+    assert.equal(stdout.trim(), 'multihop-ok');
+    assert.equal(messages.find((item) => item.type === 'exec_result')?.exitCode, 0);
+  } finally {
+    targetSession?.close(true);
+    innerSession?.close(true);
+    outerSession?.close(true);
+    await outerServer.close();
+    await innerServer.close();
+    await targetServer.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

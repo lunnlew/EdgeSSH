@@ -65,7 +65,10 @@ export interface JumpConnectionConfig {
   keyPassphrase?: string;
   expectedFingerprint?: string;
   hostCaKey?: string;
+  jump?: JumpConnectionConfig;
 }
+
+export const MAX_JUMP_HOPS = 4;
 
 /** Socket 与 direct-tcpip 通道均可提供的双向字节流。 */
 export interface SSHByteStream {
@@ -77,6 +80,7 @@ export interface SSHByteStream {
 /** 无头跳板机会话将状态、主机密钥确认与交互验证交还给浏览器。 */
 export interface SSHSessionHooks {
   label?: 'jump' | 'target';
+  hopIndex?: number;
   status?: (event: string, message: string) => void;
   confirmHostKey?: (fingerprint: string, keyType: string, expectedFingerprint?: string) => Promise<boolean>;
   promptKeyboardInteractive?: (challenge: KeyboardInteractiveChallenge) => Promise<string[] | null>;
@@ -165,12 +169,19 @@ function isValidHost(host: string): boolean {
   return HOST_RE.test(bare);
 }
 
-function parseJumpConfig(value: unknown): JumpConnectionConfig {
+function parseJumpConfig(value: unknown, depth = 0): JumpConnectionConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid jump host configuration');
+  if (depth >= MAX_JUMP_HOPS) throw new Error(`Too many jump hosts (max ${MAX_JUMP_HOPS})`);
   const raw = value as Record<string, unknown>;
-  if ('jump' in raw) throw new Error('Nested jump hosts are not supported');
-  const base = parseConnectMessage({ type: 'connect', ...raw, cols: 120, rows: 40 });
+  const { jump: nestedRaw, ...baseRaw } = raw;
+  const base = parseConnectMessage({ type: 'connect', ...baseRaw, cols: 120, rows: 40 });
   if (base.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+  if (depth === 0) {
+    if (isInternalTarget(base.host) || isMeshAddress(base.host)) throw new Error('The first jump host must be a public address');
+  } else if (!isInternalTarget(base.host) || isMeshAddress(base.host)) {
+    throw new Error('Nested jump hosts must be private internal targets');
+  }
+  const nested = nestedRaw !== undefined ? parseJumpConfig(nestedRaw, depth + 1) : undefined;
   return {
     host: base.host, port: base.port, username: base.username, authMethod: base.authMethod,
     ...(base.password !== undefined ? { password: base.password } : {}),
@@ -180,6 +191,7 @@ function parseJumpConfig(value: unknown): JumpConnectionConfig {
     ...(base.keyPassphrase !== undefined ? { keyPassphrase: base.keyPassphrase } : {}),
     ...(base.expectedFingerprint !== undefined ? { expectedFingerprint: base.expectedFingerprint } : {}),
     ...(base.hostCaKey !== undefined ? { hostCaKey: base.hostCaKey } : {}),
+    ...(nested ? { jump: nested } : {}),
   };
 }
 
@@ -233,6 +245,12 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     if (isMeshAddress(host)) throw new Error('Use either Mesh or a jump host, not both');
     if (!isInternalTarget(host)) throw new Error('Jump host requires a private internal target');
     if (raw.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+    const seen = new Set<string>([`${host.toLowerCase()}:${raw.port}`]);
+    for (let hop: JumpConnectionConfig | undefined = jump; hop; hop = hop.jump) {
+      const key = `${hop.host.toLowerCase()}:${hop.port}`;
+      if (seen.has(key)) throw new Error('Jump host chain contains a loop');
+      seen.add(key);
+    }
   }
 
   return {

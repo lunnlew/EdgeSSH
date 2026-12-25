@@ -1,5 +1,5 @@
 import { connect } from 'cloudflare:sockets';
-import { parseConnectMessage, type Env, type SSHByteStream, type SSHConnectionConfig, type SSHSessionHooks } from '../types';
+import { MAX_JUMP_HOPS, parseConnectMessage, type Env, type JumpConnectionConfig, type SSHByteStream, type SSHConnectionConfig, type SSHSessionHooks } from '../types';
 import { assertPublicTarget, isInternalTarget, isMeshAddress, toSocketHostname } from './security';
 import { createTicket, verifyTicket } from './security';
 import { SSHSession, SSHAuthDefectError } from './session';
@@ -67,7 +67,7 @@ export class SSHSessionDO implements DurableObject {
   private readonly state: DurableObjectState;
   private readonly env: Env;
   private readonly sessions = new Map<WebSocket, SSHSession>();
-  private readonly jumpSessions = new Map<WebSocket, SSHSession>();
+  private readonly jumpSessions = new Map<WebSocket, SSHSession[]>();
   private readonly pendingJumpHostKeys = new Map<WebSocket, PendingJumpHostKey>();
   private readonly pendingJumpAuthPrompts = new Map<WebSocket, PendingJumpAuthPrompt>();
   private nextJumpAuthPromptId = 0;
@@ -274,20 +274,31 @@ export class SSHSessionDO implements DurableObject {
       ws.serializeAttachment({ role: 'main', phase: 'connecting' } satisfies MainAttachment);
       this.clearDeadline(ws);
       if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
-      if (config.keychainId || config.jump?.keychainId) {
+      const jumpChain = this.jumpChain(config.jump);
+      if (jumpChain.length > MAX_JUMP_HOPS) throw new Error(`Too many jump hosts (max ${MAX_JUMP_HOPS})`);
+      const keychainTargets = [config, ...jumpChain];
+      if (keychainTargets.some((target) => target.keychainId)) {
         const accountId = await this.state.storage.get<string>('account-id');
         // 使用票据绑定的工作区取密钥，浏览器只发送引用，不能指定其他账户。
-        // 两层凭据独立读取，并行执行以缩短首包延迟。
-        await Promise.all([
-          this.resolveKeychain(config, accountId!),
-          config.jump ? this.resolveKeychain(config.jump, accountId!) : Promise.resolve(),
-        ]);
+        // 各跳凭据独立读取，并行执行以缩短首包延迟。
+        await Promise.all(keychainTargets
+          .filter((target) => target.keychainId)
+          .map((target) => this.resolveKeychain(target, accountId!)));
         this.assertConnectionActive(ws, pending);
       }
-      const jump = config.jump;
+      const jump = jumpChain[0];
       if (jump) {
         if (!isInternalTarget(config.host)) throw new Error('Jump host requires a private internal target');
         if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+        for (let index = 0; index < jumpChain.length; index++) {
+          const hop = jumpChain[index];
+          if (hop.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+          if (index === 0) {
+            if (isInternalTarget(hop.host) || isMeshAddress(hop.host)) throw new Error('The first jump host must be a public address');
+          } else if (!isInternalTarget(hop.host) || isMeshAddress(hop.host)) {
+            throw new Error('Nested jump hosts must be private internal targets');
+          }
+        }
       }
       const viaMesh = Boolean(this.env.MESH) && isMeshAddress(config.host);
       const [targetAddresses, jumpAddresses] = await Promise.all([
@@ -296,7 +307,7 @@ export class SSHSessionDO implements DurableObject {
       ]);
       this.assertConnectionActive(ws, pending);
       this.sendStatus(ws, 'tcp_connecting', jump
-        ? `Connecting to jump ${toSocketHostname(jump.host)}:${jump.port} → ${config.host}:${config.port}`
+        ? `Connecting to jump${jumpChain.length > 1 ? ` 1/${jumpChain.length}` : ''} ${toSocketHostname(jump.host)}:${jump.port} → ${config.host}:${config.port}`
         : `Connecting to ${toSocketHostname(config.host)}:${config.port}`);
 
       // Connect to the exact address that passed SSRF validation. Keeping the
@@ -305,34 +316,48 @@ export class SSHSessionDO implements DurableObject {
       if (jump) {
         const jumpSocket = await this.openVerifiedAddress(jumpAddresses, jump.port, pending);
         this.assertConnectionActive(ws, pending, jumpSocket);
-        const jumpConfig: SSHConnectionConfig = {
-          type: 'connect', host: jump.host, port: jump.port,
-          username: jump.username, authMethod: jump.authMethod,
-          ...(jump.password !== undefined ? { password: jump.password } : {}),
-          ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
-          ...(jump.certificate !== undefined ? { certificate: jump.certificate } : {}),
-          ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
-          expectedFingerprint: jump.expectedFingerprint,
-          ...(jump.hostCaKey !== undefined ? { hostCaKey: jump.hostCaKey } : {}),
-          cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
-        };
-        const jumpHooks: SSHSessionHooks = {
-          label: 'jump',
-          status: (event, message) => this.sendStatus(ws, event, message, 'jump'),
-          confirmHostKey: (fingerprint, keyType, expectedFingerprint) =>
-            this.confirmJumpHostKey(ws, fingerprint, keyType, expectedFingerprint),
-          promptKeyboardInteractive: (challenge) => this.promptJumpKeyboardInteractive(ws, challenge),
-        };
-        const jumpSession = new SSHSession(null, jumpSocket, jumpConfig, jumpHooks);
-        this.jumpSessions.set(ws, jumpSession);
-        await jumpSession.start();
-        await jumpSession.ready;
-        this.assertConnectionActive(ws, pending, jumpSocket);
-        const forward = await jumpSession.openForward(config.port, config.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
-        this.assertConnectionActive(ws, pending, jumpSocket);
-        this.sendStatus(ws, 'forward_opened', `Jump tunnel opened to ${config.host}:${config.port}`, 'jump');
+        const jumpSessions: SSHSession[] = [];
+        let stream: SSHByteStream = jumpSocket;
+        for (let index = 0; index < jumpChain.length; index++) {
+          const hop = jumpChain[index];
+          const hopIndex = index + 1;
+          const jumpConfig: SSHConnectionConfig = {
+            type: 'connect', host: hop.host, port: hop.port,
+            username: hop.username, authMethod: hop.authMethod,
+            ...(hop.password !== undefined ? { password: hop.password } : {}),
+            ...(hop.privateKey !== undefined ? { privateKey: hop.privateKey } : {}),
+            ...(hop.certificate !== undefined ? { certificate: hop.certificate } : {}),
+            ...(hop.keyPassphrase !== undefined ? { keyPassphrase: hop.keyPassphrase } : {}),
+            expectedFingerprint: hop.expectedFingerprint,
+            ...(hop.hostCaKey !== undefined ? { hostCaKey: hop.hostCaKey } : {}),
+            cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
+          };
+          const jumpHooks: SSHSessionHooks = {
+            label: 'jump',
+            hopIndex,
+            status: (event, message) => this.sendStatus(ws, event, message, 'jump', hopIndex),
+            confirmHostKey: (fingerprint, keyType, expectedFingerprint) =>
+              this.confirmJumpHostKey(ws, fingerprint, keyType, expectedFingerprint, hopIndex),
+            promptKeyboardInteractive: (challenge) => this.promptJumpKeyboardInteractive(ws, challenge, hopIndex),
+          };
+          const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks);
+          jumpSessions.push(jumpSession);
+          this.jumpSessions.set(ws, jumpSessions);
+          await jumpSession.start();
+          await jumpSession.ready;
+          this.assertConnectionActive(ws, pending, jumpSocket);
+          const next = jumpChain[index + 1] ?? config;
+          const forward = await jumpSession.openForward(next.port, next.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+          this.assertConnectionActive(ws, pending, jumpSocket);
+          this.sendStatus(ws, 'forward_opened',
+            jumpChain.length > 1
+              ? `Jump ${hopIndex}/${jumpChain.length} tunnel opened to ${next.host}:${next.port}`
+              : `Jump tunnel opened to ${next.host}:${next.port}`,
+            'jump', hopIndex);
+          stream = new ChannelByteStream(forward);
+        }
         pending.socket = undefined;
-        socket = new ChannelByteStream(forward);
+        socket = stream;
       } else {
         socket = await this.openVerifiedAddress(targetAddresses, config.port, pending, viaMesh);
         this.assertConnectionActive(ws, pending, socket as Socket);
@@ -408,8 +433,14 @@ export class SSHSessionDO implements DurableObject {
     }
   }
 
-  private sendStatus(ws: WebSocket, event: string, message: string, hop?: 'jump' | 'target'): void {
-    try { ws.send(JSON.stringify({ type: 'status', event, message, ...(hop ? { hop } : {}) })); } catch { /* already closed */ }
+  private jumpChain(jump?: JumpConnectionConfig): JumpConnectionConfig[] {
+    const chain: JumpConnectionConfig[] = [];
+    for (let hop = jump; hop; hop = hop.jump) chain.push(hop);
+    return chain;
+  }
+
+  private sendStatus(ws: WebSocket, event: string, message: string, hop?: 'jump' | 'target', hopIndex?: number): void {
+    try { ws.send(JSON.stringify({ type: 'status', event, message, ...(hop ? { hop } : {}), ...(hopIndex ? { hopIndex } : {}) })); } catch { /* already closed */ }
   }
 
   private confirmJumpHostKey(
@@ -417,6 +448,7 @@ export class SSHSessionDO implements DurableObject {
     fingerprint: string,
     keyType: string,
     expectedFingerprint?: string,
+    hopIndex = 1,
   ): Promise<boolean> {
     if (this.pendingJumpHostKeys.has(ws)) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
@@ -431,7 +463,7 @@ export class SSHSessionDO implements DurableObject {
       const timeout = setTimeout(() => finish(false), 30_000);
       this.pendingJumpHostKeys.set(ws, { fingerprint, timeout, resolve: finish });
       try {
-        ws.send(JSON.stringify({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint, hop: 'jump' }));
+        ws.send(JSON.stringify({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint, hop: 'jump', hopIndex }));
       } catch {
         finish(false);
       }
@@ -441,6 +473,7 @@ export class SSHSessionDO implements DurableObject {
   private promptJumpKeyboardInteractive(
     ws: WebSocket,
     challenge: KeyboardInteractiveChallenge,
+    hopIndex = 1,
   ): Promise<string[] | null> {
     if (this.pendingJumpAuthPrompts.has(ws)) return Promise.resolve(null);
     return new Promise<string[] | null>((resolve) => {
@@ -463,6 +496,7 @@ export class SSHSessionDO implements DurableObject {
           instruction: challenge.instruction,
           prompts: challenge.prompts.map((prompt) => ({ text: prompt.text, echo: prompt.echo })),
           hop: 'jump',
+          hopIndex,
         }));
       } catch {
         finish(null);
@@ -749,8 +783,11 @@ export class SSHSessionDO implements DurableObject {
     // 先关闭内层会话（经 direct-tcpip 发 CHANNEL_CLOSE），再关闭跳板机连接。
     this.sessions.get(ws)?.close(true);
     this.sessions.delete(ws);
-    this.jumpSessions.get(ws)?.close(true);
-    this.jumpSessions.delete(ws);
+    const jumpSessions = this.jumpSessions.get(ws);
+    if (jumpSessions) {
+      for (let index = jumpSessions.length - 1; index >= 0; index--) jumpSessions[index].close(true);
+      this.jumpSessions.delete(ws);
+    }
   }
 
   private forwardingRetentionDeadline(session = this.forwarding.currentSession()): number | undefined {

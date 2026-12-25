@@ -4,6 +4,7 @@ export interface AuthPromptChallenge {
   instruction: string;
   prompts: { text: string; echo: boolean }[];
   hop?: 'jump' | 'target';
+  hopIndex?: number;
 }
 
 const AUTH_PROMPT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -16,6 +17,8 @@ export function readAuthPrompt(message: Record<string, unknown>): AuthPromptChal
   if (typeof message.name !== 'string' || message.name.length > MAX_AUTH_PROMPT_TEXT) return null;
   if (typeof message.instruction !== 'string' || message.instruction.length > MAX_AUTH_PROMPT_TEXT) return null;
   if (message.hop !== undefined && message.hop !== 'jump' && message.hop !== 'target') return null;
+  if (message.hopIndex !== undefined && (typeof message.hopIndex !== 'number' || !Number.isInteger(message.hopIndex)
+    || message.hopIndex < 1 || message.hopIndex > 32)) return null;
   if (!Array.isArray(message.prompts) || message.prompts.length < 1 || message.prompts.length > MAX_AUTH_PROMPTS) return null;
   const prompts: AuthPromptChallenge['prompts'] = [];
   for (const item of message.prompts) {
@@ -31,6 +34,7 @@ export function readAuthPrompt(message: Record<string, unknown>): AuthPromptChal
     instruction: message.instruction,
     prompts,
     ...(message.hop ? { hop: message.hop as 'jump' | 'target' } : {}),
+    ...(message.hopIndex !== undefined ? { hopIndex: message.hopIndex as number } : {}),
   };
 }
 

@@ -55,7 +55,7 @@
 
 ## CLI / Agent 调用
 
-本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，支持直连公网、Cloudflare Mesh 与单跳 ProxyJump 主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权签发 CLI 令牌，`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
+本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，支持直连公网、Cloudflare Mesh 与多跳 ProxyJump（最多 4 跳）主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权签发 CLI 令牌，`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
 
 ```sh
 npm --prefix cli ci
@@ -66,7 +66,7 @@ edgessh exec "主机名" --json -- 'uname -a'
 edgessh get "主机名" /var/log/app.log ./app.log
 ```
 
-支持交互终端、目录查看、上传下载、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取跳板机凭据、分别确认并固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定跳板机指纹）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、上传下载、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -168,16 +168,16 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 
 Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网，也不需要 Cloudflare Access TCP 应用。自动创建节点需要额外的 `MESH_API_TOKEN`；未配置时该选项不显示，仍可手动添加已有 Mesh IP 的主机。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
 
-### 公网跳板机 → 内网主机（单跳 ProxyJump）
+### 公网跳板机 → 内网主机（ProxyJump，最多 4 跳）
 
-不安装 Mesh 客户端时，可在「连接方式」选择「公网跳板机 → 内网主机」，通过一台公网 SSH 跳板机进入内网：
+不安装 Mesh 客户端时，可在「连接方式」选择「公网跳板机 → 内网主机」，通过公网 SSH 跳板机（可选最多 3 台上游跳板机，链路最多 4 跳）进入内网：
 
 1. 内网目标填私网 IP 字面量（如 `10.0.0.5`、`192.168.1.20`）或 `.internal` / `.local` / `.localhost` 域名，端口可填任意非 25 的 1–65535 值（例如 `2200`、`2222`）。
-2. 跳板机填公网 IP / 域名及独立的 SSH 端口、用户名、凭据、可选指纹与可选主机 CA 公钥；跳板机凭据同样由 Worker 用 AES-256-GCM 加密后存入 D1，列表与编辑接口只返回 `hasCredential`。
-3. Worker 只对跳板机做公网 SSRF 校验并拨号，完成第一层 SSH 握手后，把内网目标作为单条 `direct-tcpip` 通道参数交给跳板机，再在该通道内完成第二层 SSH 握手；**Worker 自身从不 TCP 拨号私网地址**，终端、文件管理、进程监控与端口转发都跑在第二层 SSH 上。
-4. 两层主机身份独立校验：若未固定指纹且服务器未提供通过 CA 验证的主机证书，浏览器会先弹出「（跳板机）」指纹确认，再弹出目标机指纹确认，均通过后才发送对应凭据。跳板机确认的指纹不会写进目标机信任列表；目标机与跳板机可各自配置主机 CA 公钥验证主机证书。
+2. 第一跳跳板机填公网 IP / 域名及独立的 SSH 端口、用户名、凭据、可选指纹与可选主机 CA 公钥；需要多跳时点「添加上游跳板机」逐跳填写后续私网跳板机（最多共 4 跳，链中不得重复 `host:port`）。每跳凭据都由 Worker 用 AES-256-GCM 加密后存入 D1，列表与编辑接口只返回 `hasCredential`，凭据按 `hop` 索引读取。
+3. Worker 只对第一跳做公网 SSRF 校验并拨号；完成该跳 SSH 握手后，把下一跳（或目标）作为单条 `direct-tcpip` 通道参数交给已认证跳板机，再在其上建立下一跳 SSH 会话，依此类推；**Worker 自身从不 TCP 拨号后续私网地址**，终端、文件管理、进程监控与端口转发都跑在最内层目标 SSH 上。
+4. 每跳与目标主机身份独立校验：若未固定指纹且服务器未提供通过 CA 验证的主机证书，浏览器会按第一跳 → 上游跳板机…… → 目标的顺序逐个弹出指纹确认（消息带 1 起始 `hopIndex`），均通过后才发送对应凭据。任一跳确认的指纹不会污染其他跳的信任列表；每跳与目标可各自配置主机 CA 公钥验证主机证书。
 
-跳板机侧建议在 `/etc/ssh/sshd_config` 用 `AllowTcpForwarding yes` 配合 `PermitOpen "10.0.0.5:2200 10.0.0.6:2222"` 限定可转发目标，避免跳板机被当成开放式内网扫描代理。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机-单跳-proxyjump)。
+每跳跳板机都建议在 `/etc/ssh/sshd_config` 用 `AllowTcpForwarding yes` 配合 `PermitOpen` 限定可转发目标，避免跳板机被当成开放式内网扫描代理；多跳时只需在向导里点「添加上游跳板机」，后续跳与目标必须是私网地址。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机proxyjump)。
 
 ### 密钥链
 
@@ -489,7 +489,7 @@ Worker 会解析目标主机并拒绝私人、回环、链路本地等非公网�
 **目标地址限制有两个明确的例外，均不改变 Worker 只对公网建立 TCP 连接的原则：**
 
 1. **Cloudflare Mesh 地址 `100.96.0.0/12`**（该段属于 CGNAT `100.64/10`，默认被判为私有）：仅当 Worker 启用了 Workers VPC `MESH` 绑定时才放行，且只接受 IPv4 字面量、不经过公网 DNS 解析，由 `env.MESH.connect()` 直连。可达范围为本 Cloudflare 账户 Mesh 网络内的全部节点与设备（不限于向导创建的节点），端口沿用普通连接的 1–65535 校验（排除 25）。若不需要 Mesh，可不配置 `MESH` 绑定，此时该类地址一律拒绝。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
-2. **公网跳板机后的内网目标（单跳 ProxyJump）**：Worker 用 `assertPublicTarget()` 校验并只拨号**跳板机公网地址**；内网目标仅作为 `direct-tcpip` 通道参数发送给已认证的跳板机，Worker 不会解析或连接该地址。内网目标被限制为私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名（不能是 Mesh 地址或公网地址），内外两层端口各按 1–65535 校验（排除 25），两层主机指纹独立确认，凭据加密存储且列表接口不回传。剩余风险是跳板机被允许向内网 SSH 端口发起转发，建议在跳板机 `sshd_config` 用 `PermitOpen` 白名单收敛。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机-单跳-proxyjump)。
+2. **公网跳板机后的内网目标（ProxyJump，最多 4 跳）**：Worker 用 `assertPublicTarget()` 校验并只拨号**第一跳公网地址**；后续跳板机与最终目标都必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名（不能是 Mesh 地址或公网地址），只作为上一层已认证会话的 `direct-tcpip` 通道参数逐级传递，Worker 不解析或直接连接。链中每一跳端口按 1–65535 校验（排除 25），禁止重复 `host:port` 形成回环，最多 4 跳。每一跳与目标都独立完成 SSH KEX、认证、主机指纹/主机证书校验，消息带 1 起始的 `hopIndex`；凭据逐跳加密存储，列表接口不回传，`/api/hosts/{id}/jump-credentials?hop=N` 按需取第 N 跳（0 起始）。链路关闭时反向依次关闭内层会话；任一跳故障或取消会清理整条链路。剩余风险是各跳被允许向内网发起转发，建议逐跳用 `PermitOpen` 白名单收敛。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机proxyjump)。
 
 地理定位服务只接收公网 IP：Mesh 主机使用连接器 `origin_ip`，跳板机主机使用跳板机公网地址，私网目标地址永不外发。
 
@@ -599,7 +599,7 @@ Random Encryption Key
 | HTTP Port Forward | ✅ |
 | Multiple Admins | ❌ |
 | SCP | ❌ |
-| ProxyJump (单跳公网跳板机) | ✅ |
+| ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |
 | SSH Agent | ❌ |
 | Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
 

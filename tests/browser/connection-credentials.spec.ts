@@ -9,7 +9,7 @@ type Credentials = { privateKey?: string; keychainId?: string; keyPassphrase?: s
 
 async function fixture(page: Page, credentials: Credentials = { keychainId: keyId, keyPassphrase: passphrase },
   result: 'ready' | 'changed-key' | 'closed' | 'certificate-key' = 'ready',
-  connection: { hostCaKey?: string } = {}) {
+  connection: { hostCaKey?: string; jump?: any } = {}) {
   const host = {
     id: 'alpha', name: 'Tokyo production', host: '192.0.2.10', port: 22, username: 'deploy',
     group: '测试主机', authMethod: 'publickey', keychainId: credentials.keychainId,
@@ -17,16 +17,22 @@ async function fixture(page: Page, credentials: Credentials = { keychainId: keyI
     ...(connection.hostCaKey ? { hostCaKey: connection.hostCaKey } : {}),
     initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8',
     fingerprint: result === 'changed-key' ? fingerprint : '',
+    ...(connection.jump ? { jump: connection.jump } : {}),
     location: null, system: null, hasCredential: true, updatedAt: 1,
   };
   const connections: any[] = [];
   const decisions: any[] = [];
   const writes: any[] = [];
   await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
     const method = route.request().method();
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts' && method === 'GET') return route.fulfill({ json: { hosts: [host] } });
+    if (path.endsWith('/jump-credentials')) {
+      const hop = Number(url.searchParams.get('hop') ?? 0);
+      return route.fulfill({ json: hop === 0 ? { password: 'outer-jump-pass' } : { password: 'inner-jump-pass' } });
+    }
     if (path.endsWith('/credentials')) return route.fulfill({ json: credentials });
     if (path.startsWith('/api/hosts') && (method === 'POST' || method === 'PUT')) {
       writes.push(route.request().postDataJSON());
@@ -176,6 +182,56 @@ test('主机与快速连接支持主机 CA 公钥并接受 CA 验证的主机证
   expect(f.writes[1]).toMatchObject({ privateKey, hostCaKey });
   await expect(page.locator('#metric-host-key')).toHaveAttribute('title', changedFingerprint);
   await expect(page.locator('#host-key-dialog')).not.toHaveAttribute('open', '');
+});
+
+test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增并在保存时保持嵌套结构', async ({ page }) => {
+  const outerFingerprint = `SHA256:${'D'.repeat(43)}`;
+  const innerFingerprint = `SHA256:${'E'.repeat(43)}`;
+  const jump = {
+    host: 'jump.example.com', port: 22, username: 'outer', authMethod: 'password',
+    fingerprint: outerFingerprint, hasCredential: true,
+    jump: {
+      host: '10.0.0.6', port: 2223, username: 'inner', authMethod: 'password',
+      fingerprint: innerFingerprint, hasCredential: true,
+    },
+  };
+  const f = await fixture(page, { keychainId: keyId }, 'ready', { jump });
+  await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
+  const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
+  const rows = dialog.locator('#jump-upstream-hops [data-jump-hop]');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.nth(0).locator('[data-hop-field="host"]')).toHaveValue('10.0.0.6');
+  await expect(rows.nth(0).locator('[data-hop-field="port"]')).toHaveValue('2223');
+  await expect(rows.nth(0).locator('[data-hop-field="username"]')).toHaveValue('inner');
+  await expect(rows.nth(0).locator('[data-hop-field="password"]')).toHaveValue('inner-jump-pass');
+  await expect(dialog.locator('[name="jumpHost"]')).toHaveValue('jump.example.com');
+  await expect(dialog.locator('[name="jumpPassword"]')).toHaveValue('outer-jump-pass');
+
+  await dialog.getByRole('button', { name: '测试连接', exact: true }).click();
+  await expect(dialog.locator('#host-form-error')).toContainText('SSH 认证成功');
+  expect(f.connections[0].jump).toMatchObject({
+    host: 'jump.example.com', port: 22, password: 'outer-jump-pass', expectedFingerprint: outerFingerprint,
+    jump: { host: '10.0.0.6', port: 2223, password: 'inner-jump-pass', expectedFingerprint: innerFingerprint },
+  });
+
+  await dialog.locator('#add-jump-hop').click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1).locator('[data-hop-label]')).toHaveText('#3');
+  await rows.nth(1).locator('[data-hop-field="host"]').fill('10.0.0.7');
+  await rows.nth(1).locator('[data-hop-field="port"]').fill('2224');
+  await rows.nth(1).locator('[data-hop-field="username"]').fill('third');
+  await rows.nth(1).locator('[data-hop-field="authMethod"]').selectOption('password');
+  await rows.nth(1).locator('[data-hop-field="password"]').fill('third-jump-pass');
+  await dialog.getByRole('button', { name: '加密保存', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(f.writes[0].jump).toMatchObject({
+    host: 'jump.example.com', port: 22, password: 'outer-jump-pass',
+    jump: {
+      host: '10.0.0.6', port: 2223, password: 'inner-jump-pass',
+      jump: { host: '10.0.0.7', port: 2224, password: 'third-jump-pass' },
+    },
+  });
+  expect(f.writes[0].jump.jump.jump.jump).toBeUndefined();
 });
 
 test('连接测试在认证前正常关闭时立即报告失败并恢复按钮', async ({ page }) => {

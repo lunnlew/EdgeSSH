@@ -1,5 +1,5 @@
-import { parseConnectMessage, type Env, type JumpConnectionConfig } from '../types';
-import { isPrivateAddress } from '../backend/security';
+import { MAX_JUMP_HOPS, parseConnectMessage, type Env, type JumpConnectionConfig } from '../types';
+import { isInternalTarget, isMeshAddress, isPrivateAddress } from '../backend/security';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost, type HostLocation } from './location';
@@ -18,6 +18,7 @@ export interface JumpPayload {
   keyPassphrase?: string;
   fingerprint?: string;
   hostCaKey?: string;
+  jump?: JumpPayload;
 }
 
 export interface HostPayload {
@@ -48,16 +49,21 @@ interface HostRow { id: string; encrypted_payload: string; updated_at: number }
 const LOCATION_RETRY_MS = 24 * 60 * 60 * 1000;
 const LOCATION_REFRESH_BATCH = 8;
 
-function metadata(id: string, payload: HostPayload, updatedAt: number) {
-  const { password, privateKey, keyPassphrase, locationCheckedAt, jump, ...safe } = payload;
-  const safeJump = jump ? {
+function safeJumpMetadata(jump: JumpPayload): Record<string, unknown> {
+  return {
     host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
     ...(jump.keychainId ? { keychainId: jump.keychainId } : {}),
     ...(jump.certificate ? { certificate: jump.certificate } : {}),
     fingerprint: jump.fingerprint ?? '',
     ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
     hasCredential: jump.password !== undefined || Boolean(jump.privateKey) || Boolean(jump.keychainId),
-  } : undefined;
+    ...(jump.jump ? { jump: safeJumpMetadata(jump.jump) } : {}),
+  };
+}
+
+function metadata(id: string, payload: HostPayload, updatedAt: number) {
+  const { password, privateKey, keyPassphrase, locationCheckedAt, jump, ...safe } = payload;
+  const safeJump = jump ? safeJumpMetadata(jump) : undefined;
   return {
     ...safe,
     ...(safeJump ? { jump: safeJump } : {}),
@@ -101,6 +107,48 @@ function toJumpPayload(jump: JumpConnectionConfig): JumpPayload {
     ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
     fingerprint: jump.expectedFingerprint ?? '',
     ...(jump.hostCaKey !== undefined ? { hostCaKey: jump.hostCaKey } : {}),
+    ...(jump.jump ? { jump: toJumpPayload(jump.jump) } : {}),
+  };
+}
+
+function toJumpConnectInput(j: Record<string, unknown>): Record<string, unknown> {
+  return {
+    type: 'connect', host: j.host, port: j.port, username: j.username, authMethod: j.authMethod,
+    ...(j.authMethod === 'publickey'
+      ? {
+        ...(j.keychainId !== undefined ? { keychainId: j.keychainId }
+          : { privateKey: j.privateKey, ...(j.keyPassphrase !== undefined ? { keyPassphrase: j.keyPassphrase } : {}) }),
+        ...(j.certificate !== undefined ? { certificate: j.certificate } : {}),
+      }
+      : { password: j.password, ...(j.certificate !== undefined ? { certificate: j.certificate } : {}) }),
+    term: 'xterm-256color', expectedFingerprint: j.fingerprint || undefined,
+    ...(j.hostCaKey !== undefined ? { hostCaKey: j.hostCaKey } : {}),
+  };
+}
+
+function parseJumpChain(j: Record<string, unknown>, depth = 0): JumpConnectionConfig {
+  if (depth >= MAX_JUMP_HOPS) throw new Error(`Too many jump hosts (max ${MAX_JUMP_HOPS})`);
+  if (j.jump !== undefined && (!j.jump || typeof j.jump !== 'object' || Array.isArray(j.jump))) {
+    throw new Error('Invalid jump host configuration');
+  }
+  const parsed = parseConnectMessage(toJumpConnectInput(j));
+  if (parsed.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+  if (depth === 0) {
+    if (isInternalTarget(parsed.host) || isMeshAddress(parsed.host)) throw new Error('The first jump host must be a public address');
+  } else if (!isInternalTarget(parsed.host) || isMeshAddress(parsed.host)) {
+    throw new Error('Nested jump hosts must be private internal targets');
+  }
+  const nested = j.jump !== undefined ? parseJumpChain(j.jump as Record<string, unknown>, depth + 1) : undefined;
+  return {
+    host: parsed.host, port: parsed.port, username: parsed.username, authMethod: parsed.authMethod,
+    ...(parsed.password !== undefined ? { password: parsed.password } : {}),
+    ...(parsed.privateKey !== undefined ? { privateKey: parsed.privateKey } : {}),
+    ...(parsed.certificate !== undefined ? { certificate: parsed.certificate } : {}),
+    ...(parsed.keychainId !== undefined ? { keychainId: parsed.keychainId } : {}),
+    ...(parsed.keyPassphrase !== undefined ? { keyPassphrase: parsed.keyPassphrase } : {}),
+    ...(parsed.expectedFingerprint !== undefined ? { expectedFingerprint: parsed.expectedFingerprint } : {}),
+    ...(parsed.hostCaKey !== undefined ? { hostCaKey: parsed.hostCaKey } : {}),
+    ...(nested ? { jump: nested } : {}),
   };
 }
 
@@ -109,23 +157,19 @@ function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new APIError('跳板机配置无效。');
   const j = value as Record<string, unknown>;
   try {
-    const parsed = parseConnectMessage({
-      type: 'connect', host: j.host, port: j.port, username: j.username, authMethod: j.authMethod,
-      ...(j.authMethod === 'publickey'
-        ? {
-          ...(j.keychainId !== undefined ? { keychainId: j.keychainId }
-            : { privateKey: j.privateKey, ...(j.keyPassphrase !== undefined ? { keyPassphrase: j.keyPassphrase } : {}) }),
-          ...(j.certificate !== undefined ? { certificate: j.certificate } : {}),
-        }
-        : { password: j.password, ...(j.certificate !== undefined ? { certificate: j.certificate } : {}) }),
-      term: 'xterm-256color', expectedFingerprint: j.fingerprint || undefined,
-      ...(j.hostCaKey !== undefined ? { hostCaKey: j.hostCaKey } : {}),
-    });
-    if (parsed.port === 25 || isPrivateAddress(parsed.host)) throw new Error('Invalid jump host');
-    return parsed;
+    return parseJumpChain(j);
   } catch (error) {
-    if (error instanceof Error && error.message.toLowerCase().includes('host ca key')) {
+    const message = error instanceof Error ? error.message : '';
+    if (message.toLowerCase().includes('host ca key')) {
       throw new APIError('跳板机主机 CA 公钥格式无效，请填写单行 OpenSSH 公钥。');
+    }
+    if (message.includes('Nested jump hosts must be private internal targets')) {
+      throw new APIError('上游跳板机必须是私网 IP 或内部域名。');
+    }
+    if (message.includes('Too many jump hosts')) throw new APIError('跳板机链最多支持 4 跳。');
+    if (message.includes('Jump host chain contains a loop')) throw new APIError('跳板机链不能包含重复的主机和端口。');
+    if (message.includes('The first jump host must be a public address')) {
+      throw new APIError('第一跳跳板机必须是公网主机。');
     }
     throw new APIError('跳板机必须是公网主机，并请检查端口、用户名、凭据和指纹格式。');
   }
@@ -244,7 +288,12 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
         keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
     if (action === 'jump-credentials' && request.method === 'POST') {
-      const jump = previous.jump;
+      const hopParam = new URL(request.url).searchParams.get('hop');
+      let jump = previous.jump;
+      if (hopParam !== null) {
+        if (!/^\d{1,2}$/.test(hopParam)) throw new APIError('跳板机序号无效。');
+        for (let index = 0; index < Number(hopParam) && jump; index++) jump = jump.jump;
+      }
       return json(jump
         ? { password: jump.password, privateKey: jump.privateKey, certificate: jump.certificate,
           keychainId: jump.keychainId, keyPassphrase: jump.keyPassphrase }
@@ -270,7 +319,9 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
   if (action || (id ? request.method !== 'PUT' : request.method !== 'POST')) throw new APIError('不支持此请求方法。', 405);
   const payload = validate(await readJSON(request), previous);
   if (payload.keychainId) await readKeychainKey(env, accountId, payload.keychainId);
-  if (payload.jump?.keychainId) await readKeychainKey(env, accountId, payload.jump.keychainId);
+  for (let hop = payload.jump; hop; hop = hop.jump) {
+    if (hop.keychainId) await readKeychainKey(env, accountId, hop.keychainId);
+  }
   const hostId = id ?? crypto.randomUUID();
   if (!previous || previous.host !== payload.host || !previous.location) {
     await refreshLocation(payload);

@@ -13,6 +13,7 @@ import { connect } from '../lib/operations.mjs';
 
 const jumpFingerprint = `SHA256:${'A'.repeat(43)}`;
 const targetFingerprint = `SHA256:${'B'.repeat(43)}`;
+const innerJumpFingerprint = `SHA256:${'D'.repeat(43)}`;
 
 async function fixture(run, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-jump-'));
@@ -31,10 +32,17 @@ async function fixture(run, options = {}) {
         host: '47.109.159.161', port: 22, username: 'root', authMethod: 'password',
         fingerprint: certificateHost ? '' : jumpFingerprint, hasCredential: true,
         ...(certificateHost ? { hostCaKey: caKey } : {}),
+        ...(options.multiHop ? {
+          jump: {
+            host: '10.0.0.9', port: 2223, username: 'inner', authMethod: 'password',
+            fingerprint: innerJumpFingerprint, hasCredential: true,
+          },
+        } : {}),
       },
     }] });
     if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'target-key' });
     if (request.url === '/api/hosts/h1/jump-credentials') return json({ password: 'jump-secret' });
+    if (request.url === '/api/hosts/h1/jump-credentials?hop=1') return json({ password: 'inner-hop-secret' });
     if (request.url === '/api/session') return json({ ticket: 'ticket', sessionId: 'session' });
     response.writeHead(404); response.end();
   });
@@ -55,11 +63,14 @@ async function fixture(run, options = {}) {
           }));
           socket.send(JSON.stringify({ type: 'ready' }));
         } else {
-          socket.send(JSON.stringify({ type: 'host_key', hop: 'jump', fingerprint: jumpFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+          socket.send(JSON.stringify({ type: 'host_key', hop: 'jump', hopIndex: 1, fingerprint: jumpFingerprint, keyType: 'ssh-ed25519', trusted: false }));
         }
       } else if (message.type === 'host_key_decision') {
         seen.decisions = [...(seen.decisions ?? []), message];
-        if (!seen.jumpDone) {
+        if (options.multiHop && !seen.innerJumpDone && seen.decisions.length === 1) {
+          seen.innerJumpDone = true;
+          socket.send(JSON.stringify({ type: 'host_key', hop: 'jump', hopIndex: 2, fingerprint: innerJumpFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+        } else if (!seen.jumpDone) {
           seen.jumpDone = true;
           socket.send(JSON.stringify({ type: 'host_key', fingerprint: targetFingerprint, keyType: 'ssh-ed25519', trusted: false }));
         } else if (options.authPrompt) {
@@ -136,6 +147,29 @@ test('ProxyJump host fetches jump credentials, confirms both host keys and pins 
       assert.equal(known[`${origin}|172.30.0.50:2222`], targetFingerprint);
     } finally { channel.close(); client.close(); }
   });
+});
+
+test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins each hop', async () => {
+  await fixture(async ({ origin, seen, configPath }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
+    try {
+      assert.equal(seen.connect.jump.host, '47.109.159.161');
+      assert.equal(seen.connect.jump.port, 22);
+      assert.equal(seen.connect.jump.password, 'jump-secret');
+      assert.equal(seen.connect.jump.jump.host, '10.0.0.9');
+      assert.equal(seen.connect.jump.jump.port, 2223);
+      assert.equal(seen.connect.jump.jump.password, 'inner-hop-secret');
+      assert.equal(seen.connect.jump.jump.jump, undefined);
+      assert.equal(seen.decisions.length, 3);
+      assert.deepEqual(seen.decisions.map(decision => decision.fingerprint), [jumpFingerprint, innerJumpFingerprint, targetFingerprint]);
+      const known = JSON.parse(await readFile(configPath, 'utf8')).knownHosts;
+      assert.equal(known[`${origin}|jump|47.109.159.161:22`], jumpFingerprint);
+      assert.equal(known[`${origin}|jump2|10.0.0.9:2223`], innerJumpFingerprint);
+      assert.equal(known[`${origin}|172.30.0.50:2222`], targetFingerprint);
+    } finally { channel.close(); client.close(); }
+  }, { multiHop: true });
 });
 
 test('non-interactive CLI operations reject keyboard-interactive prompts with actionable guidance', async () => {

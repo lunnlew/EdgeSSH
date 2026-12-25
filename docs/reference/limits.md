@@ -15,18 +15,17 @@
 | 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
 | 目录 | 浏览、新建、重命名、删除空目录；递归删除目录（网页与 CLI `rm -r`，单次最多 10,000 项、64 层，不跟随符号链接） |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
-| 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或单跳公网跳板机 ProxyJump |
+| 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
-| 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经公网跳板机转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
+| 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
 
 ## 暂不支持
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
 - SSH Agent。
-- 多跳 ProxyJump（仅支持单跳公网跳板机）。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。
 - SSH 压缩。
 - 团队共享主机库。
@@ -43,7 +42,8 @@
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
 - keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 - 配置主机 CA 公钥后，KEX 会优先协商主机证书算法；若服务器未提供主机证书，仍按普通主机密钥流程确认指纹。主机证书验证只在 KEX/Rekey 时执行一次签名、有效期、主机名与 critical options 检查，不增加会话时长或长期通道，适合 Workers Free 配额。
+- ProxyJump 最多 4 跳：第一跳必须是公网主机，后续跳板机与最终目标必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 域名，每跳端口独立校验并排除 25，链中不得重复 `host:port`。Worker 只拨号第一跳，后续链路都经上一跳已认证会话的 `direct-tcpip` 通道逐级转发；每跳独立进行 SSH KEX、认证、主机指纹/主机证书校验（`hopIndex` 1 起始）。每跳各占一次握手，仍只使用 1 个出站 TCP socket，不增加 DO 时长系数，适合 Workers Free 配额。
 - 递归删除目录会先完整遍历再开始删除；超过 10,000 项或 64 层时不会删除任何内容，符号链接只删除链接本身。遍历后若服务器中途报错，可能已删除部分内容，需要人工核对剩余文件。
-- 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用单跳 ProxyJump 或 Cloudflare Access TCP。
+- 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用 ProxyJump 或 Cloudflare Access TCP。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

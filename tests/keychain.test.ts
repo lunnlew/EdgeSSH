@@ -253,6 +253,62 @@ test('DO 只按票据工作区解密密钥并交给既有 SSH 会话', async (co
   assert.equal(configs[0].privateKey, (await readKeychainKey(f.env, 'owner', key.id)).privateKey);
 });
 
+test('DO 按顺序建立多跳跳板机会话并逐跳标记 hopIndex', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const originalStart = SSHSession.prototype.start;
+  const originalOpenForward = SSHSession.prototype.openForward;
+  const sessions: { config: any; hooks: any }[] = [];
+  const forwards: { port: number; host: string }[] = [];
+  SSHSession.prototype.start = async function() {
+    sessions.push({ config: this.config, hooks: this.hooks });
+    (this as any).ready = Promise.resolve();
+  };
+  SSHSession.prototype.openForward = async function(port: number, host: string) {
+    forwards.push({ port, host });
+    return { readable: new ReadableStream(), writable: new WritableStream(), write: async () => undefined, close: async () => undefined };
+  };
+  context.after(() => {
+    SSHSession.prototype.start = originalStart;
+    SSHSession.prototype.openForward = originalOpenForward;
+  });
+  const object = new SSHSessionDO({ getWebSockets: () => [], storage: { get: async () => 'owner' } }, f.env);
+  const verified: { addresses: string[]; port: number }[] = [];
+  object.openVerifiedAddress = async (addresses: string[], port: number) => {
+    verified.push({ addresses, port });
+    return {} as any;
+  };
+  const messages: any[] = [];
+  const ws = {
+    readyState: WebSocket.OPEN, deserializeAttachment: () => ({ role: 'main', phase: 'waiting' }),
+    serializeAttachment: () => {}, send: (message: string) => messages.push(JSON.parse(message)), close: () => {},
+  };
+  await object.webSocketMessage(ws, JSON.stringify({
+    type: 'connect', host: '10.0.0.5', port: 2200, username: 'ubuntu', authMethod: 'password', password: 'target-pass',
+    jump: {
+      host: '1.1.1.1', port: 2222, username: 'outer', authMethod: 'password', password: 'outer-pass',
+      jump: { host: '10.0.0.6', port: 2223, username: 'inner', authMethod: 'password', password: 'inner-pass' },
+    },
+  }));
+  assert.equal(messages.some((message) => message.type === 'error'), false, JSON.stringify(messages));
+  assert.deepEqual(verified, [{ addresses: ['1.1.1.1'], port: 2222 }]);
+  assert.deepEqual(forwards, [
+    { port: 2223, host: '10.0.0.6' },
+    { port: 2200, host: '10.0.0.5' },
+  ]);
+  assert.equal(sessions.length, 3);
+  assert.equal(sessions[0].config.host, '1.1.1.1');
+  assert.equal(sessions[0].hooks.hopIndex, 1);
+  assert.equal(sessions[1].config.host, '10.0.0.6');
+  assert.equal(sessions[1].config.password, 'inner-pass');
+  assert.equal(sessions[1].hooks.hopIndex, 2);
+  assert.equal(sessions[2].config.host, '10.0.0.5');
+  assert.equal(sessions[2].config.password, 'target-pass');
+  assert.equal(sessions[2].hooks?.label, 'target');
+  assert.equal('jump' in sessions[2].config, false);
+  const statuses = messages.filter((message) => message.type === 'status');
+  assert.equal(statuses.some((message) => message.event === 'forward_opened' && message.hopIndex === 2), true);
+});
+
 /** 导出走的是 action 路径，fixture 里的 request 助手不带 action，这里自己拼。 */
 async function exportKey(env: any, id: string) {
   const path = `/api/keychain/${id}/private-key`;

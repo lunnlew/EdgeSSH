@@ -20,7 +20,7 @@ Durable Object
   └─ 进程与系统信息通道
         ▼
 公网 SSH 服务器 / Mesh 地址（100.96.0.0/12）
-        │（单跳 ProxyJump 时先经公网跳板机）
+        │（ProxyJump 时先经公网跳板机链）
         ▼
 内网 SSH 目标（仅 direct-tcpip 通道参数）
 ```
@@ -72,7 +72,7 @@ Worker 是 SSH 客户端，需要在内存中处理明文连接凭据。以下�
 本部署支持两个受控例外，均不会放宽任意公网 SSRF：
 
 - **Cloudflare Mesh + Workers VPC**：`isMeshAddress()` 仅接受 `100.96.0.0/12` 的 IPv4 字面量，不做 DNS 解析，也不接受 IPv6 或域名；Mesh IP 永不发送到地理定位服务，位置来自 Mesh 节点连接的公网出口 IP（`origin_ip`）。
-- **单跳公网跳板机（ProxyJump）**：Worker 只经 `assertPublicTarget()` 拨号公网跳板机；内网目标必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址，仅作为已认证跳板机上的单条 `direct-tcpip` 通道参数发送。跳板机与目标机各自独立进行 SSH KEX 与指纹校验，不允许嵌套跳板机。建议在跳板机用 `AllowTcpForwarding yes` + `PermitOpen` 限定可达内网目标。
+- **公网跳板机链（ProxyJump，最多 4 跳）**：Worker 只经 `assertPublicTarget()` 拨号第一跳公网主机；后续跳板机与最终目标都必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址，仅作为上一跳已认证会话上的 `direct-tcpip` 通道参数逐级发送。链中 `host:port` 不得重复，每跳与目标各自独立进行 SSH KEX、认证、主机指纹/主机证书校验（1 起始 `hopIndex`），各跳信任状态互不污染，任一跳失败或取消会清理整条链。建议在每跳跳板机用 `AllowTcpForwarding yes` + `PermitOpen` 限定可达的下一跳或目标。
 
 加密私钥（OpenSSH 新格式 bcrypt KDF + AES-CTR/CBC，或 PKCS#8 PBES2/PBKDF2 + AES-CBC）的口令与私钥一并经 AES-256-GCM 加密存 D1，认证后从内存清零；可选 OpenSSH 用户证书随主机或密钥链凭据保存，使用时会先校验证书内嵌公钥与私钥匹配；不支持旧式 OpenSSL 加密 PEM 与 SSH Agent。
 

@@ -22,6 +22,7 @@ export interface CloudHostJump {
   fingerprint: string;
   hostCaKey?: string;
   hasCredential: boolean;
+  jump?: CloudHostJump;
 }
 
 export interface JumpHostInput {
@@ -36,6 +37,7 @@ export interface JumpHostInput {
   keyPassphrase?: string;
   fingerprint?: string;
   hostCaKey?: string;
+  jump?: JumpHostInput;
 }
 
 export interface CloudHost {
@@ -71,6 +73,7 @@ export function toWireJump(jump: JumpHostInput): Record<string, unknown> {
     ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
     ...(jump.fingerprint ? { expectedFingerprint: jump.fingerprint } : {}),
     ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
+    ...(jump.jump ? { jump: toWireJump(jump.jump) } : {}),
   };
 }
 
@@ -107,7 +110,32 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
 
 export const listHosts = async (): Promise<CloudHost[]> => (await api<{ hosts: CloudHost[] }>('/api/hosts')).hosts;
 export const hostCredentials = (id: string): Promise<Credentials> => api(`/api/hosts/${id}/credentials`, 'POST');
-export const hostJumpCredentials = (id: string): Promise<Credentials> => api(`/api/hosts/${id}/jump-credentials`, 'POST');
+export const hostJumpCredentials = (id: string, hop = 0): Promise<Credentials> => api(`/api/hosts/${id}/jump-credentials${hop > 0 ? `?hop=${hop}` : ''}`, 'POST');
+
+/** 读取指定跳板机（0 为第一跳）的加密凭据并与主机元数据合并为连接/表单输入。 */
+export async function resolveJumpHostInput(id: string, jump: CloudHostJump, hop = 0): Promise<JumpHostInput> {
+  const saved = await hostJumpCredentials(id, hop);
+  return {
+    host: jump.host, port: jump.port, username: jump.username,
+    authMethod: jump.keychainId ? 'publickey' : jump.authMethod,
+    ...(jump.keychainId ? { keychainId: jump.keychainId } : {}),
+    ...(saved.password !== undefined ? { password: saved.password } : {}),
+    ...(saved.privateKey !== undefined ? { privateKey: saved.privateKey } : {}),
+    ...(saved.certificate !== undefined ? { certificate: saved.certificate } : {}),
+    ...(saved.keyPassphrase !== undefined ? { keyPassphrase: saved.keyPassphrase } : {}),
+    ...(jump.fingerprint ? { fingerprint: jump.fingerprint } : {}),
+    ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
+    ...(jump.jump ? { jump: await resolveJumpHostInput(id, jump.jump, hop + 1) } : {}),
+  };
+}
+
+export function jumpAtHop<T extends { jump?: T }>(jump: T | undefined, hopIndex = 1): T | undefined {
+  if (!Number.isInteger(hopIndex) || hopIndex < 1) return undefined;
+  let current = jump;
+  for (let index = 1; current && index < hopIndex; index++) current = current.jump;
+  return current;
+}
+
 export const refreshHostLocation = async (id: string): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/location`, 'POST')).host;
 export const updateHostSystem = async (id: string, system: HostSystemInfo): Promise<CloudHost> =>

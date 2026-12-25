@@ -1,6 +1,6 @@
 # EdgeSSH CLI
 
-让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」单跳 ProxyJump。需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
+让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」多跳 ProxyJump（最多 4 跳）。需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
 
 ## 安装与登录
 
@@ -72,7 +72,7 @@ edgessh exec "日本服务器" --accept-new -- 'uname -a'
 
 如果网页主机或跳板机配置了「主机 CA 公钥」，CLI 会自动携带该 CA 并优先验证服务器提供的 OpenSSH 主机证书。通过 CA 验证的首次连接无需 `--accept-new`，也不会自动写入本地 `knownHosts` 固定指纹；已存在的固定指纹仍必须与证书内嵌主机公钥的指纹一致，变化时照常拒绝。
 
-**Mesh 与单跳 ProxyJump**：Mesh 主机（`100.96.0.0/12`）由 Worker 的 `env.MESH.connect()` 拨号，CLI 无需额外参数。单跳 ProxyJump 主机（`edgessh hosts` 的 `jump` 字段）会同时调用 `/api/hosts/{id}/credentials` 与 `/api/hosts/{id}/jump-credentials`，在 connect 报文附带 `jump` 配置；跳板机与目标各自独立做 SSH 主机密钥确认，分别以 `${origin}|jump|${host}:${port}` 和 `${origin}|${host}:${port}` 固化指纹。可用 `--jump-fingerprint` 显式固定跳板机指纹：
+**Mesh 与多跳 ProxyJump**：Mesh 主机（`100.96.0.0/12`）由 Worker 的 `env.MESH.connect()` 拨号，CLI 无需额外参数。ProxyJump 主机（`edgessh hosts` 的 `jump` 链，最多 4 跳）会调用 `/api/hosts/{id}/credentials` 与逐跳 `/api/hosts/{id}/jump-credentials?hop=N`（第一跳不带查询参数），在 connect 报文附带嵌套 `jump` 配置；每一跳与目标各自独立做 SSH 主机密钥/主机证书确认，第一跳指纹以 `${origin}|jump|${host}:${port}` 固化，后续跳以 `${origin}|jump2|${host}:${port}`、`jump3` 等固化，目标以 `${origin}|${host}:${port}` 固化。可用 `--jump-fingerprint` 显式固定第一跳指纹，后续跳使用已保存指纹、主机 CA 或 `--accept-new`：
 
 ```sh
 edgessh hosts

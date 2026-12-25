@@ -25,7 +25,18 @@ function validateAuthPrompt(message) {
     }
     return { text: prompt.text, echo: prompt.echo };
   });
-  return { id: message.id, name: message.name || '', instruction: message.instruction || '', prompts };
+  const hop = message.hop === 'jump' || message.hop === 'target' ? message.hop : undefined;
+  const hopIndex = message.hopIndex === undefined ? undefined : message.hopIndex;
+  if (hopIndex !== undefined && (!Number.isInteger(hopIndex) || hopIndex < 1 || hopIndex > 32)) {
+    throw new Error('Invalid SSH authentication prompt');
+  }
+  return { id: message.id, name: message.name || '', instruction: message.instruction || '', prompts, hop, hopIndex };
+}
+
+function jumpAtHop(jump, hopIndex = 1) {
+  let current = jump;
+  for (let index = 1; current && index < hopIndex; index++) current = current.jump;
+  return current;
 }
 
 function readPromptLine(label, echo, stdin, stderr) {
@@ -70,8 +81,10 @@ export async function answerAuthPrompt(channel, message, mode, host, jump, io = 
   const stdin = io.stdin ?? process.stdin;
   const stderr = io.stderr ?? process.stderr;
   const challenge = validateAuthPrompt(message);
-  const label = message.hop === 'jump'
-    ? `jump host ${jump?.host ?? ''}:${jump?.port ?? ''} (${host.name})`
+  const hopIndex = challenge.hopIndex ?? 1;
+  const jumpHop = challenge.hop === 'jump' ? jumpAtHop(jump, hopIndex) : undefined;
+  const label = challenge.hop === 'jump'
+    ? `jump host${hopIndex > 1 ? ` #${hopIndex}` : ''} ${jumpHop?.host ?? ''}:${jumpHop?.port ?? ''} (${host.name})`
     : host.name;
   if (mode !== undefined || !stdin.isTTY || !stderr.isTTY) {
     throw new Error(`Interactive SSH authentication is required by ${label}; use "edgessh connect" in a terminal or the web terminal`);
@@ -93,15 +106,33 @@ export async function hostByName(client, selector) {
 }
 export async function connect(client, host, options, mode, command) {
   const key = `${client.origin}|${host.host}:${host.port}`;
-  const jump = host.jump;
-  const jumpKey = jump ? `${client.origin}|jump|${jump.host}:${jump.port}` : undefined;
   const config = await loadConfig();
   const pinned = options.fingerprint || config.knownHosts?.[key] || host.fingerprint || undefined;
-  const jumpPinned = jump ? (options['jump-fingerprint'] || config.knownHosts?.[jumpKey] || jump.fingerprint || undefined) : undefined;
-  const [credential, jumpCredential] = await Promise.all([
+  const jumpHops = [];
+  for (let hop = host.jump, hopIndex = 1; hop; hop = hop.jump, hopIndex++) {
+    const knownKey = `${client.origin}|jump${hopIndex > 1 ? hopIndex : ''}|${hop.host}:${hop.port}`;
+    jumpHops.push({ hop, hopIndex, knownKey });
+  }
+  for (const entry of jumpHops) {
+    const known = config.knownHosts?.[entry.knownKey];
+    entry.pinned = (entry.hopIndex === 1 ? options['jump-fingerprint'] : undefined) || known || entry.hop.fingerprint || undefined;
+  }
+  const [credential, ...jumpCredentials] = await Promise.all([
     client.request(`/api/hosts/${host.id}/credentials`, {}),
-    jump ? client.request(`/api/hosts/${host.id}/jump-credentials`, {}) : Promise.resolve({}),
+    ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
   ]);
+  let wireJump;
+  for (let index = jumpHops.length - 1; index >= 0; index--) {
+    const { hop, pinned: hopPinned, credential: jumpCredential } = {
+      ...jumpHops[index], credential: jumpCredentials[index],
+    };
+    wireJump = {
+      host: hop.host, port: hop.port, username: hop.username, authMethod: hop.authMethod,
+      ...jumpCredential, ...(hopPinned ? { expectedFingerprint: hopPinned } : {}),
+      ...(hop.hostCaKey ? { hostCaKey: hop.hostCaKey } : {}),
+      ...(wireJump ? { jump: wireJump } : {}),
+    };
+  }
   const ticket = await client.request('/api/session', {});
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
@@ -109,37 +140,43 @@ export async function connect(client, host, options, mode, command) {
     ...credential, cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
     term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
     ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
-    ...(jump ? { jump: {
-      host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
-      ...jumpCredential, ...(jumpPinned ? { expectedFingerprint: jumpPinned } : {}),
-      ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
-    } } : {}),
+    ...(wireJump ? { jump: wireJump } : {}),
     ...(mode ? { mode } : {}), ...(command ? { command } : {}), timeoutMs: options.timeout * 1000,
   });
   const trust = async message => {
     if (message.type !== 'host_key') return;
     const isJump = message.hop === 'jump';
-    const expected = isJump ? jumpPinned : pinned;
-    const label = isJump ? `跳板机 ${jump.host}:${jump.port} (${host.name})` : host.name;
-    const knownKey = isJump ? jumpKey : key;
+    const hopIndex = message.hopIndex ?? 1;
+    const jumpEntry = isJump ? jumpHops.find(entry => entry.hopIndex === hopIndex) : undefined;
+    const expected = isJump ? jumpEntry?.pinned : pinned;
+    const label = isJump
+      ? `跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''} ${jumpEntry?.hop.host ?? ''}:${jumpEntry?.hop.port ?? ''} (${host.name})`
+      : host.name;
+    const knownKey = isJump ? jumpEntry?.knownKey : key;
     const verifiedByCertificate = message.verifiedBy === 'certificate';
     if (expected && message.fingerprint !== expected || message.expectedFingerprint && message.expectedFingerprint !== message.fingerprint) {
       throw new Error(`Host key changed for ${label}: ${message.fingerprint}`);
     }
     if (!expected && !options['accept-new'] && !verifiedByCertificate) {
-      throw new Error(`Unknown host key for ${label}: ${message.fingerprint}. Verify it and pass ${isJump ? '--jump-fingerprint' : '--fingerprint'} <SHA256:...>, or explicitly use --accept-new`);
+      const guidance = isJump
+        ? (hopIndex === 1
+          ? 'Verify it and pass --jump-fingerprint <SHA256:...>, or explicitly use --accept-new'
+          : 'Verify it and save its fingerprint in the host configuration, or explicitly use --accept-new')
+        : 'Verify it and pass --fingerprint <SHA256:...>, or explicitly use --accept-new';
+      throw new Error(`Unknown host key for ${label}: ${message.fingerprint}. ${guidance}`);
     }
     if (!message.trusted) channel.send({ type: 'host_key_decision', accept: true, fingerprint: message.fingerprint });
     // CA-verified first connections are not pinned automatically: renewing a host
     // certificate with a new host key must not conflict with a stale pin.
     if (verifiedByCertificate && !expected) return;
+    if (!knownKey) return;
     // Never store SSH passwords, keys or login tokens in this config.
     const current = await loadConfig();
     current.knownHosts = { ...current.knownHosts, [knownKey]: message.fingerprint };
     await saveConfig(current);
   };
   await channel.until('ready', async message => {
-    if (message.type === 'auth_prompt') { await answerAuthPrompt(channel, message, mode, host, jump); return; }
+    if (message.type === 'auth_prompt') { await answerAuthPrompt(channel, message, mode, host, host.jump); return; }
     await trust(message);
   });
   return channel;

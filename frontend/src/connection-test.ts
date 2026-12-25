@@ -1,4 +1,4 @@
-import { api, toWireJump, type JumpHostInput } from './cloud-api';
+import { api, jumpAtHop, toWireJump, type JumpHostInput } from './cloud-api';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from './auth-prompt';
 
 export interface TestConnectionInput {
@@ -30,6 +30,7 @@ interface ServerMessage {
   verifiedBy?: string;
   expectedFingerprint?: string;
   hop?: 'jump' | 'target';
+  hopIndex?: number;
   id?: string;
   name?: string;
   instruction?: string;
@@ -166,8 +167,10 @@ export async function testConnection(
           return;
         }
         if (timer !== undefined) clearTimeout(timer);
+        const hopIndex = challenge.hopIndex ?? 1;
+        const jumpHop = challenge.hop === 'jump' ? jumpAtHop(input.jump, hopIndex) : undefined;
         const targetLabel = challenge.hop === 'jump'
-          ? `${input.jump?.host ?? '跳板机'}:${input.jump?.port ?? 22}（跳板机）`
+          ? `${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
           : `${input.host}:${input.port}`;
         void promptAuth(challenge, targetLabel).then((responses) => {
           if (settled) return;
@@ -189,10 +192,12 @@ export async function testConnection(
       }
       if (message.type === 'host_key') {
         const isJump = message.hop === 'jump';
-        const pinned = isJump ? input.jump?.fingerprint : input.fingerprint;
+        const hopIndex = message.hopIndex ?? 1;
+        const jumpHop = isJump ? jumpAtHop(input.jump, hopIndex) : undefined;
+        const pinned = isJump ? jumpHop?.fingerprint : input.fingerprint;
         if (!isJump) serverFingerprint = message.fingerprint;
         if (pinned && message.fingerprint !== pinned) {
-          finish({ ok: false, message: isJump ? '跳板机指纹不匹配：请核对跳板机指纹。' : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
+          finish({ ok: false, message: isJump ? `跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}指纹不匹配：请核对跳板机指纹。` : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
           return;
         }
         // 测试只是核对，不会真正落下 shell；这里接受指纹以便握手继续，

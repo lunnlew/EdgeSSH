@@ -1,4 +1,4 @@
-import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type CloudHost, type HostInput, type JumpHostInput } from './cloud-api';
+import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type CloudHost, type CloudHostJump, type Credentials, type HostInput, type JumpHostInput } from './cloud-api';
 import type { HostGlobe } from './globe';
 import type { FilePage } from './file-page';
 import type { Snippets } from './snippets';
@@ -22,6 +22,13 @@ interface DashboardActions {
 }
 
 const paletteKey = 'workers-webssh.dashboardPalette';
+const MAX_JUMP_HOPS = 4;
+const STATIC_JUMP_FIELDS: Record<string, string> = {
+  host: 'jumpHost', port: 'jumpPort', username: 'jumpUsername', authMethod: 'jumpAuthMethod',
+  password: 'jumpPassword', privateKey: 'jumpPrivateKey', keychainId: 'jumpKeychainId',
+  keyPassphrase: 'jumpKeyPassphrase', certificate: 'jumpCertificate', fingerprint: 'jumpFingerprint',
+  hostCaKey: 'jumpHostCaKey',
+};
 const palettes = ['mint', 'orange', 'blue', 'white'] as const;
 
 const icons = {
@@ -58,6 +65,12 @@ export class Dashboard {
   private meshPoll: ReturnType<typeof setInterval> | null = null;
   private meshIp: string | null = null;
   private meshOriginIp: string | null = null;
+  private firstJumpMeta?: CloudHostJump;
+  private firstJumpCredentials?: Credentials;
+  private readonly savedJumpCredentials = new Map<number, Credentials>();
+  private readonly jumpHopMeta = new WeakMap<HTMLElement, CloudHostJump>();
+  private readonly jumpHopCredentials = new WeakMap<HTMLElement, Credentials>();
+  private readonly jumpHopIndex = new WeakMap<HTMLElement, number>();
 
   constructor(private readonly actions: DashboardActions) {
     this.root.id = 'dashboard';
@@ -148,8 +161,29 @@ export class Dashboard {
               <label class="wide">跳板机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
               <label class="wide">跳板机主机 CA 公钥（可选）<textarea name="jumpHostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 跳板机主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
               <small class="credential-help wide">内网主机请填私网 IP（如 10.0.0.5）或 .internal / .local 域名，端口可自行指定。</small>
+              <div id="jump-upstream-hops" class="wide"></div>
+              <div class="wide"><button id="add-jump-hop" class="home-button" type="button">添加上游跳板机</button></div>
+              <small class="credential-help wide">多跳顺序：Worker → 第一跳（上方公网跳板机）→ 上游跳板机 → 内网目标。上游跳板机必须是私网 IP 或内部域名，最多共 4 跳。</small>
             </div>
           </div>
+          <template id="jump-hop-template">
+            <div class="jump-hop" data-jump-hop>
+              <div class="host-form-grid">
+                <p class="credential-help wide">上游跳板机 <span data-hop-label></span> <button type="button" class="home-button" data-remove-jump-hop>移除</button></p>
+                <label class="wide">地址（私网）<input data-hop-field="host" maxlength="253" placeholder="10.0.0.6 或 jump.internal" required spellcheck="false"></label>
+                <label>端口<input data-hop-field="port" type="number" min="1" max="65535" value="22" required></label>
+                <label>用户名<input data-hop-field="username" maxlength="128" value="root" required spellcheck="false"></label>
+                <label class="wide">认证方式<select data-hop-field="authMethod"><option value="publickey">上传 / 填写私钥</option><option value="password">密码</option><option value="keychain">密钥链</option></select></label>
+                <label class="wide" data-hop-field-wrap="password" hidden>密码<input data-hop-field="password" type="password" maxlength="4096" autocomplete="new-password"></label>
+                <label class="wide" data-hop-field-wrap="privateKey" hidden>私钥<textarea data-hop-field="privateKey" rows="3" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
+                <label class="wide" data-hop-field-wrap="keychainId" hidden>密钥<select data-hop-field="keychainId"><option value="">选择密钥</option></select></label>
+                <label class="wide" data-hop-field-wrap="certificate" hidden>SSH 证书（可选）<textarea data-hop-field="certificate" rows="2" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
+                <label class="wide" data-hop-field-wrap="keyPassphrase" hidden>私钥口令<input data-hop-field="keyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
+                <label class="wide">上游跳板机指纹<input data-hop-field="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
+                <label class="wide">主机 CA 公钥（可选）<textarea data-hop-field="hostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea></label>
+              </div>
+            </div>
+          </template>
           <details class="host-advanced"><summary>高级设置</summary><div class="host-form-grid">
             <label class="wide">主机指纹<input name="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
             <label class="wide">主机 CA 公钥（可选）<textarea name="hostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
@@ -174,6 +208,13 @@ export class Dashboard {
     this.actions.keychain.addEventListener('change', () => {
       fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys);
       fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys);
+      for (const select of this.get('#jump-upstream-hops').querySelectorAll<HTMLSelectElement>('select[data-hop-field="keychainId"]')) {
+        fillKeychainSelect(select, this.actions.keychain.keys, select.value);
+      }
+    });
+    this.get('#add-jump-hop').addEventListener('click', () => {
+      this.appendJumpHop();
+      this.updateJumpFieldVisibility();
     });
     this.dialog = this.get<HTMLDialogElement>('#host-editor-dialog');
     this.form = this.get<HTMLFormElement>('#cloud-host-form');
@@ -581,6 +622,10 @@ export class Dashboard {
     if (host?.keychainId) this.field('authMethod').value = 'keychain';
     fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys, host?.keychainId ?? '');
     fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys);
+    this.resetJumpHops();
+    this.firstJumpMeta = host?.jump;
+    this.firstJumpCredentials = undefined;
+    this.savedJumpCredentials.clear();
     if (host?.jump) {
       this.field('jumpHost').value = host.jump.host;
       this.field('jumpPort').value = String(host.jump.port);
@@ -590,6 +635,10 @@ export class Dashboard {
       this.field('jumpHostCaKey').value = host.jump.hostCaKey ?? '';
       this.field('jumpCertificate').value = host.jump.certificate ?? '';
       fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys, host.jump.keychainId ?? '');
+      let upstreamIndex = 1;
+      for (let upstream = host.jump.jump; upstream; upstream = upstream.jump) {
+        this.appendJumpHop(upstream, upstreamIndex++);
+      }
       void this.loadJumpCredentials(host);
     }
     this.field('certificate').value = host?.certificate ?? '';
@@ -603,16 +652,104 @@ export class Dashboard {
     this.dialog.showModal(); this.field('name').focus();
   }
 
+  private resetJumpHops(): void {
+    this.get('#jump-upstream-hops').replaceChildren();
+  }
+
+  private hopField(row: HTMLElement, name: string): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement {
+    return row.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(`[data-hop-field="${name}"]`)!;
+  }
+
+  private setHopField(row: HTMLElement, name: string, value: string): void {
+    this.hopField(row, name).value = value;
+  }
+
+  private updateJumpHopFields(row: HTMLElement): void {
+    const method = this.hopField(row, 'authMethod').value;
+    for (const wrap of row.querySelectorAll<HTMLElement>('[data-hop-field-wrap]')) {
+      const name = wrap.dataset.hopFieldWrap;
+      wrap.hidden = name === 'password' ? method !== 'password'
+        : name === 'privateKey' ? method !== 'publickey'
+          : name === 'keychainId' ? method !== 'keychain'
+            : method === 'password';
+    }
+  }
+
+  private appendJumpHop(meta?: CloudHostJump, originalIndex?: number): HTMLElement | undefined {
+    const list = this.get('#jump-upstream-hops');
+    if (list.querySelectorAll('[data-jump-hop]').length >= MAX_JUMP_HOPS - 1) return undefined;
+    const template = this.get<HTMLTemplateElement>('#jump-hop-template');
+    const row = template.content.firstElementChild!.cloneNode(true) as HTMLElement;
+    list.append(row);
+    if (meta) {
+      this.jumpHopMeta.set(row, meta);
+      if (originalIndex !== undefined) this.jumpHopIndex.set(row, originalIndex);
+      this.setHopField(row, 'host', meta.host);
+      this.setHopField(row, 'port', String(meta.port));
+      this.setHopField(row, 'username', meta.username);
+      this.setHopField(row, 'authMethod', meta.keychainId ? 'keychain' : meta.authMethod);
+      this.setHopField(row, 'fingerprint', meta.fingerprint ?? '');
+      this.setHopField(row, 'hostCaKey', meta.hostCaKey ?? '');
+      this.setHopField(row, 'certificate', meta.certificate ?? '');
+      fillKeychainSelect(this.hopField(row, 'keychainId') as HTMLSelectElement, this.actions.keychain.keys, meta.keychainId ?? '');
+    } else {
+      fillKeychainSelect(this.hopField(row, 'keychainId') as HTMLSelectElement, this.actions.keychain.keys);
+    }
+    const method = this.hopField(row, 'authMethod') as HTMLSelectElement;
+    method.addEventListener('change', () => {
+      this.updateJumpHopFields(row);
+      if (method.value === 'keychain') void this.actions.keychain.load();
+    });
+    row.querySelector('[data-remove-jump-hop]')?.addEventListener('click', () => {
+      row.remove();
+      this.updateJumpFieldVisibility();
+    });
+    this.updateJumpHopFields(row);
+    return row;
+  }
+
+  private updateJumpFieldVisibility(): void {
+    const jump = this.field('onboardingMode').value === 'jump';
+    const rows = [...this.get('#jump-upstream-hops').querySelectorAll<HTMLElement>('[data-jump-hop]')];
+    rows.forEach((row, index) => {
+      const label = row.querySelector('[data-hop-label]');
+      if (label) label.textContent = `#${index + 2}`;
+    });
+    const addButton = this.get<HTMLButtonElement>('#add-jump-hop');
+    addButton.hidden = !jump || rows.length >= MAX_JUMP_HOPS - 1;
+    addButton.disabled = rows.length >= MAX_JUMP_HOPS - 1;
+    this.get('#jump-upstream-hops').hidden = !jump || rows.length === 0;
+  }
+
   private async loadJumpCredentials(host: CloudHost): Promise<void> {
     if (this.editing?.id !== host.id) return;
+    const hops: CloudHostJump[] = [];
+    for (let hop = host.jump; hop; hop = hop.jump) hops.push(hop);
     try {
-      const saved = await hostJumpCredentials(host.id);
+      const loaded = await Promise.all(hops.map((_, index) => hostJumpCredentials(host.id, index)));
       if (this.editing?.id !== host.id) return;
-      this.field('jumpPassword').value = saved.password ?? '';
-      this.field('jumpPrivateKey').value = saved.privateKey ?? '';
-      this.field('jumpKeyPassphrase').value = saved.keyPassphrase ?? '';
-      this.field('jumpCertificate').value = saved.certificate ?? '';
-      if (saved.keychainId) this.field('jumpKeychainId').value = saved.keychainId;
+      loaded.forEach((saved, index) => this.savedJumpCredentials.set(index, saved));
+      const first = loaded[0];
+      if (first) {
+        this.firstJumpCredentials = first;
+        this.field('jumpPassword').value = first.password ?? '';
+        this.field('jumpPrivateKey').value = first.privateKey ?? '';
+        this.field('jumpKeyPassphrase').value = first.keyPassphrase ?? '';
+        this.field('jumpCertificate').value = first.certificate ?? '';
+        if (first.keychainId) this.field('jumpKeychainId').value = first.keychainId;
+      }
+      const rows = [...this.get('#jump-upstream-hops').querySelectorAll<HTMLElement>('[data-jump-hop]')];
+      rows.forEach((row, rowIndex) => {
+        const originalIndex = this.jumpHopIndex.get(row) ?? rowIndex + 1;
+        const saved = loaded[originalIndex];
+        if (!saved) return;
+        this.jumpHopCredentials.set(row, saved);
+        this.setHopField(row, 'password', saved.password ?? '');
+        this.setHopField(row, 'privateKey', saved.privateKey ?? '');
+        this.setHopField(row, 'keyPassphrase', saved.keyPassphrase ?? '');
+        this.setHopField(row, 'certificate', saved.certificate ?? '');
+        if (saved.keychainId) this.setHopField(row, 'keychainId', saved.keychainId);
+      });
     } catch { /* 凭据取回失败时保持表单为空，由用户重新填写 */ }
   }
 
@@ -744,6 +881,7 @@ export class Dashboard {
     this.get('#jump-onboarding').hidden = !jump;
     for (const name of ['jumpHost', 'jumpPort', 'jumpUsername'] as const) this.field(name).required = jump;
     this.updateJumpCredentialFields();
+    this.updateJumpFieldVisibility();
     if (jump) void this.actions.keychain.load();
   }
 
@@ -763,34 +901,53 @@ export class Dashboard {
 
   private async buildJumpInput(): Promise<JumpHostInput | undefined> {
     if (this.field('onboardingMode').value !== 'jump') return undefined;
-    const value = (name: string) => this.field(name).value;
-    const selection = value('jumpAuthMethod');
-    const authMethod: 'password' | 'publickey' = selection === 'password' ? 'password' : 'publickey';
-    let password = selection === 'password' ? value('jumpPassword') : '';
-    let privateKey = selection === 'publickey' ? value('jumpPrivateKey').trim() : '';
-    const keychainId = selection === 'keychain' ? value('jumpKeychainId') : '';
-    let keyPassphrase = selection === 'publickey' || selection === 'keychain' ? value('jumpKeyPassphrase') : '';
-    const savedJump = this.editing?.jump;
-    const keepCredential = savedJump && savedJump.authMethod === authMethod && (selection === 'password'
-      ? !password
-      : selection === 'keychain' ? keychainId === savedJump.keychainId : !privateKey && !savedJump.keychainId);
-    if (this.editing && keepCredential) {
-      const saved = await hostJumpCredentials(this.editing.id);
-      if (selection === 'password') password = saved.password ?? '';
-      else {
-        if (selection === 'publickey') privateKey = saved.privateKey ?? '';
-        keyPassphrase = keyPassphrase || saved.keyPassphrase || '';
+    const rows = [...this.get('#jump-upstream-hops').querySelectorAll<HTMLElement>('[data-jump-hop]')];
+    const descriptors = [
+      { row: null as HTMLElement | null, meta: this.firstJumpMeta, saved: this.firstJumpCredentials, originalIndex: 0 },
+      ...rows.map((row) => ({
+        row, meta: this.jumpHopMeta.get(row), saved: this.jumpHopCredentials.get(row), originalIndex: this.jumpHopIndex.get(row),
+      })),
+    ];
+    let built: JumpHostInput | undefined;
+    for (let index = descriptors.length - 1; index >= 0; index--) {
+      const { row, meta, originalIndex } = descriptors[index];
+      let saved = descriptors[index].saved;
+      const value = (name: string) => row ? this.hopField(row, name).value : this.field(STATIC_JUMP_FIELDS[name]).value;
+      const selection = value('authMethod');
+      const authMethod: 'password' | 'publickey' = selection === 'password' ? 'password' : 'publickey';
+      let password = selection === 'password' ? value('password') : '';
+      let privateKey = selection === 'publickey' ? value('privateKey').trim() : '';
+      const keychainId = selection === 'keychain' ? value('keychainId') : '';
+      let keyPassphrase = selection === 'publickey' || selection === 'keychain' ? value('keyPassphrase') : '';
+      const keepCredential = Boolean(this.editing && meta && meta.authMethod === authMethod && (selection === 'password'
+        ? !password
+        : selection === 'keychain' ? keychainId === meta.keychainId : !privateKey && !meta.keychainId));
+      if (this.editing && keepCredential) {
+        const hopIndex = originalIndex ?? index;
+        if (!saved) {
+          saved = await hostJumpCredentials(this.editing.id, hopIndex);
+          this.savedJumpCredentials.set(hopIndex, saved);
+          if (row) this.jumpHopCredentials.set(row, saved);
+          else this.firstJumpCredentials = saved;
+        }
+        if (selection === 'password') password = saved.password ?? '';
+        else {
+          if (selection === 'publickey') privateKey = saved.privateKey ?? '';
+          keyPassphrase = keyPassphrase || saved.keyPassphrase || '';
+        }
       }
+      built = {
+        host: value('host').trim(), port: Number(value('port')), username: value('username').trim(),
+        authMethod,
+        ...(authMethod === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
+        ...(authMethod !== 'password' ? { certificate: value('certificate').trim() } : {}),
+        ...(authMethod === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
+        fingerprint: value('fingerprint').trim(),
+        hostCaKey: value('hostCaKey').trim() || undefined,
+        ...(built ? { jump: built } : {}),
+      };
     }
-    return {
-      host: value('jumpHost').trim(), port: Number(value('jumpPort')), username: value('jumpUsername').trim(),
-      authMethod,
-      ...(authMethod === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
-      ...(authMethod !== 'password' ? { certificate: value('jumpCertificate').trim() } : {}),
-      ...(authMethod === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
-      fingerprint: value('jumpFingerprint').trim(),
-      hostCaKey: value('jumpHostCaKey').trim() || undefined,
-    };
+    return built;
   }
 
   private showFormResult(message: string, ok: boolean): void {

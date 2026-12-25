@@ -264,50 +264,50 @@ remote = true
 
 <a id="worker-runtime-secrets"></a>
 
-## 公网跳板机（单跳 ProxyJump）
+## 公网跳板机（ProxyJump）
 
-无需安装 Mesh 客户端、也无需 Cloudflare Access TCP 应用，只要有一台公网可 SSH 的跳板机，即可在「连接方式」选择「公网跳板机 → 内网主机」接入 NAT/内网服务器。
+无需安装 Mesh 客户端、也无需 Cloudflare Access TCP 应用，只要有一台公网可 SSH 的跳板机，即可在「连接方式」选择「公网跳板机 → 内网主机」接入 NAT/内网服务器；如果内网仍隔着一层堡垒机，可继续添加最多 3 台上游跳板机（链路共 4 跳），连接顺序为 Worker → 第一跳（公网）→ 上游跳板机…… → 目标。
 
 ### 配置步骤
 
 1. 在跳板机上准备专用 SSH 账户与密钥（建议 Ed25519，禁止密码登录），记录公网地址、SSH 端口、主机名指纹（`ssh-keyscan -p <jumpPort> <jumpHost> | ssh-keygen -lf -`）。
-2. 在 `/etc/ssh/sshd_config` 限制转发目标，避免跳板机成为开放内网代理：
+2. 在每台跳板机的 `/etc/ssh/sshd_config` 限制转发目标，避免跳板机成为开放内网代理：
 
    ```sshconfig
    AllowTcpForwarding yes
-   PermitOpen "10.0.0.5:2200 10.0.0.6:22"
+   PermitOpen "10.0.0.6:2223 10.0.0.5:2200"
    ```
 
-   保存后 `sshd -t && systemctl reload sshd`。`PermitOpen` 必须与下方填写的内网 `host:port` 完全一致。
+   保存后 `sshd -t && systemctl reload sshd`。`PermitOpen` 必须与该跳实际需要转发到的下一跳 `host:port`（或最终目标）完全一致。注意第一跳的 `PermitOpen` 放行第二跳私网地址，第二跳放行最终目标地址；上游跳板机必须是私网 IP 或 `.internal` / `.local` / `.localhost` 域名。
 3. 在 EdgeSSH 添加主机：
    - 主机地址填内网私网 IP（如 `10.0.0.5`）或 `.internal` / `.local` / `.localhost` 域名；端口填内网 SSH 实际端口（如 `2200`，不必为 22）；填写内网目标用户名与凭据、指纹。
-   - 展开「公网跳板机 → 内网主机」，填写跳板机公网地址、端口（如 `2222`）、用户名、凭据与指纹。
-   - 测试连接并加密保存。之后终端、文件管理、进程监控和端口转发均自动走两层 SSH。
+   - 展开「公网跳板机 → 内网主机」，填写第一跳跳板机公网地址、端口（如 `2222`）、用户名、凭据、指纹与可选主机 CA 公钥。
+   - 如需多跳，点击「添加上游跳板机」逐跳填写私网地址、端口、用户名、凭据、指纹与可选主机 CA 公钥（最多共 4 跳）。
+   - 测试连接并加密保存。之后终端、文件管理、进程监控和端口转发均自动走整条跳板机链。
 
 ### 安全边界
 
-- **Worker 只拨号公网跳板机**：`assertPublicTarget()` 先经 Cloudflare DoH 解析并拒绝私网/保留地址，再连接校验过的 IP；内网目标不参与 Worker 侧 DNS 解析或 TCP 连接，只是在跳板机认证完成后作为单条 `direct-tcpip` 通道参数发送。
-- **内网目标限制**：`isInternalTarget()` 仅接受私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址 `100.96.0.0/12`，防止把跳板机当作任意公网代理。内网端口与跳板机端口各自按 1–65535 校验并排除 25，均不强制为 22。
-- **两层独立认证**：跳板机与目标机各自完成完整 SSH KEX 与主机指纹校验；未固定指纹时浏览器按「跳板机 → 目标机」顺序串行弹窗确认，跳板机确认结果不会污染目标机信任列表。凭据用 `AES-256-GCM` + 账户/主机 AAD 加密存 D1，列表与编辑接口仅暴露 `hasCredential`，专用 `/api/hosts/{id}/jump-credentials` 获取跳板机凭据。
-- **级联清理**：内层会话关闭时通过 `direct-tcpip` 发 `CHANNEL_CLOSE` 再关闭跳板机 TCP；连接取消、超时或 WebSocket 断开都会终止两层资源，凭据用后即清零。
-- **仅单跳**：不支持跳板机再套跳板机（嵌套 `jump` 字段被拒绝），避免认证面与 CPU 成本线性放大。
+- **Worker 只拨号第一跳公网跳板机**：`assertPublicTarget()` 先经 Cloudflare DoH 解析并拒绝私网/保留地址，再连接校验过的 IP；后续跳板机与最终内网目标不参与 Worker 侧 DNS 解析或 TCP 连接，只是在上一跳认证完成后作为 `direct-tcpip` 通道参数逐级发送。
+- **链路地址限制**：第一跳必须是公网地址；后续每一跳与最终目标都必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址 `100.96.0.0/12`，防止把跳板机当作任意公网代理。每跳端口各自按 1–65535 校验并排除 25，均不强制为 22；链中 `host:port` 不得重复形成回环，最多 4 跳。
+- **逐跳独立认证**：每一跳与目标机各自完成完整 SSH KEX、认证与主机指纹/主机证书校验；未固定指纹时浏览器按第一跳到目标的顺序串行弹窗确认（消息带 1 起始的 `hopIndex`），任一跳确认结果不会污染其他跳的信任列表。每跳凭据用 `AES-256-GCM` + 账户/主机 AAD 加密存 D1，列表与编辑接口仅暴露 `hasCredential`，`/api/hosts/{id}/jump-credentials?hop=N` 按需返回第 N 跳（0 起始）凭据。
+- **级联清理**：关闭时先关闭目标与最内层会话（通过 `direct-tcpip` 逐级发 `CHANNEL_CLOSE`），再按链路反向关闭到第一跳 TCP；连接取消、超时或 WebSocket 断开都会终止整条链路资源，凭据用后即清零。
 
 ### 性能、认证与 Workers Free 评估
 
-- **认证并行、握手串行**：跳板机与目标机的密钥链读取、公网 SSRF/DNS 校验在连接前并行执行；两层 SSH 握手按「跳板机 KEX/认证 → `direct-tcpip` → 目标机 KEX/认证」串行，避免凭据在主机指纹确认前发出。
-- **开销**：相比直连多 1 层 SSH，首连约 +5~7 RTT；稳态每块数据增加 2 次 AES-GCM 加解密（共 4 次双向）与 1 套通道窗口管理，SFTP 64 KiB 块会按 32 KiB 分片。WebCrypto 原生 AES-GCM 开销很小，且 `SSHSessionDO.webSocketMessage` 属于 Durable Object 请求（默认 30 s CPU/请求），不受 Worker `fetch` 的 10 ms CPU 上限约束。
+- **认证并行、握手串行**：各跳与目标机的密钥链读取、首跳公网 SSRF/DNS 校验在连接前并行执行；各层 SSH 握手按「第一跳 KEX/认证 → `direct-tcpip` → 下一跳 KEX/认证 → … → 目标机」串行，避免凭据在主机指纹确认前发出。
+- **开销**：相比直连多 N 层 SSH（N = 跳数 + 目标），首连每跳约 +5~7 RTT；稳态每层增加 AES-GCM 加解密与通道窗口管理，SFTP 64 KiB 块会按每层 32 KiB 分片逐级转发。WebCrypto 原生 AES-GCM 开销很小，且 `SSHSessionDO.webSocketMessage` 属于 Durable Object 请求（默认 30 s CPU/请求），不受 Worker `fetch` 的 10 ms CPU 上限约束；上限 4 跳控制链路过深的握手 CPU 与故障面。
 - **Workers Free 口径**（以 Cloudflare 官方计费为准，2026-12）：Workers 100,000 请求/天（账户内所有 Worker 共享）、10 ms CPU/次 Worker `fetch`、50 子请求/请求、6 并发出站连接/请求；Durable Objects（SQLite 后端）100,000 请求/天（入站 WS 消息按 20:1 折算，相当于 200 万条入站消息/天）、13,000 GB-s/天，按 128 MB 固定内存折算 ≈ 104,000 秒/天 ≈ 28.9 小时/天的**累计活跃会话时长**；D1 与 DO SQLite 合计 5,000,000 行读/天、100,000 行写/天、5 GB 存储（账户总计）；Cloudflare Mesh 免费 50 节点 + 50 用户。
 - **真实瓶颈与休眠**：代码已使用 `state.acceptWebSocket()`（`src/backend/durable-object.ts:174`）与 `serializeAttachment()` 休眠 API，但 `SSHSession.readLoop()` 在 SSH TCP 连接存活期间始终挂起 `await reader.read()`（`src/backend/session.ts:354`），Durable Object 因此不具备休眠资格，活跃会话全时长计入 duration。1 个 24 小时常连终端约占 83% 的 duration 配额，2 个常连会超额；每天 4~8 小时、1~2 个并发会话仅占 28%~55%，余量充足。Worker 请求与 D1 行读写在个人使用下远未触顶（每次 CLI 操作约 4~5 个 Worker 请求，1,000 次/天约 5,000 请求）。
-- **Free 档使用建议**：避免多终端 24 小时挂机；`exec`/SFTP 可用 `--timeout` 限制；交互终端已内置 **30 分钟空闲自动断开**（`src/backend/session.ts` 的 `INTERACTIVE_IDLE_TIMEOUT_MS`）：仅统计真实终端输入、PTY 输出与窗口 resize，心跳 `ping`/`pong` 不算活动；超时先下发 `status: idle_timeout` 再以正常关闭码 `1000` 结束会话，前端不会自动重连。该保护覆盖直连、Mesh 与单跳 ProxyJump 的交互终端，不影响 `exec`/SFTP/进程监控及跳板机内部转发会话。单跳 ProxyJump 相比直连只增加握手 RTT 与少量 CPU，不增加 DO 时长系数，可在 Free 账户运行。
-- **复用**：同一 Durable Object 内的 SFTP、进程监控与端口转发复用已建立的两层 SSH，不重复认证。
+- **Free 档使用建议**：避免多终端 24 小时挂机；`exec`/SFTP 可用 `--timeout` 限制；交互终端已内置 **30 分钟空闲自动断开**（`src/backend/session.ts` 的 `INTERACTIVE_IDLE_TIMEOUT_MS`）：仅统计真实终端输入、PTY 输出与窗口 resize，心跳 `ping`/`pong` 不算活动；超时先下发 `status: idle_timeout` 再以正常关闭码 `1000` 结束会话，前端不会自动重连。该保护覆盖直连、Mesh 与 ProxyJump 的交互终端，不影响 `exec`/SFTP/进程监控及跳板机内部转发会话。ProxyJump 相比直连只增加每跳的握手 RTT 与少量 CPU，Worker 仍只占用 1 个出站 TCP socket，不增加 DO 时长系数，可在 Free 账户运行；最多 4 跳的上限用于控制握手 CPU 与认证面。
+- **复用**：同一 Durable Object 内的 SFTP、进程监控与端口转发复用已建立的整条跳板机链，不重复认证。
 
 ### CLI 调用
 
-CLI 与网页共用同一套主机、凭据和两层 SSH 通道：直连公网、Mesh 与单跳 ProxyJump 主机均可直接执行 `exec` / `connect` / `ls` / `get` / `put`。
+CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh 与多跳 ProxyJump 主机均可直接执行 `exec` / `connect` / `ls` / `get` / `put`。
 
 - **GitHub OAuth 模式**：`/api/health` 返回 `authProvider: "github"`；`GET /api/cli-token` 由已登录浏览器签发 30 天有效的 CLI 专属 JWT（与 Cookie 会话 audience 隔离，随退出提升 `authRevision` 一并撤销）。`edgessh login` 通过 `/cli-auth?redirect=http://127.0.0.1:<port>/callback&state=...` 在本机回环接收令牌，仅允许 `127.0.0.1` / `localhost` 回调与随机 state；非交互环境可用 `edgessh login --token <JWT>` 或 `EDGESSH_TOKEN`。
 - **Cloudflare Access 模式**：沿用 `cloudflared access login` / `token` 与既有 Access 请求头，CLI 不变。
-- **ProxyJump**：CLI 读取 `host.jump` 并调用 `/api/hosts/{id}/jump-credentials`，在 connect 报文携带 `jump`；跳板机与目标主机密钥按 `hop` 分别确认与固化（`--jump-fingerprint` 可显式固定跳板机指纹）。
+- **ProxyJump**：CLI 读取 `host.jump` 链并逐跳调用 `/api/hosts/{id}/jump-credentials?hop=N`（第一跳不带查询参数），在 connect 报文携带嵌套 `jump`；每跳与目标主机密钥按 `hop` / 1 起始 `hopIndex` 分别确认与固化，第一跳指纹写入 `${origin}|jump|${host}:${port}`，后续写入 `${origin}|jump2|...`、`jump3` 等（`--jump-fingerprint` 可显式固定第一跳指纹；后续跳使用已保存指纹、主机证书或 `--accept-new`）。
 
 ## 密钥生命周期与旧版升级
 

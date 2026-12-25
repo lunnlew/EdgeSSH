@@ -10,7 +10,7 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与单跳 ProxyJump 支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump 支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -68,12 +68,12 @@ edgessh hosts
 
 CLI 在执行它的同一台机器上运行；远端或云端 Agent 不能直接使用你本机的 cloudflared 缓存或 CLI 令牌。需要在该执行环境单独配置并认证，不能把个人令牌提交到仓库。
 
-### 4. Mesh 与单跳 ProxyJump 主机
+### 4. Mesh 与多跳 ProxyJump 主机
 
 CLI 复用网页保存的 `host.jump` 与 Mesh 配置，无需额外参数：
 
 - **Mesh 主机**：Worker 通过 `env.MESH.connect()` 直连 `100.96.0.0/12`，CLI 协议不变。
-- **单跳 ProxyJump 主机**：CLI 读取 `host.jump` 并调用 `/api/hosts/{id}/jump-credentials`，在 connect 报文中携带 `jump`；跳板机与目标主机密钥按 `hop` 分别确认与固化。可用 `--jump-fingerprint` 显式固定跳板机指纹，避免首连交互确认。
+- **多跳 ProxyJump 主机**：CLI 读取 `host.jump` 链并逐跳调用 `/api/hosts/{id}/jump-credentials?hop=N`（第一跳不带查询参数），在 connect 报文中携带嵌套 `jump`（最多 4 跳）。每跳与目标主机密钥按 `hop` 与 1 起始 `hopIndex` 分别确认与固化：第一跳写入 `${origin}|jump|${host}:${port}`，后续跳写入 `${origin}|jump2|${host}:${port}`、`jump3` 等。可用 `--jump-fingerprint` 显式固定第一跳指纹；后续跳使用主机配置里已保存的指纹、主机证书或 `--accept-new`，避免首连交互确认。
 
 ## 常用操作
 
@@ -167,7 +167,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 支持网页保存的密码、OpenSSH / PEM / PKCS#8 私钥、可选 OpenSSH 用户证书与密钥链引用；主机或跳板机保存的主机 CA 公钥也会自动用于验证 OpenSSH 主机证书（通过 CA 验证的首次连接无需 `--accept-new`，且不会自动写入本地固定指纹）。主机凭据仍经 Worker 解密并用于 SSH 认证，不落 CLI 配置；这不是端到端加密，安全边界见[架构与安全边界](../reference/security)。
 
-配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点和主机指纹（按站点 origin 及跳板机分别固化）；可用 `EDGESSH_CONFIG` 指定独立配置。GitHub CLI JWT 与 Access JWT 都不保存在该配置中：前者按 origin 存于独立的令牌文件，后者由 cloudflared 缓存。
+配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点和主机指纹（按站点 origin、目标主机及每一跳跳板机分别固化）；可用 `EDGESSH_CONFIG` 指定独立配置。GitHub CLI JWT 与 Access JWT 都不保存在该配置中：前者按 origin 存于独立的令牌文件，后者由 cloudflared 缓存。
 
 `edgessh logout` 仅清理 CLI 的站点和指纹配置，**不删除 cloudflared 共享缓存，也不撤销已签发令牌**。需要立即撤销时，使用 Cloudflare Access 会话撤销，或网页的退出功能（会提升 `authRevision`，同时撤销网页与 CLI 会话）。
 

@@ -3,7 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { createElement, Maximize, Minimize } from 'lucide';
 import { historyKey, historyLabel } from './history';
-import { listHosts, hostCredentials, hostJumpCredentials, saveHost, removeHost, updateHostSystem, toWireJump, type CloudHost, type Credentials, type HostSystemInfo, type JumpHostInput } from './cloud-api';
+import { listHosts, hostCredentials, resolveJumpHostInput, jumpAtHop, saveHost, removeHost, updateHostSystem, toWireJump, type CloudHost, type Credentials, type HostSystemInfo, type JumpHostInput } from './cloud-api';
 import { Dashboard } from './dashboard';
 import { FilePage } from './file-page';
 import { Snippets } from './snippets';
@@ -77,6 +77,7 @@ interface ServerMessage {
   fingerprint?: string;
   expectedFingerprint?: string;
   hop?: 'jump' | 'target';
+  hopIndex?: number;
   keyType?: string;
   trusted?: boolean;
   verifiedBy?: string;
@@ -1049,11 +1050,11 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
   setState(connectionState);
   renderProfiles();
   let credentials: Credentials;
-  let jumpCredentials: Credentials = {};
+  let loadedJump: JumpHostInput | undefined;
   try {
-    [credentials, jumpCredentials] = await Promise.all([
+    [credentials, loadedJump] = await Promise.all([
       hostCredentials(profile.id),
-      profile.jump ? hostJumpCredentials(profile.id) : Promise.resolve({}),
+      profile.jump ? resolveJumpHostInput(profile.id, profile.jump) : Promise.resolve(undefined),
     ]);
   } catch (error) {
     if (loadGeneration === historyPasswordLoadGeneration) {
@@ -1063,19 +1064,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
     throw error;
   }
   if (loadGeneration !== historyPasswordLoadGeneration) return;
-  if (profile.jump) {
-    activeJump = {
-      host: profile.jump.host, port: profile.jump.port, username: profile.jump.username,
-      authMethod: profile.jump.keychainId ? 'publickey' : profile.jump.authMethod,
-      ...(profile.jump.keychainId ? { keychainId: profile.jump.keychainId } : {}),
-      ...(jumpCredentials.password !== undefined ? { password: jumpCredentials.password } : {}),
-      ...(jumpCredentials.privateKey !== undefined ? { privateKey: jumpCredentials.privateKey } : {}),
-      ...(jumpCredentials.certificate !== undefined ? { certificate: jumpCredentials.certificate } : {}),
-      ...(jumpCredentials.keyPassphrase !== undefined ? { keyPassphrase: jumpCredentials.keyPassphrase } : {}),
-      ...(profile.jump.fingerprint ? { fingerprint: profile.jump.fingerprint } : {}),
-      ...(profile.jump.hostCaKey ? { hostCaKey: profile.jump.hostCaKey } : {}),
-    };
-  }
+  activeJump = loadedJump;
   historyPasswordLoading = false;
   const selectionUnchanged = ui.profileId.value === profile.id
     && targetKey() === context
@@ -1644,8 +1633,10 @@ function handleServerMessage(message: ServerMessage): void {
     if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return;
     const token = ++authPromptToken;
     const isJump = challenge.hop === 'jump';
+    const hopIndex = challenge.hopIndex ?? 1;
+    const activeHop = jumpAtHop(activeJump, hopIndex);
     const label = isJump
-      ? (activeJump ? `${activeJump.host}:${activeJump.port}（跳板机）` : '跳板机')
+      ? (activeHop ? `${activeHop.host}:${activeHop.port}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）` : '跳板机')
       : (currentTargetLabel || ui.sessionTitle.textContent || currentTargetKey || 'SSH 目标');
     pendingAuthPrompt = { token, id: challenge.id, socket: activeSocket, generation: connectGeneration };
     event(bilingual('服务器要求 SSH 交互验证，请在弹窗中填写。', 'The SSH server requested interactive verification; complete the prompt.'), 'auth');
@@ -1672,6 +1663,8 @@ function handleServerMessage(message: ServerMessage): void {
   }
   if (type === 'host_key') {
     const isJump = message.hop === 'jump';
+    const hopIndex = message.hopIndex ?? 1;
+    const activeHop = isJump ? jumpAtHop(activeJump, hopIndex) : undefined;
     const fingerprint = message.fingerprint ?? '';
     const keyType = message.keyType ?? '';
     const verifiedByCertificate = message.verifiedBy === 'certificate';
@@ -1712,7 +1705,7 @@ function handleServerMessage(message: ServerMessage): void {
     awaitingHostKeyDecision = true;
     configureHostKeyDialog(pendingHostKey);
     ui.hostKeyTarget.textContent = isJump
-      ? `${activeJump?.host ?? '跳板机'}:${activeJump?.port ?? 22}（跳板机）`
+      ? `${activeHop?.host ?? '跳板机'}:${activeHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
       : (ui.sessionTitle.textContent ?? currentTargetKey);
     ui.hostKeyType.textContent = keyType;
     ui.hostKeyFingerprint.textContent = fingerprint;
