@@ -146,11 +146,13 @@ export class Dashboard {
               <label class="wide" id="jump-certificate-field" hidden>跳板机 SSH 证书（可选）<textarea name="jumpCertificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
               <label class="wide" id="jump-key-passphrase-field" hidden>跳板机私钥口令<input name="jumpKeyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
               <label class="wide">跳板机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
+              <label class="wide">跳板机主机 CA 公钥（可选）<textarea name="jumpHostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 跳板机主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
               <small class="credential-help wide">内网主机请填私网 IP（如 10.0.0.5）或 .internal / .local 域名，端口可自行指定。</small>
             </div>
           </div>
           <details class="host-advanced"><summary>高级设置</summary><div class="host-form-grid">
             <label class="wide">主机指纹<input name="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
+            <label class="wide">主机 CA 公钥（可选）<textarea name="hostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
             <label class="wide">初始命令<input name="initialCommand" maxlength="4096" placeholder="可选"></label>
             <label>终端类型<input name="termType" value="xterm-256color" maxlength="64" required></label>
             <label>编码<select name="encoding"><option value="utf-8">UTF-8</option><option value="gb18030">GB18030</option><option value="big5">Big5</option></select></label>
@@ -573,8 +575,8 @@ export class Dashboard {
     this.field('onboardingMode').value = host?.jump ? 'jump' : 'direct';
     (this.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
     this.get('#host-dialog-title').textContent = host ? '编辑主机' : '添加主机';
-    for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'initialCommand', 'termType', 'encoding'] as const) {
-      if (host) this.field(name).value = String(host[name]);
+    for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'initialCommand', 'termType', 'encoding'] as const) {
+      if (host) this.field(name).value = String(host[name] ?? '');
     }
     if (host?.keychainId) this.field('authMethod').value = 'keychain';
     fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys, host?.keychainId ?? '');
@@ -585,6 +587,7 @@ export class Dashboard {
       this.field('jumpUsername').value = host.jump.username;
       this.field('jumpAuthMethod').value = host.jump.keychainId ? 'keychain' : host.jump.authMethod;
       this.field('jumpFingerprint').value = host.jump.fingerprint ?? '';
+      this.field('jumpHostCaKey').value = host.jump.hostCaKey ?? '';
       this.field('jumpCertificate').value = host.jump.certificate ?? '';
       fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys, host.jump.keychainId ?? '');
       void this.loadJumpCredentials(host);
@@ -786,6 +789,7 @@ export class Dashboard {
       ...(authMethod !== 'password' ? { certificate: value('jumpCertificate').trim() } : {}),
       ...(authMethod === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
       fingerprint: value('jumpFingerprint').trim(),
+      hostCaKey: value('jumpHostCaKey').trim() || undefined,
     };
   }
 
@@ -831,9 +835,11 @@ export class Dashboard {
         }
       }
       const jump = await this.buildJumpInput();
+      const hostCaKey = value('hostCaKey').trim();
       const result = await testConnection({
         host: value('host').trim(), port: Number(value('port')), username: value('username').trim(),
         authMethod: method, fingerprint: value('fingerprint').trim(),
+        ...(hostCaKey ? { hostCaKey } : {}),
         ...(method === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
         ...(method === 'publickey' && certificate ? { certificate } : {}),
         ...(method === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
@@ -862,7 +868,8 @@ export class Dashboard {
     const input: HostInput = {
       name: value('name'), group: value('group'), host: value('host').trim(), port: Number(value('port')),
       username: value('username').trim(), authMethod: value('authMethod') === 'password' ? 'password' : 'publickey',
-      fingerprint: value('fingerprint').trim(), initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
+      fingerprint: value('fingerprint').trim(), hostCaKey: value('hostCaKey').trim(),
+      initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
       ...(this.meshOriginIp ? { locationHost: this.meshOriginIp } : {}),
       ...(jump ? { jump } : {}),
     };

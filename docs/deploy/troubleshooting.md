@@ -77,11 +77,13 @@
 
 如需证书登录，请额外填写「SSH 证书」：仅支持 OpenSSH 用户证书（类型名以 `-cert-v01@openssh.com` 结尾），证书内嵌公钥必须与私钥匹配；CA 签名、有效期与 principal 由服务端校验，客户端不上送不匹配的证书。
 
+如果服务器使用 OpenSSH 主机证书，请在主机高级设置（或跳板机配置）填写「主机 CA 公钥」——单行 `ssh-keygen -L` 中 Signing CA 对应的普通公钥，例如 `ssh-ed25519 AAAA...`、`ecdsa-sha2-nistp256 AAAA...` 或 `ssh-rsa AAAA...`。仅支持 Ed25519、ECDSA P-256/P-384/P-521 和支持 SHA-256/SHA-512 签名的 RSA CA；证书必须当前有效、主机名匹配 principal（可使用 `*` / `?` 通配）、不含 critical options，且不能使用 SHA-1（`ssh-rsa`）证书签名。配置 CA 后仍可连接普通主机密钥服务器，届时会回落到首次指纹确认流程。
+
 不支持：
 
 - 旧式 OpenSSL 加密 PEM（带 `Proc-Type` / `DEK-Info` 头，EVP_BytesToKey）；请先执行 `openssl pkcs8 -topk8 -v2 aes-256-cbc` 转成加密 PKCS#8。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
-- OpenSSH 主机证书（host certificate）与证书内嵌公钥不匹配的证书。
+- 证书内嵌公钥与私钥不匹配的用户证书、SHA-1 RSA 主机证书签名。
 - SSH Agent。
 
 需要多轮交互的 MFA 登录（keyboard-interactive）由网页终端、连接测试、端口转发弹窗和 CLI `connect` 支持；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。

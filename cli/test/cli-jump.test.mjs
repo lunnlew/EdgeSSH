@@ -19,12 +19,19 @@ async function fixture(run, options = {}) {
   const configPath = join(directory, 'config.json');
   process.env.EDGESSH_CONFIG = configPath;
   const seen = {};
+  const certificateHost = options.certificate === true;
+  const caKey = options.hostCaKey ?? 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnlyhostca';
   const listener = createServer((request, response) => {
     const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
     if (request.url === '/api/hosts') return json({ hosts: [{
       id: 'h1', name: 'internal', host: '172.30.0.50', port: 2222, username: 'root', authMethod: 'publickey',
-      fingerprint: targetFingerprint,
-      jump: { host: '47.109.159.161', port: 22, username: 'root', authMethod: 'password', fingerprint: jumpFingerprint, hasCredential: true },
+      fingerprint: certificateHost ? '' : targetFingerprint,
+      ...(certificateHost ? { hostCaKey: caKey } : {}),
+      jump: {
+        host: '47.109.159.161', port: 22, username: 'root', authMethod: 'password',
+        fingerprint: certificateHost ? '' : jumpFingerprint, hasCredential: true,
+        ...(certificateHost ? { hostCaKey: caKey } : {}),
+      },
     }] });
     if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'target-key' });
     if (request.url === '/api/hosts/h1/jump-credentials') return json({ password: 'jump-secret' });
@@ -37,7 +44,19 @@ async function fixture(run, options = {}) {
       const message = JSON.parse(data.toString());
       if (message.type === 'connect') {
         seen.connect = message;
-        socket.send(JSON.stringify({ type: 'host_key', hop: 'jump', fingerprint: jumpFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+        if (certificateHost) {
+          socket.send(JSON.stringify({
+            type: 'host_key', hop: 'jump', trusted: true, verifiedBy: 'certificate',
+            fingerprint: jumpFingerprint, keyType: 'ssh-ed25519-cert-v01@openssh.com',
+          }));
+          socket.send(JSON.stringify({
+            type: 'host_key', trusted: true, verifiedBy: 'certificate',
+            fingerprint: targetFingerprint, keyType: 'ssh-ed25519-cert-v01@openssh.com',
+          }));
+          socket.send(JSON.stringify({ type: 'ready' }));
+        } else {
+          socket.send(JSON.stringify({ type: 'host_key', hop: 'jump', fingerprint: jumpFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+        }
       } else if (message.type === 'host_key_decision') {
         seen.decisions = [...(seen.decisions ?? []), message];
         if (!seen.jumpDone) {
@@ -141,6 +160,23 @@ test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
     );
     client.close();
   });
+});
+
+test('CA-verified host certificates connect without accept-new and are not auto-pinned', async () => {
+  await fixture(async ({ origin, seen, configPath }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    const channel = await connect(client, host, { timeout: 10 }, 'exec', 'hostname');
+    try {
+      assert.equal(seen.connect.hostCaKey, host.hostCaKey);
+      assert.equal(seen.connect.jump.hostCaKey, host.jump.hostCaKey);
+      assert.equal(seen.connect.expectedFingerprint, undefined);
+      assert.equal(seen.connect.jump.expectedFingerprint, undefined);
+      assert.equal(seen.decisions, undefined);
+      const stored = JSON.parse(await readFile(configPath, 'utf8').catch(() => '{}'));
+      assert.deepEqual(stored.knownHosts ?? {}, {});
+    } finally { channel.close(); client.close(); }
+  }, { certificate: true });
 });
 
 test('GitHub login --token persists the token and status reads it back', async () => {

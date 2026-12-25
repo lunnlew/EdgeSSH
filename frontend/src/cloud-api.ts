@@ -20,6 +20,7 @@ export interface CloudHostJump {
   keychainId?: string;
   certificate?: string;
   fingerprint: string;
+  hostCaKey?: string;
   hasCredential: boolean;
 }
 
@@ -34,6 +35,7 @@ export interface JumpHostInput {
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
+  hostCaKey?: string;
 }
 
 export interface CloudHost {
@@ -50,6 +52,7 @@ export interface CloudHost {
   termType: string;
   encoding: string;
   fingerprint: string;
+  hostCaKey?: string;
   location: HostLocation | null;
   system: HostSystemInfo | null;
   hasCredential: boolean;
@@ -67,6 +70,7 @@ export function toWireJump(jump: JumpHostInput): Record<string, unknown> {
     ...(jump.keychainId !== undefined ? { keychainId: jump.keychainId } : {}),
     ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
     ...(jump.fingerprint ? { expectedFingerprint: jump.fingerprint } : {}),
+    ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
   };
 }
 

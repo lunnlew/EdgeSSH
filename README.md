@@ -149,6 +149,7 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 - 记录系统类型与服务器所在地
 - 从 Dashboard 直接跳进 SSH
 - 用密码、上传的 SSH 私钥（可附加 OpenSSH 用户证书）或密钥链中的已有密钥认证
+- 在高级设置中配置主机 CA 公钥，自动验证 OpenSSH 主机证书
 - 在不同设备间访问同一份工作区
 
 主机资料与连接凭据会先用 **AES-256-GCM** 加密，再写入 D1。
@@ -172,9 +173,9 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 不安装 Mesh 客户端时，可在「连接方式」选择「公网跳板机 → 内网主机」，通过一台公网 SSH 跳板机进入内网：
 
 1. 内网目标填私网 IP 字面量（如 `10.0.0.5`、`192.168.1.20`）或 `.internal` / `.local` / `.localhost` 域名，端口可填任意非 25 的 1–65535 值（例如 `2200`、`2222`）。
-2. 跳板机填公网 IP / 域名及独立的 SSH 端口、用户名、凭据和可选指纹；跳板机凭据同样由 Worker 用 AES-256-GCM 加密后存入 D1，列表与编辑接口只返回 `hasCredential`。
+2. 跳板机填公网 IP / 域名及独立的 SSH 端口、用户名、凭据、可选指纹与可选主机 CA 公钥；跳板机凭据同样由 Worker 用 AES-256-GCM 加密后存入 D1，列表与编辑接口只返回 `hasCredential`。
 3. Worker 只对跳板机做公网 SSRF 校验并拨号，完成第一层 SSH 握手后，把内网目标作为单条 `direct-tcpip` 通道参数交给跳板机，再在该通道内完成第二层 SSH 握手；**Worker 自身从不 TCP 拨号私网地址**，终端、文件管理、进程监控与端口转发都跑在第二层 SSH 上。
-4. 两层主机指纹独立校验：若未固定指纹，浏览器会先弹出「（跳板机）」指纹确认，再弹出目标机指纹确认，均通过后才发送对应凭据。跳板机确认的指纹不会写进目标机信任列表。
+4. 两层主机身份独立校验：若未固定指纹且服务器未提供通过 CA 验证的主机证书，浏览器会先弹出「（跳板机）」指纹确认，再弹出目标机指纹确认，均通过后才发送对应凭据。跳板机确认的指纹不会写进目标机信任列表；目标机与跳板机可各自配置主机 CA 公钥验证主机证书。
 
 跳板机侧建议在 `/etc/ssh/sshd_config` 用 `AllowTcpForwarding yes` 配合 `PermitOpen "10.0.0.5:2200 10.0.0.6:2222"` 限定可转发目标，避免跳板机被当成开放式内网扫描代理。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机-单跳-proxyjump)。
 
@@ -208,6 +209,7 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 - keyboard-interactive（含多轮 / MFA 交互验证）
 - OpenSSH / PEM / PKCS#8 私钥认证
 - OpenSSH 用户证书认证（`*-cert-v01@openssh.com`，需与私钥匹配）
+- OpenSSH 主机证书验证（在高级选项配置主机 CA 公钥）
 
 ![EdgeSSH 终端命令工作流](docs/images/showcase/03-terminal-command-workflow.png)
 
@@ -376,7 +378,7 @@ SSH 握手、认证、密钥交换以及 Channel 通信,都在 Worker 一侧完�
 
 ### SSH 密钥交换
 
-服务器支持时,EdgeSSH 优先使用 `mlkem768x25519-sha256` 混合后量子密钥交换；旧服务器仍可协商 `curve25519-sha256` 或 `ecdh-sha2-nistp256`。新算法保护的是 Worker 到 SSH 服务器的连接,主机指纹校验与登录方式保持原有流程。
+服务器支持时,EdgeSSH 优先使用 `mlkem768x25519-sha256` 混合后量子密钥交换；旧服务器仍可协商 `curve25519-sha256` 或 `ecdh-sha2-nistp256`。新算法保护的是 Worker 到 SSH 服务器的连接,主机指纹校验与登录方式保持原有流程。配置主机 CA 公钥后,客户端还会在 KEX 中优先列出 OpenSSH 主机证书算法并在握手时完成 CA 校验。
 
 为保持已保存的主机指纹稳定,优先使用原有主机密钥算法。仅当双方没有共同的传统主机密钥算法且运行时支持时,才会选用 `ssh-mldsa44-ed25519` 复合签名。
 
@@ -588,6 +590,7 @@ Random Encryption Key
 | RSA | ✅ |
 | ECDSA | ✅ P-256 / P-384 / P-521 |
 | OpenSSH User Certificates | ✅ Ed25519 / RSA / ECDSA P-256/P-384/P-521；证书公钥须与私钥匹配 |
+| OpenSSH Host Certificates | ✅ 配置 CA 公钥后验证 Ed25519 / ECDSA / RSA SHA-2 证书；校验签名、有效期、主机名与 critical options |
 | File Manager | ✅ |
 | Recursive Delete | ✅ 单次最多 10,000 项 / 64 层，不跟随符号链接（网页确认与 CLI `rm -r`） |
 | Process Monitor | ✅ |
@@ -602,7 +605,9 @@ Random Encryption Key
 
 加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）与 SSH Agent。
 
-OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中，支持 Ed25519、RSA 与 ECDSA P-256/P-384/P-521，证书内嵌公钥必须与私钥匹配；仅支持用户证书，主机证书（host certificate）不能用于登录，CA 签名、有效期与 principal 由目标服务器校验。
+OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中，支持 Ed25519、RSA 与 ECDSA P-256/P-384/P-521，证书内嵌公钥必须与私钥匹配；CA 签名、有效期与 principal 由目标服务器校验。
+
+主机证书可在主机高级设置或跳板机配置中填写受信任的「主机 CA 公钥」后启用：客户端优先协商主机证书算法，并校验 CA 签名、有效期、主机名 principal（支持 `*` / `?` 通配）、critical options（拒绝未支持的选项）与 reserved 字段。CA 支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA SHA-256/SHA-512 签名，明确拒绝 `ssh-rsa` SHA-1 证书签名。首次出现且通过 CA 验证的证书无需指纹确认；已有固定指纹仍以证书内嵌的普通主机公钥计算并强制匹配，证书续期而不更换主机密钥时不会触发指纹变化。验证只在 KEX/Rekey 时执行一次，不增加会话时长。
 
 单一管理员工作区,最多可以保存 **200 台主机**。
 

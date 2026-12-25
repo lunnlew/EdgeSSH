@@ -105,6 +105,19 @@ function decodeCertificateBase64(encoded: string): Uint8Array {
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
+function parsePrincipalList(data: Uint8Array): string[] {
+  const principals: string[] = [];
+  let offset = 0;
+  while (offset < data.length) {
+    const principal = readSSHString(data, offset, 'valid principals');
+    offset = principal.offset;
+    const text = decodeUtf8(principal.value, 'valid principals');
+    if (!text) throw new Error('Malformed SSH certificate: empty principal');
+    principals.push(text);
+  }
+  return principals;
+}
+
 /**
  * 解析 OpenSSH 证书公钥行，返回证书 blob 与内嵌的普通公钥。
  */
@@ -198,7 +211,6 @@ export function parseSSHCertificate(certificate: string): ParsedSSHCertificate {
   if (signature.value.length === 0) throw new Error('Malformed SSH certificate signature');
   if (offset !== blob.length) throw new Error('Trailing data in SSH certificate');
 
-  const principalsText = decodeUtf8(principals.value, 'valid principals');
   return {
     certType,
     keyType,
@@ -206,7 +218,7 @@ export function parseSSHCertificate(certificate: string): ParsedSSHCertificate {
     publicKeyBlob,
     serial: serial.value,
     keyId: decodeUtf8(keyId.value, 'key ID'),
-    validPrincipals: principalsText ? principalsText.split(',') : [],
+    validPrincipals: parsePrincipalList(principals.value),
     validAfter: validAfter.value,
     validBefore: validBefore.value,
   };

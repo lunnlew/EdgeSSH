@@ -123,6 +123,8 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
   const pemKey = join(directory, 'user-pem-key');
   const ecdsaKey = join(directory, 'user-ecdsa-key');
   const caKey = join(directory, 'ca-key');
+  const hostCaKey = join(directory, 'host-ca-key');
+  const wrongHostCaKey = join(directory, 'wrong-host-ca-key');
   const hostKey = join(directory, 'host-key');
   let mf;
   try {
@@ -175,7 +177,8 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
       await mf.ready;
     }
-    for (const path of [key, hostKey, caKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
+    for (const path of [key, hostKey, caKey, hostCaKey, wrongHostCaKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
+    execFileSync('ssh-keygen', ['-q', '-s', hostCaKey, '-h', '-I', 'edgessh-host-test', '-n', '127.0.0.1', '-V', '-5m:+10m', `${hostKey}.pub`]);
     execFileSync('ssh-keygen', ['-q', '-t', 'rsa', '-b', '2048', '-N', '', '-f', pemKey]);
     execFileSync('ssh-keygen', ['-q', '-p', '-m', 'PKCS8', '-P', '', '-N', '', '-f', pemKey]);
     execFileSync('ssh-keygen', ['-q', '-t', 'ecdsa', '-b', '256', '-N', '', '-f', ecdsaKey]);
@@ -193,13 +196,15 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
     assert.match(pemPrivateKey, /BEGIN PRIVATE KEY/);
     const hostBlob = Buffer.from((await readFile(`${hostKey}.pub`, 'utf8')).trim().split(/\s+/)[1], 'base64');
     const fingerprint = `SHA256:${createHash('sha256').update(hostBlob).digest('base64').replace(/=+$/, '')}`;
+    const hostCaPublicKey = (await readFile(`${hostCaKey}.pub`, 'utf8')).trim();
+    const wrongHostCaPublicKey = (await readFile(`${wrongHostCaKey}.pub`, 'utf8')).trim();
 
-    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000, keyOverride = privateKey, certificateOverride) {
+    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000, keyOverride = privateKey, certificateOverride, overrides = {}) {
       const config = parseConnectMessage({
         type: 'connect', host: '127.0.0.1', port: server.port,
         username: userInfo().username, authMethod: 'publickey', privateKey: keyOverride,
         ...(certificateOverride ? { certificate: certificateOverride } : {}),
-        expectedFingerprint, mode: 'exec', command, timeoutMs,
+        expectedFingerprint, ...overrides, mode: 'exec', command, timeoutMs,
       });
       if (mf) {
         const response = await mf.dispatchFetch('http://localhost/', { method: 'POST', body: JSON.stringify(config) });
@@ -328,6 +333,45 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       const server = await startOpenSSH(directory, [hybrid]);
       try {
         const result = await connect(server, `SHA256:${'A'.repeat(43)}`);
+        assert.equal(result.code, 4001, JSON.stringify(result.messages));
+        assert.equal(result.messages.some(message => message.type === 'ready'), false);
+        assert.equal(result.messages.at(-1).retryable, false);
+        assert.equal(server.logs().includes('userauth-request'), false, 'credentials must not be sent to an untrusted host');
+      } finally { await server.close(); }
+    });
+    for (const [description, expectedFingerprintOverride] of [
+      ['pinned embedded host key', {}],
+      ['unpinned certificate', { expectedFingerprint: undefined }],
+    ]) {
+      await t.test(`authenticates with an OpenSSH host certificate (${description})`, async () => {
+        const server = await startOpenSSH(directory, [legacy[0]], [`HostCertificate "${join(directory, 'host-key-cert.pub')}"`]);
+        try {
+          const result = await connect(
+            server, fingerprint, "printf 'edgessh-hostcert-ok'", 10_000, privateKey, undefined,
+            { hostCaKey: hostCaPublicKey, ...expectedFingerprintOverride },
+          );
+          assert.equal(result.code, 1000, JSON.stringify(result.messages));
+          assert.equal(result.messages.some(message => message.type === 'error'), false, JSON.stringify(result.messages));
+          assert.deepEqual(result.messages.find(message => message.type === 'exec_result'), { type: 'exec_result', exitCode: 0, signal: null });
+          const stdout = result.messages.filter(message => message.type === 'exec_output' && message.stream === 'stdout')
+            .map(message => Buffer.from(message.data, 'base64').toString()).join('');
+          assert.equal(stdout, 'edgessh-hostcert-ok');
+          const hostKeyMessage = result.messages.find(message => message.type === 'host_key');
+          assert.equal(hostKeyMessage.trusted, true);
+          assert.equal(hostKeyMessage.verifiedBy, 'certificate');
+          assert.equal(hostKeyMessage.fingerprint, fingerprint);
+          assert.match(hostKeyMessage.keyType, /-cert-v01@openssh\.com$/);
+          assert.ok(server.logs().includes('kex: host key algorithm: ssh-ed25519-cert-v01@openssh.com'), server.logs());
+        } finally { await server.close(); }
+      });
+    }
+    await t.test('rejects a host certificate signed by a different CA before authentication', async () => {
+      const server = await startOpenSSH(directory, [legacy[0]], [`HostCertificate "${join(directory, 'host-key-cert.pub')}"`]);
+      try {
+        const result = await connect(
+          server, fingerprint, "printf 'edgessh-should-not-run'", 10_000, privateKey, undefined,
+          { hostCaKey: wrongHostCaPublicKey },
+        );
         assert.equal(result.code, 4001, JSON.stringify(result.messages));
         assert.equal(result.messages.some(message => message.type === 'ready'), false);
         assert.equal(result.messages.at(-1).retryable, false);

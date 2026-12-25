@@ -1,5 +1,6 @@
 import { isInternalTarget, isMeshAddress } from './backend/security.ts';
 import type { KeyboardInteractiveChallenge } from './ssh/auth-password.ts';
+import { parseHostCaKey } from './ssh/host-certificate.ts';
 
 export interface SSHPacket {
   length: number;
@@ -45,6 +46,7 @@ export interface SSHConnectionConfig {
   rows: number;
   term: string;
   expectedFingerprint?: string;
+  hostCaKey?: string;
   mode?: 'forward' | 'exec' | 'sftp';
   command?: string;
   timeoutMs?: number;
@@ -62,6 +64,7 @@ export interface JumpConnectionConfig {
   keychainId?: string;
   keyPassphrase?: string;
   expectedFingerprint?: string;
+  hostCaKey?: string;
 }
 
 /** Socket 与 direct-tcpip 通道均可提供的双向字节流。 */
@@ -176,6 +179,7 @@ function parseJumpConfig(value: unknown): JumpConnectionConfig {
     ...(base.keychainId !== undefined ? { keychainId: base.keychainId } : {}),
     ...(base.keyPassphrase !== undefined ? { keyPassphrase: base.keyPassphrase } : {}),
     ...(base.expectedFingerprint !== undefined ? { expectedFingerprint: base.expectedFingerprint } : {}),
+    ...(base.hostCaKey !== undefined ? { hostCaKey: base.hostCaKey } : {}),
   };
 }
 
@@ -187,7 +191,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'mode', 'command', 'timeoutMs', 'jump']);
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
@@ -214,6 +218,14 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   // 口令只有配上私钥（直传或密钥链引用）才有意义
   if (keyPassphrase !== undefined && raw.authMethod !== 'publickey') throw new Error('A private key passphrase requires public-key authentication');
   if (raw.expectedFingerprint !== undefined && (typeof raw.expectedFingerprint !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(raw.expectedFingerprint))) throw new Error('Invalid host key fingerprint');
+  if (raw.hostCaKey !== undefined && typeof raw.hostCaKey !== 'string') throw new Error('Invalid host CA key');
+  const hostCaKey = typeof raw.hostCaKey === 'string' ? raw.hostCaKey.trim() || undefined : undefined;
+  if (hostCaKey !== undefined) {
+    if (hostCaKey.length > 8192 || /[\r\n\0]/.test(hostCaKey)) throw new Error('Invalid host CA key');
+    try { parseHostCaKey(hostCaKey); } catch (error) {
+      throw new Error(error instanceof Error ? `Invalid host CA key: ${error.message}` : 'Invalid host CA key');
+    }
+  }
   const term = typeof raw.term === 'string' && /^[A-Za-z0-9._+-]{1,64}$/.test(raw.term) ? raw.term : 'xterm-256color';
   const host = raw.host.trim().replace(/^\[|\]$/g, '');
   const jump = raw.jump !== undefined ? parseJumpConfig(raw.jump) : undefined;
@@ -230,6 +242,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     ...(keychainId ? { keychainId: keychainId as string } : {}),
     ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
     cols: size.cols, rows: size.rows, term, expectedFingerprint: raw.expectedFingerprint as string | undefined,
+    ...(hostCaKey !== undefined ? { hostCaKey } : {}),
     ...(raw.mode ? { mode: raw.mode as SSHConnectionConfig['mode'] } : {}),
     ...(raw.mode === 'exec' ? { command: raw.command as string } : {}),
     ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp'

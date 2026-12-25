@@ -8,11 +8,13 @@ const changedFingerprint = `SHA256:${'B'.repeat(43)}`;
 type Credentials = { privateKey?: string; keychainId?: string; keyPassphrase?: string; certificate?: string };
 
 async function fixture(page: Page, credentials: Credentials = { keychainId: keyId, keyPassphrase: passphrase },
-  result: 'ready' | 'changed-key' | 'closed' = 'ready') {
+  result: 'ready' | 'changed-key' | 'closed' | 'certificate-key' = 'ready',
+  connection: { hostCaKey?: string } = {}) {
   const host = {
     id: 'alpha', name: 'Tokyo production', host: '192.0.2.10', port: 22, username: 'deploy',
     group: '测试主机', authMethod: 'publickey', keychainId: credentials.keychainId,
     ...(credentials.certificate ? { certificate: credentials.certificate } : {}),
+    ...(connection.hostCaKey ? { hostCaKey: connection.hostCaKey } : {}),
     initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8',
     fingerprint: result === 'changed-key' ? fingerprint : '',
     location: null, system: null, hasCredential: true, updatedAt: 1,
@@ -45,6 +47,12 @@ async function fixture(page: Page, credentials: Credentials = { keychainId: keyI
         if (result === 'closed') { void ws.close({ code: 1000 }); return; }
         if (result === 'changed-key') {
           ws.send(JSON.stringify({ type: 'host_key', trusted: false, fingerprint: changedFingerprint, expectedFingerprint: fingerprint }));
+        } else if (result === 'certificate-key') {
+          ws.send(JSON.stringify({
+            type: 'host_key', trusted: true, verifiedBy: 'certificate',
+            fingerprint: changedFingerprint, keyType: 'ssh-ed25519-cert-v01@openssh.com',
+          }));
+          ws.send(JSON.stringify({ type: 'ready' }));
         } else ws.send(JSON.stringify({ type: 'ready' }));
       } else if (message.type === 'host_key_decision') {
         decisions.push(message);
@@ -140,6 +148,34 @@ test('连接测试拒绝与填写指纹不符的主机，不继续认证', async
   await expect(dialog.locator('#host-form-error')).toContainText('指纹不匹配');
   expect(f.connections[0].expectedFingerprint).toBe(fingerprint);
   expect(f.decisions.some((message) => message.accept)).toBe(false);
+});
+
+test('主机与快速连接支持主机 CA 公钥并接受 CA 验证的主机证书', async ({ page }) => {
+  const hostCaKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnlyhostca';
+  const f = await fixture(page, { keychainId: keyId }, 'certificate-key', { hostCaKey });
+  await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
+  const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
+  await expect(dialog.locator('[name="hostCaKey"]')).toHaveValue(hostCaKey);
+  await dialog.getByRole('button', { name: '测试连接', exact: true }).click();
+  await expect(dialog.locator('#host-form-error')).toContainText('SSH 认证成功');
+  expect(f.connections[0]).toMatchObject({ keychainId: keyId, hostCaKey });
+  await expect(page.locator('#host-key-dialog')).not.toHaveAttribute('open', '');
+  await dialog.getByRole('button', { name: '加密保存', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(f.writes[0]).toMatchObject({ keychainId: keyId, hostCaKey });
+
+  await page.locator('#quick-connect').click();
+  await page.locator('#host').fill('192.0.2.22');
+  await page.getByRole('radio', { name: '上传私钥', exact: true }).check();
+  await page.locator('#private-key').fill(privateKey);
+  await page.locator('details.advanced-options summary').click();
+  await page.locator('#host-ca-key').fill(hostCaKey);
+  await page.locator('#connect-button').click();
+  await expect.poll(() => f.writes.length).toBe(2);
+  expect(f.connections[1]).toMatchObject({ privateKey, hostCaKey });
+  expect(f.writes[1]).toMatchObject({ privateKey, hostCaKey });
+  await expect(page.locator('#metric-host-key')).toHaveAttribute('title', changedFingerprint);
+  await expect(page.locator('#host-key-dialog')).not.toHaveAttribute('open', '');
 });
 
 test('连接测试在认证前正常关闭时立即报告失败并恢复按钮', async ({ page }) => {

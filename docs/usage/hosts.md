@@ -16,14 +16,14 @@
 | 认证方式 | 密码、OpenSSH / PEM / PKCS#8 私钥（含带口令的加密私钥，可选附加 OpenSSH 用户证书）或密钥链引用 |
 | 终端编码 | UTF-8、GB18030 或 Big5 |
 
-保存地址时，Worker 会解析公网 IP 并尝试获取城市信息。定位失败不会阻止保存或连接；地球上的点位只表示记录位置，不表示服务器在线。
+高级设置中的「主机 CA 公钥」可填写单行 OpenSSH 公钥（Ed25519、ECDSA P-256/P-384/P-521 或 RSA），用于验证服务器提供的 OpenSSH 主机证书；留空则按普通主机密钥确认指纹。保存地址时，Worker 会解析公网 IP 并尝试获取城市信息。定位失败不会阻止保存或连接；地球上的点位只表示记录位置，不表示服务器在线。
 
 ## 内网主机：Mesh 与单跳 ProxyJump
 
 新增主机时可选择「Cloudflare Mesh 节点」或「公网跳板机（单跳 ProxyJump）」：
 
 - **Mesh 模式**：填写节点名称后，向导生成合规系统的安装命令；在目标机执行后界面等待联通并解析 Mesh IP（`100.96.0.0/12`）和公网出口 IP（用于位置显示），再自动加入主机列表。节点需 Debian 12/13 或 Ubuntu 22.04+（≥3 vCPU），且所在平台允许运行 VPN/隧道客户端；instabox 免费套餐等禁止 `warp-svc` 的沙箱不可使用。
-- **单跳 ProxyJump 模式**：分别填写公网跳板机（地址、端口、凭据）与内网目标（私网 IP 或 `.internal`/`.local`/`.localhost` 域名、端口、凭据）。两端端口均可独立配置为 1–65535（排除 25），不强制 22。Worker 只拨号公网跳板机，内网目标经 `direct-tcpip` 通道传递；两层各自独立校验主机指纹。详细配置与跳板机 `PermitOpen` 加固见 [DEPLOYMENT.md](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#公网跳板机单跳-proxyjump)。
+- **单跳 ProxyJump 模式**：分别填写公网跳板机（地址、端口、凭据）与内网目标（私网 IP 或 `.internal`/`.local`/`.localhost` 域名、端口、凭据）。两端端口均可独立配置为 1–65535（排除 25），不强制 22。跳板机与目标都可各自填写「主机 CA 公钥」以验证对应主机证书；未配置时按普通主机指纹确认。Worker 只拨号公网跳板机，内网目标经 `direct-tcpip` 通道传递；两层各自独立校验主机身份。详细配置与跳板机 `PermitOpen` 加固见 [DEPLOYMENT.md](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#公网跳板机单跳-proxyjump)。
 
 ## 凭据更新规则
 

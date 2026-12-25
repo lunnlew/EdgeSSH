@@ -12,6 +12,7 @@ export interface TestConnectionInput {
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
+  hostCaKey?: string;
   jump?: JumpHostInput;
 }
 
@@ -26,6 +27,7 @@ interface ServerMessage {
   message?: string;
   fingerprint?: string;
   trusted?: boolean;
+  verifiedBy?: string;
   expectedFingerprint?: string;
   hop?: 'jump' | 'target';
   id?: string;
@@ -51,6 +53,9 @@ function describeFailure(message: ServerMessage): string {
   }
   if (lower.includes('authentication failed')) {
     return '认证失败：请检查用户名、凭据，以及服务器是否启用了对应的认证方式。';
+  }
+  if (lower.includes('host certificate') || lower.includes('host ca key')) {
+    return `SSH 主机证书验证失败：${raw}`;
   }
   if (lower.includes('host key mismatch') || lower.includes('host key changed') || lower.includes('fingerprint')) {
     return '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。';
@@ -119,6 +124,7 @@ export async function testConnection(
   if (input.authMethod === 'publickey' && input.certificate) config.certificate = input.certificate;
   if (input.authMethod === 'publickey' && input.keyPassphrase) config.keyPassphrase = input.keyPassphrase;
   if (input.fingerprint) config.expectedFingerprint = input.fingerprint;
+  if (input.hostCaKey) config.hostCaKey = input.hostCaKey;
   if (input.jump) config.jump = toWireJump(input.jump);
 
   return await new Promise<TestConnectionResult>((resolve) => {
@@ -199,7 +205,7 @@ export async function testConnection(
       if (message.type === 'ready') {
         finish({
           ok: true,
-          message: serverFingerprint && !input.fingerprint ? 'SSH 认证成功，请核对下方指纹后保存。' : 'SSH 认证成功，可以保存这台主机。',
+          message: serverFingerprint && !input.fingerprint && !input.hostCaKey ? 'SSH 认证成功，请核对下方指纹后保存。' : 'SSH 认证成功，可以保存这台主机。',
           fingerprint: serverFingerprint,
         });
         return;

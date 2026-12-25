@@ -313,6 +313,7 @@ export class SSHSessionDO implements DurableObject {
           ...(jump.certificate !== undefined ? { certificate: jump.certificate } : {}),
           ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
           expectedFingerprint: jump.expectedFingerprint,
+          ...(jump.hostCaKey !== undefined ? { hostCaKey: jump.hostCaKey } : {}),
           cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
         };
         const jumpHooks: SSHSessionHooks = {

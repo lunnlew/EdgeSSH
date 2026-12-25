@@ -8,7 +8,7 @@ import { Miniflare } from 'miniflare';
 import { decryptHost, encryptHost } from '../src/accounts/crypto.ts';
 import { MISSING_SSH_KEYGEN, encryptedKeyFixture, hasSshKeygen } from './fixtures/encrypted-keys.ts';
 import { pemKeyFixture } from './fixtures/pem-keys.ts';
-import { sshCertificateFixture } from './fixtures/ssh-certificates.ts';
+import { createCertificateAuthority, sshCertificateFixture } from './fixtures/ssh-certificates.ts';
 
 const bundle = await build({
   stdin: { contents: `export * from './src/accounts/keychain.ts'; export * from './src/accounts/hosts.ts';
@@ -388,6 +388,50 @@ test('主机与跳板机保存可选 SSH 证书并从凭据接口返回', async 
   await assert.rejects(route('POST', '/api/hosts', {
     ...base, host: '8.8.4.4', authMethod: 'password', password: 'secret', privateKey: undefined, certificate: cert.certificate,
   }), /证书只能用于公钥认证/);
+});
+
+test('主机与跳板机保存可选主机 CA 公钥，支持沿用、清除与格式拒绝', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const ca = createCertificateAuthority('ed25519');
+  const otherCa = createCertificateAuthority('ecdsa-p256');
+  const route = async (method: string, path: string, body?: unknown) => hostsRoute(new Request(`https://example.com${path}`, {
+    method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
+  }), f.env, 'owner', path);
+  const base = {
+    name: 'CA 主机', group: '个人', host: '8.8.8.8', port: 22, username: 'root',
+    authMethod: 'password', password: 'secret', hostCaKey: ca.publicKey,
+    initialCommand: '', termType: 'xterm', encoding: 'utf-8', fingerprint: '', location: { country: 'Test' },
+  };
+  const created = await route('POST', '/api/hosts', base);
+  assert.equal(created.status, 201);
+  const host = (await created.json()).host;
+  assert.equal(host.hostCaKey, ca.publicKey);
+  assert.equal(host.password, undefined);
+
+  // 未提交 CA 字段时保留旧值；显式空字符串则清除。
+  const retained = await route('PUT', `/api/hosts/${host.id}`, { ...base, hostCaKey: undefined });
+  assert.equal((await retained.json()).host.hostCaKey, ca.publicKey);
+  const updated = await route('PUT', `/api/hosts/${host.id}`, { ...base, hostCaKey: `  ${otherCa.publicKey}  ` });
+  assert.equal((await updated.json()).host.hostCaKey, otherCa.publicKey);
+  const cleared = await route('PUT', `/api/hosts/${host.id}`, { ...base, hostCaKey: '' });
+  assert.equal((await cleared.json()).host.hostCaKey, undefined);
+
+  const jump = {
+    host: 'jump.example.com', port: 22, username: 'jump', authMethod: 'password', password: 'jump-secret',
+    hostCaKey: ca.publicKey,
+  };
+  const withJump = await route('PUT', `/api/hosts/${host.id}`, { ...base, host: '10.0.0.5', jump });
+  const jumpHost = (await withJump.json()).host;
+  assert.equal(jumpHost.jump.hostCaKey, ca.publicKey);
+  const listed = (await (await route('GET', '/api/hosts')).json()).hosts.find((item: any) => item.id === host.id);
+  assert.equal(listed.jump.hostCaKey, ca.publicKey);
+  assert.equal((await (await route('POST', `/api/hosts/${host.id}/jump-credentials`)).json()).password, 'jump-secret');
+
+  const cert = sshCertificateFixture('ed25519');
+  await assert.rejects(route('PUT', `/api/hosts/${host.id}`, { ...base, hostCaKey: cert.certificate }), /主机 CA 公钥格式无效/);
+  await assert.rejects(route('PUT', `/api/hosts/${host.id}`, {
+    ...base, host: '10.0.0.5', jump: { ...jump, hostCaKey: cert.certificate },
+  }), /跳板机主机 CA 公钥格式无效/);
 });
 
 test('DO 解析密钥链时补齐证书并交给 SSH 会话', async (context) => {

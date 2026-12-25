@@ -11,7 +11,7 @@
 | 密码认证 | password 与 keyboard-interactive：支持单密码提示自动复用、多轮交互与 MFA（partial success）；网页终端、连接测试、端口转发与 CLI `connect` 提供交互提示 |
 | 私钥 | OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA、ECDSA P-256/P-384/P-521 |
 | 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
-| SSH 证书 | OpenSSH 用户证书：Ed25519、RSA、ECDSA P-256/P-384/P-521；证书内嵌公钥须与私钥匹配；主机证书不支持 |
+| SSH 证书 | 用户证书：OpenSSH Ed25519、RSA、ECDSA P-256/P-384/P-521，证书内嵌公钥须与私钥匹配；主机证书：在主机或跳板机配置 CA 公钥后校验 OpenSSH 主机证书（Ed25519、ECDSA P-256/P-384/P-521、RSA SHA-2 CA），校验 CA 签名、有效期、主机名 principal 与 critical options，拒绝 RSA SHA-1 证书签名 |
 | 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
 | 目录 | 浏览、新建、重命名、删除空目录；递归删除目录（网页与 CLI `rm -r`，单次最多 10,000 项、64 层，不跟随符号链接） |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
@@ -25,7 +25,6 @@
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
-- OpenSSH 主机证书（host certificate）。
 - SSH Agent。
 - 多跳 ProxyJump（仅支持单跳公网跳板机）。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。
@@ -43,6 +42,7 @@
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
 - keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
+- 配置主机 CA 公钥后，KEX 会优先协商主机证书算法；若服务器未提供主机证书，仍按普通主机密钥流程确认指纹。主机证书验证只在 KEX/Rekey 时执行一次签名、有效期、主机名与 critical options 检查，不增加会话时长或长期通道，适合 Workers Free 配额。
 - 递归删除目录会先完整遍历再开始删除；超过 10,000 项或 64 层时不会删除任何内容，符号链接只删除链接本身。遍历后若服务器中途报错，可能已删除部分内容，需要人工核对剩余文件。
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用单跳 ProxyJump 或 Cloudflare Access TCP。
 

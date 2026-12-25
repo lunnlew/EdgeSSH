@@ -108,9 +108,11 @@ export async function connect(client, host, options, mode, command) {
     type: 'connect', host: host.host, port: host.port, username: host.username, authMethod: host.authMethod,
     ...credential, cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
     term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
+    ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
     ...(jump ? { jump: {
       host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
       ...jumpCredential, ...(jumpPinned ? { expectedFingerprint: jumpPinned } : {}),
+      ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
     } } : {}),
     ...(mode ? { mode } : {}), ...(command ? { command } : {}), timeoutMs: options.timeout * 1000,
   });
@@ -120,13 +122,17 @@ export async function connect(client, host, options, mode, command) {
     const expected = isJump ? jumpPinned : pinned;
     const label = isJump ? `跳板机 ${jump.host}:${jump.port} (${host.name})` : host.name;
     const knownKey = isJump ? jumpKey : key;
+    const verifiedByCertificate = message.verifiedBy === 'certificate';
     if (expected && message.fingerprint !== expected || message.expectedFingerprint && message.expectedFingerprint !== message.fingerprint) {
       throw new Error(`Host key changed for ${label}: ${message.fingerprint}`);
     }
-    if (!expected && !options['accept-new']) {
+    if (!expected && !options['accept-new'] && !verifiedByCertificate) {
       throw new Error(`Unknown host key for ${label}: ${message.fingerprint}. Verify it and pass ${isJump ? '--jump-fingerprint' : '--fingerprint'} <SHA256:...>, or explicitly use --accept-new`);
     }
     if (!message.trusted) channel.send({ type: 'host_key_decision', accept: true, fingerprint: message.fingerprint });
+    // CA-verified first connections are not pinned automatically: renewing a host
+    // certificate with a new host key must not conflict with a stale pin.
+    if (verifiedByCertificate && !expected) return;
     // Never store SSH passwords, keys or login tokens in this config.
     const current = await loadConfig();
     current.knownHosts = { ...current.knownHosts, [knownKey]: message.fingerprint };

@@ -65,6 +65,7 @@ interface ConnectionConfig {
   rows: number;
   term: string;
   expectedFingerprint?: string;
+  hostCaKey?: string;
   jump?: Record<string, unknown>;
 }
 
@@ -78,6 +79,7 @@ interface ServerMessage {
   hop?: 'jump' | 'target';
   keyType?: string;
   trusted?: boolean;
+  verifiedBy?: string;
   latency?: number;
   colo?: string;
   ts?: number;
@@ -99,6 +101,7 @@ interface WSSHOptions {
   privatekey?: string;
   privateKey?: string;
   certificate?: string;
+  hostCaKey?: string;
   command?: string;
   term?: string;
   encoding?: string;
@@ -126,6 +129,7 @@ const LANGUAGE_STORAGE_KEY = 'workers-webssh.language';
 const MAX_KEY_BYTES = 65_536;
 const SUPPORTED_PRIVATE_KEY_PATTERN = /-----BEGIN (?:OPENSSH PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|PRIVATE KEY)-----/;
 const SSH_CERTIFICATE_PATTERN = /^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521))-cert-v01@openssh\.com[ \t]+\S+(?:[ \t]+[^\r\n]*)?$/;
+const HOST_CA_KEY_PATTERN = /^(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa)[ \t]+[A-Za-z0-9+/]+={0,2}(?:[ \t]+[^\r\n]*)?$/;
 const PING_INTERVAL_MS = 25_000;
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
 const SERVER_CLOSE_AUTH_DEFECT = 4001;
@@ -164,6 +168,7 @@ const STATIC_MESSAGE_TRANSLATIONS: Record<string, string> = {
   '端口必须介于 1 和 65535 之间。': 'Port must be between 1 and 65535.',
   '请输入有效的 SSH 用户名。': 'Enter a valid SSH username.',
   '主机指纹必须使用 SHA256:base64 格式。': 'Host fingerprint must use the SHA256:base64 format.',
+  '主机 CA 公钥格式无效，请填写单行 OpenSSH 公钥。': 'Invalid host CA key; enter a single OpenSSH public key line.',
   '请粘贴或选择私钥。': 'Paste or choose a private key.',
   '私钥大于 64 KiB。': 'The private key is larger than 64 KiB.',
   '仅支持 OpenSSH、PEM 或 PKCS#8 私钥。': 'Only OpenSSH, PEM, or PKCS#8 private keys are supported.',
@@ -302,6 +307,7 @@ const ui = {
   termType: element<HTMLSelectElement>('term-type'),
   encoding: element<HTMLSelectElement>('encoding'),
   fingerprint: element<HTMLInputElement>('fingerprint'),
+  hostCaKey: element<HTMLTextAreaElement>('host-ca-key'),
   formError: element<HTMLElement>('form-error'),
   connect: element<HTMLButtonElement>('connect-button'),
   shareLink: element<HTMLButtonElement>('share-link'),
@@ -468,6 +474,7 @@ let sshReconnectManager: WebSocketReconnectManager | null = null;
 let reconnectParams: {
   host: string; port: number; username: string; authMethod: string;
   password?: string; privateKey?: string; certificate?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
+  hostCaKey?: string;
   jump?: JumpHostInput;
   term: string; encoding: string;
 } | null = null;
@@ -955,6 +962,7 @@ function readProfileFromForm(password: string): Promise<SavedProfile> {
     termType: ui.termType.value,
     encoding: ui.encoding.value,
     fingerprint: ui.fingerprint.value.trim(),
+    hostCaKey: ui.hostCaKey.value.trim(),
     updatedAt: Date.now(),
   };
   if (profile.authMethod === 'password') profile.password = password;
@@ -977,6 +985,10 @@ function validateProfileFields(): string | null {
   if (!username || username.length > 128 || /[\r\n\0]/.test(username)) return bilingual('请输入有效的 SSH 用户名。', 'Enter a valid SSH username.');
   const fingerprint = ui.fingerprint.value.trim();
   if (fingerprint && !SSH_FINGERPRINT_RE.test(fingerprint)) return bilingual('主机指纹必须使用 SHA256:base64 格式。', 'Host fingerprint must use the SHA256:base64 format.');
+  const hostCaKey = ui.hostCaKey.value.trim();
+  if (hostCaKey && (new TextEncoder().encode(hostCaKey).length > 8192 || !HOST_CA_KEY_PATTERN.test(hostCaKey))) {
+    return bilingual('主机 CA 公钥格式无效，请填写单行 OpenSSH 公钥。', 'Invalid host CA key; enter a single OpenSSH public key line.');
+  }
   return null;
 }
 
@@ -1026,6 +1038,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
   ui.termType.value = profile.termType;
   ui.encoding.value = profile.encoding;
   ui.fingerprint.value = profile.fingerprint || hostKeys[targetKey(profile.host, profile.port, profile.username)] || '';
+  ui.hostCaKey.value = profile.hostCaKey ?? '';
   setAuthMethod(profile.keychainId ? 'keychain' : profile.authMethod);
   if (profile.keychainId) {
     fillKeychainSelect(ui.keychainId, keychain.keys, profile.keychainId);
@@ -1060,6 +1073,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
       ...(jumpCredentials.certificate !== undefined ? { certificate: jumpCredentials.certificate } : {}),
       ...(jumpCredentials.keyPassphrase !== undefined ? { keyPassphrase: jumpCredentials.keyPassphrase } : {}),
       ...(profile.jump.fingerprint ? { fingerprint: profile.jump.fingerprint } : {}),
+      ...(profile.jump.hostCaKey ? { hostCaKey: profile.jump.hostCaKey } : {}),
     };
   }
   historyPasswordLoading = false;
@@ -1090,6 +1104,7 @@ function clearForm(): void {
   ui.termType.value = 'xterm-256color';
   ui.encoding.value = 'utf-8';
   ui.fingerprint.value = '';
+  ui.hostCaKey.value = '';
   ui.formError.hidden = true;
   currentFormError = null;
   setAuthMethod('password');
@@ -1659,12 +1674,14 @@ function handleServerMessage(message: ServerMessage): void {
     const isJump = message.hop === 'jump';
     const fingerprint = message.fingerprint ?? '';
     const keyType = message.keyType ?? '';
+    const verifiedByCertificate = message.verifiedBy === 'certificate';
     const expected = isJump
       ? (message.expectedFingerprint ?? '')
       : (message.expectedFingerprint ?? currentExpectedFingerprint);
     if (!SSH_FINGERPRINT_RE.test(fingerprint)
       || !/^[A-Za-z0-9@._+-]{1,128}$/.test(keyType)
       || typeof message.trusted !== 'boolean'
+      || (message.verifiedBy !== undefined && message.verifiedBy !== 'certificate')
       || (expected !== '' && !SSH_FINGERPRINT_RE.test(expected))
       || (!isJump && message.expectedFingerprint !== undefined && message.expectedFingerprint !== currentExpectedFingerprint)) {
       event(bilingual('收到无效的主机密钥消息。', 'Received an invalid host key message.'), 'protocol', true);
@@ -1674,13 +1691,20 @@ function handleServerMessage(message: ServerMessage): void {
     ui.metricHostKey.textContent = keyType.replace('ssh-', '').replace('ecdsa-sha2-', '');
     ui.metricHostKey.title = fingerprint;
     const trust = classifyHostKey(expected, fingerprint);
-    if (message.trusted !== (trust === 'matched')) {
+    const shouldTrust = trust === 'matched' || (trust === 'first-seen' && verifiedByCertificate);
+    if (message.trusted !== shouldTrust) {
       event(bilingual('收到不一致的主机密钥信任消息。', 'Received an inconsistent trusted host key message.'), 'protocol', true);
       socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, 'Invalid trusted host key message');
       return;
     }
     if (trust === 'matched') {
-      event(bilingual('已固定的主机密钥匹配。', 'Pinned host key matched.'), 'host-key');
+      event(verifiedByCertificate
+        ? bilingual('主机证书已验证，固定的主机密钥匹配。', 'Host certificate verified; pinned host key matched.')
+        : bilingual('已固定的主机密钥匹配。', 'Pinned host key matched.'), 'host-key');
+      return;
+    }
+    if (verifiedByCertificate) {
+      event(bilingual('主机证书已通过配置的 CA 验证。', 'Host certificate verified by the configured CA.'), 'host-key');
       return;
     }
     pendingHostKey = { fingerprint, keyType, expectedFingerprint: expected, trust };
@@ -1865,6 +1889,7 @@ function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
       // 重连时口令必须一并回传，否则加密私钥会在第二次握手上解不开。
       if (params.authMethod === 'publickey' && params.keyPassphrase) config.keyPassphrase = params.keyPassphrase;
       if (params.pinnedKey) config.expectedFingerprint = params.pinnedKey;
+      if (params.hostCaKey) config.hostCaKey = params.hostCaKey;
       if (params.jump) config.jump = toWireJump(params.jump);
 
       ws.send(JSON.stringify(config));
@@ -1991,6 +2016,7 @@ async function connect(): Promise<void> {
     const method = authMethod();
     const keyPassphrase = method === 'password' ? '' : ui.keyPassphrase.value;
     const certificate = method === 'password' ? '' : ui.certificate.value.trim();
+    const hostCaKey = ui.hostCaKey.value.trim();
     const term = ui.termType.value;
     const historyProfile = readProfileFromForm(password);
     // Resolve encryption during the SSH handshake so ready can usually save synchronously.
@@ -2019,6 +2045,7 @@ async function connect(): Promise<void> {
     if (method === 'publickey' && certificate) reconnectParams.certificate = certificate;
     if (keychainId || privateKey) reconnectParams.keyPassphrase = keyPassphrase;
     if (pinnedKey) reconnectParams.pinnedKey = pinnedKey;
+    if (hostCaKey) reconnectParams.hostCaKey = hostCaKey;
     if (activeJump) reconnectParams.jump = activeJump;
 
     // Set up (or replace) the SSH reconnect manager.
@@ -2054,6 +2081,7 @@ async function connect(): Promise<void> {
       if (method === 'publickey' && keyPassphrase) config.keyPassphrase = keyPassphrase;
       if (activeJump) config.jump = toWireJump(activeJump);
       if (pinnedKey) config.expectedFingerprint = pinnedKey;
+      if (hostCaKey) config.hostCaKey = hostCaKey;
       activeSocket.send(JSON.stringify(config));
       updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
       event(bilingual('WebSocket 已建立，正在打开 SSH 传输。', 'WebSocket established; opening SSH transport.'), 'transport');
@@ -2265,6 +2293,7 @@ function applyWSSHOptions(options: WSSHOptions): void {
     setAuthMethod('publickey');
     ui.certificate.value = options.certificate;
   }
+  if (options.hostCaKey !== undefined) ui.hostCaKey.value = options.hostCaKey;
   if (options.command !== undefined) ui.initialCommand.value = options.command;
   if (options.term !== undefined) ui.termType.value = options.term;
   if (options.encoding !== undefined) ui.encoding.value = options.encoding;

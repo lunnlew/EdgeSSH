@@ -57,6 +57,15 @@ import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
 import { classifyHostKey } from '../ssh/host-key';
 import { COMPOSITE_HOST_KEY, verifyCompositeHostSignature } from '../ssh/host-key-composite';
+import {
+  hostCertificateSignatureAlgorithm,
+  isHostCertificateAlgorithmCompatible,
+  isHostCertificateKeyType,
+  parseHostCaKey,
+  parseSSHHostCertificateBlob,
+  verifyHostCertificate,
+  type HostCaKey,
+} from '../ssh/host-certificate';
 import { concat, encodeString, encodeUint32, readUint32, toBufferSource } from '../ssh/utils';
 import { ProcessSnapshotSampler } from './process-snapshot-sampler';
 import { PROCESS_MONITOR_COMMAND, PROCESS_SNAPSHOT_MARKER } from './process-monitor-command';
@@ -232,6 +241,7 @@ export class SSHSession {
   private deferredOutbound: Uint8Array[] = [];
   private deferredOutboundBytes = 0;
   private verifiedHostKeyFingerprint: string | null = null;
+  private hostCaKey: HostCaKey | null = null;
   private inputQueue: Uint8Array[] = [];
   private queueHeadOffset = 0;
   private queuedBytes = 0;
@@ -464,7 +474,7 @@ export class SSHSession {
   }
 
   private async startKex(): Promise<void> {
-    this.localKex = KEXInitBuilder.build();
+    this.localKex = KEXInitBuilder.build(undefined, undefined, Boolean(this.config.hostCaKey));
     await this.sendPlain(this.localKex);
   }
 
@@ -572,7 +582,7 @@ export class SSHSession {
     this.ignoreNextKexPacket = false;
     this.clearEphemeralKeys();
     this.status('rekey_started', 'SSH key re-exchange started');
-    this.localKex = KEXInitBuilder.build();
+    this.localKex = KEXInitBuilder.build(undefined, undefined, Boolean(this.config.hostCaKey));
     await this.sendKexControlPacket(this.localKex);
     await this.handleKex(type, payload);
   }
@@ -724,13 +734,44 @@ export class SSHSession {
     const keyTypeLength = readUint32(hostKey, 0);
     if (keyTypeLength > 128 || keyTypeLength + 4 > hostKey.length) throw new Error('Malformed SSH host key');
     const keyType = this.decoder.decode(hostKey.subarray(4, 4 + keyTypeLength));
-    if (!this.isHostKeyAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
-    const fingerprint = `SHA256:${this.base64(new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(hostKey))))}`;
-    if (!await this.verifyHostSignature(hostKey, signature, hash)) throw new SSHAuthDefectError('SSH host key signature verification failed');
+    const isCertificate = isHostCertificateKeyType(keyType);
+    let signedKey = hostKey;
+    let verifiedByCertificate = false;
+    let expectedSignatureAlgorithm = this.hostKeyAlgorithm;
+    if (isCertificate) {
+      if (!this.hostKeyAlgorithm || !isHostCertificateAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) {
+        throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
+      }
+      if (!this.config.hostCaKey) throw new SSHAuthDefectError('Server presented a host certificate but no host CA key is configured');
+      try {
+        this.hostCaKey ??= parseHostCaKey(this.config.hostCaKey);
+        const certificate = parseSSHHostCertificateBlob(hostKey);
+        await verifyHostCertificate({ certificate, caKey: this.hostCaKey, hostname: this.config.host });
+        signedKey = certificate.publicKeyBlob;
+      } catch (error) {
+        throw new SSHAuthDefectError(error instanceof Error ? error.message : String(error));
+      }
+      expectedSignatureAlgorithm = hostCertificateSignatureAlgorithm(this.hostKeyAlgorithm);
+      if (!expectedSignatureAlgorithm) throw new Error(`Unsupported host certificate algorithm: ${this.hostKeyAlgorithm}`);
+      verifiedByCertificate = true;
+    } else if (!this.isHostKeyAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) {
+      throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
+    }
+    const fingerprint = `SHA256:${this.base64(new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(signedKey))))}`;
+    if (!await this.verifyHostSignature(signedKey, signature, hash, expectedSignatureAlgorithm)) throw new SSHAuthDefectError('SSH host key signature verification failed');
     if (this.rekeying) {
       if (this.verifiedHostKeyFingerprint !== fingerprint) {
         throw new SSHKeyExchangeError('Server host key changed during SSH key re-exchange');
       }
+    } else if (verifiedByCertificate) {
+      const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
+      if (trust === 'trusted' || trust === 'first-seen') {
+        this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: true, verifiedBy: 'certificate' });
+      } else if (!await this.confirmHostKey(fingerprint, keyType, this.config.expectedFingerprint)) {
+        throw new SSHAuthDefectError('Host key was not accepted');
+      }
+      this.status('host_key_verified', `Host certificate verified (${keyType})`);
+      this.verifiedHostKeyFingerprint = fingerprint;
     } else {
       const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
       if (trust === 'trusted') {
@@ -796,7 +837,7 @@ export class SSHSession {
     });
   }
 
-  private async verifyHostSignature(hostKey: Uint8Array, signature: Uint8Array, hash: Uint8Array): Promise<boolean> {
+  private async verifyHostSignature(hostKey: Uint8Array, signature: Uint8Array, hash: Uint8Array, expectedAlgorithm: string | null): Promise<boolean> {
     let offset = 0;
     const keyType = this.readString(hostKey, offset); offset = keyType.next;
     let sigOffset = 0;
@@ -805,13 +846,13 @@ export class SSHSession {
     if (signatureField.next !== signature.length) throw new Error('Malformed SSH host signature');
     const rawSignature = signatureField.value;
     if (keyType.value === COMPOSITE_HOST_KEY) {
-      if (this.hostKeyAlgorithm !== COMPOSITE_HOST_KEY || signatureType.value !== COMPOSITE_HOST_KEY) {
+      if (expectedAlgorithm !== COMPOSITE_HOST_KEY || signatureType.value !== COMPOSITE_HOST_KEY) {
         throw new Error('Composite host key or signature does not match the negotiated algorithm');
       }
       return verifyCompositeHostSignature(hostKey, offset, rawSignature, hash);
     }
     if (keyType.value === 'ssh-ed25519') {
-      if (this.hostKeyAlgorithm !== 'ssh-ed25519' || signatureType.value !== 'ssh-ed25519') throw new Error('Ed25519 host key or signature does not match the negotiated algorithm');
+      if (expectedAlgorithm !== 'ssh-ed25519' || signatureType.value !== 'ssh-ed25519') throw new Error('Ed25519 host key or signature does not match the negotiated algorithm');
       const keyField = this.readBytes(hostKey, offset);
       if (keyField.next !== hostKey.length || keyField.value.length !== 32 || rawSignature.length !== 64) throw new Error('Malformed Ed25519 host key or signature');
       const rawKey = keyField.value;
@@ -819,7 +860,7 @@ export class SSHSession {
       return crypto.subtle.verify('Ed25519', key, toBufferSource(rawSignature), toBufferSource(hash));
     }
     if (keyType.value.startsWith('ecdsa-sha2-nistp')) {
-      if (this.hostKeyAlgorithm !== keyType.value || signatureType.value !== keyType.value) throw new Error('ECDSA host key or signature does not match the negotiated algorithm');
+      if (expectedAlgorithm !== keyType.value || signatureType.value !== keyType.value) throw new Error('ECDSA host key or signature does not match the negotiated algorithm');
       const curveName = this.readString(hostKey, offset); offset = curveName.next;
       const keyField = this.readBytes(hostKey, offset);
       if (keyField.next !== hostKey.length) throw new Error('Malformed ECDSA host key');
@@ -833,7 +874,7 @@ export class SSHSession {
     }
     if (keyType.value === 'ssh-rsa') {
       if (signatureType.value !== 'rsa-sha2-256' && signatureType.value !== 'rsa-sha2-512') throw new Error(`Unsupported RSA host signature type: ${signatureType.value}`);
-      if (signatureType.value !== this.hostKeyAlgorithm) throw new Error(`RSA signature ${signatureType.value} does not match negotiated ${this.hostKeyAlgorithm}`);
+      if (signatureType.value !== expectedAlgorithm) throw new Error(`RSA signature ${signatureType.value} does not match negotiated ${expectedAlgorithm}`);
       const exponent = this.readBytes(hostKey, offset); offset = exponent.next;
       const modulusField = this.readBytes(hostKey, offset);
       if (modulusField.next !== hostKey.length || exponent.value.length === 0 || modulusField.value.length === 0) throw new Error('Malformed RSA host key');
@@ -2151,6 +2192,7 @@ export class SSHSession {
 
   private isHostKeyAlgorithmCompatible(negotiated: string | null, keyType: string): boolean {
     if (!negotiated) return false;
+    if (isHostCertificateAlgorithmCompatible(negotiated, keyType)) return true;
     if (negotiated === keyType) return true;
     return keyType === 'ssh-rsa' && (negotiated === 'rsa-sha2-256' || negotiated === 'rsa-sha2-512');
   }

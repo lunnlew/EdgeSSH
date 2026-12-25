@@ -39,7 +39,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 
 ## 认证方式
 
-支持密码、keyboard-interactive（含多轮交互与 MFA，例如密码后再输入动态验证码）、以及 OpenSSH 新格式与 PEM / PKCS#8 私钥（含带口令的加密私钥，Ed25519 / RSA / ECDSA），并可附加 OpenSSH 用户证书（需与私钥匹配）。服务器要求额外验证时会弹出交互对话框；单密码提示在不含上下文时自动复用已保存密码，其余提示必须由用户输入。连接测试与端口转发使用同一交互对话框；主机证书和 SSH Agent 暂不支持。
+支持密码、keyboard-interactive（含多轮交互与 MFA，例如密码后再输入动态验证码）、以及 OpenSSH 新格式与 PEM / PKCS#8 私钥（含带口令的加密私钥，Ed25519 / RSA / ECDSA），并可附加 OpenSSH 用户证书（需与私钥匹配）。在高级选项中填写受信任的「主机 CA 公钥」后，KEX 会优先验证 OpenSSH 主机证书（CA 签名、有效期、主机名 principal 与 critical options）；证书通过验证后无需首次指纹确认，已固定指纹仍必须匹配。服务器要求额外验证时会弹出交互对话框；单密码提示在不含上下文时自动复用已保存密码，其余提示必须由用户输入。连接测试与端口转发使用同一交互对话框；SSH Agent 暂不支持。
 
 交互终端在连续 30 分钟无输入、无 PTY 输出且无窗口变化时会由服务端自动断开，以控制 Workers Free 配额；心跳不计入活动，CLI `exec` / SFTP 不受影响。
 

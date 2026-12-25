@@ -165,7 +165,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 `--accept-new` 仅用于用户明确选择首次信任，不接受已知指纹变化，Agent 不应自行开启。主机指纹变化需重新核实，不能以“让命令成功”为由跳过验证。
 
-支持网页保存的密码、OpenSSH / PEM / PKCS#8 私钥、可选 OpenSSH 用户证书与密钥链引用。主机凭据仍经 Worker 解密并用于 SSH 认证，不落 CLI 配置；这不是端到端加密，安全边界见[架构与安全边界](../reference/security)。
+支持网页保存的密码、OpenSSH / PEM / PKCS#8 私钥、可选 OpenSSH 用户证书与密钥链引用；主机或跳板机保存的主机 CA 公钥也会自动用于验证 OpenSSH 主机证书（通过 CA 验证的首次连接无需 `--accept-new`，且不会自动写入本地固定指纹）。主机凭据仍经 Worker 解密并用于 SSH 认证，不落 CLI 配置；这不是端到端加密，安全边界见[架构与安全边界](../reference/security)。
 
 配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点和主机指纹（按站点 origin 及跳板机分别固化）；可用 `EDGESSH_CONFIG` 指定独立配置。GitHub CLI JWT 与 Access JWT 都不保存在该配置中：前者按 origin 存于独立的令牌文件，后者由 cloudflared 缓存。
 

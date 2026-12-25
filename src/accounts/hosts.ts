@@ -17,6 +17,7 @@ export interface JumpPayload {
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
+  hostCaKey?: string;
 }
 
 export interface HostPayload {
@@ -35,6 +36,7 @@ export interface HostPayload {
   termType: string;
   encoding: string;
   fingerprint: string;
+  hostCaKey?: string;
   location: HostLocation | null;
   locationHost?: string;
   locationCheckedAt?: number;
@@ -53,6 +55,7 @@ function metadata(id: string, payload: HostPayload, updatedAt: number) {
     ...(jump.keychainId ? { keychainId: jump.keychainId } : {}),
     ...(jump.certificate ? { certificate: jump.certificate } : {}),
     fingerprint: jump.fingerprint ?? '',
+    ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
     hasCredential: jump.password !== undefined || Boolean(jump.privateKey) || Boolean(jump.keychainId),
   } : undefined;
   return {
@@ -97,6 +100,7 @@ function toJumpPayload(jump: JumpConnectionConfig): JumpPayload {
     ...(jump.keychainId !== undefined ? { keychainId: jump.keychainId } : {}),
     ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
     fingerprint: jump.expectedFingerprint ?? '',
+    ...(jump.hostCaKey !== undefined ? { hostCaKey: jump.hostCaKey } : {}),
   };
 }
 
@@ -115,10 +119,16 @@ function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
         }
         : { password: j.password, ...(j.certificate !== undefined ? { certificate: j.certificate } : {}) }),
       term: 'xterm-256color', expectedFingerprint: j.fingerprint || undefined,
+      ...(j.hostCaKey !== undefined ? { hostCaKey: j.hostCaKey } : {}),
     });
     if (parsed.port === 25 || isPrivateAddress(parsed.host)) throw new Error('Invalid jump host');
     return parsed;
-  } catch { throw new APIError('跳板机必须是公网主机，并请检查端口、用户名、凭据和指纹格式。'); }
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('host ca key')) {
+      throw new APIError('跳板机主机 CA 公钥格式无效，请填写单行 OpenSSH 公钥。');
+    }
+    throw new APIError('跳板机必须是公网主机，并请检查端口、用户名、凭据和指纹格式。');
+  }
 }
 
 function validate(body: Record<string, unknown>, previous?: HostPayload): HostPayload {
@@ -141,6 +151,9 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
   const certificate = authMethod === 'publickey'
     ? (typeof body.certificate === 'string' ? submittedCertificate : sameCredential ? previous?.certificate : undefined)
     : undefined;
+  if (body.hostCaKey !== undefined && typeof body.hostCaKey !== 'string') throw new APIError('主机 CA 公钥格式无效。');
+  const submittedHostCaKey = typeof body.hostCaKey === 'string' ? body.hostCaKey.trim() || undefined : undefined;
+  const hostCaKey = typeof body.hostCaKey === 'string' ? submittedHostCaKey : previous?.hostCaKey;
   const jumpConfig = parseJumpInput(body.jump);
   let connection;
   try {
@@ -149,11 +162,15 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
       ...(certificate !== undefined ? { certificate } : {}),
       ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
       term: body.termType, expectedFingerprint: body.fingerprint || undefined,
+      ...(hostCaKey !== undefined ? { hostCaKey } : {}),
       ...(jumpConfig ? { jump: jumpConfig } : {}),
     });
   } catch (error) {
     if (jumpConfig && error instanceof Error && error.message.includes('private internal target')) {
       throw new APIError('使用跳板机时，内网主机必须是私网 IP 或内部域名。');
+    }
+    if (error instanceof Error && error.message.toLowerCase().includes('host ca key')) {
+      throw new APIError('主机 CA 公钥格式无效，请填写单行 OpenSSH 公钥。');
     }
     if (error instanceof Error && error.message.toLowerCase().includes('certificate')) {
       throw new APIError('SSH 证书格式无效，请填写用户证书公钥行。');
@@ -176,7 +193,9 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     keychainId: connection.keychainId,
     keyPassphrase: connection.keyPassphrase,
     initialCommand: text(body, 'initialCommand', 4096), termType: connection.term,
-    encoding, fingerprint: connection.expectedFingerprint ?? '', location: previous?.location ?? null,
+    encoding, fingerprint: connection.expectedFingerprint ?? '',
+    ...(hostCaKey !== undefined ? { hostCaKey } : {}),
+    location: previous?.location ?? null,
     ...(locationHost ? { locationHost } : {}),
     locationCheckedAt: previous?.locationCheckedAt,
     system: previous?.host === connection.host ? previous.system ?? null : null,

@@ -70,6 +70,8 @@ edgessh exec "日本服务器" --accept-new -- 'uname -a'
 
 接受后会保存指纹；`--accept-new` 不接受已知主机的指纹变化。已知指纹变化需要先核实，再显式传入新指纹。支持网页保存的密码、OpenSSH / PEM / PKCS#8 私钥、可选 OpenSSH 用户证书和密钥链引用，沿用现有凭据解密和 SSH 认证逻辑；不会在主机列表中输出秘密，也不会把 SSH 凭据写入本地。
 
+如果网页主机或跳板机配置了「主机 CA 公钥」，CLI 会自动携带该 CA 并优先验证服务器提供的 OpenSSH 主机证书。通过 CA 验证的首次连接无需 `--accept-new`，也不会自动写入本地 `knownHosts` 固定指纹；已存在的固定指纹仍必须与证书内嵌主机公钥的指纹一致，变化时照常拒绝。
+
 **Mesh 与单跳 ProxyJump**：Mesh 主机（`100.96.0.0/12`）由 Worker 的 `env.MESH.connect()` 拨号，CLI 无需额外参数。单跳 ProxyJump 主机（`edgessh hosts` 的 `jump` 字段）会同时调用 `/api/hosts/{id}/credentials` 与 `/api/hosts/{id}/jump-credentials`，在 connect 报文附带 `jump` 配置；跳板机与目标各自独立做 SSH 主机密钥确认，分别以 `${origin}|jump|${host}:${port}` 和 `${origin}|${host}:${port}` 固化指纹。可用 `--jump-fingerprint` 显式固定跳板机指纹：
 
 ```sh

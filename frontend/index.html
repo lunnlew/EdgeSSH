@@ -240,6 +240,20 @@
                     spellcheck="false"
                   />
                 </label>
+                <label class="field">
+                  <span>
+                    <span data-i18n-zh="主机 CA 公钥（可选）" data-i18n-en="Host CA public key (optional)">主机 CA 公钥（可选）</span>
+                    <small data-i18n-zh="验证 OpenSSH 主机证书，仅支持 Ed25519 / ECDSA / RSA SHA-2" data-i18n-en="Verify OpenSSH host certificates; Ed25519 / ECDSA / RSA SHA-2 only">验证 OpenSSH 主机证书，仅支持 Ed25519 / ECDSA / RSA SHA-2</small>
+                  </span>
+                  <textarea
+                    id="host-ca-key"
+                    name="hostCaKey"
+                    rows="2"
+                    maxlength="8192"
+                    placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."
+                    spellcheck="false"
+                  ></textarea>
+                </label>
               </div>
             </details>
 
