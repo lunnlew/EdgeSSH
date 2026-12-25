@@ -77,7 +77,7 @@ https://ssh.example.com/api/auth/me
 7. 在测试目录中创建一个包含子目录和文件的非空目录，确认递归删除成功。
 8. （可选）上传/下载过程中短暂断网后恢复，确认网页与 CLI 能自动重连续传；若远端文件在此期间被修改，应以明确错误停止而非拼接出损坏文件。
 9. 上传一个包含子目录的小文件夹，确认网页与 CLI `put -r` 保留层级；选择该目录下载，确认得到 `<目录名>.zip` 并跳过符号链接；再次上传同名文件确认默认拒绝覆盖，显式 `--force` 或确认后才覆盖。
-10. 在测试文件中验证权限：网页选中文件打开「权限」输入 `600` 或 `640`，确认列表权限更新且文件模式符合预期；CLI 使用 `chmod`、`stat` 检查，`symlink`/`readlink` 与 `stat --follow` 验证链接操作；使用当前账号的数值 uid/gid 测试 `chown`（如无权限应明确报错）。在 OpenSSH 服务器上可选执行 `edgessh df HOST_ID <测试目录>` 验证 statvfs 扩展；非 OpenSSH 服务器应明确提示不支持。
+10. 在测试文件中验证权限：网页选中文件打开「权限」输入 `600` 或 `640`，确认列表权限更新且文件模式符合预期；CLI 使用 `chmod`、`stat` 检查，`symlink`/`readlink` 与 `stat --follow` 验证链接操作；使用当前账号的数值 uid/gid 测试 `chown`（如无权限应明确报错）。在 OpenSSH 服务器上可选执行 `edgessh df HOST_ID <测试目录>` 验证 statvfs 扩展；非 OpenSSH 服务器应明确提示不支持。另在含子目录与符号链接的测试树执行 `edgessh chmod HOST_ID 750 <目录> --recursive`，确认返回 `recursive:true` 与 `files/directories/skipped` 计数、子目录和根目录权限更新、符号链接目标未被修改；再执行 `chown HOST_ID <当前uid>:<gid> <目录> --recursive` 验证属主操作。
 11. 在临时本地目录与远端测试目录间验证 `edgessh sync HOST_ID push ./dir /tmp/sync-test --dry-run` 不创建远端文件、实际 push 后再次 dry-run 显示全部 unchanged；修改本地文件后再 push（无 `--force`）应中止且不改远端，加 `--force` 才更新；创建远端多余文件/目录后用 `--delete` 验证仅多余项被移除。OpenSSH 服务器可验证 mtime 保留；`pull` 验证同样流程，并确认 `pull` 冲突与本地多余项删除生效。
 12. 在包含子目录和符号链接的远端测试目录执行 `edgessh find HOST_ID <目录> --name '*.txt' --type file --max-depth 2`，确认结果只含匹配文件且不递归进入符号链接目录；`--max-depth 1` 只列出直接子项，`--type directory`/`--type symlink` 按类型过滤；超限或服务器截断目录列表时检查 `truncated: true`。
 

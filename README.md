@@ -74,7 +74,7 @@ edgessh forward "主机名" --socks5 1080
 edgessh forward "主机名" -R 8080:127.0.0.1:3000
 ```
 
-支持交互终端、目录查看、只读递归查找（`find --name/--type/--max-depth`，最多扫描 10,000 项、不跟随符号链接）、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、只读递归查找（`find --name/--type/--max-depth`，最多扫描 10,000 项、不跟随符号链接）、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`，CLI 支持 `-r` 递归且不跟随符号链接）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -594,7 +594,7 @@ Random Encryption Key
 | --- | --- |
 | SSH | SSH 2.0 / Shell / PTY / Resize / Keepalive |
 | SFTP | SFTP v3 |
-| SFTP 元数据 | ✅ 网页 chmod；CLI `stat` / `chmod` / `chown` / `symlink` / `readlink` / `df`（数值 uid/gid；`df` 使用 OpenSSH `statvfs` 扩展，服务器未公告时明确失败） |
+| SFTP 元数据 | ✅ 网页 chmod；CLI `stat` / `chmod` / `chown` / `symlink` / `readlink` / `df` 与 `chmod/chown -r` 递归树操作（最多 10,000 项/64 层，不跟随符号链接）；数值 uid/gid；`df` 使用 OpenSSH `statvfs` 扩展，服务器未公告时明确失败 |
 | Password | ✅ |
 | keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |

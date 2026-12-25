@@ -2660,12 +2660,14 @@ export class SSHSession {
     }
     if (type === 'sftp_chmod') {
       if (typeof value.mode !== 'number') throw new Error('Invalid permission mode');
-      return this.sftpHandler.chmod(requestId, this.path(value.path), value.mode);
+      if (value.recursive !== undefined && typeof value.recursive !== 'boolean') throw new Error('Invalid recursive option');
+      return this.sftpHandler.chmod(requestId, this.path(value.path), value.mode, value.recursive === true);
     }
     if (type === 'sftp_chown') {
       const uid = this.optionalUnsigned32(value.uid, 'uid');
       const gid = this.optionalUnsigned32(value.gid, 'gid');
-      return this.sftpHandler.chown(requestId, this.path(value.path), uid, gid);
+      if (value.recursive !== undefined && typeof value.recursive !== 'boolean') throw new Error('Invalid recursive option');
+      return this.sftpHandler.chown(requestId, this.path(value.path), uid, gid, value.recursive === true);
     }
     if (type === 'sftp_readlink') return this.sftpHandler.readlink(requestId, this.path(value.path));
     if (type === 'sftp_settime') {

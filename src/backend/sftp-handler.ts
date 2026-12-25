@@ -561,21 +561,83 @@ export class SFTPHandler {
     }
   }
 
-  async chmod(requestId: string, path: string, mode: number): Promise<void> {
+  private async collectRecursiveEntries(target: string): Promise<{
+    rootIsDirectory: boolean; files: string[]; directories: string[]; skipped: number;
+  }> {
+    const files: string[] = [];
+    const directories: string[] = [];
+    let skipped = 0;
+    let count = 0;
+    const encoder = new TextEncoder();
+    const rootKind = getSFTPFileKind(await this.client.lstat(target));
+    if (rootKind === 'file') return { rootIsDirectory: false, files, directories, skipped };
+    if (rootKind !== 'directory') throw new Error('Recursive operation requires a directory or regular file');
+    const walk = async (directory: string, depth: number): Promise<void> => {
+      if (depth > MAX_RMTREE_DEPTH) throw new Error('Directory tree is too deep for recursive operation');
+      const handle = await this.client.openDir(directory);
+      try {
+        for (;;) {
+          const batch = await this.client.readDir(handle);
+          if (batch === null || batch.length === 0) break;
+          for (const entry of batch) {
+            if (entry.filename === '.' || entry.filename === '..') continue;
+            const filenameBytes = encoder.encode(entry.filename).length;
+            if (filenameBytes < 1 || filenameBytes > MAX_FILENAME_BYTES || entry.filename.includes('\0') || entry.filename.includes('/')) {
+              throw new Error('SFTP server returned an invalid filename');
+            }
+            if (++count > MAX_RMTREE_ENTRIES) {
+              throw new Error(`Directory contains more than ${MAX_RMTREE_ENTRIES} entries; refusing recursive operation`);
+            }
+            const child = directory.endsWith('/') ? `${directory}${entry.filename}` : `${directory}/${entry.filename}`;
+            this.validatePath(child);
+            let kind = getSFTPFileKind(entry.attrs);
+            if (kind === 'unknown') kind = getSFTPFileKind(await this.client.lstat(child));
+            if (kind === 'directory') {
+              directories.push(child);
+              await walk(child, depth + 1);
+            } else if (kind === 'file') {
+              files.push(child);
+            } else {
+              skipped++;
+            }
+          }
+        }
+      } finally {
+        await this.client.closeHandle(handle).catch(() => undefined);
+      }
+    };
+    await walk(target, 0);
+    return { rootIsDirectory: true, files, directories, skipped };
+  }
+
+  async chmod(requestId: string, path: string, mode: number, recursive = false): Promise<void> {
     try {
       this.assertReady();
       this.validatePath(path);
       if (typeof mode !== 'number' || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
         throw new Error('Invalid permission mode');
       }
+      if (!recursive) {
+        await this.client.setstat(path, { permissions: mode });
+        this.sendJSON({ type: 'sftp_chmod_result', requestId, path, mode, success: true });
+        return;
+      }
+      const tree = await this.collectRecursiveEntries(path);
+      for (const file of tree.files) await this.client.setstat(file, { permissions: mode });
+      for (const directory of tree.directories.reverse()) await this.client.setstat(directory, { permissions: mode });
       await this.client.setstat(path, { permissions: mode });
-      this.sendJSON({ type: 'sftp_chmod_result', requestId, path, mode, success: true });
+      this.sendJSON({
+        type: 'sftp_chmod_result', requestId, path, mode, recursive: true,
+        files: tree.rootIsDirectory ? tree.files.length : 1,
+        directories: tree.rootIsDirectory ? tree.directories.length + 1 : 0,
+        skipped: tree.skipped, success: true,
+      });
     } catch (error) {
       this.reportError('chmod', error, requestId);
     }
   }
 
-  async chown(requestId: string, path: string, uid?: number, gid?: number): Promise<void> {
+  async chown(requestId: string, path: string, uid?: number, gid?: number, recursive = false): Promise<void> {
     try {
       this.assertReady();
       this.validatePath(path);
@@ -586,22 +648,52 @@ export class SFTPHandler {
       validateId(uid, 'uid');
       validateId(gid, 'gid');
       if (uid === undefined && gid === undefined) throw new Error('A uid or gid is required');
-      let targetUid = uid;
-      let targetGid = gid;
-      if (targetUid === undefined || targetGid === undefined) {
-        const attrs = await this.client.stat(path);
-        if (targetUid === undefined) {
-          if (typeof attrs.uid !== 'number') throw new Error('Remote server did not report a numeric uid');
-          targetUid = attrs.uid;
+      if (!recursive) {
+        let targetUid = uid;
+        let targetGid = gid;
+        if (targetUid === undefined || targetGid === undefined) {
+          const attrs = await this.client.stat(path);
+          if (targetUid === undefined) {
+            if (typeof attrs.uid !== 'number') throw new Error('Remote server did not report a numeric uid');
+            targetUid = attrs.uid;
+          }
+          if (targetGid === undefined) {
+            if (typeof attrs.gid !== 'number') throw new Error('Remote server did not report a numeric gid');
+            targetGid = attrs.gid;
+          }
         }
-        if (targetGid === undefined) {
-          if (typeof attrs.gid !== 'number') throw new Error('Remote server did not report a numeric gid');
-          targetGid = attrs.gid;
-        }
+        await this.client.setstat(path, { uid: targetUid, gid: targetGid });
+        this.sendJSON({
+          type: 'sftp_chown_result', requestId, path, uid: targetUid, gid: targetGid, success: true,
+        });
+        return;
       }
-      await this.client.setstat(path, { uid: targetUid, gid: targetGid });
+      const tree = await this.collectRecursiveEntries(path);
+      const apply = async (target: string): Promise<{ uid: number; gid: number }> => {
+        let targetUid = uid;
+        let targetGid = gid;
+        if (targetUid === undefined || targetGid === undefined) {
+          const attrs = await this.client.lstat(target);
+          if (targetUid === undefined) {
+            if (typeof attrs.uid !== 'number') throw new Error('Remote server did not report a numeric uid');
+            targetUid = attrs.uid;
+          }
+          if (targetGid === undefined) {
+            if (typeof attrs.gid !== 'number') throw new Error('Remote server did not report a numeric gid');
+            targetGid = attrs.gid;
+          }
+        }
+        await this.client.setstat(target, { uid: targetUid, gid: targetGid });
+        return { uid: targetUid, gid: targetGid };
+      };
+      for (const file of tree.files) await apply(file);
+      for (const directory of tree.directories.reverse()) await apply(directory);
+      const root = await apply(path);
       this.sendJSON({
-        type: 'sftp_chown_result', requestId, path, uid: targetUid, gid: targetGid, success: true,
+        type: 'sftp_chown_result', requestId, path, uid: root.uid, gid: root.gid, recursive: true,
+        files: tree.rootIsDirectory ? tree.files.length : 1,
+        directories: tree.rootIsDirectory ? tree.directories.length + 1 : 0,
+        skipped: tree.skipped, success: true,
       });
     } catch (error) {
       this.reportError('chown', error, requestId);

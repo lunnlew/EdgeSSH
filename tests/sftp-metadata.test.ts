@@ -69,6 +69,33 @@ class FakeClient {
     return { ...this.statvfsValue };
   }
 
+  handles = new Map<string, Array<{ filename: string; longname: string; attrs: Record<string, unknown> }>>();
+  handleSequence = 0;
+
+  async openDir(path: string) {
+    const attrs = this.attrs.get(path);
+    if (!attrs || (Number(attrs.permissions) & 0o170000) !== 0o040000) throw new SFTPStatusError(2, 1, 'No such directory');
+    const prefix = path.endsWith('/') ? path : `${path}/`;
+    const entries = [];
+    for (const [full, childAttrs] of this.attrs) {
+      if (!full.startsWith(prefix) || full.slice(prefix.length).includes('/')) continue;
+      entries.push({ filename: full.slice(prefix.length), longname: full.slice(prefix.length), attrs: { ...childAttrs } });
+    }
+    const handle = `handle-${++this.handleSequence}`;
+    this.handles.set(handle, entries);
+    return handle;
+  }
+
+  async readDir(handle: string) {
+    const entries = this.handles.get(handle);
+    if (!entries || entries.length === 0) return null;
+    return entries.splice(0, 100);
+  }
+
+  async closeHandle(handle: string) {
+    this.handles.delete(handle);
+  }
+
   dispose() { /* no-op */ }
 }
 
@@ -197,6 +224,56 @@ test('settime sets remote atime/mtime and validates uint32 seconds', async () =>
     assert.match(messages.at(-1)!.message, /Invalid file time/);
     assert.equal(client.setstatCalls.length, 0);
   }
+});
+
+test('recursive chmod/chown traverse directories, skip symlinks, apply children before root, and reject symlink roots', async () => {
+  const { client, messages, handler } = setup();
+  client.attrs.set('/root', { flags: 4, size: 0, permissions: 0o040755, uid: 1000, gid: 1001, atime: 1, mtime: 2 });
+  client.attrs.set('/root/sub', { flags: 4, size: 0, permissions: 0o040755, uid: 1000, gid: 1001, atime: 1, mtime: 2 });
+  client.attrs.set('/root/sub/deep.txt', { flags: 4, size: 2, permissions: 0o100644, uid: 1000, gid: 1001, atime: 1, mtime: 2 });
+
+  await handler.chmod('r1', '/root', 0o640, true);
+  assert.deepEqual(client.setstatCalls.map((call) => [call.path, call.attrs]), [
+    ['/root/file', { permissions: 0o640 }],
+    ['/root/target', { permissions: 0o640 }],
+    ['/root/sub/deep.txt', { permissions: 0o640 }],
+    ['/root/sub', { permissions: 0o640 }],
+    ['/root', { permissions: 0o640 }],
+  ]);
+  assert.deepEqual(messages.at(-1), {
+    type: 'sftp_chmod_result', requestId: 'r1', path: '/root', mode: 0o640, recursive: true,
+    files: 3, directories: 2, skipped: 1, success: true,
+  });
+
+  client.setstatCalls.length = 0;
+  await handler.chown('r2', '/root', 2000, undefined, true);
+  assert.deepEqual(client.setstatCalls.map((call) => [call.path, call.attrs]), [
+    ['/root/file', { uid: 2000, gid: 1001 }],
+    ['/root/target', { uid: 2000, gid: 0 }],
+    ['/root/sub/deep.txt', { uid: 2000, gid: 1001 }],
+    ['/root/sub', { uid: 2000, gid: 1001 }],
+    ['/root', { uid: 2000, gid: 1001 }],
+  ]);
+  assert.equal(messages.at(-1)!.type, 'sftp_chown_result');
+  assert.equal(messages.at(-1)!.uid, 2000);
+  assert.equal(messages.at(-1)!.gid, 1001);
+  assert.equal(messages.at(-1)!.files, 3);
+  assert.equal(messages.at(-1)!.directories, 2);
+  assert.equal(messages.at(-1)!.skipped, 1);
+
+  client.setstatCalls.length = 0;
+  await handler.chmod('r3', '/root/file', 0o600, true);
+  assert.deepEqual(client.setstatCalls, [{ path: '/root/file', attrs: { permissions: 0o600 } }]);
+  assert.equal(messages.at(-1)!.files, 1);
+  assert.equal(messages.at(-1)!.directories, 0);
+
+  client.setstatCalls.length = 0;
+  await handler.chmod('r4', '/root/link', 0o600, true);
+  assert.equal(messages.at(-1)!.type, 'sftp_error');
+  assert.match(messages.at(-1)!.message, /Recursive operation requires/);
+  await handler.chown('r5', '/root/link', 1, 2, true);
+  assert.equal(messages.at(-1)!.type, 'sftp_error');
+  assert.equal(client.setstatCalls.length, 0);
 });
 
 test('readlink and symlink validate paths and report results or errors', async () => {

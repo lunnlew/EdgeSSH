@@ -171,6 +171,50 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(result.code, 0, result.stderr);
       assert.equal(JSON.parse(result.stdout).files, 3);
     });
+    await t.test('recursive chmod/chown update trees without following symlinks', async () => {
+      const root = join(directory, 'perm-tree');
+      const outside = join(directory, 'outside-perm.txt');
+      await writeFile(outside, 'outside');
+      await mkdir(join(root, 'sub'), { recursive: true });
+      const first = join(root, 'first.txt');
+      const second = join(root, 'sub', 'second.txt');
+      await writeFile(first, '1');
+      await writeFile(second, '2');
+      await symlink(outside, join(root, 'outside-link.txt'));
+      let result = await cli('chmod', 'fixture', '750', root, '--recursive');
+      assert.equal(result.code, 0, result.stderr);
+      let summary = JSON.parse(result.stdout);
+      assert.equal(summary.type, 'sftp_chmod_result');
+      assert.equal(summary.recursive, true);
+      assert.equal(summary.mode, 0o750);
+      assert.equal(summary.files, 2);
+      assert.equal(summary.directories, 2);
+      assert.equal(summary.skipped, 1);
+      assert.equal((await stat(first)).mode & 0o777, 0o750);
+      assert.equal((await stat(second)).mode & 0o777, 0o750);
+      assert.equal((await stat(join(root, 'sub'))).mode & 0o777, 0o750);
+      assert.equal((await stat(root)).mode & 0o777, 0o750);
+      assert.equal((await stat(outside)).mode & 0o777, 0o644);
+      assert.equal((await fsLstat(join(root, 'outside-link.txt'))).isSymbolicLink(), true);
+
+      const metadata = await stat(first);
+      result = await cli('chown', 'fixture', `${metadata.uid}:${metadata.gid}`, root, '--recursive');
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.type, 'sftp_chown_result');
+      assert.equal(summary.recursive, true);
+      assert.equal(summary.files, 2);
+      assert.equal(summary.directories, 2);
+      assert.equal(summary.skipped, 1);
+      assert.equal(summary.uid, metadata.uid);
+      assert.equal(summary.gid, metadata.gid);
+
+      result = await cli('chmod', 'fixture', '600', join(root, 'outside-link.txt'), '--recursive');
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /Recursive operation requires/);
+      assert.equal((await stat(outside)).mode & 0o777, 0o644);
+      assert.equal((await fsLstat(join(root, 'outside-link.txt'))).isSymbolicLink(), true);
+    });
     await t.test('find searches remote trees by name/type/depth without following symlinks', async () => {
       const findRoot = join(directory, 'find-tree');
       await mkdir(join(findRoot, 'sub', 'deep'), { recursive: true });

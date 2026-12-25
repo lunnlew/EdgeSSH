@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.10.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`（需要配套服务端的既有 `sftp_list` 与 `sftp_mkdirp`/`sftp_settime` 等支持）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.11.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`（需要配套服务端递归 SFTP 元数据操作）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -52,7 +52,9 @@ edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh stat "日本服务器" /opt/app/config.json
 edgessh chmod "日本服务器" 640 /opt/app/config.json
+edgessh chmod "日本服务器" 750 /opt/app/config-dir --recursive
 edgessh chown "日本服务器" 1000:1000 /opt/app/config.json
+edgessh chown "日本服务器" 1000:1000 /opt/app/config-dir --recursive
 edgessh symlink "日本服务器" /opt/app/config.json /opt/app/config-link.json
 edgessh readlink "日本服务器" /opt/app/config-link.json
 edgessh df "日本服务器" /opt/app
@@ -107,12 +109,15 @@ edgessh sync HOST_ID pull /var/www/site ./site --force
 edgessh stat HOST_ID /tmp/file            # 默认 lstat，不跟随符号链接；符号链接会返回 target
 edgessh stat HOST_ID /tmp/file --follow   # 读取符号链接指向目标本身的属性
 edgessh chmod HOST_ID 644 /tmp/file       # 1-4 位八进制权限（0..7777）
+edgessh chmod HOST_ID 750 /tmp/tree -r     # 递归应用到目录树（单条服务端请求）
 edgessh chown HOST_ID 1000:1000 /tmp/file # 数值 uid 或 uid:gid；省略一侧时服务端补全另一侧
+edgessh chown HOST_ID 1000:1000 /tmp/tree -r
 edgessh symlink HOST_ID /tmp/file /tmp/link
 edgessh readlink HOST_ID /tmp/link
 edgessh df HOST_ID /tmp                   # OpenSSH statvfs 扩展；未公告时明确失败
 ```
 
+- `--recursive/-r` 用于 `chmod`/`chown` 时，服务端先完整遍历目标目录（不跟随符号链接），再按“文件 → 子目录由深到浅 → 目标根目录”的顺序应用 SETSTAT；单次最多 10,000 项、64 层，超限或遇到符号链接根路径会拒绝且不修改任何内容（仍不是事务，应用阶段中途错误可能已修改部分项）。结果 JSON 额外带 `recursive:true`, `files`, `directories`, `skipped`（符号链接/特殊项不跟随并计入 `skipped`）。目录权限请确保保留执行位（例如 `750`/`755`/`700`），否则后续遍历可能被远端系统拒绝；网页文件管理器目前只支持单路径 `chmod`。
 - 元数据操作通过已经在用的 SFTP 会话发送小型控制消息，不建立额外 SSH/DO 会话；结果仍为 JSON。
 - `stat` 默认返回链接本身信息（`fileType: "symlink"` 时附带 `target`），`--follow` 使用 `stat` 跟随；`chmod` 使用 SFTP `SETSTAT`，仅接受 0..07777 的权限位；`chown` 只接受数值数字 ID（0..4294967295），不解析用户名，也不执行远端 `chown` 命令。
 - `symlink` 只创建符号链接本身，不跟随、不自动创建父目录；目标与链接路径都限制 4096 字节并拒绝 NUL；OpenSSH 与非 OpenSSH 服务器的 SFTP SYMLINK 参数顺序差异已自动处理。现有递归上传、下载、删除仍跳过符号链接。

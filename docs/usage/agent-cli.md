@@ -183,12 +183,15 @@ CLI **0.6.0+** 和配套服务端支持在现有 SFTP 会话上进行只读元�
 edgessh stat HOST_ID /tmp/file             # 默认 lstat；符号链接附带 target
 edgessh stat HOST_ID /tmp/file --follow    # 跟随符号链接读取目标属性
 edgessh chmod HOST_ID 644 /tmp/file        # 3-4 位八进制（000–7777）
+edgessh chmod HOST_ID 750 /tmp/tree --recursive  # 服务端递归应用到目录树
 edgessh chown HOST_ID 1000:1000 /tmp/file  # 数值 uid 或 uid:gid
+edgessh chown HOST_ID 1000:1000 /tmp/tree --recursive
 edgessh symlink HOST_ID /tmp/file /tmp/link
 edgessh readlink HOST_ID /tmp/link
 edgessh df HOST_ID /tmp                    # 依赖 OpenSSH statvfs 扩展
 ```
 
+- `chmod --recursive` / `chown --recursive`（CLI **0.11.0+**）由服务端在单条 SFTP 请求内遍历目标目录：不跟随符号链接，符号链接/特殊项跳过并计入 `skipped`；符号链接根直接拒绝；最多 10,000 项/64 层，超限不修改；按文件→子目录由深到浅→根目录顺序应用，结果 JSON 增加 `recursive:true, files, directories, skipped`（`directories` 含根目录）。chown 递归省略一侧时逐项 lstat 补全另一侧；不是事务，执行阶段错误可能留下部分修改项；目录模式需保留执行位（如 750/755/700），网页仍只支持单路径权限修改。
 - `stat` 默认使用 `lstat`，不跟随符号链接；`--follow` 才会读取目标属性。`chmod` 只接受 0..7777 的八进制权限位；`chown` 只接受数值 uid/gid（0..4294967295），不解析用户名，也不执行远端命令。省略 uid 或 gid 时会从远端当前属性补全另一侧后一起发送。
 - `symlink` 只创建链接本身、不跟随、不自动创建父目录；目标与链接路径限制 4096 字节并拒绝 NUL；兼容 OpenSSH 反向的 SYMLINK 参数顺序。`readlink` 返回目标字符串。
 - `df` 仅在 SFTP VERSION 公告 OpenSSH `statvfs@openssh.com` v2 扩展时发送 EXTENDED 请求，服务器未公告时明确失败；uint64 超出 JS 安全整数范围时以字符串返回。

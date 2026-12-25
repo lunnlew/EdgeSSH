@@ -47,7 +47,7 @@ Options:
   --delete                 sync: delete destination files/directories absent from the source (destructive)
   --dry-run                sync: report the plan without writing or deleting anything
   --retries <n>            get/put/sync: retry interrupted transfers up to n times (default 3, 0..10)
-  --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively
+  --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively; chmod/chown: apply to tree
   --name <glob>            find: match entry basename (case-sensitive; * and ? wildcards)
   --type <kind>            find: any | file | directory | symlink | other (default any)
   --max-depth <n>          find: maximum directory depth 1..64 (default 64)
@@ -102,7 +102,7 @@ try {
   else {
     const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], find: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
-    if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
+    if (options.recursive && !['rm', 'get', 'put', 'chmod', 'chown'].includes(command)) throw new Error('--recursive is only valid with rm, get, put, chmod or chown');
     if ((options.delete || options['dry-run']) && command !== 'sync') throw new Error('--delete and --dry-run are only valid with sync');
     if ((options.name !== undefined || options.type !== undefined || options['max-depth'] !== undefined) && command !== 'find') throw new Error('--name, --type and --max-depth are only valid with find');
     if (command === 'sync' && !['push', 'pull'].includes(args[1])) throw new Error('sync direction must be push or pull');
@@ -158,12 +158,16 @@ try {
       findConfig = { namePattern, typeFilter, maxDepth };
     }
     if (command === 'chmod') {
-      sftpConfig = { type: 'sftp_chmod', path: args[2], mode: parseModeSpec(args[1]) };
+      sftpConfig = {
+        type: 'sftp_chmod', path: args[2], mode: parseModeSpec(args[1]),
+        ...(options.recursive ? { recursive: true } : {}),
+      };
     } else if (command === 'chown') {
       const { uid, gid } = parseOwnershipSpec(args[1]);
       sftpConfig = {
         type: 'sftp_chown', path: args[2],
         ...(uid === undefined ? {} : { uid }), ...(gid === undefined ? {} : { gid }),
+        ...(options.recursive ? { recursive: true } : {}),
       };
     } else if (command === 'symlink') {
       if (!args[1]) throw new Error('Symlink target cannot be empty');
