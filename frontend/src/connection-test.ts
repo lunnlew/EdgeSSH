@@ -1,4 +1,4 @@
-import { api } from './cloud-api';
+import { api, toWireJump, type JumpHostInput } from './cloud-api';
 
 export interface TestConnectionInput {
   host: string;
@@ -10,6 +10,7 @@ export interface TestConnectionInput {
   keychainId?: string;
   keyPassphrase?: string;
   fingerprint?: string;
+  jump?: JumpHostInput;
 }
 
 export interface TestConnectionResult {
@@ -24,6 +25,7 @@ interface ServerMessage {
   fingerprint?: string;
   trusted?: boolean;
   expectedFingerprint?: string;
+  hop?: 'jump' | 'target';
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -98,6 +100,7 @@ export async function testConnection(
   else config.privateKey = input.privateKey ?? '';
   if (input.authMethod === 'publickey' && input.keyPassphrase) config.keyPassphrase = input.keyPassphrase;
   if (input.fingerprint) config.expectedFingerprint = input.fingerprint;
+  if (input.jump) config.jump = toWireJump(input.jump);
 
   return await new Promise<TestConnectionResult>((resolve) => {
     const socket = new WebSocket(url);
@@ -127,9 +130,11 @@ export async function testConnection(
       try { message = JSON.parse(event.data) as ServerMessage; } catch { return; }
 
       if (message.type === 'host_key') {
-        serverFingerprint = message.fingerprint;
-        if (input.fingerprint && message.fingerprint !== input.fingerprint) {
-          finish({ ok: false, message: '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
+        const isJump = message.hop === 'jump';
+        const pinned = isJump ? input.jump?.fingerprint : input.fingerprint;
+        if (!isJump) serverFingerprint = message.fingerprint;
+        if (pinned && message.fingerprint !== pinned) {
+          finish({ ok: false, message: isJump ? '跳板机指纹不匹配：请核对跳板机指纹。' : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
           return;
         }
         // 测试只是核对，不会真正落下 shell；这里接受指纹以便握手继续，

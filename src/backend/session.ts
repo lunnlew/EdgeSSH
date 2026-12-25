@@ -26,6 +26,8 @@ import {
   SSH_MSG_USERAUTH_INFO_REQUEST,
   SSH_MSG_USERAUTH_SUCCESS,
   type SSHConnectionConfig,
+  type SSHByteStream,
+  type SSHSessionHooks,
   type SSHPacket,
   type SessionKeys,
 } from '../types';
@@ -54,7 +56,7 @@ import { ProcessSnapshotSampler } from './process-snapshot-sampler';
 import { PROCESS_MONITOR_COMMAND, PROCESS_SNAPSHOT_MARKER } from './process-monitor-command';
 import { retainTrailingMarkerPrefix } from './process-framing';
 import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';
-import { ForwardChannel } from '../forwarding/channel';
+import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
 
 type Cipher = SSHAESGCMCipher | SSHAESCTRCipher;
 
@@ -137,8 +139,13 @@ export class SSHSession {
   private readonly channels = new Map<number, SSHChannel>([[0, this.shellChannel]]);
   private readonly forwards = new Map<number, ForwardChannel>();
   private readonly config: SSHConnectionConfig;
-  private readonly ws: WebSocket;
-  private readonly socket: Socket;
+  private readonly ws: WebSocket | null;
+  private readonly socket: SSHByteStream;
+  private readonly hooks?: SSHSessionHooks;
+  readonly ready: Promise<void>;
+  private settleReady?: () => void;
+  private rejectReady?: (error: Error) => void;
+  private readySettled = false;
   private phase: Phase = 'version';
   private versionBuffer = new Uint8Array();
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -202,10 +209,28 @@ export class SSHSession {
   private readTask: Promise<void> | null = null;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
-  constructor(ws: WebSocket, socket: Socket, config: SSHConnectionConfig) {
+  constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks) {
     this.ws = ws;
     this.socket = socket;
     this.config = config;
+    this.hooks = hooks;
+    this.ready = new Promise<void>((resolve, reject) => {
+      this.settleReady = resolve;
+      this.rejectReady = reject;
+    });
+    void this.ready.catch(() => undefined);
+  }
+
+  private markTransportReady(): void {
+    if (this.readySettled) return;
+    this.readySettled = true;
+    this.settleReady?.();
+  }
+
+  private failReady(error: Error): void {
+    if (this.readySettled) return;
+    this.readySettled = true;
+    this.rejectReady?.(error);
   }
 
   async start(): Promise<void> {
@@ -217,7 +242,7 @@ export class SSHSession {
 
   isForwardReady(): boolean { return this.config.mode === 'forward' && this.phase === 'ready'; }
 
-  async openForward(port: number): Promise<ForwardChannel> {
+  async openForward(port: number, host = '127.0.0.1', options?: ForwardChannelOptions): Promise<ForwardChannel> {
     if (!this.isForwardReady()) throw new Error('Forwarding SSH connection is not ready');
     if (this.forwards.size >= 24) throw new Error('Too many forwarding requests');
     const id = this.nextChannelID++;
@@ -225,11 +250,11 @@ export class SSHSession {
       send: (payload) => this.sendEncrypted(payload),
       data: (channel, chunk) => this.sendChannelData(channel, chunk),
       remove: () => { this.forwards.delete(id); },
-    });
+    }, options);
     this.forwards.set(id, forward);
     try {
-      // 只开放所选 SSH 主机的 IPv4 回环服务，不提供任意内网目标代理。
-      await this.sendEncrypted(forward.channel.buildOpenDirectTCPIP(id, '127.0.0.1', port));
+      // 常规端口转发只开放所选主机的回环服务；跳板机模式由 DO 校验后传入私网目标。
+      await this.sendEncrypted(forward.channel.buildOpenDirectTCPIP(id, host, port));
       await forward.opened;
       return forward;
     } catch (error) {
@@ -281,6 +306,7 @@ export class SSHSession {
   close(normal = false, failureCode = 1011): void {
     if (this.phase === 'closed') return;
     this.phase = 'closed';
+    this.failReady(new Error('SSH session closed'));
     this.clearEphemeralKeys();
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
     this.forwards.clear();
@@ -318,7 +344,7 @@ export class SSHSession {
     try { this.writer?.releaseLock(); } catch { /* already released */ }
     this.writer = null;
     try { this.socket.close(); } catch { /* already closed */ }
-    try { this.ws.close(normal ? 1000 : failureCode, normal ? 'Session closed' : 'SSH session failed'); } catch { /* already closed */ }
+    try { this.ws?.close(normal ? 1000 : failureCode, normal ? 'Session closed' : 'SSH session failed'); } catch { /* already closed */ }
   }
 
   private async readLoop(): Promise<void> {
@@ -583,6 +609,11 @@ export class SSHSession {
   private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string): Promise<boolean> {
     this.phase = 'host-confirm';
     this.status('host_key_confirmation', 'Confirm this host key before credentials are sent');
+    if (this.hooks?.confirmHostKey) {
+      const accepted = await this.hooks.confirmHostKey(fingerprint, keyType, expectedFingerprint);
+      if (accepted && (this.phase as Phase) !== 'closed') this.phase = 'kex';
+      return accepted;
+    }
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const finish = (accepted: boolean): void => {
@@ -590,7 +621,7 @@ export class SSHSession {
         settled = true;
         clearTimeout(timeout);
         if (this.pendingHostConfirmation?.fingerprint === fingerprint) this.pendingHostConfirmation = null;
-        if (accepted && this.phase !== 'closed') this.phase = 'kex';
+        if (accepted && (this.phase as Phase) !== 'closed') this.phase = 'kex';
         resolve(accepted);
       };
       const timeout = setTimeout(() => finish(false), 30_000);
@@ -722,6 +753,7 @@ export class SSHSession {
       this.config.privateKey = undefined;
       if (this.config.mode === 'forward' || this.config.mode === 'sftp') {
         this.phase = 'ready';
+        this.markTransportReady();
         this.startKeepalive();
         this.sendJson({ type: 'ready' });
         if (this.config.mode === 'sftp' && this.sftpAttachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftpAttachUrl });
@@ -902,7 +934,7 @@ export class SSHSession {
       if (isShell) {
         if (this.phase === 'shell') this.markReady();
         if (this.config.mode === 'exec') this.sendExecOutput(output, false);
-        else this.ws.send(output);
+        else this.sendRaw(output);
       } else if (channel === this.systemProbe?.channel) {
         this.appendSystemProbeOutput(this.systemProbe, output);
       } else if (channel === this.sftpChannel && this.sftpHandler) {
@@ -925,7 +957,7 @@ export class SSHSession {
       if (isShell) {
         if (this.phase === 'shell') this.markReady();
         if (this.config.mode === 'exec') this.sendExecOutput(output, true);
-        else this.ws.send(output);
+        else this.sendRaw(output);
       } else if (channel === this.systemProbe?.channel) {
         // 探测命令的 stderr 只代表该功能不可用，不应影响已经建立的终端会话。
       } else if (channel === this.sftpChannel) {
@@ -1018,6 +1050,7 @@ export class SSHSession {
     this.shellTimer = null;
     this.pendingChannelRequest = null;
     this.phase = 'ready';
+    this.markTransportReady();
     this.sendJson({
       type: 'ready',
       negotiated: { kex: this.kexName, cipherC2S: this.cipherC2S, cipherS2C: this.cipherS2C, macC2S: this.macC2S, macS2C: this.macS2C },
@@ -1842,8 +1875,19 @@ export class SSHSession {
     return keyType === 'ssh-rsa' && (negotiated === 'rsa-sha2-256' || negotiated === 'rsa-sha2-512');
   }
 
-  private status(event: string, message: string): void { this.sendJson({ type: 'status', event, message }); }
-  private sendJson(value: unknown): void { if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(value)); }
+  private status(event: string, message: string): void {
+    if (this.hooks?.status) this.hooks.status(event, message);
+    else this.sendJson({ type: 'status', event, message });
+  }
+  private sendRaw(output: Uint8Array): void {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(output);
+  }
+  private sendJson(value: unknown): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    const label = this.hooks?.label;
+    this.ws.send(JSON.stringify(label && value && typeof value === 'object' && !Array.isArray(value)
+      ? { ...value, hop: label } : value));
+  }
   private fail(error: unknown, event: string): void {
     const message = error instanceof Error ? error.message : String(error);
     // 握手由 readLoop 异步推进，必须在这里分类，start() 的调用方无法捕获这些失败。

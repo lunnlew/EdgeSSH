@@ -3,7 +3,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { createElement, Maximize, Minimize } from 'lucide';
 import { historyKey, historyLabel } from './history';
-import { listHosts, hostCredentials, saveHost, removeHost, updateHostSystem, type CloudHost, type Credentials, type HostSystemInfo } from './cloud-api';
+import { listHosts, hostCredentials, hostJumpCredentials, saveHost, removeHost, updateHostSystem, toWireJump, type CloudHost, type Credentials, type HostSystemInfo, type JumpHostInput } from './cloud-api';
 import { Dashboard } from './dashboard';
 import { FilePage } from './file-page';
 import { Snippets } from './snippets';
@@ -63,6 +63,7 @@ interface ConnectionConfig {
   rows: number;
   term: string;
   expectedFingerprint?: string;
+  jump?: Record<string, unknown>;
 }
 
 interface ServerMessage {
@@ -72,6 +73,7 @@ interface ServerMessage {
   retryable?: boolean;
   fingerprint?: string;
   expectedFingerprint?: string;
+  hop?: 'jump' | 'target';
   keyType?: string;
   trusted?: boolean;
   latency?: number;
@@ -399,6 +401,8 @@ let sessionStartedAt = 0;
 let uptimeTimer: number | null = null;
 let pingTimer: number | null = null;
 let pendingHostKey: HostKeyPrompt | null = null;
+let pendingHostKeyHop: 'jump' | 'target' | undefined;
+let activeJump: JumpHostInput | undefined;
 let currentTargetKey = '';
 let currentTargetLabel = '';
 let currentInitialCommand = '';
@@ -431,6 +435,7 @@ let sshReconnectManager: WebSocketReconnectManager | null = null;
 let reconnectParams: {
   host: string; port: number; username: string; authMethod: string;
   password?: string; privateKey?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
+  jump?: JumpHostInput;
   term: string; encoding: string;
 } | null = null;
 
@@ -964,6 +969,7 @@ function validateConnectForm(): string | null {
 async function applyProfile(profile: SavedProfile): Promise<void> {
   const loadGeneration = ++historyPasswordLoadGeneration;
   const context = passwordContext(profile);
+  activeJump = undefined;
   clearCredentials();
   ui.profileId.value = profile.id;
   ui.host.value = profile.host;
@@ -983,8 +989,12 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
   setState(connectionState);
   renderProfiles();
   let credentials: Credentials;
+  let jumpCredentials: Credentials = {};
   try {
-    credentials = await hostCredentials(profile.id);
+    [credentials, jumpCredentials] = await Promise.all([
+      hostCredentials(profile.id),
+      profile.jump ? hostJumpCredentials(profile.id) : Promise.resolve({}),
+    ]);
   } catch (error) {
     if (loadGeneration === historyPasswordLoadGeneration) {
       historyPasswordLoading = false;
@@ -993,6 +1003,17 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
     throw error;
   }
   if (loadGeneration !== historyPasswordLoadGeneration) return;
+  if (profile.jump) {
+    activeJump = {
+      host: profile.jump.host, port: profile.jump.port, username: profile.jump.username,
+      authMethod: profile.jump.keychainId ? 'publickey' : profile.jump.authMethod,
+      ...(profile.jump.keychainId ? { keychainId: profile.jump.keychainId } : {}),
+      ...(jumpCredentials.password !== undefined ? { password: jumpCredentials.password } : {}),
+      ...(jumpCredentials.privateKey !== undefined ? { privateKey: jumpCredentials.privateKey } : {}),
+      ...(jumpCredentials.keyPassphrase !== undefined ? { keyPassphrase: jumpCredentials.keyPassphrase } : {}),
+      ...(profile.jump.fingerprint ? { fingerprint: profile.jump.fingerprint } : {}),
+    };
+  }
   historyPasswordLoading = false;
   const selectionUnchanged = ui.profileId.value === profile.id
     && targetKey() === context
@@ -1009,6 +1030,7 @@ async function applyProfile(profile: SavedProfile): Promise<void> {
 }
 
 function clearForm(): void {
+  activeJump = undefined;
   historyPasswordLoadGeneration++;
   historyPasswordLoading = false;
   ui.form.reset();
@@ -1404,6 +1426,7 @@ function sendHostKeyDecision(accept: boolean): void {
     accept,
     fingerprint: hostKey.fingerprint,
   }));
+  if (pendingHostKeyHop === 'jump') { pendingHostKeyHop = undefined; return; }
   if (accept && ui.rememberHostKey.checked && currentTargetKey) {
     currentRememberedFingerprint = hostKey.fingerprint;
     void replaceRememberedHostKey(currentTargetKey, hostKey.fingerprint);
@@ -1489,6 +1512,7 @@ function configureHostKeyDialog(hostKey: HostKeyPrompt): void {
 function clearHostKeyPrompt(): void {
   awaitingHostKeyDecision = false;
   pendingHostKey = null;
+  pendingHostKeyHop = undefined;
   if (ui.hostKeyDialog.open) ui.hostKeyDialog.close('reject');
   ui.hostKeyDialog.returnValue = '';
 }
@@ -1536,14 +1560,17 @@ function handleServerMessage(message: ServerMessage): void {
     return;
   }
   if (type === 'host_key') {
+    const isJump = message.hop === 'jump';
     const fingerprint = message.fingerprint ?? '';
     const keyType = message.keyType ?? '';
-    const expected = message.expectedFingerprint ?? currentExpectedFingerprint;
+    const expected = isJump
+      ? (message.expectedFingerprint ?? '')
+      : (message.expectedFingerprint ?? currentExpectedFingerprint);
     if (!SSH_FINGERPRINT_RE.test(fingerprint)
       || !/^[A-Za-z0-9@._+-]{1,128}$/.test(keyType)
       || typeof message.trusted !== 'boolean'
       || (expected !== '' && !SSH_FINGERPRINT_RE.test(expected))
-      || (message.expectedFingerprint !== undefined && message.expectedFingerprint !== currentExpectedFingerprint)) {
+      || (!isJump && message.expectedFingerprint !== undefined && message.expectedFingerprint !== currentExpectedFingerprint)) {
       event(bilingual('收到无效的主机密钥消息。', 'Received an invalid host key message.'), 'protocol', true);
       socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, 'Invalid host key message');
       return;
@@ -1561,9 +1588,12 @@ function handleServerMessage(message: ServerMessage): void {
       return;
     }
     pendingHostKey = { fingerprint, keyType, expectedFingerprint: expected, trust };
+    pendingHostKeyHop = isJump ? 'jump' : 'target';
     awaitingHostKeyDecision = true;
     configureHostKeyDialog(pendingHostKey);
-    ui.hostKeyTarget.textContent = ui.sessionTitle.textContent ?? currentTargetKey;
+    ui.hostKeyTarget.textContent = isJump
+      ? `${activeJump?.host ?? '跳板机'}:${activeJump?.port ?? 22}（跳板机）`
+      : (ui.sessionTitle.textContent ?? currentTargetKey);
     ui.hostKeyType.textContent = keyType;
     ui.hostKeyFingerprint.textContent = fingerprint;
     ui.rememberHostKey.checked = true;
@@ -1732,6 +1762,7 @@ function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
       // 重连时口令必须一并回传，否则加密私钥会在第二次握手上解不开。
       if (params.authMethod === 'publickey' && params.keyPassphrase) config.keyPassphrase = params.keyPassphrase;
       if (params.pinnedKey) config.expectedFingerprint = params.pinnedKey;
+      if (params.jump) config.jump = toWireJump(params.jump);
 
       ws.send(JSON.stringify(config));
       updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
@@ -1882,6 +1913,7 @@ async function connect(): Promise<void> {
     else reconnectParams.privateKey = privateKey;
     if (keychainId || privateKey) reconnectParams.keyPassphrase = keyPassphrase;
     if (pinnedKey) reconnectParams.pinnedKey = pinnedKey;
+    if (activeJump) reconnectParams.jump = activeJump;
 
     // Set up (or replace) the SSH reconnect manager.
     sshReconnectManager?.reset();
@@ -1913,6 +1945,7 @@ async function connect(): Promise<void> {
       else if (keychainId) config.keychainId = keychainId;
       else config.privateKey = privateKey;
       if (method === 'publickey' && keyPassphrase) config.keyPassphrase = keyPassphrase;
+      if (activeJump) config.jump = toWireJump(activeJump);
       if (pinnedKey) config.expectedFingerprint = pinnedKey;
       activeSocket.send(JSON.stringify(config));
       updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));

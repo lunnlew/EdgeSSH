@@ -105,7 +105,7 @@ test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => 
   await expect(editor.getByLabel('名称')).toHaveValue(host.name);
   await expect(editor.getByLabel('主机地址')).toHaveValue(host.host);
   await expect(editor.getByLabel('SSH 用户名')).toHaveValue(host.username);
-  await expect(editor.getByLabel('端口')).toHaveValue(String(host.port));
+  await expect(editor.getByLabel('端口', { exact: true })).toHaveValue(String(host.port));
   await expect(editor.locator('select[name="authMethod"]')).toHaveValue(host.authMethod);
   await expect(editor.locator('textarea[name="privateKey"]')).toHaveValue('');
   await expect(page.locator('dialog[aria-labelledby="forward-key-heading"]')).not.toHaveAttribute('open', '');
@@ -290,4 +290,41 @@ test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ pa
   await expect.poll(() => saved).not.toBeNull();
   expect(saved!.host).toBe('100.96.0.9');
   expect(saved!.locationHost).toBe('8.8.8.8');
+});
+
+test('公网跳板机模式收集两层凭据并保存跳板机配置', async ({ page }) => {
+  await dashboardFixture(page);
+  let saved: Record<string, any> | null = null;
+  await page.route('**/api/hosts', route => {
+    if (route.request().method() === 'POST') {
+      saved = route.request().postDataJSON() as Record<string, any>;
+      return route.fulfill({ json: { id: 'new-host', ...saved, location: null, system: null, hasCredential: true, updatedAt: Date.now() } });
+    }
+    return route.fulfill({ json: { hosts: [] } });
+  });
+
+  await page.locator('.home-section-heading [data-add]').click();
+  await page.locator('select[name="onboardingMode"]').selectOption('jump');
+  await page.locator('#cloud-host-form input[name="name"]').fill('home-nas');
+  await page.locator('#cloud-host-form input[name="host"]').fill('10.0.0.5');
+  await page.locator('#cloud-host-form input[name="port"]').fill('2200');
+  await page.locator('#cloud-host-form select[name="authMethod"]').selectOption('publickey');
+  await page.locator('#cloud-host-form textarea[name="privateKey"]').fill('-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----');
+  await expect(page.locator('#jump-onboarding')).toBeVisible();
+  await page.locator('#jump-onboarding input[name="jumpHost"]').fill('jump.example.com');
+  await page.locator('#jump-onboarding input[name="jumpPort"]').fill('2222');
+  await page.locator('#jump-onboarding input[name="jumpUsername"]').fill('ops');
+  await page.locator('#jump-onboarding select[name="jumpAuthMethod"]').selectOption('password');
+  await expect(page.locator('#jump-password-field')).toBeVisible();
+  await page.locator('#jump-onboarding input[name="jumpPassword"]').fill('jump-secret');
+  await page.locator('#jump-onboarding input[name="jumpFingerprint"]').fill(`SHA256:${'A'.repeat(43)}`);
+  await page.locator('#save-cloud-host').click();
+
+  await expect.poll(() => saved).not.toBeNull();
+  expect(saved!.host).toBe('10.0.0.5');
+  expect(saved!.port).toBe(2200);
+  expect(saved!.jump).toMatchObject({
+    host: 'jump.example.com', port: 2222, username: 'ops', authMethod: 'password',
+    password: 'jump-secret', fingerprint: `SHA256:${'A'.repeat(43)}`,
+  });
 });

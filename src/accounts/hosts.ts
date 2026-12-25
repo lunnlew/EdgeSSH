@@ -1,10 +1,22 @@
-import { parseConnectMessage, type Env } from '../types';
+import { parseConnectMessage, type Env, type JumpConnectionConfig } from '../types';
 import { isPrivateAddress } from '../backend/security';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost, type HostLocation } from './location';
 import type { SystemInfo } from '../backend/system-info';
 import { readKeychainKey } from './keychain';
+
+export interface JumpPayload {
+  host: string;
+  port: number;
+  username: string;
+  authMethod: 'password' | 'publickey';
+  password?: string;
+  privateKey?: string;
+  keychainId?: string;
+  keyPassphrase?: string;
+  fingerprint?: string;
+}
 
 export interface HostPayload {
   name: string;
@@ -25,6 +37,7 @@ export interface HostPayload {
   locationHost?: string;
   locationCheckedAt?: number;
   system?: SystemInfo | null;
+  jump?: JumpPayload;
 }
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
 
@@ -32,8 +45,19 @@ const LOCATION_RETRY_MS = 24 * 60 * 60 * 1000;
 const LOCATION_REFRESH_BATCH = 8;
 
 function metadata(id: string, payload: HostPayload, updatedAt: number) {
-  const { password, privateKey, keyPassphrase, locationCheckedAt, ...safe } = payload;
-  return { ...safe, system: payload.system ?? null, id, updatedAt, hasCredential: password !== undefined || Boolean(privateKey) || Boolean(payload.keychainId) };
+  const { password, privateKey, keyPassphrase, locationCheckedAt, jump, ...safe } = payload;
+  const safeJump = jump ? {
+    host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
+    ...(jump.keychainId ? { keychainId: jump.keychainId } : {}),
+    fingerprint: jump.fingerprint ?? '',
+    hasCredential: jump.password !== undefined || Boolean(jump.privateKey) || Boolean(jump.keychainId),
+  } : undefined;
+  return {
+    ...safe,
+    ...(safeJump ? { jump: safeJump } : {}),
+    system: payload.system ?? null, id, updatedAt,
+    hasCredential: password !== undefined || Boolean(privateKey) || Boolean(payload.keychainId),
+  };
 }
 
 async function refreshLocation(payload: HostPayload): Promise<void> {
@@ -61,6 +85,35 @@ function systemInfo(body: Record<string, unknown>): SystemInfo {
   };
 }
 
+function toJumpPayload(jump: JumpConnectionConfig): JumpPayload {
+  return {
+    host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
+    ...(jump.password !== undefined ? { password: jump.password } : {}),
+    ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
+    ...(jump.keychainId !== undefined ? { keychainId: jump.keychainId } : {}),
+    ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
+    fingerprint: jump.expectedFingerprint ?? '',
+  };
+}
+
+function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new APIError('跳板机配置无效。');
+  const j = value as Record<string, unknown>;
+  try {
+    const parsed = parseConnectMessage({
+      type: 'connect', host: j.host, port: j.port, username: j.username, authMethod: j.authMethod,
+      ...(j.authMethod === 'publickey'
+        ? j.keychainId !== undefined ? { keychainId: j.keychainId }
+          : { privateKey: j.privateKey, ...(j.keyPassphrase !== undefined ? { keyPassphrase: j.keyPassphrase } : {}) }
+        : { password: j.password }),
+      term: 'xterm-256color', expectedFingerprint: j.fingerprint || undefined,
+    });
+    if (parsed.port === 25 || isPrivateAddress(parsed.host)) throw new Error('Invalid jump host');
+    return parsed;
+  } catch { throw new APIError('跳板机必须是公网主机，并请检查端口、用户名、凭据和指纹格式。'); }
+}
+
 function validate(body: Record<string, unknown>, previous?: HostPayload): HostPayload {
   const authMethod = body.authMethod;
   const credential = authMethod === 'publickey'
@@ -75,21 +128,28 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
   const keyPassphrase = authMethod === 'publickey'
     ? ((typeof body.keyPassphrase === 'string' ? body.keyPassphrase : sameCredential ? previous?.keyPassphrase : undefined) || undefined)
     : undefined;
+  const jumpConfig = parseJumpInput(body.jump);
   let connection;
   try {
     connection = parseConnectMessage({
       type: 'connect', host: body.host, port: body.port, username: body.username, authMethod, ...credential,
       ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
       term: body.termType, expectedFingerprint: body.fingerprint || undefined,
+      ...(jumpConfig ? { jump: jumpConfig } : {}),
     });
-  } catch { throw new APIError('请检查主机地址、端口、用户名、凭据和指纹格式。'); }
-  if (connection.port === 25) throw new APIError('不支持端口 25。');
+  } catch (error) {
+    if (jumpConfig && error instanceof Error && error.message.includes('private internal target')) {
+      throw new APIError('使用跳板机时，内网主机必须是私网 IP 或内部域名。');
+    }
+    throw new APIError('请检查主机地址、端口、用户名、凭据和指纹格式。');
+  }
+  if (connection.port === 25 || connection.jump?.port === 25) throw new APIError('不支持端口 25。');
   const encoding = text(body, 'encoding', 20, 'utf-8');
   if (!['utf-8', 'gb18030', 'big5'].includes(encoding.toLowerCase())) throw new APIError('不支持此终端编码。');
   const requestedLocationHost = typeof body.locationHost === 'string' ? body.locationHost.trim() : '';
   const locationHost = requestedLocationHost && requestedLocationHost.length <= 253 && !isPrivateAddress(requestedLocationHost)
     ? requestedLocationHost
-    : undefined;
+    : jumpConfig?.host ?? (previous?.host === connection.host ? previous?.locationHost : undefined);
   return {
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
     group: text(body, 'group', 40, '个人').trim() || '个人',
@@ -99,15 +159,15 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     keyPassphrase: connection.keyPassphrase,
     initialCommand: text(body, 'initialCommand', 4096), termType: connection.term,
     encoding, fingerprint: connection.expectedFingerprint ?? '', location: previous?.location ?? null,
-    ...(locationHost || (previous?.host === connection.host ? previous?.locationHost : undefined)
-      ? { locationHost: locationHost ?? previous?.locationHost } : {}),
+    ...(locationHost ? { locationHost } : {}),
     locationCheckedAt: previous?.locationCheckedAt,
     system: previous?.host === connection.host ? previous.system ?? null : null,
+    ...(connection.jump ? { jump: toJumpPayload(connection.jump) } : {}),
   };
 }
 
 export async function hostsRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
-  const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|location|system))?)?$/.exec(pathname);
+  const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
   if (!id && request.method === 'GET') {
@@ -145,6 +205,12 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     if (action === 'credentials' && request.method === 'POST') {
       return json({ password: previous.password, privateKey: previous.privateKey, keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
+    if (action === 'jump-credentials' && request.method === 'POST') {
+      const jump = previous.jump;
+      return json(jump
+        ? { password: jump.password, privateKey: jump.privateKey, keychainId: jump.keychainId, keyPassphrase: jump.keyPassphrase }
+        : {});
+    }
     if (action === 'location' && request.method === 'POST') {
       await refreshLocation(previous);
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
@@ -165,6 +231,7 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
   if (action || (id ? request.method !== 'PUT' : request.method !== 'POST')) throw new APIError('不支持此请求方法。', 405);
   const payload = validate(await readJSON(request), previous);
   if (payload.keychainId) await readKeychainKey(env, accountId, payload.keychainId);
+  if (payload.jump?.keychainId) await readKeychainKey(env, accountId, payload.jump.keychainId);
   const hostId = id ?? crypto.randomUUID();
   if (!previous || previous.host !== payload.host || !previous.location) {
     await refreshLocation(payload);

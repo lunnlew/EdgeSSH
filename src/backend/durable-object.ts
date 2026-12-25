@@ -1,12 +1,13 @@
 import { connect } from 'cloudflare:sockets';
-import { parseConnectMessage, type Env } from '../types';
-import { assertPublicTarget, isMeshAddress, toSocketHostname } from './security';
+import { parseConnectMessage, type Env, type SSHByteStream, type SSHConnectionConfig, type SSHSessionHooks } from '../types';
+import { assertPublicTarget, isInternalTarget, isMeshAddress, toSocketHostname } from './security';
 import { createTicket, verifyTicket } from './security';
 import { SSHSession, SSHAuthDefectError } from './session';
 import { SSHAuth } from '../ssh/auth';
 import { readKeychainKey } from '../accounts/keychain';
 import { APIError } from '../accounts/http';
 import { ForwardingState } from '../forwarding/state';
+import { ForwardChannel } from '../forwarding/channel';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 
 interface MainAttachment { role: 'main'; phase: 'waiting' | 'connecting' | 'connected' }
@@ -31,11 +32,35 @@ const TICKET_STORAGE_KEY = 'session-ticket';
 const SFTP_ATTACH_TOKEN_TTL_MS = 10 * 60 * 1000;
 const SFTP_ATTACH_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
+interface PendingJumpHostKey {
+  fingerprint: string;
+  timeout: ReturnType<typeof setTimeout>;
+  resolve: (accepted: boolean) => void;
+}
+
+/** 把跳板机的 direct-tcpip 通道包装成目标 SSH 的双向字节流。 */
+class ChannelByteStream implements SSHByteStream {
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<Uint8Array>;
+
+  constructor(private readonly forward: ForwardChannel) {
+    this.readable = forward.readable;
+    this.writable = new WritableStream<Uint8Array>({
+      write: async (chunk) => forward.write(chunk),
+    });
+  }
+
+  close(): void {
+    void this.forward.close().catch(() => undefined);
+  }
+}
 
 export class SSHSessionDO implements DurableObject {
   private readonly state: DurableObjectState;
   private readonly env: Env;
   private readonly sessions = new Map<WebSocket, SSHSession>();
+  private readonly jumpSessions = new Map<WebSocket, SSHSession>();
+  private readonly pendingJumpHostKeys = new Map<WebSocket, PendingJumpHostKey>();
   private readonly forwarding = new ForwardingState();
   private readonly pendingConnections = new Map<WebSocket, PendingConnection>();
   private readonly deadlines = new Map<WebSocket, ReturnType<typeof setTimeout>>();
@@ -195,6 +220,19 @@ export class SSHSessionDO implements DurableObject {
         await session.handleClientMessage(message);
         return;
       }
+      const jumpKey = this.pendingJumpHostKeys.get(ws);
+      if (jumpKey) {
+        if (typeof message !== 'string' || message.length > 4096) throw new Error('Invalid host key decision');
+        let decision: unknown;
+        try { decision = JSON.parse(message); } catch { throw new Error('Invalid host key decision'); }
+        const value = decision as { type?: unknown; accept?: unknown; fingerprint?: unknown } | null;
+        if (!value || value.type !== 'host_key_decision' || typeof value.accept !== 'boolean'
+          || value.fingerprint !== jumpKey.fingerprint) throw new Error('Invalid host key decision');
+        this.pendingJumpHostKeys.delete(ws);
+        clearTimeout(jumpKey.timeout);
+        jumpKey.resolve(value.accept);
+        return;
+      }
       if (this.pendingConnections.has(ws)) {
         // 只有重复的 connect 才算冲突。终端尺寸变化这类控制消息在 SSH 会话建立之前到达
         // 属于正常的时序竞争（例如进入终端触发的 ResizeObserver），忽略即可；按错误处理
@@ -211,36 +249,68 @@ export class SSHSessionDO implements DurableObject {
       ws.serializeAttachment({ role: 'main', phase: 'connecting' } satisfies MainAttachment);
       this.clearDeadline(ws);
       if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
-      if (config.keychainId) {
+      if (config.keychainId || config.jump?.keychainId) {
         const accountId = await this.state.storage.get<string>('account-id');
         // 使用票据绑定的工作区取密钥，浏览器只发送引用，不能指定其他账户。
-        try {
-          const entry = await readKeychainKey(this.env, accountId!, config.keychainId);
-          config.privateKey = entry.privateKey;
-          // 密钥链里存的口令作为缺省值，连接消息里显式带的口令优先。
-          if (!config.keyPassphrase && entry.passphrase) config.keyPassphrase = entry.passphrase;
-        }
-        catch (error) {
-          if (error instanceof APIError && error.status === 404) throw new SSHAuthDefectError('密钥不存在，请重新选择密钥链。');
-          throw new Error('密钥链读取失败，请稍后重试。');
-        }
+        // 两层凭据独立读取，并行执行以缩短首包延迟。
+        await Promise.all([
+          this.resolveKeychain(config, accountId!),
+          config.jump ? this.resolveKeychain(config.jump, accountId!) : Promise.resolve(),
+        ]);
         this.assertConnectionActive(ws, pending);
       }
+      const jump = config.jump;
+      if (jump) {
+        if (!isInternalTarget(config.host)) throw new Error('Jump host requires a private internal target');
+        if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+      }
       const viaMesh = Boolean(this.env.MESH) && isMeshAddress(config.host);
-      const verifiedAddresses = viaMesh ? [config.host] : await assertPublicTarget(config.host);
+      const [targetAddresses, jumpAddresses] = await Promise.all([
+        viaMesh || jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
+        jump ? assertPublicTarget(jump.host) : Promise.resolve([] as string[]),
+      ]);
       this.assertConnectionActive(ws, pending);
-      ws.send(JSON.stringify({
-        type: 'status',
-        event: 'tcp_connecting',
-        message: `Connecting to ${toSocketHostname(config.host)}:${config.port}`,
-      }));
+      this.sendStatus(ws, 'tcp_connecting', jump
+        ? `Connecting to jump ${toSocketHostname(jump.host)}:${jump.port} → ${config.host}:${config.port}`
+        : `Connecting to ${toSocketHostname(config.host)}:${config.port}`);
 
       // Connect to the exact address that passed SSRF validation. Keeping the
       // original hostname only for host-key pinning prevents DNS rebinding.
-      const socket = await this.openVerifiedAddress(verifiedAddresses, config.port, pending, viaMesh);
-      this.assertConnectionActive(ws, pending, socket);
-
-      const ssh = new SSHSession(ws, socket, config);
+      let socket: SSHByteStream;
+      if (jump) {
+        const jumpSocket = await this.openVerifiedAddress(jumpAddresses, jump.port, pending);
+        this.assertConnectionActive(ws, pending, jumpSocket);
+        const jumpConfig: SSHConnectionConfig = {
+          type: 'connect', host: jump.host, port: jump.port,
+          username: jump.username, authMethod: jump.authMethod,
+          ...(jump.password !== undefined ? { password: jump.password } : {}),
+          ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
+          ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
+          expectedFingerprint: jump.expectedFingerprint,
+          cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
+        };
+        const jumpHooks: SSHSessionHooks = {
+          label: 'jump',
+          status: (event, message) => this.sendStatus(ws, event, message, 'jump'),
+          confirmHostKey: (fingerprint, keyType, expectedFingerprint) =>
+            this.confirmJumpHostKey(ws, fingerprint, keyType, expectedFingerprint),
+        };
+        const jumpSession = new SSHSession(null, jumpSocket, jumpConfig, jumpHooks);
+        this.jumpSessions.set(ws, jumpSession);
+        await jumpSession.start();
+        await jumpSession.ready;
+        this.assertConnectionActive(ws, pending, jumpSocket);
+        const forward = await jumpSession.openForward(config.port, config.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+        this.assertConnectionActive(ws, pending, jumpSocket);
+        this.sendStatus(ws, 'forward_opened', `Jump tunnel opened to ${config.host}:${config.port}`, 'jump');
+        pending.socket = undefined;
+        socket = new ChannelByteStream(forward);
+      } else {
+        socket = await this.openVerifiedAddress(targetAddresses, config.port, pending, viaMesh);
+        this.assertConnectionActive(ws, pending, socket as Socket);
+      }
+      const { jump: _jump, ...targetConfig } = config;
+      const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined);
       const token = this.sftpTokenByMainWebSocket.get(ws);
       const sftpAttach = token ? this.sftpAttachTokens.get(token) : undefined;
       if (sftpAttach) {
@@ -291,6 +361,52 @@ export class SSHSessionDO implements DurableObject {
     } catch {
       return false;
     }
+  }
+
+  private async resolveKeychain(
+    config: { keychainId?: string; privateKey?: string; keyPassphrase?: string },
+    accountId: string,
+  ): Promise<void> {
+    if (!config.keychainId) return;
+    try {
+      const entry = await readKeychainKey(this.env, accountId, config.keychainId);
+      config.privateKey = entry.privateKey;
+      // 密钥链里存的口令作为缺省值，连接消息里显式带的口令优先。
+      if (!config.keyPassphrase && entry.passphrase) config.keyPassphrase = entry.passphrase;
+    } catch (error) {
+      if (error instanceof APIError && error.status === 404) throw new SSHAuthDefectError('密钥不存在，请重新选择密钥链。');
+      throw new Error('密钥链读取失败，请稍后重试。');
+    }
+  }
+
+  private sendStatus(ws: WebSocket, event: string, message: string, hop?: 'jump' | 'target'): void {
+    try { ws.send(JSON.stringify({ type: 'status', event, message, ...(hop ? { hop } : {}) })); } catch { /* already closed */ }
+  }
+
+  private confirmJumpHostKey(
+    ws: WebSocket,
+    fingerprint: string,
+    keyType: string,
+    expectedFingerprint?: string,
+  ): Promise<boolean> {
+    if (this.pendingJumpHostKeys.has(ws)) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const finish = (accepted: boolean): void => {
+        const current = this.pendingJumpHostKeys.get(ws);
+        if (current?.fingerprint === fingerprint) {
+          clearTimeout(current.timeout);
+          this.pendingJumpHostKeys.delete(ws);
+        }
+        resolve(accepted);
+      };
+      const timeout = setTimeout(() => finish(false), 30_000);
+      this.pendingJumpHostKeys.set(ws, { fingerprint, timeout, resolve: finish });
+      try {
+        ws.send(JSON.stringify({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint, hop: 'jump' }));
+      } catch {
+        finish(false);
+      }
+    });
   }
 
   private connectTimeout(): number {
@@ -557,8 +673,17 @@ export class SSHSessionDO implements DurableObject {
       this.closePendingSocket(pending);
       this.pendingConnections.delete(ws);
     }
+    const pendingJumpKey = this.pendingJumpHostKeys.get(ws);
+    if (pendingJumpKey) {
+      clearTimeout(pendingJumpKey.timeout);
+      this.pendingJumpHostKeys.delete(ws);
+      pendingJumpKey.resolve(false);
+    }
+    // 先关闭内层会话（经 direct-tcpip 发 CHANNEL_CLOSE），再关闭跳板机连接。
     this.sessions.get(ws)?.close(true);
     this.sessions.delete(ws);
+    this.jumpSessions.get(ws)?.close(true);
+    this.jumpSessions.delete(ws);
   }
 
   private forwardingRetentionDeadline(session = this.forwarding.currentSession()): number | undefined {

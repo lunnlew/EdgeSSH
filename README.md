@@ -167,6 +167,17 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 
 Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网，也不需要 Cloudflare Access TCP 应用。自动创建节点需要额外的 `MESH_API_TOKEN`；未配置时该选项不显示，仍可手动添加已有 Mesh IP 的主机。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
 
+### 公网跳板机 → 内网主机（单跳 ProxyJump）
+
+不安装 Mesh 客户端时，可在「连接方式」选择「公网跳板机 → 内网主机」，通过一台公网 SSH 跳板机进入内网：
+
+1. 内网目标填私网 IP 字面量（如 `10.0.0.5`、`192.168.1.20`）或 `.internal` / `.local` / `.localhost` 域名，端口可填任意非 25 的 1–65535 值（例如 `2200`、`2222`）。
+2. 跳板机填公网 IP / 域名及独立的 SSH 端口、用户名、凭据和可选指纹；跳板机凭据同样由 Worker 用 AES-256-GCM 加密后存入 D1，列表与编辑接口只返回 `hasCredential`。
+3. Worker 只对跳板机做公网 SSRF 校验并拨号，完成第一层 SSH 握手后，把内网目标作为单条 `direct-tcpip` 通道参数交给跳板机，再在该通道内完成第二层 SSH 握手；**Worker 自身从不 TCP 拨号私网地址**，终端、文件管理、进程监控与端口转发都跑在第二层 SSH 上。
+4. 两层主机指纹独立校验：若未固定指纹，浏览器会先弹出「（跳板机）」指纹确认，再弹出目标机指纹确认，均通过后才发送对应凭据。跳板机确认的指纹不会写进目标机信任列表。
+
+跳板机侧建议在 `/etc/ssh/sshd_config` 用 `AllowTcpForwarding yes` 配合 `PermitOpen "10.0.0.5:2200 10.0.0.6:2222"` 限定可转发目标，避免跳板机被当成开放式内网扫描代理。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机-单跳-proxyjump)。
+
 ### 密钥链
 
 - 直接粘贴或上传未设口令的 OpenSSH Ed25519 / RSA / ECDSA 私钥；也可点击「生成」将 Ed25519 公私钥填入输入框，确认后保存
@@ -470,7 +481,12 @@ EdgeSSH 不开放注册,也没有多租户的数据隔离逻辑。
 
 Worker 会解析目标主机并拒绝私人、回环、链路本地等非公网地址，降低 SSRF 和 DNS 重绑定风险；实际建立 TCP 连接时使用的是校验过的 IP，而不是原始主机名。地理定位服务只接收服务器公网 IP，不接收 SSH 用户名、密码、私钥或命令；Mesh 地址不会被送去定位。
 
-**唯一的例外是 Cloudflare Mesh 地址 `100.96.0.0/12`**（该段属于 CGNAT `100.64/10`，默认被判为私有）：仅当 Worker 启用了 Workers VPC `MESH` 绑定时才放行，且只接受 IPv4 字面量、不经过公网 DNS 解析，由 `env.MESH.connect()` 直连。可达范围为本 Cloudflare 账户 Mesh 网络内的全部节点与设备（不限于向导创建的节点），端口沿用普通连接的 1–65535 校验（排除 25）。连接仍受单管理员认证、同源检查与主机指纹确认约束；若不需要 Mesh，可不配置 `MESH` 绑定，此时私网地址一律拒绝。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
+**目标地址限制有两个明确的例外，均不改变 Worker 只对公网建立 TCP 连接的原则：**
+
+1. **Cloudflare Mesh 地址 `100.96.0.0/12`**（该段属于 CGNAT `100.64/10`，默认被判为私有）：仅当 Worker 启用了 Workers VPC `MESH` 绑定时才放行，且只接受 IPv4 字面量、不经过公网 DNS 解析，由 `env.MESH.connect()` 直连。可达范围为本 Cloudflare 账户 Mesh 网络内的全部节点与设备（不限于向导创建的节点），端口沿用普通连接的 1–65535 校验（排除 25）。若不需要 Mesh，可不配置 `MESH` 绑定，此时该类地址一律拒绝。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
+2. **公网跳板机后的内网目标（单跳 ProxyJump）**：Worker 用 `assertPublicTarget()` 校验并只拨号**跳板机公网地址**；内网目标仅作为 `direct-tcpip` 通道参数发送给已认证的跳板机，Worker 不会解析或连接该地址。内网目标被限制为私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名（不能是 Mesh 地址或公网地址），内外两层端口各按 1–65535 校验（排除 25），两层主机指纹独立确认，凭据加密存储且列表接口不回传。剩余风险是跳板机被允许向内网 SSH 端口发起转发，建议在跳板机 `sshd_config` 用 `PermitOpen` 白名单收敛。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机-单跳-proxyjump)。
+
+地理定位服务只接收公网 IP：Mesh 主机使用连接器 `origin_ip`，跳板机主机使用跳板机公网地址，私网目标地址永不外发。
 
 ---
 

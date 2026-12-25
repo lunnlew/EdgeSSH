@@ -1,3 +1,5 @@
+import { isInternalTarget, isMeshAddress } from './backend/security.ts';
+
 export interface SSHPacket {
   length: number;
   paddingLength: number;
@@ -44,6 +46,33 @@ export interface SSHConnectionConfig {
   mode?: 'forward' | 'exec' | 'sftp';
   command?: string;
   timeoutMs?: number;
+  jump?: JumpConnectionConfig;
+}
+
+export interface JumpConnectionConfig {
+  host: string;
+  port: number;
+  username: string;
+  authMethod: 'password' | 'publickey';
+  password?: string;
+  privateKey?: string;
+  keychainId?: string;
+  keyPassphrase?: string;
+  expectedFingerprint?: string;
+}
+
+/** Socket 与 direct-tcpip 通道均可提供的双向字节流。 */
+export interface SSHByteStream {
+  readable: ReadableStream<Uint8Array>;
+  writable: WritableStream<Uint8Array>;
+  close(): void;
+}
+
+/** 无头跳板机会话将状态与主机密钥确认交还给浏览器。 */
+export interface SSHSessionHooks {
+  label?: 'jump' | 'target';
+  status?: (event: string, message: string) => void;
+  confirmHostKey?: (fingerprint: string, keyType: string, expectedFingerprint?: string) => Promise<boolean>;
 }
 
 export interface TerminalSize {
@@ -127,6 +156,22 @@ function isValidHost(host: string): boolean {
   return HOST_RE.test(bare);
 }
 
+function parseJumpConfig(value: unknown): JumpConnectionConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid jump host configuration');
+  const raw = value as Record<string, unknown>;
+  if ('jump' in raw) throw new Error('Nested jump hosts are not supported');
+  const base = parseConnectMessage({ type: 'connect', ...raw, cols: 120, rows: 40 });
+  if (base.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+  return {
+    host: base.host, port: base.port, username: base.username, authMethod: base.authMethod,
+    ...(base.password !== undefined ? { password: base.password } : {}),
+    ...(base.privateKey !== undefined ? { privateKey: base.privateKey } : {}),
+    ...(base.keychainId !== undefined ? { keychainId: base.keychainId } : {}),
+    ...(base.keyPassphrase !== undefined ? { keyPassphrase: base.keyPassphrase } : {}),
+    ...(base.expectedFingerprint !== undefined ? { expectedFingerprint: base.expectedFingerprint } : {}),
+  };
+}
+
 export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid connect message');
   const raw = value as Record<string, unknown>;
@@ -135,7 +180,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'mode', 'command', 'timeoutMs']);
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'mode', 'command', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
@@ -157,9 +202,16 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (keyPassphrase !== undefined && raw.authMethod !== 'publickey') throw new Error('A private key passphrase requires public-key authentication');
   if (raw.expectedFingerprint !== undefined && (typeof raw.expectedFingerprint !== 'string' || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(raw.expectedFingerprint))) throw new Error('Invalid host key fingerprint');
   const term = typeof raw.term === 'string' && /^[A-Za-z0-9._+-]{1,64}$/.test(raw.term) ? raw.term : 'xterm-256color';
+  const host = raw.host.trim().replace(/^\[|\]$/g, '');
+  const jump = raw.jump !== undefined ? parseJumpConfig(raw.jump) : undefined;
+  if (jump) {
+    if (isMeshAddress(host)) throw new Error('Use either Mesh or a jump host, not both');
+    if (!isInternalTarget(host)) throw new Error('Jump host requires a private internal target');
+    if (raw.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+  }
 
   return {
-    type: 'connect', host: raw.host.trim().replace(/^\[|\]$/g, ''), port: raw.port,
+    type: 'connect', host, port: raw.port,
     username: raw.username, authMethod: raw.authMethod, password, privateKey,
     ...(keychainId ? { keychainId: keychainId as string } : {}),
     ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
@@ -168,5 +220,6 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     ...(raw.mode === 'exec' ? { command: raw.command as string } : {}),
     ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp'
       ? { timeoutMs: (raw.timeoutMs as number | undefined) ?? (raw.mode === 'exec' ? 60_000 : 600_000) } : {}),
+    ...(jump ? { jump } : {}),
   };
 }

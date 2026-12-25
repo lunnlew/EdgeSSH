@@ -250,13 +250,48 @@ remote = true
 
 ### 安全边界
 
-- `isMeshAddress()` 仅放行 `100.96.0.0/12` 的 IPv4 字面量；该段在 `isPrivateAddress()` 中属于私有地址，是「目标地址限制」的唯一例外。非 Mesh 目标仍执行公网解析校验与已校验 IP 直连，防 DNS 重绑定。
+- `isMeshAddress()` 仅放行 `100.96.0.0/12` 的 IPv4 字面量；该段在 `isPrivateAddress()` 中属于私有地址，是「目标地址限制」的两个例外之一（另一个见下方「公网跳板机」）。非 Mesh 目标仍执行公网解析校验与已校验 IP 直连，防 DNS 重绑定。
 - `env.MESH.connect()` 的范围是当前账户 `cf1:network` Mesh 网络，涵盖向导创建的节点以及账户内其他 Mesh 节点/设备（如 WARP 设备），不限于向导登记的 IP；端口沿用 1–65535（排除 25）校验，不强制为 22。
 - 地理定位 `locateHost()` 会先过滤私有地址，Mesh IP 不会发送给 ipwho.is / geojs.io；主机保存的 `locationHost` 仅来自 `origin_ip` 中的公网地址，解析不到位置时显示「位置未知」。
 - Mesh 管理 API 与主机 API 共用管理员认证、HTTPS 与同源 CSRF 检查；connector token 只在创建时返回给浏览器用于生成安装命令，不写入 D1，弹窗关闭时清空。
 - 单管理员部署中，能登录 EdgeSSH 的主体本就可以在 Mesh 节点上执行任意 SSH 命令。如需进一步收窄，可把 Mesh 目标端口限制为 22，或按 D1 登记的 Mesh IP 白名单放行。
 
 <a id="worker-runtime-secrets"></a>
+
+## 公网跳板机（单跳 ProxyJump）
+
+无需安装 Mesh 客户端、也无需 Cloudflare Access TCP 应用，只要有一台公网可 SSH 的跳板机，即可在「连接方式」选择「公网跳板机 → 内网主机」接入 NAT/内网服务器。
+
+### 配置步骤
+
+1. 在跳板机上准备专用 SSH 账户与密钥（建议 Ed25519，禁止密码登录），记录公网地址、SSH 端口、主机名指纹（`ssh-keyscan -p <jumpPort> <jumpHost> | ssh-keygen -lf -`）。
+2. 在 `/etc/ssh/sshd_config` 限制转发目标，避免跳板机成为开放内网代理：
+
+   ```sshconfig
+   AllowTcpForwarding yes
+   PermitOpen "10.0.0.5:2200 10.0.0.6:22"
+   ```
+
+   保存后 `sshd -t && systemctl reload sshd`。`PermitOpen` 必须与下方填写的内网 `host:port` 完全一致。
+3. 在 EdgeSSH 添加主机：
+   - 主机地址填内网私网 IP（如 `10.0.0.5`）或 `.internal` / `.local` / `.localhost` 域名；端口填内网 SSH 实际端口（如 `2200`，不必为 22）；填写内网目标用户名与凭据、指纹。
+   - 展开「公网跳板机 → 内网主机」，填写跳板机公网地址、端口（如 `2222`）、用户名、凭据与指纹。
+   - 测试连接并加密保存。之后终端、文件管理、进程监控和端口转发均自动走两层 SSH。
+
+### 安全边界
+
+- **Worker 只拨号公网跳板机**：`assertPublicTarget()` 先经 Cloudflare DoH 解析并拒绝私网/保留地址，再连接校验过的 IP；内网目标不参与 Worker 侧 DNS 解析或 TCP 连接，只是在跳板机认证完成后作为单条 `direct-tcpip` 通道参数发送。
+- **内网目标限制**：`isInternalTarget()` 仅接受私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址 `100.96.0.0/12`，防止把跳板机当作任意公网代理。内网端口与跳板机端口各自按 1–65535 校验并排除 25，均不强制为 22。
+- **两层独立认证**：跳板机与目标机各自完成完整 SSH KEX 与主机指纹校验；未固定指纹时浏览器按「跳板机 → 目标机」顺序串行弹窗确认，跳板机确认结果不会污染目标机信任列表。凭据用 `AES-256-GCM` + 账户/主机 AAD 加密存 D1，列表与编辑接口仅暴露 `hasCredential`，专用 `/api/hosts/{id}/jump-credentials` 获取跳板机凭据。
+- **级联清理**：内层会话关闭时通过 `direct-tcpip` 发 `CHANNEL_CLOSE` 再关闭跳板机 TCP；连接取消、超时或 WebSocket 断开都会终止两层资源，凭据用后即清零。
+- **仅单跳**：不支持跳板机再套跳板机（嵌套 `jump` 字段被拒绝），避免认证面与 CPU 成本线性放大。
+
+### 性能、认证与 Workers Free 评估
+
+- **认证并行、握手串行**：跳板机与目标机的密钥链读取、公网 SSRF/DNS 校验在连接前并行执行；两层 SSH 握手按「跳板机 KEX/认证 → `direct-tcpip` → 目标机 KEX/认证」串行，避免凭据在主机指纹确认前发出。
+- **开销**：相比直连多 1 层 SSH，首连约 +5~7 RTT；稳态每块数据增加 2 次 AES-GCM 加解密（共 4 次双向）与 1 套通道窗口管理，SFTP 64 KiB 块会按 32 KiB 分片。WebCrypto 原生 AES-GCM 在典型终端/文件块下单次 `webSocketMessage` 处理远低于 10 ms CPU 上限。
+- **Workers Free 口径**（以 Cloudflare 官方计费为准）：Workers 100,000 请求/天、10 ms CPU/次调用、WebSocket 消息不计入 Worker 请求；Durable Objects（SQLite 后端）100,000 请求/天（入站 WS 消息按 20:1 折算）、13,000 GB-s/天 ≈ 单个长连接会话持续约 28 小时/天。当前 `acceptWebSocket()` 未使用休眠 API，长连接时长才是 Free 的主要约束，与跳数无关；单跳 ProxyJump 可在 Free 账户运行，但长期保持多个并发会话仍需关注 DO 时长配额。
+- **复用**：同一 Durable Object 内的 SFTP、进程监控与端口转发复用已建立的两层 SSH，不重复认证。
 
 ## 密钥生命周期与旧版升级
 

@@ -1,4 +1,4 @@
-import { api, hostCredentials, type CloudHost } from './cloud-api';
+import { api, hostCredentials, hostJumpCredentials, toWireJump, type CloudHost, type Credentials, type JumpHostInput } from './cloud-api';
 import './forward-page.css';
 
 const FORWARD_SESSION_STORAGE_KEY = 'edgessh.forwarding-session';
@@ -337,8 +337,20 @@ export class ForwardPage {
     this.busy = true; this.render(); this.message('正在获取连接授权…');
     this.deadline = setTimeout(() => this.stop('连接超时，请检查主机后重试。'), 60_000);
     try {
-      const credentials = await hostCredentials(host.id);
+      const [credentials, jumpCredentials] = await Promise.all([
+        hostCredentials(host.id),
+        host.jump ? hostJumpCredentials(host.id) : Promise.resolve({} as Credentials),
+      ]);
       if (generation !== this.generation) return;
+      const jump: JumpHostInput | undefined = host.jump ? {
+        host: host.jump.host, port: host.jump.port, username: host.jump.username,
+        authMethod: host.jump.keychainId ? 'publickey' : host.jump.authMethod,
+        ...(host.jump.keychainId ? { keychainId: host.jump.keychainId } : {}),
+        ...(jumpCredentials.password !== undefined ? { password: jumpCredentials.password } : {}),
+        ...(jumpCredentials.privateKey !== undefined ? { privateKey: jumpCredentials.privateKey } : {}),
+        ...(jumpCredentials.keyPassphrase !== undefined ? { keyPassphrase: jumpCredentials.keyPassphrase } : {}),
+        ...(host.jump.fingerprint ? { fingerprint: host.jump.fingerprint } : {}),
+      } : undefined;
       const ticket = await api<{ ticket: string; sessionId: string }>('/api/session', 'POST', {});
       if (generation !== this.generation) return;
       this.sessionId = ticket.sessionId;
@@ -353,22 +365,26 @@ export class ForwardPage {
           type: 'connect', mode: 'forward', host: host.host, port: host.port,
           username: host.username, authMethod: host.authMethod, ...credentials,
           ...(host.fingerprint ? { expectedFingerprint: host.fingerprint } : {}),
+          ...(jump ? { jump: toWireJump(jump) } : {}),
         }));
         credentials.password = undefined; credentials.privateKey = undefined;
         this.message('正在连接 SSH，首次连接请核对主机指纹…');
       });
       socket.addEventListener('message', (event) => {
         if (generation !== this.generation || typeof event.data !== 'string') return;
-        const message = JSON.parse(event.data) as { type: string; trusted?: boolean; fingerprint?: string; expectedFingerprint?: string };
+        const message = JSON.parse(event.data) as { type: string; trusted?: boolean; fingerprint?: string; expectedFingerprint?: string; hop?: 'jump' | 'target' };
         if (message.type === 'host_key' && !message.trusted) {
           if (!message.fingerprint || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(message.fingerprint)) {
             this.stop('收到无效的主机指纹，请重新连接。'); return;
           }
+          const isJump = message.hop === 'jump';
           // 新窗口可能已取得焦点，原生 confirm 会被浏览器抑制；站内对话框不会默默拒绝首次连接。
           this.pendingKey = { socket, fingerprint: message.fingerprint };
-          this.get('[data-key-warning]').textContent = message.expectedFingerprint
+          this.get('[data-key-warning]').textContent = !isJump && message.expectedFingerprint
             ? `警告：主机指纹已变化！原指纹：${message.expectedFingerprint}` : '首次连接，请通过可信渠道核对主机指纹。';
-          this.get('[data-key-target]').textContent = `${host.name} (${host.host})`;
+          this.get('[data-key-target]').textContent = isJump
+            ? `${host.jump?.host ?? '跳板机'}:${host.jump?.port ?? 22}（跳板机）`
+            : `${host.name} (${host.host})`;
           this.get('[data-key-fingerprint]').textContent = message.fingerprint;
           this.keyDialog.showModal();
         } else if (message.type === 'ready') {

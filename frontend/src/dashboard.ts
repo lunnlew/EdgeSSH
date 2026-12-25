@@ -1,4 +1,4 @@
-import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type CloudHost, type HostInput } from './cloud-api';
+import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type CloudHost, type HostInput, type JumpHostInput } from './cloud-api';
 import type { HostGlobe } from './globe';
 import type { FilePage } from './file-page';
 import type { Snippets } from './snippets';
@@ -111,7 +111,7 @@ export class Dashboard {
           <div class="dialog-heading"><div><p class="home-eyebrow">ENCRYPTED HOST</p><h2 id="host-dialog-title">添加主机</h2></div><button type="button" class="home-button close-dialog" aria-label="关闭">×</button></div>
           <p class="dialog-intro">保存到你的云端主机库，不会写入浏览器本地存储。</p>
           <div class="host-form-grid">
-            <label class="wide" id="cloud-mode-field" hidden>连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option></select></label>
+            <label class="wide" id="cloud-mode-field" hidden>连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option><option value="jump">公网跳板机 → 内网主机</option></select></label>
             <label>名称<input name="name" maxlength="80" placeholder="例如：Tokyo VPS" required></label>
             <label>分组<input name="group" maxlength="40" value="个人" list="host-groups"><datalist id="host-groups"></datalist></label>
             <label class="wide">主机地址<input name="host" maxlength="253" placeholder="IP 地址或域名" required spellcheck="false"></label>
@@ -131,6 +131,21 @@ export class Dashboard {
             <div class="dialog-actions"><button class="home-button" id="create-mesh-node" type="button">创建 Mesh 节点并生成命令</button><button class="home-button" id="copy-mesh-command" type="button" hidden>复制命令</button><button class="home-button" id="cleanup-mesh-node" type="button" hidden>清理节点</button></div>
             <div class="host-form-grid"><label class="wide" id="mesh-command-field" hidden>在目标 Linux 服务器执行以下命令<textarea id="mesh-command" rows="5" readonly spellcheck="false"></textarea><small class="credential-help">目标机需 Debian 12/13 或 Ubuntu 22.04+（≥3 vCPU）；执行完成后界面会自动等待节点上线。</small></label></div>
             <p id="mesh-status" class="host-form-disclosure" hidden></p>
+          </div>
+          <div id="jump-onboarding" hidden>
+            <div class="host-form-grid">
+              <p class="credential-help wide">Worker 仅连接公网跳板机；内网目标作为 direct-tcpip 通道参数交给跳板机，两层均需校验主机指纹。</p>
+              <label class="wide">跳板机地址（公网）<input name="jumpHost" maxlength="253" placeholder="公网 IP 或域名" spellcheck="false"></label>
+              <label>跳板机端口<input name="jumpPort" type="number" min="1" max="65535" value="22"></label>
+              <label>跳板机用户名<input name="jumpUsername" maxlength="128" value="root" spellcheck="false"></label>
+              <label class="wide">跳板机认证方式<select name="jumpAuthMethod"><option value="publickey">上传 / 填写私钥</option><option value="password">密码</option><option value="keychain">密钥链</option></select></label>
+              <label class="wide" id="jump-password-field" hidden>跳板机密码<input name="jumpPassword" type="password" maxlength="4096" autocomplete="new-password"></label>
+              <label class="wide" id="jump-key-field" hidden>跳板机私钥<textarea name="jumpPrivateKey" rows="4" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
+              <label class="wide" id="jump-keychain-field" hidden>跳板机密钥<select name="jumpKeychainId"><option value="">选择密钥</option></select></label>
+              <label class="wide" id="jump-key-passphrase-field" hidden>跳板机私钥口令<input name="jumpKeyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
+              <label class="wide">跳板机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
+              <small class="credential-help wide">内网主机请填私网 IP（如 10.0.0.5）或 .internal / .local 域名，端口可自行指定。</small>
+            </div>
           </div>
           <details class="host-advanced"><summary>高级设置</summary><div class="host-form-grid">
             <label class="wide">主机指纹<input name="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
@@ -152,7 +167,10 @@ export class Dashboard {
     this.get('.home-layout').append(this.agentCli.root);
     this.get('#rail-keychain').prepend(createElement(KeyRound));
     this.get('#rail-agent-cli').prepend(createElement(Bot));
-    this.actions.keychain.addEventListener('change', () => fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys));
+    this.actions.keychain.addEventListener('change', () => {
+      fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys);
+      fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys);
+    });
     this.dialog = this.get<HTMLDialogElement>('#host-editor-dialog');
     this.form = this.get<HTMLFormElement>('#cloud-host-form');
     this.get('#account-action').addEventListener('click', async (event) => {
@@ -186,7 +204,8 @@ export class Dashboard {
       this.openWorkspace(); this.actions.quickConnect();
     });
     this.field('authMethod').addEventListener('change', () => this.updateCredentialFields());
-    this.field('onboardingMode').addEventListener('change', () => this.updateMeshFields());
+    this.field('onboardingMode').addEventListener('change', () => { this.updateMeshFields(); this.updateJumpFields(); });
+    this.field('jumpAuthMethod').addEventListener('change', () => this.updateJumpCredentialFields());
     this.field('name').addEventListener('input', () => {
       if (this.field('onboardingMode').value === 'mesh' && !this.meshNodeId) {
         this.field('meshNodeName').value = this.field('name').value.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+/, '').slice(0, 60);
@@ -549,7 +568,7 @@ export class Dashboard {
     this.resetMeshOnboarding();
     this.returnFocus = document.activeElement as HTMLElement;
     this.editing = host; this.form.reset();
-    this.field('onboardingMode').value = 'direct';
+    this.field('onboardingMode').value = host?.jump ? 'jump' : 'direct';
     (this.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
     this.get('#host-dialog-title').textContent = host ? '编辑主机' : '添加主机';
     for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'initialCommand', 'termType', 'encoding'] as const) {
@@ -557,13 +576,36 @@ export class Dashboard {
     }
     if (host?.keychainId) this.field('authMethod').value = 'keychain';
     fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys, host?.keychainId ?? '');
+    fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys);
+    if (host?.jump) {
+      this.field('jumpHost').value = host.jump.host;
+      this.field('jumpPort').value = String(host.jump.port);
+      this.field('jumpUsername').value = host.jump.username;
+      this.field('jumpAuthMethod').value = host.jump.keychainId ? 'keychain' : host.jump.authMethod;
+      this.field('jumpFingerprint').value = host.jump.fingerprint ?? '';
+      fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys, host.jump.keychainId ?? '');
+      void this.loadJumpCredentials(host);
+    }
     this.root.querySelectorAll('.credential-help').forEach((node) => { node.textContent = host ? '留空保留已保存的凭据；切换认证方式时需填写新凭据。' : '凭据仅由 Worker 加密后存入 D1。'; });
     const groups = this.get('#host-groups'); groups.replaceChildren();
     for (const group of new Set(this.hosts.map((item) => item.group))) {
       const option = document.createElement('option'); option.value = group; groups.append(option);
     }
     this.get('#host-form-error').hidden = true;
-    this.updateCredentialFields(); this.dialog.showModal(); this.field('name').focus();
+    this.updateCredentialFields(); this.updateMeshFields(); this.updateJumpFields();
+    this.dialog.showModal(); this.field('name').focus();
+  }
+
+  private async loadJumpCredentials(host: CloudHost): Promise<void> {
+    if (this.editing?.id !== host.id) return;
+    try {
+      const saved = await hostJumpCredentials(host.id);
+      if (this.editing?.id !== host.id) return;
+      this.field('jumpPassword').value = saved.password ?? '';
+      this.field('jumpPrivateKey').value = saved.privateKey ?? '';
+      this.field('jumpKeyPassphrase').value = saved.keyPassphrase ?? '';
+      if (saved.keychainId) this.field('jumpKeychainId').value = saved.keychainId;
+    } catch { /* 凭据取回失败时保持表单为空，由用户重新填写 */ }
   }
 
   private closeEditor(): void {
@@ -688,6 +730,57 @@ export class Dashboard {
     if (method === 'keychain') void this.actions.keychain.load();
   }
 
+  private updateJumpFields(): void {
+    const jump = this.field('onboardingMode').value === 'jump';
+    this.get('#jump-onboarding').hidden = !jump;
+    for (const name of ['jumpHost', 'jumpPort', 'jumpUsername'] as const) this.field(name).required = jump;
+    this.updateJumpCredentialFields();
+    if (jump) void this.actions.keychain.load();
+  }
+
+  private updateJumpCredentialFields(): void {
+    const jump = this.field('onboardingMode').value === 'jump';
+    const method = this.field('jumpAuthMethod').value;
+    this.get('#jump-password-field').hidden = method !== 'password';
+    this.get('#jump-key-field').hidden = method !== 'publickey';
+    this.get('#jump-keychain-field').hidden = method !== 'keychain';
+    this.get('#jump-key-passphrase-field').hidden = method === 'password';
+    this.field('jumpPassword').required = jump && method === 'password' && !this.editing;
+    this.field('jumpPrivateKey').required = jump && method === 'publickey' && !this.editing;
+    this.field('jumpKeychainId').required = jump && method === 'keychain';
+    if (jump && method === 'keychain') void this.actions.keychain.load();
+  }
+
+  private async buildJumpInput(): Promise<JumpHostInput | undefined> {
+    if (this.field('onboardingMode').value !== 'jump') return undefined;
+    const value = (name: string) => this.field(name).value;
+    const selection = value('jumpAuthMethod');
+    const authMethod: 'password' | 'publickey' = selection === 'password' ? 'password' : 'publickey';
+    let password = selection === 'password' ? value('jumpPassword') : '';
+    let privateKey = selection === 'publickey' ? value('jumpPrivateKey').trim() : '';
+    const keychainId = selection === 'keychain' ? value('jumpKeychainId') : '';
+    let keyPassphrase = selection === 'publickey' || selection === 'keychain' ? value('jumpKeyPassphrase') : '';
+    const savedJump = this.editing?.jump;
+    const keepCredential = savedJump && savedJump.authMethod === authMethod && (selection === 'password'
+      ? !password
+      : selection === 'keychain' ? keychainId === savedJump.keychainId : !privateKey && !savedJump.keychainId);
+    if (this.editing && keepCredential) {
+      const saved = await hostJumpCredentials(this.editing.id);
+      if (selection === 'password') password = saved.password ?? '';
+      else {
+        if (selection === 'publickey') privateKey = saved.privateKey ?? '';
+        keyPassphrase = keyPassphrase || saved.keyPassphrase || '';
+      }
+    }
+    return {
+      host: value('jumpHost').trim(), port: Number(value('jumpPort')), username: value('jumpUsername').trim(),
+      authMethod,
+      ...(authMethod === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
+      ...(authMethod === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
+      fingerprint: value('jumpFingerprint').trim(),
+    };
+  }
+
   private showFormResult(message: string, ok: boolean): void {
     const node = this.get('#host-form-error');
     node.textContent = message;
@@ -728,11 +821,13 @@ export class Dashboard {
           keyPassphrase = keyPassphrase || saved.keyPassphrase || '';
         }
       }
+      const jump = await this.buildJumpInput();
       const result = await testConnection({
         host: value('host').trim(), port: Number(value('port')), username: value('username').trim(),
         authMethod: method, fingerprint: value('fingerprint').trim(),
         ...(method === 'password' ? { password } : keychainId ? { keychainId } : { privateKey }),
         ...(method === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
+        ...(jump ? { jump } : {}),
       });
       const detail = result.ok && result.fingerprint ? `（服务器指纹 ${result.fingerprint}）` : '';
       this.showFormResult(`${result.message}${detail}`, result.ok);
@@ -753,11 +848,13 @@ export class Dashboard {
     this.busy = true;
     const button = this.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = '加密保存中…';
     const value = (name: string) => this.field(name).value;
+    const jump = await this.buildJumpInput();
     const input: HostInput = {
       name: value('name'), group: value('group'), host: value('host').trim(), port: Number(value('port')),
       username: value('username').trim(), authMethod: value('authMethod') === 'password' ? 'password' : 'publickey',
       fingerprint: value('fingerprint').trim(), initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
       ...(this.meshOriginIp ? { locationHost: this.meshOriginIp } : {}),
+      ...(jump ? { jump } : {}),
     };
     if (value('authMethod') === 'keychain') input.keychainId = value('keychainId');
     else {

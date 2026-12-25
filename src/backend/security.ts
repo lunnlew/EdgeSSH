@@ -170,6 +170,15 @@ export function isMeshAddress(host: string): boolean {
   return a === 100 && b >= 96 && b <= 111;
 }
 
+// 经公网跳板机转发时，Worker 只负责把内网目标作为 direct-tcpip 通道参数交给跳板机，
+// 自身绝不拨号该地址。仅允许私网 IP 字面量或内部后缀域名，避免把跳板机当成任意公网代理。
+export function isInternalTarget(host: string): boolean {
+  const value = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isIPv4(value) || value.includes(':')) return isPrivateAddress(value);
+  return value === 'localhost' || value.endsWith('.localhost')
+    || value.endsWith('.internal') || value.endsWith('.local');
+}
+
 export async function assertPublicTarget(host: string): Promise<string[]> {
   if (isPrivateAddress(host)) throw new Error('Private and reserved SSH targets are disabled');
   const addresses = await resolvePublicAddresses(host);
