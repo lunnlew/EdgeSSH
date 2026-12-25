@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, readdir, rename, rm, link } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm, link, rmdir, utimes } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { resolve as resolvePath, sep } from 'node:path';
@@ -439,6 +439,15 @@ function joinRemoteRelative(base, rel) {
   return base.endsWith('/') ? `${base}${rel}` : `${base}/${rel}`;
 }
 
+function parseRemoteMtime(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value) && value.length <= 10) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed <= 0xffffffff) return parsed;
+  }
+  return null;
+}
+
 function parseRemoteFileSize(value) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
   if (typeof value === 'string' && /^\d+$/.test(value)) {
@@ -562,12 +571,22 @@ async function mkdirpRemote(session, path, options) {
   }, labeledRetry(options, path));
 }
 
-async function walkLocalDirectory(localRoot) {
+async function walkLocalDirectory(localRoot, options = {}) {
   const rootPath = resolvePath(localRoot);
-  const rootInfo = await lstat(rootPath);
-  if (!rootInfo.isDirectory()) throw new Error('Recursive upload requires a local directory');
+  const purpose = options.purpose ?? 'upload';
+  let rootInfo;
+  try {
+    rootInfo = await lstat(rootPath);
+  } catch (error) {
+    if (options.allowMissing === true && error?.code === 'ENOENT') {
+      return { files: [], directories: [], skipped: 0, size: 0, rootMissing: true, skippedPaths: new Set() };
+    }
+    throw error;
+  }
+  if (!rootInfo.isDirectory()) throw new Error(`Recursive ${purpose} requires a local directory`);
   const files = [];
   const directories = [];
+  const skippedPaths = new Set();
   let skipped = 0;
   let entries = 0;
   let totalSize = 0;
@@ -585,34 +604,45 @@ async function walkLocalDirectory(localRoot) {
       const rel = current.rel ? `${current.rel}/${name}` : name;
       const abs = resolvePath(current.abs, name);
       const info = await lstat(abs);
-      if (info.isSymbolicLink()) { skipped++; continue; }
+      if (info.isSymbolicLink()) { skipped++; skippedPaths.add(rel); continue; }
       if (info.isDirectory()) {
         if (current.depth + 1 > MAX_RECURSIVE_DEPTH) throw new Error('Directory tree is too deep for recursive upload');
-        directories.push({ rel, depth: current.depth + 1 });
+        directories.push({ rel, depth: current.depth + 1, mtimeMs: info.mtimeMs });
         queue.push({ abs, rel, depth: current.depth + 1 });
       } else if (info.isFile()) {
         if (!Number.isSafeInteger(info.size) || info.size > UPLOAD_LIMIT) throw new Error(`File exceeds 2 GiB: ${rel}`);
         totalSize += info.size;
         if (totalSize > MAX_RECURSIVE_UPLOAD_SIZE) throw new Error('Directory upload exceeds the 2 GiB limit');
-        files.push({ rel, localPath: abs, size: info.size });
+        files.push({ rel, localPath: abs, size: info.size, mtimeMs: info.mtimeMs });
       } else {
         skipped++;
+        skippedPaths.add(rel);
       }
     }
   }
-  return { files, directories, skipped, size: totalSize };
+  return { files, directories, skipped, size: totalSize, rootMissing: false, skippedPaths };
 }
 
-async function walkRemoteDirectory(session, root, options) {
+async function walkRemoteDirectory(session, root, options, limits = {}) {
   const files = [];
   const directories = [];
+  const skippedPaths = new Set();
   let skipped = 0;
   let entries = 0;
   let totalSize = 0;
+  const enforceDownloadLimit = limits.enforceDownloadSizeLimit !== false;
   const queue = [{ remotePath: root, rel: '', depth: 0 }];
   while (queue.length > 0) {
     const current = queue.shift();
-    const listing = await listRemote(session, current.remotePath, options);
+    let listing;
+    try {
+      listing = await listRemote(session, current.remotePath, options);
+    } catch (error) {
+      if (current.rel === '' && limits.allowMissingRoot === true && error?.code === 2) {
+        return { files: [], directories: [], skipped: 0, size: 0, rootMissing: true, skippedPaths: new Set() };
+      }
+      throw error;
+    }
     if (!listing || typeof listing !== 'object' || !Array.isArray(listing.entries)) {
       throw new Error('Invalid remote directory listing');
     }
@@ -629,24 +659,27 @@ async function walkRemoteDirectory(session, root, options) {
       }
       const rel = current.rel ? `${current.rel}/${name}` : name;
       const remotePath = joinRemotePath(resolvedBase, name);
+      const mtime = parseRemoteMtime(entry.mtime);
       if (entry.type === 'directory') {
         if (current.depth + 1 > MAX_RECURSIVE_DEPTH) throw new Error('Remote directory tree is too deep for recursive download');
-        directories.push({ rel, remotePath, depth: current.depth + 1 });
+        directories.push({ rel, remotePath, depth: current.depth + 1, mtime });
         queue.push({ remotePath, rel, depth: current.depth + 1 });
       } else if (entry.type === 'file') {
         const size = parseRemoteFileSize(entry.size);
-        if (size > DOWNLOAD_LIMIT) throw new Error(`File exceeds 64 MiB download limit: ${rel}`);
+        if (enforceDownloadLimit && size > DOWNLOAD_LIMIT) throw new Error(`File exceeds 64 MiB download limit: ${rel}`);
         totalSize += size;
-        if (totalSize > MAX_RECURSIVE_DOWNLOAD_SIZE) throw new Error('Directory download exceeds the 64 MiB limit');
-        files.push({ rel, remotePath, size });
+        if (!Number.isSafeInteger(totalSize)) throw new Error('Remote directory total size is too large');
+        if (enforceDownloadLimit && totalSize > MAX_RECURSIVE_DOWNLOAD_SIZE) throw new Error('Directory download exceeds the 64 MiB limit');
+        files.push({ rel, remotePath, size, mtime });
       } else if (entry.type === 'symlink' || entry.type === 'other') {
         skipped++;
+        skippedPaths.add(rel);
       } else {
         throw new Error('Invalid remote directory entry type');
       }
     }
   }
-  return { files, directories, skipped, size: totalSize };
+  return { files, directories, skipped, size: totalSize, rootMissing: false, skippedPaths };
 }
 
 export async function uploadDirectoryResumable(openChannel, localRoot, remoteRoot, force, options = {}) {
@@ -705,5 +738,215 @@ export async function downloadDirectoryResumable(openChannel, remoteRoot, localR
       path: localRoot, files: tree.files.length, directories: tree.directories.length,
       skipped: tree.skipped, size: downloadedSize,
     };
+  } finally { session.close(); }
+}
+
+async function setRemoteTime(session, remotePath, mtime, onRetry) {
+  const requestId = nextRecursiveRequestId();
+  return session.run(async channel => {
+    channel.send({ type: 'sftp_settime', requestId, path: remotePath, atime: mtime, mtime });
+    return await channel.until('sftp_settime_result', undefined, message => message.requestId === requestId);
+  }, onRetry);
+}
+
+async function deleteRemoteFile(session, remotePath, onRetry) {
+  const requestId = nextRecursiveRequestId();
+  return session.run(async channel => {
+    channel.send({ type: 'sftp_delete', requestId, path: remotePath });
+    return await channel.until('sftp_delete_result', undefined, message => message.requestId === requestId);
+  }, onRetry);
+}
+
+async function rmdirRemote(session, remotePath, onRetry) {
+  const requestId = nextRecursiveRequestId();
+  return session.run(async channel => {
+    channel.send({ type: 'sftp_rmdir', requestId, path: remotePath });
+    return await channel.until('sftp_rmdir_result', undefined, message => message.requestId === requestId);
+  }, onRetry);
+}
+
+function hasSkippedAtOrBelow(skippedPaths, rel) {
+  for (const path of skippedPaths) {
+    if (path === rel || path.startsWith(`${rel}/`)) return true;
+  }
+  return false;
+}
+
+function skippedAncestor(skippedPaths, rel) {
+  const parts = rel.split('/');
+  let prefix = '';
+  for (let index = 0; index < parts.length - 1; index++) {
+    prefix = prefix ? `${prefix}/${parts[index]}` : parts[index];
+    if (skippedPaths.has(prefix)) return prefix;
+  }
+  return null;
+}
+
+function isSftpTimestamp(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
+/**
+ * 单向镜像同步（push: 本地 -> 远端；pull: 远端 -> 本地）。
+ * 只对缺失/变化的文件传输，保留 mtime 以避免下次重复传输；类型冲突或未授权覆盖会先中止。
+ */
+export async function syncDirectoryResumable(openChannel, direction, source, destination, options = {}) {
+  if (direction !== 'push' && direction !== 'pull') throw new Error('sync direction must be push or pull');
+  const push = direction === 'push';
+  const localRoot = push ? source : destination;
+  const remoteRoot = push ? destination : source;
+  if (typeof localRoot !== 'string' || localRoot.length === 0) throw new Error('Invalid local sync path');
+  const localRootPath = resolvePath(localRoot);
+  const base = normalizeRemoteBase(remoteRoot);
+  let localRootInfo = null;
+  try { localRootInfo = await lstat(localRootPath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  if (localRootInfo && !localRootInfo.isDirectory()) {
+    throw new Error(push ? 'Sync source must be a local directory' : 'Local sync destination exists and is not a directory');
+  }
+  if (push && !localRootInfo) throw new Error('Sync source local directory does not exist');
+  if (localRootInfo?.isSymbolicLink()) throw new Error('Sync local path must not be a symbolic link');
+  const localTree = push
+    ? await walkLocalDirectory(localRootPath)
+    : await walkLocalDirectory(localRootPath, { allowMissing: true, purpose: 'download' });
+  const session = new TransferSession(openChannel, options);
+  try {
+    const remoteTree = await walkRemoteDirectory(session, base, options, push
+      ? { enforceDownloadSizeLimit: false, allowMissingRoot: true }
+      : {});
+    const localFiles = new Map(localTree.files.map(file => [file.rel, { ...file, mtimeSeconds: Math.floor(file.mtimeMs / 1000) }]));
+    const localDirs = new Map(localTree.directories.map(directory => [directory.rel, directory]));
+    const remoteFiles = new Map(remoteTree.files.map(file => [file.rel, { ...file, mtimeSeconds: file.mtime }]));
+    const remoteDirs = new Map(remoteTree.directories.map(directory => [directory.rel, directory]));
+    const srcFiles = push ? localFiles : remoteFiles;
+    const srcDirs = push ? localDirs : remoteDirs;
+    const dstFiles = push ? remoteFiles : localFiles;
+    const dstDirs = push ? remoteDirs : localDirs;
+    const srcTree = push ? localTree : remoteTree;
+    const dstTree = push ? remoteTree : localTree;
+    const srcSkipped = push ? localTree.skippedPaths : remoteTree.skippedPaths;
+    const dstSkipped = push ? remoteTree.skippedPaths : localTree.skippedPaths;
+    const force = options.force === true;
+    const conflicts = [];
+    const directoryCreates = [];
+    const fileActions = [];
+    const fileDeletes = [];
+    const dirDeletes = [];
+    let unchanged = 0;
+
+    for (const dir of srcDirs.values()) {
+      const blockedAncestor = skippedAncestor(dstSkipped, dir.rel);
+      if (dstFiles.has(dir.rel)) conflicts.push({ path: dir.rel, reason: 'destination is a file; remove it manually' });
+      else if (dstSkipped.has(dir.rel)) conflicts.push({ path: dir.rel, reason: 'destination contains a special entry' });
+      else if (blockedAncestor !== null) conflicts.push({ path: dir.rel, reason: `destination ancestor ${blockedAncestor} is a special entry` });
+      else if (!dstDirs.has(dir.rel)) directoryCreates.push(dir);
+    }
+    for (const file of srcFiles.values()) {
+      const blockedAncestor = skippedAncestor(dstSkipped, file.rel);
+      if (dstDirs.has(file.rel)) conflicts.push({ path: file.rel, reason: 'destination is a directory; remove it manually' });
+      else if (dstSkipped.has(file.rel)) conflicts.push({ path: file.rel, reason: 'destination contains a special entry' });
+      else if (blockedAncestor !== null) conflicts.push({ path: file.rel, reason: `destination ancestor ${blockedAncestor} is a special entry` });
+      else if (dstFiles.has(file.rel)) {
+        const existing = dstFiles.get(file.rel);
+        const same = existing.size === file.size && file.mtimeSeconds !== null && existing.mtimeSeconds !== null
+          && file.mtimeSeconds === existing.mtimeSeconds;
+        if (same) unchanged++;
+        else if (force) fileActions.push({ kind: 'update', file });
+        else conflicts.push({ path: file.rel, reason: 'destination differs; use --force to overwrite' });
+      } else {
+        fileActions.push({ kind: 'add', file });
+      }
+    }
+    if (options.delete === true) {
+      for (const file of dstFiles.values()) {
+        if (srcFiles.has(file.rel) || srcDirs.has(file.rel)) continue;
+        if (srcSkipped.has(file.rel)) {
+          conflicts.push({ path: file.rel, reason: 'source contains a special entry at this path' });
+          continue;
+        }
+        fileDeletes.push(file);
+      }
+      for (const dir of dstDirs.values()) {
+        if (srcDirs.has(dir.rel) || srcFiles.has(dir.rel)) continue;
+        if (hasSkippedAtOrBelow(srcSkipped, dir.rel)) {
+          conflicts.push({ path: dir.rel, reason: 'source contains a special entry inside this destination directory' });
+          continue;
+        }
+        if (hasSkippedAtOrBelow(dstSkipped, dir.rel)) {
+          conflicts.push({ path: dir.rel, reason: 'destination directory contains special entries and cannot be removed safely' });
+          continue;
+        }
+        dirDeletes.push(dir);
+      }
+    }
+    const summary = {
+      direction, dryRun: options.dryRun === true,
+      path: push ? base : localRootPath,
+      source: push ? localRootPath : base,
+      destination: push ? base : localRootPath,
+      files: srcFiles.size,
+      directories: srcDirs.size,
+      skipped: srcTree.skipped,
+      added: fileActions.filter(action => action.kind === 'add').length,
+      updated: fileActions.filter(action => action.kind === 'update').length,
+      unchanged,
+      deleted: fileDeletes.length + dirDeletes.length,
+      size: fileActions.reduce((total, action) => total + action.file.size, 0),
+      conflictCount: conflicts.length,
+      conflicts: conflicts.slice(0, 100),
+    };
+    if (conflicts.length > 0) {
+      if (options.dryRun !== true) {
+        const first = conflicts.slice(0, 5).map(conflict => `${conflict.path} (${conflict.reason})`).join('; ');
+        throw new Error(`Sync aborted with ${conflicts.length} conflict(s): ${first}${conflicts.length > 5 ? '; ...' : ''}`);
+      }
+      return summary;
+    }
+    if (options.dryRun === true) return summary;
+
+    let actualSize = 0;
+    if (push) {
+      // Always validate the destination path chain and reject symlink components.
+      await mkdirpRemote(session, base, options);
+      for (const dir of directoryCreates.sort((left, right) => left.depth - right.depth)) {
+        await mkdirpRemote(session, joinRemoteRelative(base, dir.rel), options);
+      }
+      for (const action of fileActions) {
+        const rel = action.file.rel;
+        const remotePath = joinRemoteRelative(base, rel);
+        const completed = await uploadFileWithSession(session, action.file.localPath, remotePath, action.kind === 'update', labeledRetry(options, rel));
+        actualSize += Number.isSafeInteger(completed?.size) ? completed.size : action.file.size;
+        if (isSftpTimestamp(action.file.mtimeSeconds)) {
+          await setRemoteTime(session, remotePath, action.file.mtimeSeconds, labeledRetry(options, rel));
+        }
+      }
+      for (const file of fileDeletes) {
+        await deleteRemoteFile(session, joinRemoteRelative(base, file.rel), labeledRetry(options, file.rel));
+      }
+      for (const dir of dirDeletes.sort((left, right) => right.depth - left.depth)) {
+        await rmdirRemote(session, joinRemoteRelative(base, dir.rel), labeledRetry(options, dir.rel));
+      }
+    } else {
+      if (!localRootInfo) await mkdir(localRootPath, { recursive: true });
+      for (const dir of directoryCreates.sort((left, right) => left.depth - right.depth)) {
+        await mkdir(localPathFor(localRootPath, dir.rel), { recursive: true });
+      }
+      for (const action of fileActions) {
+        const rel = action.file.rel;
+        const target = localPathFor(localRootPath, rel);
+        const completed = await downloadFileWithSession(session, action.file.remotePath, target, action.kind === 'update', labeledRetry(options, rel));
+        actualSize += Number.isSafeInteger(completed?.size) ? completed.size : action.file.size;
+        if (isSftpTimestamp(action.file.mtimeSeconds)) {
+          await utimes(target, action.file.mtimeSeconds, action.file.mtimeSeconds);
+        }
+      }
+      for (const file of fileDeletes) {
+        await rm(localPathFor(localRootPath, file.rel), { force: false });
+      }
+      for (const dir of dirDeletes.sort((left, right) => right.depth - left.depth)) {
+        await rmdir(localPathFor(localRootPath, dir.rel));
+      }
+    }
+    summary.size = actualSize;
+    return summary;
   } finally { session.close(); }
 }

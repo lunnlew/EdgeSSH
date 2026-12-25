@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, parseModeSpec, parseOwnershipSpec, sftp, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
+import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, parseModeSpec, parseOwnershipSpec, sftp, syncDirectoryResumable, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
 import { parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -19,6 +19,8 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (64 MiB max) or directory with -r
   edgessh put <host> <local> <remote>         Upload file (2 GiB max) or directory with -r
+  edgessh sync <host> push <localDir> <remoteDir>  Mirror local dir to remote (changed files need --force)
+  edgessh sync <host> pull <remoteDir> <localDir>  Mirror remote dir to local (changed files need --force)
   edgessh mkdir <host> <path>                 Create directory
   edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
   edgessh rmdir <host> <path>                 Remove empty directory
@@ -33,14 +35,16 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
-  --timeout <seconds>      Lifetime including connection (exec:60, get/put/forward:21600, others:600)
-                          get/put/forward allow 1..86400; other commands allow 1..600
+  --timeout <seconds>      Lifetime including connection (exec:60, get/put/sync/forward:21600, others:600)
+                          get/put/sync/forward allow 1..86400; other commands allow 1..600
   --max-output <bytes>     Exec output limit, default 1048576, max 16777216
   --fingerprint <SHA256:…> Verify a known target host fingerprint
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
-  --force                  Allow get/put to replace an existing file
-  --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
+  --force                  Allow get/put overwrite; sync: overwrite destination files that differ
+  --delete                 sync: delete destination files/directories absent from the source (destructive)
+  --dry-run                sync: report the plan without writing or deleting anything
+  --retries <n>            get/put/sync: retry interrupted transfers up to n times (default 3, 0..10)
   --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively
   --follow                 stat: follow symbolic links instead of inspecting the link itself
   --local, -L <port>:<host>:<port>  forward: local TCP forward on 127.0.0.1 (repeatable)
@@ -49,12 +53,14 @@ Options:
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
-Recursive get/put skips symlinks and special files; max 10,000 entries, 64 levels,
-2 GiB upload total and 64 MiB download total. Forward local listeners bind only 127.0.0.1;
+Recursive get/put and sync skip symlinks and special files; max 10,000 entries, 64 levels,
+2 GiB upload total and 64 MiB download total (sync pull remote tree ≤64 MiB). Sync compares
+size + mtime, overwrites changed files only with --force, and deletes extras only with --delete;
+both are recursive and never follow symlinks. Forward local listeners bind only 127.0.0.1;
 -R listens on the SSH server at bind address (default 127.0.0.1, subject to its forwarding policy)
 and connects back to the fixed local target. Supports one SOCKS5 port and repeated -L/-R
 options per connection; Ctrl+C or --timeout stops it.
-No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
+No daemon or polling. Remote commands are not retried; get/put/sync transfers reconnect and resume automatically.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
@@ -67,6 +73,7 @@ try {
     timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
+    delete: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     recursive: { type: 'boolean', short: 'r' },
     follow: { type: 'boolean' },
     local: { type: 'string', short: 'L', multiple: true },
@@ -79,12 +86,14 @@ try {
   const [command, ...args] = parsed.positionals;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
+    if ((options.delete || options['dry-run']) && command !== 'sync') throw new Error('--delete and --dry-run are only valid with sync');
+    if (command === 'sync' && !['push', 'pull'].includes(args[1])) throw new Error('sync direction must be push or pull');
     if (options.follow && command !== 'stat') throw new Error('--follow is only valid with stat');
     if ((options.local !== undefined || options.remote !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local, -R/--remote and --socks5 are only valid with forward');
-    const fileTransfer = command === 'get' || command === 'put';
+    const fileTransfer = command === 'get' || command === 'put' || command === 'sync';
     const longLived = fileTransfer || command === 'forward';
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));
@@ -178,7 +187,7 @@ try {
             await runForwardCommand(main, { local: forwardConfig.local, socksPort: forwardConfig.socksPort, remote: forwardConfig.remote, hostName: host.name }, {
               signal: controller.signal, json, stdout: process.stdout, stderr: process.stderr,
             });
-          } else if (command === 'get' || command === 'put') {
+          } else if (command === 'get' || command === 'put' || command === 'sync') {
             const openChannel = async () => {
               const main = await connect(client, host, options, 'sftp');
               try {
@@ -209,13 +218,18 @@ try {
             };
             const recursive = options.recursive === true;
             const force = options.force || false;
-            const result = command === 'get'
-              ? (recursive
-                ? await downloadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
-                : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
-              : (recursive
-                ? await uploadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
-                : await uploadResumable(openChannel, args[1], args[2], force, transferOptions));
+            const result = command === 'sync'
+              ? await syncDirectoryResumable(openChannel, args[1], args[2], args[3], {
+                ...transferOptions, force,
+                delete: options.delete === true, dryRun: options['dry-run'] === true,
+              })
+              : command === 'get'
+                ? (recursive
+                  ? await downloadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
+                  : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
+                : (recursive
+                  ? await uploadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
+                  : await uploadResumable(openChannel, args[1], args[2], force, transferOptions));
             process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
             const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);

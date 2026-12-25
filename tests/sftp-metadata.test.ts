@@ -185,6 +185,20 @@ test('chown fills omitted numeric uid or gid from stat and validates IDs', async
   }
 });
 
+test('settime sets remote atime/mtime and validates uint32 seconds', async () => {
+  const { client, messages, handler } = setup();
+  await handler.settime('t1', '/root/file', 111, 222);
+  assert.deepEqual(client.setstatCalls, [{ path: '/root/file', attrs: { atime: 111, mtime: 222 } }]);
+  assert.deepEqual(messages.at(-1), { type: 'sftp_settime_result', requestId: 't1', path: '/root/file', atime: 111, mtime: 222, success: true });
+  for (const [atime, mtime] of [[-1, 0], [0, 0x100000000], [1.5, 2], [1, Number.NaN]]) {
+    client.setstatCalls.length = 0;
+    await handler.settime('bad', '/root/file', atime, mtime);
+    assert.equal(messages.at(-1)!.type, 'sftp_error');
+    assert.match(messages.at(-1)!.message, /Invalid file time/);
+    assert.equal(client.setstatCalls.length, 0);
+  }
+});
+
 test('readlink and symlink validate paths and report results or errors', async () => {
   {
     const { client, messages, handler } = setup();

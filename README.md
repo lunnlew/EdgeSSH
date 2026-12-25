@@ -65,12 +65,14 @@ edgessh hosts
 edgessh exec "主机名" --json -- 'uname -a'
 edgessh get "主机名" /var/log/app.log ./app.log
 edgessh put -r "主机名" ./config-dir /opt/app/config-dir
+edgessh sync "主机名" push ./config-dir /opt/app/config-dir --dry-run
+edgessh sync "主机名" pull /opt/app/config-dir ./config-dir --delete
 edgessh forward "主机名" -L 5432:db.internal:5432
 edgessh forward "主机名" --socks5 1080
 edgessh forward "主机名" -R 8080:127.0.0.1:3000
 ```
 
-支持交互终端、目录查看、上传下载、递归目录传输、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -601,6 +603,7 @@ Random Encryption Key
 | File Manager | ✅ |
 | 断点续传与自动重试 | ✅ 网页与 CLI 上传/下载中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`） |
 | 目录递归传输 | ✅ 网页上传目录、下载目录为 ZIP；CLI `get/put -r`；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
+| 目录增量同步（CLI） | ✅ `edgessh sync push/pull`；按大小+秒级 mtime 跳过未变化文件并保留 mtime；默认冲突中止，`--force` 覆盖变化、`--delete` 删除多余、`--dry-run` 仅计划；限制同递归传输 |
 | Recursive Delete | ✅ 单次最多 10,000 项 / 64 层，不跟随符号链接（网页确认与 CLI `rm -r`） |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |

@@ -10,7 +10,7 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输、通用 TCP / SOCKS5 隧道、SFTP 元数据操作和反向端口转发（`forwarded-tcpip`）支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输/增量同步、通用 TCP / SOCKS5 隧道、SFTP 元数据操作和反向端口转发（`forwarded-tcpip`）支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -108,6 +108,8 @@ edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh put -r HOST_ID ./config-dir /tmp/my-agent-task/config-dir
 edgessh get -r HOST_ID /tmp/my-agent-task/config-dir ./config-dir
+edgessh sync HOST_ID push ./config-dir /tmp/my-agent-task/config-dir --dry-run
+edgessh sync HOST_ID pull /tmp/my-agent-task/config-dir ./config-dir --force --delete
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
 edgessh stat HOST_ID /tmp/my-agent-task/config.json
 edgessh chmod HOST_ID 640 /tmp/my-agent-task/config.json
@@ -129,6 +131,20 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 ```
 
 覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。递归上传默认拒绝覆盖已存在的远端文件，递归下载默认拒绝已存在的本地目标目录；两者都只显式 `--force` 才覆盖，`--force` 对递归操作同样生效。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
+
+### 目录增量同步（sync）
+
+CLI **0.8.0+** 和配套服务端支持在递归传输基础上做单向镜像同步（需要服务端 `sftp_settime` 控制消息）：
+
+```sh
+edgessh sync HOST_ID push ./site /var/www/site --dry-run
+edgessh sync HOST_ID push ./site /var/www/site --force
+edgessh sync HOST_ID pull /var/www/site ./site --delete
+```
+
+- `push <localDir> <remoteDir>` 本地→远端，`pull <remoteDir> <localDir>` 远端→本地；先完整扫描两侧，按文件大小 + **秒级 mtime** 判断：未变化跳过，缺失新增，变化文件默认中止并报告 `conflicts`，显式 `--force` 才覆盖；`--delete` 才删除目标侧多余文件/目录；`--dry-run` 只输出计划、不写不删。
+- 文件/目录类型不一致或涉及符号链接/特殊项的冲突始终中止；实际运行有任意冲突时不写入或删除任何内容。请求体依次完成上传/下载后用 `sftp_settime` 或本地 `utimes` 同步 mtime，下次即可跳过；秒级精度内同大小同秒修改可能漏检，重要发布建议 `--force` 或额外校验。push 覆盖变化文件同样要求服务器支持 `posix-rename@openssh.com`（OpenSSH），否则安全拒绝。
+- 递归跳过符号链接与特殊文件，单次最多 10,000 项、64 层；push 本地源目录总计 ≤2 GiB，pull 远端源目录总计 ≤64 MiB；结果 JSON 含 `direction, dryRun, path, source, destination, files, directories, skipped, added, updated, unchanged, deleted, size, conflictCount, conflicts`。复用单条 SSH/SFTP 会话，当前文件中断时续传/重试（`--retries 0..10`），默认超时 21600 秒（最多 86400 秒）；不是事务，失败或 `--delete` 不回滚已完成项；网页端不提供增量同步界面。
 
 ### SFTP 元数据与符号链接
 
@@ -221,11 +237,11 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 项目 | 行为 |
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/forward 默认 21600 秒（get/put 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/sync/forward 默认 21600 秒（get/put/sync 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 复用同一 SSH/SFTP 会话逐文件传输；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 与 `sync push/pull` 复用同一 SSH/SFTP 会话逐文件传输；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
 | 端口转发 | `forward -L` / `--socks5` 仅绑定 `127.0.0.1`；`-R` 由 SSH 服务器在远端监听并桥接到固定本地目标（默认绑定 `127.0.0.1`，受服务器策略限制）；转发及 `-R` 监听期间持续占用 DO duration，不自动重连、无后台 daemon、无单独解绑命令 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |

@@ -2601,6 +2601,12 @@ export class SSHSession {
       return this.sftpHandler.chown(requestId, this.path(value.path), uid, gid);
     }
     if (type === 'sftp_readlink') return this.sftpHandler.readlink(requestId, this.path(value.path));
+    if (type === 'sftp_settime') {
+      const atime = value.atime;
+      const mtime = value.mtime;
+      if (typeof atime !== 'number' || typeof mtime !== 'number') throw new Error('Invalid file time');
+      return this.sftpHandler.settime(requestId, this.path(value.path), atime, mtime);
+    }
     if (type === 'sftp_symlink') {
       if (typeof value.target !== 'string') throw new Error('Invalid symlink target');
       return this.sftpHandler.symlink(requestId, value.target, this.path(value.path));

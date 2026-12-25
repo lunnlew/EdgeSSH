@@ -608,6 +608,20 @@ export class SFTPHandler {
     }
   }
 
+  async settime(requestId: string, path: string, atime: number, mtime: number): Promise<void> {
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      if (!Number.isInteger(atime) || atime < 0 || atime > 0xffffffff || !Number.isInteger(mtime) || mtime < 0 || mtime > 0xffffffff) {
+        throw new Error('Invalid file time');
+      }
+      await this.client.setstat(path, { atime, mtime });
+      this.sendJSON({ type: 'sftp_settime_result', requestId, path, atime, mtime, success: true });
+    } catch (error) {
+      this.reportError('settime', error, requestId);
+    }
+  }
+
   async readlink(requestId: string, path: string): Promise<void> {
     try {
       this.assertReady();

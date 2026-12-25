@@ -1,7 +1,7 @@
 // SSH protocol integration against an independent ssh2 server (Unix + ssh-keygen).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lstat as fsLstat, mkdtemp, mkdir, readFile, stat, symlink, writeFile, rm } from 'node:fs/promises';
+import { lstat as fsLstat, mkdtemp, mkdir, readFile, stat, symlink, utimes, writeFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -170,6 +170,132 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('get', 'fixture', remoteTree, localOut, '-r', '--force');
       assert.equal(result.code, 0, result.stderr);
       assert.equal(JSON.parse(result.stdout).files, 3);
+    });
+    await t.test('sync push/pull skips unchanged files, preserves mtime, supports dry-run/force/delete', { timeout: 60_000 }, async t => {
+      const localBase = await mkdtemp(join(tmpdir(), 'edgessh-sync-'));
+      t.after(() => rm(localBase, { recursive: true, force: true }));
+      const source = join(localBase, 'source');
+      const remoteRoot = join(directory, 'sync-remote');
+      await mkdir(join(source, 'sub'), { recursive: true });
+      await mkdir(join(source, 'empty'), { recursive: true });
+      await writeFile(join(source, 'a.txt'), 'alpha');
+      await writeFile(join(source, 'sub', 'b.txt'), 'beta');
+      const baseTime = new Date(1_700_000_000_000);
+      await utimes(join(source, 'a.txt'), baseTime, baseTime);
+      await utimes(join(source, 'sub', 'b.txt'), baseTime, baseTime);
+
+      let result = await cli('sync', 'fixture', 'push', source, remoteRoot, '--dry-run');
+      assert.equal(result.code, 0, result.stderr);
+      let summary = JSON.parse(result.stdout);
+      assert.equal(summary.dryRun, true);
+      assert.equal(summary.added, 2);
+      assert.equal(summary.updated, 0);
+      assert.equal(summary.unchanged, 0);
+      assert.equal(summary.directories, 2);
+      assert.equal(summary.size, 9);
+      assert.equal(existsSync(remoteRoot), false);
+
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot);
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.added, 2);
+      assert.equal(summary.updated, 0);
+      assert.equal(summary.deleted, 0);
+      assert.equal(summary.size, 9);
+      assert.equal(await readFile(join(remoteRoot, 'a.txt'), 'utf8'), 'alpha');
+      assert.equal(await readFile(join(remoteRoot, 'sub', 'b.txt'), 'utf8'), 'beta');
+      assert.equal(Math.floor((await stat(join(remoteRoot, 'a.txt'))).mtimeMs / 1000), 1_700_000_000);
+
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot);
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.unchanged, 2);
+      assert.equal(summary.added, 0);
+      assert.equal(summary.updated, 0);
+      assert.equal(summary.size, 0);
+
+      await writeFile(join(source, 'a.txt'), 'ALPHA');
+      await utimes(join(source, 'a.txt'), new Date(1_700_000_005_000), new Date(1_700_000_005_000));
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /conflict.*--force/);
+      assert.equal(await readFile(join(remoteRoot, 'a.txt'), 'utf8'), 'alpha');
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot, '--dry-run');
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.conflictCount, 1);
+      assert.equal(summary.conflicts[0].path, 'a.txt');
+      assert.equal(summary.updated, 0);
+
+      // The ssh2 test SFTP server does not advertise posix-rename, so forced overwrite is rejected safely.
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot, '--force');
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /atomic overwrite/);
+      assert.equal(await readFile(join(remoteRoot, 'a.txt'), 'utf8'), 'alpha');
+      await writeFile(join(source, 'a.txt'), 'alpha');
+      await utimes(join(source, 'a.txt'), baseTime, baseTime);
+
+      await writeFile(join(remoteRoot, 'extra.txt'), 'x');
+      await mkdir(join(remoteRoot, 'extra-dir'));
+      await writeFile(join(remoteRoot, 'extra-dir', 'inside.txt'), 'y');
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot, '--delete', '--dry-run');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).deleted, 3);
+      assert.equal(existsSync(join(remoteRoot, 'extra.txt')), true);
+      result = await cli('sync', 'fixture', 'push', source, remoteRoot, '--delete');
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.deleted, 3);
+      assert.equal(summary.unchanged, 2);
+      assert.equal(existsSync(join(remoteRoot, 'extra.txt')), false);
+      assert.equal(existsSync(join(remoteRoot, 'extra-dir')), false);
+
+      const pulled = join(localBase, 'pulled');
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled, '--dry-run');
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.added, 2);
+      assert.equal(summary.directories, 2);
+      assert.equal(summary.size, 9);
+      assert.equal(existsSync(pulled), false);
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled);
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.added, 2);
+      assert.equal(await readFile(join(pulled, 'a.txt'), 'utf8'), 'alpha');
+      assert.equal(await readFile(join(pulled, 'sub', 'b.txt'), 'utf8'), 'beta');
+      assert.equal((await fsLstat(join(pulled, 'empty'))).isDirectory(), true);
+      assert.equal(Math.floor((await stat(join(pulled, 'a.txt'))).mtimeMs / 1000), 1_700_000_000);
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).unchanged, 2);
+
+      await writeFile(join(remoteRoot, 'a.txt'), 'ALPHA');
+      await utimes(join(remoteRoot, 'a.txt'), new Date(1_700_000_005_000), new Date(1_700_000_005_000));
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /conflict/);
+      assert.equal(await readFile(join(pulled, 'a.txt'), 'utf8'), 'alpha');
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled, '--force');
+      assert.equal(result.code, 0, result.stderr);
+      summary = JSON.parse(result.stdout);
+      assert.equal(summary.updated, 1);
+      assert.equal(summary.size, 5);
+      assert.equal(await readFile(join(pulled, 'a.txt'), 'utf8'), 'ALPHA');
+      assert.equal(Math.floor((await stat(join(pulled, 'a.txt'))).mtimeMs / 1000), 1_700_000_005);
+
+      await writeFile(join(pulled, 'local-extra.txt'), 'z');
+      await mkdir(join(pulled, 'local-extra-dir'));
+      await writeFile(join(pulled, 'local-extra-dir', 'f'), 'q');
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled, '--delete', '--dry-run');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).deleted, 3);
+      assert.equal(existsSync(join(pulled, 'local-extra.txt')), true);
+      result = await cli('sync', 'fixture', 'pull', remoteRoot, pulled, '--delete');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).deleted, 3);
+      assert.equal(existsSync(join(pulled, 'local-extra.txt')), false);
+      assert.equal(existsSync(join(pulled, 'local-extra-dir')), false);
     });
     await t.test('local TCP forward, SOCKS5 proxy and remote forwarding reach a TCP service through the tunnel', { timeout: 40_000 }, async () => {
       async function freeTcpPort() {

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { downloadDirectoryResumable, uploadDirectoryResumable } from '../lib/operations.mjs';
+import { downloadDirectoryResumable, syncDirectoryResumable, uploadDirectoryResumable } from '../lib/operations.mjs';
 
 const CHUNK = 64 * 1024;
 
@@ -71,8 +71,8 @@ class FakeFs {
   list(path) {
     const normalized = normalizeRemote(path);
     const node = this.nodes.get(normalized);
-    if (!node) throw new Error('No such file');
-    if (node.type !== 'directory') throw new Error('Failure');
+    if (!node) throw Object.assign(new Error('No such file'), { code: 2 });
+    if (node.type !== 'directory') throw Object.assign(new Error('Failure'), { code: 4 });
     const entries = [];
     for (const [full, child] of this.nodes) {
       if (full === normalized || parentPath(full) !== normalized) continue;
@@ -98,6 +98,32 @@ class FakeFs {
       if (!existing) this.nodes.set(current, { type: 'directory' });
     }
   }
+
+  remove(path) {
+    const normalized = normalizeRemote(path);
+    const node = this.nodes.get(normalized);
+    if (!node) throw Object.assign(new Error('No such file'), { code: 2 });
+    if (node.type === 'directory') throw Object.assign(new Error('Failure'), { code: 4 });
+    this.nodes.delete(normalized);
+  }
+
+  rmdir(path) {
+    const normalized = normalizeRemote(path);
+    const node = this.nodes.get(normalized);
+    if (!node) throw Object.assign(new Error('No such file'), { code: 2 });
+    if (node.type !== 'directory') throw Object.assign(new Error('Failure'), { code: 4 });
+    for (const full of this.nodes.keys()) {
+      if (full !== normalized && parentPath(full) === normalized) throw Object.assign(new Error('Directory not empty'), { code: 4 });
+    }
+    this.nodes.delete(normalized);
+  }
+
+  settime(path, mtime) {
+    const normalized = normalizeRemote(path);
+    const node = this.nodes.get(normalized);
+    if (!node) throw Object.assign(new Error('No such file'), { code: 2 });
+    node.mtime = mtime;
+  }
 }
 
 function createFakeChannel(fs, attempt, hooks = {}) {
@@ -106,7 +132,7 @@ function createFakeChannel(fs, attempt, hooks = {}) {
   let upload = null;
 
   const push = (message) => queue.push(message);
-  const pushError = (message) => push({ type: 'sftp_error', ...message });
+  const pushError = (message, error) => push({ type: 'sftp_error', ...message, ...(error?.code === undefined ? {} : { code: error.code }) });
 
   function handleJson(message) {
     const requestId = message.requestId;
@@ -116,7 +142,7 @@ function createFakeChannel(fs, attempt, hooks = {}) {
           const listing = fs.list(message.path);
           push({ type: 'sftp_list_result', requestId, ...listing });
         } catch (error) {
-          pushError({ requestId, operation: 'list', message: error.message });
+          pushError({ requestId, operation: 'list', message: error.message }, error);
         }
         return;
       }
@@ -125,7 +151,34 @@ function createFakeChannel(fs, attempt, hooks = {}) {
           fs.mkdirp(message.path);
           push({ type: 'sftp_mkdirp_result', requestId, path: message.path, success: true });
         } catch (error) {
-          pushError({ requestId, operation: 'mkdirp', message: error.message, ...(error.conflict ? { conflict: true } : {}) });
+          pushError({ requestId, operation: 'mkdirp', message: error.message, ...(error.conflict ? { conflict: true } : {}) }, error);
+        }
+        return;
+      }
+      case 'sftp_settime': {
+        try {
+          fs.settime(message.path, message.mtime);
+          push({ type: 'sftp_settime_result', requestId, path: message.path, atime: message.atime, mtime: message.mtime, success: true });
+        } catch (error) {
+          pushError({ requestId, operation: 'settime', message: error.message }, error);
+        }
+        return;
+      }
+      case 'sftp_delete': {
+        try {
+          fs.remove(message.path);
+          push({ type: 'sftp_delete_result', requestId, path: message.path, success: true });
+        } catch (error) {
+          pushError({ requestId, operation: 'delete', message: error.message }, error);
+        }
+        return;
+      }
+      case 'sftp_rmdir': {
+        try {
+          fs.rmdir(message.path);
+          push({ type: 'sftp_rmdir_result', requestId, path: message.path, success: true });
+        } catch (error) {
+          pushError({ requestId, operation: 'rmdir', message: error.message }, error);
         }
         return;
       }
@@ -253,7 +306,13 @@ function createFakeChannel(fs, attempt, hooks = {}) {
         const item = queue.shift();
         if (item !== undefined) {
           if (!Buffer.isBuffer(item) && (item.type === 'error' || item.type === 'sftp_error')) {
-            throw new Error(item.message || 'EdgeSSH operation failed');
+            const error = new Error(item.message || 'EdgeSSH operation failed');
+            if (item.type === 'sftp_error') {
+              for (const field of ['code', 'reason', 'conflict', 'operation', 'requestId']) {
+                if (item[field] !== undefined) error[field] = item[field];
+              }
+            }
+            throw error;
           }
           if (!Buffer.isBuffer(item) && item.type === type && (!accept || accept(item))) return item;
           await onMessage?.(item);
@@ -550,4 +609,140 @@ test('递归上传中途断线后复用 uploadId 续传当前文件，且后续�
   assert.match(resumed.uploadId, /^[A-Za-z0-9_-]{16,64}$/);
   assert.equal(retries.length, 1);
   assert.match(retries[0].message, /big\.bin: /);
+});
+
+test('sync push plans/executes additions, mtime preservation, force updates, conflicts and deletes', async t => {
+  const directory = await localFixture(t);
+  const source = join(directory, 'source');
+  const symlinkCreated = await createLocalTree(source);
+  const fs = setupFs();
+  const plan = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0, dryRun: true });
+  assert.equal(plan.dryRun, true);
+  assert.equal(plan.direction, 'push');
+  assert.equal(plan.path, '/remote/sync');
+  assert.equal(plan.source, source);
+  assert.equal(plan.destination, '/remote/sync');
+  assert.equal(plan.files, 2);
+  assert.equal(plan.directories, 2);
+  assert.equal(plan.skipped, symlinkCreated ? 1 : 0);
+  assert.equal(plan.added, 2);
+  assert.equal(plan.updated, 0);
+  assert.equal(plan.unchanged, 0);
+  assert.equal(plan.size, 7);
+  assert.equal(plan.conflictCount, 0);
+  assert.equal(fs.nodes.has('/remote/sync'), false);
+  assert.equal(fs.requests.every((request) => request.type === 'sftp_list'), true);
+
+  const result = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0 });
+  assert.equal(result.added, 2);
+  assert.equal(result.unchanged, 0);
+  assert.equal(result.size, 7);
+  assert.equal(fs.fileText('/remote/sync/a.txt'), 'aaa');
+  assert.equal(fs.fileText('/remote/sync/sub/b.txt'), 'bbbb');
+  assert.equal(fs.nodes.get('/remote/sync/empty').type, 'directory');
+  assert.equal(fs.nodes.get('/remote/sync/a.txt').mtime, Math.floor((await lstat(join(source, 'a.txt'))).mtimeMs / 1000));
+  assert.equal(fs.requests.filter((request) => request.type === 'sftp_settime').length, 2);
+
+  const uploadsBefore = fs.requests.filter((request) => request.type === 'sftp_upload_start').length;
+  const repeated = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0 });
+  assert.equal(repeated.unchanged, 2);
+  assert.equal(repeated.added, 0);
+  assert.equal(repeated.updated, 0);
+  assert.equal(repeated.size, 0);
+  assert.equal(fs.requests.filter((request) => request.type === 'sftp_upload_start').length, uploadsBefore);
+
+  const changed = join(source, 'a.txt');
+  await writeFile(changed, 'changed');
+  await utimes(changed, new Date(1_800_000_000_000), new Date(1_800_000_000_000));
+  await assert.rejects(
+    syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0 }),
+    /Sync aborted with 1 conflict.*a\.txt.*--force/,
+  );
+  assert.equal(fs.fileText('/remote/sync/a.txt'), 'aaa');
+  const conflictPlan = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0, dryRun: true });
+  assert.equal(conflictPlan.conflictCount, 1);
+  assert.equal(conflictPlan.conflicts[0].path, 'a.txt');
+  assert.equal(conflictPlan.updated, 0);
+  const forced = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0, force: true });
+  assert.equal(forced.updated, 1);
+  assert.equal(forced.unchanged, 1);
+  assert.equal(forced.size, 7);
+  assert.equal(fs.fileText('/remote/sync/a.txt'), 'changed');
+  assert.equal(fs.nodes.get('/remote/sync/a.txt').mtime, 1_800_000_000);
+
+  fs.addFile('/remote/sync/extra.txt', 'x');
+  fs.addDir('/remote/sync/extra-dir');
+  fs.addFile('/remote/sync/extra-dir/inside.txt', 'y');
+  const deletePlan = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0, dryRun: true, delete: true });
+  assert.equal(deletePlan.deleted, 3);
+  assert.equal(fs.nodes.has('/remote/sync/extra.txt'), true);
+  const deleted = await syncDirectoryResumable(fakeOpenChannel(fs), 'push', source, '/remote/sync', { retries: 0, delete: true });
+  assert.equal(deleted.deleted, 3);
+  assert.equal(deleted.unchanged, 2);
+  assert.equal(fs.nodes.has('/remote/sync/extra.txt'), false);
+  assert.equal(fs.nodes.has('/remote/sync/extra-dir'), false);
+});
+
+test('sync pull mirrors remote files, preserves local mtime, supports delete and blocks type conflicts', async t => {
+  const directory = await localFixture(t);
+  const fs = setupFs();
+  fs.addDir('/remote');
+  fs.addDir('/remote/sub');
+  fs.addDir('/remote/empty');
+  fs.addFile('/remote/a.txt', 'alpha', { mtime: 1_700_000_000 });
+  fs.addFile('/remote/sub/b.txt', 'beta', { mtime: 1_700_000_000 });
+  fs.addSymlink('/remote/link');
+  const target = join(directory, 'out');
+  const plan = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0, dryRun: true });
+  assert.equal(plan.direction, 'pull');
+  assert.equal(plan.added, 2);
+  assert.equal(plan.directories, 2);
+  assert.equal(plan.skipped, 1);
+  assert.equal(plan.size, 9);
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
+
+  const result = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0 });
+  assert.equal(result.added, 2);
+  assert.equal(await readFile(join(target, 'a.txt'), 'utf8'), 'alpha');
+  assert.equal(await readFile(join(target, 'sub', 'b.txt'), 'utf8'), 'beta');
+  assert.equal((await lstat(join(target, 'empty'))).isDirectory(), true);
+  assert.equal(Math.floor((await lstat(join(target, 'a.txt'))).mtimeMs / 1000), 1_700_000_000);
+  const repeated = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0 });
+  assert.equal(repeated.unchanged, 2);
+  assert.equal(repeated.size, 0);
+
+  fs.addFile('/remote/a.txt', 'ALPHA', { mtime: 1_700_000_005 });
+  await assert.rejects(
+    syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0 }),
+    /Sync aborted with 1 conflict.*a\.txt.*--force/,
+  );
+  assert.equal(await readFile(join(target, 'a.txt'), 'utf8'), 'alpha');
+  const forced = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0, force: true });
+  assert.equal(forced.updated, 1);
+  assert.equal(forced.unchanged, 1);
+  assert.equal(forced.size, 5);
+  assert.equal(await readFile(join(target, 'a.txt'), 'utf8'), 'ALPHA');
+  assert.equal(Math.floor((await lstat(join(target, 'a.txt'))).mtimeMs / 1000), 1_700_000_005);
+
+  await writeFile(join(target, 'local-extra.txt'), 'z');
+  await mkdir(join(target, 'local-extra-dir'));
+  await writeFile(join(target, 'local-extra-dir', 'f'), 'q');
+  const deletePlan = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0, dryRun: true, delete: true });
+  assert.equal(deletePlan.deleted, 3);
+  assert.equal((await lstat(join(target, 'local-extra-dir'))).isDirectory(), true);
+  const deleted = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', target, { retries: 0, delete: true });
+  assert.equal(deleted.deleted, 3);
+  await assert.rejects(lstat(join(target, 'local-extra.txt')), { code: 'ENOENT' });
+  await assert.rejects(lstat(join(target, 'local-extra-dir')), { code: 'ENOENT' });
+
+  const conflicting = join(directory, 'conflict-target');
+  await mkdir(join(conflicting, 'a.txt'), { recursive: true });
+  const conflictPlan = await syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', conflicting, { retries: 0, dryRun: true, force: true });
+  assert.equal(conflictPlan.conflictCount, 1);
+  assert.match(conflictPlan.conflicts[0].reason, /destination is a directory/);
+  await assert.rejects(
+    syncDirectoryResumable(fakeOpenChannel(fs), 'pull', '/remote', conflicting, { retries: 0, force: true }),
+    /Sync aborted with 1 conflict/,
+  );
+  await assert.rejects(lstat(join(conflicting, 'sub')), { code: 'ENOENT' });
 });
