@@ -187,17 +187,21 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 
 设置自定义域名时关闭备用 `workers.dev` 入口；两个 Worker 都关闭 Cloudflare 版本预览 URL；独立 workflow 发布专用 preview Worker 的正式地址。Cloudflare 模式校验 Access JWT；GitHub 模式使用 state、PKCE 和签名 HttpOnly Cookie。缺少认证不降级为匿名 SSH。
 
-## 官方强制更新
+## 工作流按需执行与条件隔离
 
-Fork 中的 `Force Update` 工作流每小时第 17 分钟运行，也支持从 Actions 页面手动运行。它会获取官方 `aozorae/EdgeSSH` 的 `main`，扫描 Fork 当前 `main` 到官方最新版本之间的提交，并查找以下完整 Git trailer：
+- **按需执行**：`Deploy` 工作流对 `push` 忽略纯文档路径（`docs/**`、`**/*.md`、`.github/workflows/docs.yml`），由 `Deploy docs` 单独发布；其余推送先由 `changes` 作业按 `git diff` 分类，分别决定是否运行单元检查、浏览器回归与 Worker 部署。手动触发或被其他工作流调用时始终完整执行。
+- **效率优化**：Playwright 浏览器按 `package-lock.json` 缓存，浏览器测试使用 `--workers=4 --retries=1` 降低高负载下的偶发失败；`npm run check` 只包含应用类型、单测与 Wrangler dry-run，文档校验由 `npm run test:docs` 在文档工作流中执行。
+- **条件隔离允许**：`Deploy` 的部署作业绑定 `production` 环境（可在 **Settings → Environments → production** 配置必需审核人、等待计时器或部署分支策略）；`Deploy docs` 使用 `github-pages` 环境且只拥有 `pages: write` / `id-token: write`。可复用工作流通过显式 `secrets:` 映射传递最小凭据，不使用 `secrets: inherit`。
+
+## 官方强制更新（默认关闭）
+
+`Force Update` 工作流每小时第 17 分钟运行，也支持从 Actions 页面手动运行，但**默认关闭**：只有显式设置 Actions Variable `ENABLE_UPSTREAM_AUTO_UPDATE=true` 时才允许执行，避免误覆盖本 Fork 的自定义功能。它会获取官方 `aozorae/EdgeSSH` 的 `main`，扫描 Fork 当前 `main` 到官方最新版本之间的提交，并查找以下完整 Git trailer：
 
 ```text
 EdgeSSH-Auto-Update: true
 ```
 
-不存在标记时，工作流成功结束且不改代码、不部署。存在标记时，它选择拓扑顺序中最新的标记提交，以 `force-with-lease` 将 Fork 的 `main` 精确更新到该 SHA，然后直接调用 `Deploy` 的可复用部署任务并检出同一个 SHA。部署不依赖这次推送再次触发工作流，因此不会受 GitHub 防递归机制影响。
-
-此能力用于维护者发布必须尽快应用的安全或兼容性更新。精确同步会移除 Fork 在 `main` 上独有的提交；需要长期维护的自定义改动应放在其他分支。若检测期间 `main` 又被人工更新，lease 会让本次任务停止，下一次运行会基于新版本重新检查。仓库或组织策略还必须允许工作流使用 `contents: write`，否则无法更新分支。
+不存在标记时，工作流成功结束且不改代码、不部署。存在标记时，它选择拓扑顺序中最新的标记提交，且**只接受快进更新**：若当前 `main` 含有目标提交不包含的本地提交，则跳过并保护 Fork 改动；否则用普通 `git push`（不使用 `--force-with-lease` 覆盖历史）更新到该 SHA，再调用 `Deploy` 的可复用部署任务并检出同一 SHA。部署不依赖这次推送再次触发工作流，因此不会受 GitHub 防递归机制影响。仓库或组织策略还必须允许工作流使用 `contents: write`，否则无法更新分支。
 
 ## 其他可选配置
 

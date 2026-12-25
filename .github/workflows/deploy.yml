@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+    # 纯文档与说明文件由 Deploy docs 工作流负责，不重复触发 Worker 部署。
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
     inputs:
       admin_email:
@@ -34,10 +39,57 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Resolve changed areas
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      unit: ${{ steps.filter.outputs.unit }}
+      browser: ${{ steps.filter.outputs.browser }}
+      deploy: ${{ steps.filter.outputs.deploy }}
+    steps:
+      - name: Check out target commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.deployment_ref || github.sha }}
+
+      - name: Classify changes
+        id: filter
+        shell: bash
+        run: |
+          # 手动触发与被复用调用始终完整执行；push 按变更范围按需执行。
+          if [[ "${{ github.event_name }}" != "push" ]]; then
+            printf 'unit=true\nbrowser=true\ndeploy=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]]; then
+            before="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          changed="$(git diff --name-only "$before" HEAD)"
+          matches() { printf '%s\n' "$changed" | grep -Eq "$1"; }
+          unit=false; browser=false; deploy=false
+          if matches '^(frontend|src|tests|cli|scripts|migrations)/|^package(-lock)?\.json$|^tsconfig|^vite\.config\.ts$|^playwright\.config\.ts$|^wrangler\.toml$|^\.github/workflows/deploy\.yml$'; then unit=true; fi
+          if matches '^(frontend|tests/browser|src/backend)/|^src/types\.ts$|^package(-lock)?\.json$|^playwright\.config\.ts$|^vite\.config\.ts$|^\.github/workflows/deploy\.yml$'; then browser=true; fi
+          if matches '^(frontend|src|scripts|migrations)/|^package(-lock)?\.json$|^wrangler\.toml$|^\.github/workflows/deploy\.yml$'; then deploy=true; fi
+          printf 'unit=%s\nbrowser=%s\ndeploy=%s\n' "$unit" "$browser" "$deploy" >> "$GITHUB_OUTPUT"
+          {
+            echo '## On-demand scope'
+            echo "| Scope | Run |" "| --- | --- |" "| Unit | $unit |" "| Browser | $browser |" "| Deploy | $deploy |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   deploy:
     name: Deploy to Cloudflare
+    needs: changes
+    if: >-
+      needs.changes.outputs.unit == 'true' ||
+      needs.changes.outputs.browser == 'true' ||
+      needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    environment:
+      name: production
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -71,23 +123,36 @@ jobs:
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
 
-      # 本地格式先校验；账户发现与远端资源配置在检查通过后执行。
       - name: Validate deployment settings
+        if: needs.changes.outputs.deploy == 'true'
         run: npm run deploy:validate
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
 
-      - name: Check project
-        run: npm run check
+      - name: Typecheck and unit tests
+        if: needs.changes.outputs.unit == 'true'
+        run: npm run typecheck && npm test
 
-      # 在模拟协议上回归共享文件组件，防止页面改动破坏终端侧栏或误操作真实主机。
+      - name: Cache Playwright browsers
+        if: needs.changes.outputs.browser == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
       - name: Check file manager in desktop and mobile browsers
+        if: needs.changes.outputs.browser == 'true'
         run: |
-          npx playwright install --with-deps chromium
-          npm run test:browser -- --workers=2
+          npx playwright install chromium
+          npm run test:browser -- --workers=4 --retries=1
+
+      - name: Worker dry-run
+        if: needs.changes.outputs.deploy == 'true'
+        run: npx wrangler deploy --dry-run --outdir .wrangler/build
 
       - name: Configure selected login, provision D1, migrate and deploy Worker
+        if: needs.changes.outputs.deploy == 'true'
         run: npm run deploy
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}

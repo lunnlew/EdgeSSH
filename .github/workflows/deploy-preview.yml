@@ -11,4 +11,11 @@ jobs:
     uses: ./.github/workflows/deploy.yml
     with:
       deploy_preview: true
-    secrets: inherit
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
+      ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+      MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
+      ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+      CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN }}

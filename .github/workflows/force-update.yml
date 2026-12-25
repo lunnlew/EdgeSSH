@@ -19,6 +19,8 @@ env:
 jobs:
   update:
     name: Check official release markers
+    # 有条件隔离：默认关闭，只有显式设置 ENABLE_UPSTREAM_AUTO_UPDATE=true 才允许自动跟进上游。
+    if: vars.ENABLE_UPSTREAM_AUTO_UPDATE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -31,7 +33,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Find marked commit and update main
+      - name: Find marked commit and fast-forward main
         id: update
         shell: bash
         run: |
@@ -61,9 +63,19 @@ jobs:
             exit 0
           fi
 
-          # lease 保证检测期间 main 若被人工更新则停止，不覆盖刚产生的新提交；下次定时任务会重新计算。
-          git push origin "${target_sha}:refs/heads/main" \
-            --force-with-lease="refs/heads/main:${current_sha}"
+          # 只允许快进：当前 main 有上游目标不包含的本地提交时，绝不强制覆盖本 fork 的自定义功能。
+          if [[ "$(git rev-list --count "${current_sha}" --not "${target_sha}")" -ne 0 ]]; then
+            echo "updated=false" >> "${GITHUB_OUTPUT}"
+            {
+              echo "## Force Update"
+              echo
+              echo "Skipped: local \`main\` diverged from upstream target \`${target_sha}\`; fast-forward only."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          # 不使用 --force-with-lease 覆盖历史；若并发推送导致非快进，git push 会安全失败。
+          git push origin "${target_sha}:refs/heads/main"
 
           echo "target_sha=${target_sha}" >> "${GITHUB_OUTPUT}"
           echo "updated=true" >> "${GITHUB_OUTPUT}"
@@ -81,4 +93,11 @@ jobs:
     uses: ./.github/workflows/deploy.yml
     with:
       deployment_ref: ${{ needs.update.outputs.target_sha }}
-    secrets: inherit
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
+      ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+      MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
+      ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+      CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN }}

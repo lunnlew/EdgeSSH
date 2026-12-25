@@ -10,7 +10,7 @@ VitePress 文档源码与 EdgeSSH 应用同仓库，位于 `docs/`，发布到 *
 - `package.json`、`package-lock.json`
 - `.github/workflows/docs.yml`
 
-也可在 Actions 页面手动触发 `Deploy docs` 工作流（`workflow_dispatch`）。工作流使用 GitHub 官方的 `configure-pages` / `upload-pages-artifact` / `deploy-pages` 动作，无需 Cloudflare API Token，也不需要额外仓库变量。
+也可在 Actions 页面手动触发 `Deploy docs` 工作流（`workflow_dispatch`）。工作流使用 GitHub 官方的 `configure-pages` / `upload-pages-artifact` / `deploy-pages` 动作，无需 Cloudflare API Token，也不需要额外仓库变量；同一并发组内新提交会取消尚未完成的旧文档发布（`cancel-in-progress: true`），并运行 `npm run test:docs` 校验静态产物。
 
 首次启用由 Actions 自动完成：仓库 **Settings → Pages → Build and deployment** 选择 **GitHub Actions** 后，工作流会以 `github-pages` 环境发布。
 

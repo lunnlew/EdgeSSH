@@ -57,6 +57,6 @@ npm run docs:dev
 | `npm run build:web` | 构建 EdgeSSH 前端 |
 | `npm run docs:build` | 构建 VitePress 文档 |
 | `npm run test:docs` | 构建文档并校验静态 HTML、站点地图与分享信息 |
-| `npm run check` | 类型、测试、文档构建与 Wrangler dry-run |
+| `npm run check` | 应用类型、单测与 Wrangler dry-run（不含文档构建） |
 
 涉及连接、SFTP 或进程面板的改动，最终仍要使用真实且已授权的 SSH 目标验收。
