@@ -208,6 +208,7 @@ const SERVER_EVENT_MESSAGES: Record<string, Translation> = {
   remote_closed: ['SSH 服务器已关闭连接', 'The SSH server closed the connection'],
   remote_eof: ['SSH 服务器已结束输出', 'SSH server finished sending output'],
   session_ended: ['SSH 会话已结束', 'SSH session ended'],
+  idle_timeout: ['交互终端空闲超时，已自动断开', 'Interactive session closed after inactivity'],
   keepalive_timeout: ['SSH 保活响应超时', 'SSH keepalive timed out'],
 };
 
@@ -231,6 +232,7 @@ const SERVER_MESSAGE_TRANSLATIONS: Record<string, string> = {
   'SSH rekey is not supported by this terminal session': '当前终端会话不支持 SSH 重新密钥交换',
   'The SSH server closed the connection': 'SSH 服务器已关闭连接',
   'SSH session ended': 'SSH 会话已结束',
+  'SSH session closed after 30 minutes of inactivity': 'SSH 交互终端空闲 30 分钟，已自动断开以节省配额',
   'Shell is ready': 'Shell 已就绪',
   'Terminal is not ready': '终端尚未就绪',
   'Terminal input queue limit exceeded': '终端输入队列已超出限制',
@@ -1637,6 +1639,12 @@ function handleServerMessage(message: ServerMessage): void {
     const text = bilingualServerMessage(message.message, message.event, 'SSH handshake in progress');
     event(text, message.event ?? 'status');
     updateConnectionStatus(messageTranslation(text));
+    if (message.event === 'idle_timeout') {
+      // 服务端主动结束会话且关闭码为 1000；清除重连参数避免任何后续自动重连。
+      sshReconnectManager?.reset();
+      sshReconnectManager = null;
+      reconnectParams = null;
+    }
     if (message.event === 'shell_ready' || message.event === 'ready') markReady(text);
   }
 }

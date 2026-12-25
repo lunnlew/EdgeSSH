@@ -292,7 +292,7 @@ remote = true
 - **开销**：相比直连多 1 层 SSH，首连约 +5~7 RTT；稳态每块数据增加 2 次 AES-GCM 加解密（共 4 次双向）与 1 套通道窗口管理，SFTP 64 KiB 块会按 32 KiB 分片。WebCrypto 原生 AES-GCM 开销很小，且 `SSHSessionDO.webSocketMessage` 属于 Durable Object 请求（默认 30 s CPU/请求），不受 Worker `fetch` 的 10 ms CPU 上限约束。
 - **Workers Free 口径**（以 Cloudflare 官方计费为准，2026-12）：Workers 100,000 请求/天（账户内所有 Worker 共享）、10 ms CPU/次 Worker `fetch`、50 子请求/请求、6 并发出站连接/请求；Durable Objects（SQLite 后端）100,000 请求/天（入站 WS 消息按 20:1 折算，相当于 200 万条入站消息/天）、13,000 GB-s/天，按 128 MB 固定内存折算 ≈ 104,000 秒/天 ≈ 28.9 小时/天的**累计活跃会话时长**；D1 与 DO SQLite 合计 5,000,000 行读/天、100,000 行写/天、5 GB 存储（账户总计）；Cloudflare Mesh 免费 50 节点 + 50 用户。
 - **真实瓶颈与休眠**：代码已使用 `state.acceptWebSocket()`（`src/backend/durable-object.ts:174`）与 `serializeAttachment()` 休眠 API，但 `SSHSession.readLoop()` 在 SSH TCP 连接存活期间始终挂起 `await reader.read()`（`src/backend/session.ts:354`），Durable Object 因此不具备休眠资格，活跃会话全时长计入 duration。1 个 24 小时常连终端约占 83% 的 duration 配额，2 个常连会超额；每天 4~8 小时、1~2 个并发会话仅占 28%~55%，余量充足。Worker 请求与 D1 行读写在个人使用下远未触顶（每次 CLI 操作约 4~5 个 Worker 请求，1,000 次/天约 5,000 请求）。
-- **Free 档使用建议**：避免多终端 24 小时挂机；`exec`/SFTP 可用 `--timeout` 限制，交互终端建议增加空闲自动断开。单跳 ProxyJump 相比直连只增加握手 RTT 与少量 CPU，不增加 DO 时长系数，可在 Free 账户运行。
+- **Free 档使用建议**：避免多终端 24 小时挂机；`exec`/SFTP 可用 `--timeout` 限制；交互终端已内置 **30 分钟空闲自动断开**（`src/backend/session.ts` 的 `INTERACTIVE_IDLE_TIMEOUT_MS`）：仅统计真实终端输入、PTY 输出与窗口 resize，心跳 `ping`/`pong` 不算活动；超时先下发 `status: idle_timeout` 再以正常关闭码 `1000` 结束会话，前端不会自动重连。该保护覆盖直连、Mesh 与单跳 ProxyJump 的交互终端，不影响 `exec`/SFTP/进程监控及跳板机内部转发会话。单跳 ProxyJump 相比直连只增加握手 RTT 与少量 CPU，不增加 DO 时长系数，可在 Free 账户运行。
 - **复用**：同一 Durable Object 内的 SFTP、进程监控与端口转发复用已建立的两层 SSH，不重复认证。
 
 ### CLI 调用

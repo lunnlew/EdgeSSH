@@ -591,9 +591,11 @@ Random Encryption Key
 | HTTP Port Forward | ✅ |
 | Multiple Admins | ❌ |
 | SCP | ❌ |
-| ProxyJump | ❌ |
+| ProxyJump (单跳公网跳板机) | ✅ |
 | SSH Agent | ❌ |
-| Encrypted Private Keys | 暂不支持 |
+| Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC） |
+
+加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc，Ed25519 / RSA / ECDSA），口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 PEM `BEGIN ENCRYPTED PRIVATE KEY`（PKCS#8）与 SSH Agent。
 
 单一管理员工作区,最多可以保存 **200 台主机**。
 

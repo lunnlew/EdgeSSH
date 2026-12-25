@@ -70,7 +70,7 @@ test('查看接入办法再返回文件页，不丢失未保存的编辑器草�
   expect(fixture.calls.filter((call) => call.type === 'connect')).toHaveLength(1);
 });
 
-test('GitHub 登录站点明确提示不支持，剪贴板失败可手动复制', async ({ page }) => {
+test('GitHub 登录站点说明 CLI 可用且无需 cloudflared，剪贴板失败可手动复制', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('denied'); } } });
   });
@@ -79,7 +79,10 @@ test('GitHub 登录站点明确提示不支持，剪贴板失败可手动复制'
   await page.reload();
   await expect(page.locator('#auth-provider-label')).toHaveText('GitHub');
   await page.locator('#rail-agent-cli').click();
-  await expect(page.locator('[data-provider-warning]')).toContainText('CLI 暂不支持');
+  await expect(page.locator('[data-provider-requirements]')).toContainText('无需 cloudflared');
+  await expect(page.locator('[data-provider-warning]')).toContainText('--token / EDGESSH_TOKEN');
+  await expect(page.locator('[data-cloudflared-link]')).toBeHidden();
+  await expect(page.locator('[data-command="install"]')).toHaveText('npm install --global @aozorae/edgessh');
   await page.locator('[data-copy="install"]').click();
   await expect(page.locator('.agent-cli-copy-status')).toContainText('剪贴板不可用');
 });

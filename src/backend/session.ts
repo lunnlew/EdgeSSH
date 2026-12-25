@@ -129,6 +129,9 @@ const PROCESS_KILL_MAX_BUFFER_BYTES = 4 * 1024;
 const SYSTEM_PROBE_TIMEOUT_MS = 10_000;
 const SYSTEM_PROBE_MAX_BUFFER_BYTES = 16 * 1024;
 const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
+// Workers Free 的 DO duration 按活跃会话全时长计费；交互终端无输入且无输出 30 分钟后自动断开，
+// 避免浏览器标签页长期挂着耗尽 13,000 GB-s/天配额。心跳 ping 不算活动。
+const INTERACTIVE_IDLE_TIMEOUT_MS = 30 * 60_000;
 
 export class SSHSession {
   private readonly encoder = new TextEncoder();
@@ -203,6 +206,10 @@ export class SSHSession {
   private keepalivePending = 0;
   private shellTimer: ReturnType<typeof setTimeout> | null = null;
   private lifetimeTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastActivityAt = Date.now();
+  /** 仅用于测试调整空闲阈值；生产为 30 分钟。 */
+  interactiveIdleTimeoutMs = INTERACTIVE_IDLE_TIMEOUT_MS;
   private execExitCode: number | null = null;
   private execSignal: string | null = null;
   private execOutputBytes = 0;
@@ -292,11 +299,13 @@ export class SSHSession {
       ? [value.cols, value.rows]
       : Array.isArray(value.resize) ? value.resize : null;
     if (resize) {
+      this.touchActivity();
       await this.resize(resize[0], resize[1]);
       return;
     }
     if (value.type === 'input' || (value.type === undefined && typeof value.data === 'string')) {
       if (typeof value.data !== 'string' || value.data.length > 256 * 1024) throw new Error('Invalid terminal input');
+      this.touchActivity();
       this.queueInput(this.encoder.encode(value.data));
       return;
     }
@@ -306,6 +315,8 @@ export class SSHSession {
   close(normal = false, failureCode = 1011): void {
     if (this.phase === 'closed') return;
     this.phase = 'closed';
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
     this.failReady(new Error('SSH session closed'));
     this.clearEphemeralKeys();
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
@@ -1056,6 +1067,7 @@ export class SSHSession {
       negotiated: { kex: this.kexName, cipherC2S: this.cipherC2S, cipherS2C: this.cipherS2C, macC2S: this.macC2S, macS2C: this.macS2C },
     });
     this.status('shell_ready', 'Shell is ready');
+    this.touchActivity();
     if (this.sftpAttachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftpAttachUrl });
     if (this.processAttachUrl) this.sendJson({ type: 'process_attach', url: this.processAttachUrl });
     void this.openSystemProbeChannel().catch(() => undefined);
@@ -1880,7 +1892,32 @@ export class SSHSession {
     else this.sendJson({ type: 'status', event, message });
   }
   private sendRaw(output: Uint8Array): void {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(output);
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(output);
+      this.touchActivity();
+    }
+  }
+  private get tracksInteractiveIdle(): boolean {
+    // 仅浏览器交互终端计入空闲；exec/SFTP/监控以及无 WebSocket 的跳板机会话不受影响。
+    return Boolean(this.ws) && !this.config.mode;
+  }
+  private touchActivity(): void {
+    if (!this.tracksInteractiveIdle || this.phase === 'closed') return;
+    this.lastActivityAt = Date.now();
+    this.armIdleTimer();
+  }
+  private armIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    if (!this.tracksInteractiveIdle || this.phase !== 'ready') return;
+    const remaining = this.interactiveIdleTimeoutMs - (Date.now() - this.lastActivityAt);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.phase !== 'ready' || !this.tracksInteractiveIdle) return;
+      if (Date.now() - this.lastActivityAt < this.interactiveIdleTimeoutMs) return this.armIdleTimer();
+      this.status('idle_timeout', `SSH session closed after ${Math.round(this.interactiveIdleTimeoutMs / 60_000)} minutes of inactivity`);
+      this.close(true);
+    }, Math.max(1, remaining));
   }
   private sendJson(value: unknown): void {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
