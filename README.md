@@ -64,9 +64,12 @@ edgessh login --url https://ssh.example.com
 edgessh hosts
 edgessh exec "主机名" --json -- 'uname -a'
 edgessh get "主机名" /var/log/app.log ./app.log
+edgessh put -r "主机名" ./config-dir /opt/app/config-dir
+edgessh forward "主机名" -L 5432:db.internal:5432
+edgessh forward "主机名" --socks5 1080
 ```
 
-支持交互终端、目录查看、上传下载、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、上传下载、递归目录传输、创建目录、重命名和删除，以及仅绑定本机 127.0.0.1 的通用 TCP 转发（`-L` 可重复）与 SOCKS5 代理。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -600,6 +603,7 @@ Random Encryption Key
 | OS Detection | ✅ |
 | Code Snippets | ✅ |
 | HTTP Port Forward | ✅ |
+| 通用 TCP / SOCKS5 转发（CLI） | ✅ `edgessh forward -L` / `--socks5`，仅绑定 127.0.0.1，经 SSH `direct-tcpip`，每会话最多 24 个并发通道；无反向转发 |
 | Multiple Admins | ❌ |
 | SCP | ❌ |
 | ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |

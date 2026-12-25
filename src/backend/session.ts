@@ -25,6 +25,7 @@ import {
   SSH_MSG_USERAUTH_FAILURE,
   SSH_MSG_USERAUTH_INFO_REQUEST,
   SSH_MSG_USERAUTH_SUCCESS,
+  isValidTunnelHost,
   type SSHConnectionConfig,
   type SSHByteStream,
   type SSHSessionHooks,
@@ -150,6 +151,24 @@ const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
 // Workers Free 的 DO duration 按活跃会话全时长计费；交互终端无输入且无输出 30 分钟后自动断开，
 // 避免浏览器标签页长期挂着耗尽 13,000 GB-s/天配额。心跳 ping 不算活动。
 const INTERACTIVE_IDLE_TIMEOUT_MS = 30 * 60_000;
+const TUNNEL_WINDOW = 1024 * 1024;
+const TUNNEL_MAX_DATA = 32 * 1024;
+const TUNNEL_MAX_FRAME = 4 + TUNNEL_MAX_DATA;
+const TUNNEL_MAX_QUEUED = TUNNEL_WINDOW + 2 * TUNNEL_MAX_DATA;
+const TUNNEL_MAX_CHANNELS = 24;
+
+interface TunnelChannelState {
+  readonly id: number;
+  forward: ForwardChannel | null;
+  cancelled: boolean;
+  closed: boolean;
+  credit: number;
+  wake?: () => void;
+  writeChain: Promise<void>;
+  queuedBytes: number;
+  localEof: boolean;
+  remoteEof: boolean;
+}
 
 export class SSHSession {
   private readonly encoder = new TextEncoder();
@@ -159,6 +178,7 @@ export class SSHSession {
   private readonly shellChannel = new SSHChannel();
   private readonly channels = new Map<number, SSHChannel>([[0, this.shellChannel]]);
   private readonly forwards = new Map<number, ForwardChannel>();
+  private readonly tunnelChannels = new Map<number, TunnelChannelState>();
   private readonly config: SSHConnectionConfig;
   private readonly ws: WebSocket | null;
   private readonly socket: SSHByteStream;
@@ -291,7 +311,9 @@ export class SSHSession {
     this.readTask = this.readLoop();
   }
 
-  isForwardReady(): boolean { return this.config.mode === 'forward' && this.phase === 'ready'; }
+  isForwardReady(): boolean {
+    return (this.config.mode === 'forward' || this.config.mode === 'tunnel') && this.phase === 'ready';
+  }
 
   async openForward(port: number, host = '127.0.0.1', options?: ForwardChannelOptions): Promise<ForwardChannel> {
     if (!this.isForwardReady()) throw new Error('Forwarding SSH connection is not ready');
@@ -314,9 +336,203 @@ export class SSHSession {
     }
   }
 
+  private isClosedPhase(): boolean {
+    return this.phase === 'closed';
+  }
+
+  private validTunnelId(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 0xffffffff;
+  }
+
+  private async handleTunnelControl(value: Record<string, unknown>): Promise<void> {
+    if (this.phase !== 'ready') throw new Error('SSH connection is not ready');
+    if (value.type === 'tcp_open') {
+      if (!this.validTunnelId(value.id)) {
+        this.sendJson({ type: 'tcp_error', message: 'Invalid tunnel channel identifier' });
+        return;
+      }
+      const id = value.id;
+      if (this.tunnelChannels.size >= TUNNEL_MAX_CHANNELS || this.tunnelChannels.has(id)) {
+        this.sendJson({ type: 'tcp_error', id, message: 'Too many tunnel channels or duplicate identifier' });
+        return;
+      }
+      if (!isValidTunnelHost(value.host) || typeof value.port !== 'number'
+        || !Number.isInteger(value.port) || value.port < 1 || value.port > 65535) {
+        this.sendJson({ type: 'tcp_error', id, message: 'Invalid tunnel target' });
+        return;
+      }
+      const host = value.host;
+      const port = value.port;
+      const state: TunnelChannelState = {
+        id, forward: null, cancelled: false, closed: false, credit: TUNNEL_WINDOW,
+        writeChain: Promise.resolve(), queuedBytes: 0, localEof: false, remoteEof: false,
+      };
+      this.tunnelChannels.set(id, state);
+      try {
+        const forward = await this.openForward(port, host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+        if (state.cancelled || state.closed || this.isClosedPhase() || this.ws?.readyState !== WebSocket.OPEN) {
+          state.closed = true;
+          if (this.tunnelChannels.get(id) === state) this.tunnelChannels.delete(id);
+          void forward.close().catch(() => undefined);
+          return;
+        }
+        state.forward = forward;
+        this.sendJson({ type: 'tcp_opened', id });
+        void this.pumpTunnelChannel(state);
+      } catch (error) {
+        if (this.tunnelChannels.get(id) === state) this.tunnelChannels.delete(id);
+        state.closed = true;
+        if (!state.cancelled) {
+          this.sendJson({ type: 'tcp_error', id, message: error instanceof Error ? error.message : 'Unable to open tunnel' });
+        }
+      }
+      return;
+    }
+    if (value.type === 'tcp_close') {
+      if (!this.validTunnelId(value.id)) return;
+      const state = this.tunnelChannels.get(value.id);
+      if (!state) return;
+      state.cancelled = true;
+      this.finishTunnelChannel(state, false);
+      return;
+    }
+    if (value.type === 'tcp_eof') {
+      if (!this.validTunnelId(value.id)) return;
+      const state = this.tunnelChannels.get(value.id);
+      if (!state || !state.forward || state.localEof || state.closed) return;
+      state.localEof = true;
+      try {
+        await state.forward.endWrite();
+      } catch {
+        this.finishTunnelChannel(state, true);
+        return;
+      }
+      if (state.remoteEof) this.finishTunnelChannel(state, true);
+      return;
+    }
+    if (value.type === 'tcp_ack') {
+      if (!this.validTunnelId(value.id)) return;
+      const state = this.tunnelChannels.get(value.id);
+      const bytes = value.bytes;
+      if (!state || state.closed || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > TUNNEL_WINDOW) return;
+      state.credit = Math.min(TUNNEL_WINDOW, state.credit + bytes);
+      const wake = state.wake;
+      state.wake = undefined;
+      wake?.();
+      return;
+    }
+    throw new Error('Unsupported tunnel control message');
+  }
+
+  private async handleTunnelBinary(message: ArrayBuffer): Promise<void> {
+    if (message.byteLength < 5 || message.byteLength > TUNNEL_MAX_FRAME) {
+      throw new Error('Invalid tunnel data frame');
+    }
+    const id = new DataView(message).getUint32(0, false);
+    const state = this.tunnelChannels.get(id);
+    if (!state || state.closed || !state.forward) return;
+    const length = message.byteLength - 4;
+    if (state.queuedBytes + length > TUNNEL_MAX_QUEUED) {
+      this.sendJson({ type: 'tcp_error', id, message: 'Tunnel write queue limit exceeded' });
+      this.finishTunnelChannel(state, false);
+      return;
+    }
+    const data = new Uint8Array(message, 4, length).slice();
+    const forward = state.forward;
+    state.queuedBytes += length;
+    const task = state.writeChain.then(async () => {
+      if (state.closed) return;
+      try {
+        await forward.write(data);
+      } finally {
+        state.queuedBytes = Math.max(0, state.queuedBytes - length);
+      }
+      if (!state.closed) this.sendJson({ type: 'tcp_ack', id, bytes: length });
+    }).catch((error: unknown) => {
+      if (!state.closed) {
+        this.sendJson({ type: 'tcp_error', id, message: error instanceof Error ? error.message : 'Tunnel write failed' });
+        this.finishTunnelChannel(state, false);
+      }
+    });
+    state.writeChain = task;
+    await task;
+  }
+
+  private waitForTunnelCredit(state: TunnelChannelState): Promise<void> {
+    if (state.closed) return Promise.resolve();
+    return new Promise((resolve) => { state.wake = resolve; });
+  }
+
+  private sendTunnelFrame(state: TunnelChannelState, data: Uint8Array, offset: number, length: number): boolean {
+    if (state.closed || this.ws?.readyState !== WebSocket.OPEN) return false;
+    const frame = new Uint8Array(4 + length);
+    new DataView(frame.buffer).setUint32(0, state.id, false);
+    frame.set(data.subarray(offset, offset + length), 4);
+    try {
+      this.ws.send(frame);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async pumpTunnelChannel(state: TunnelChannelState): Promise<void> {
+    const forward = state.forward;
+    if (!forward) return;
+    const reader = forward.readable.getReader();
+    try {
+      for (;;) {
+        if (state.closed) return;
+        if (state.credit <= 0) {
+          await this.waitForTunnelCredit(state);
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (state.closed) return;
+        if (done) {
+          state.remoteEof = true;
+          if (state.localEof) this.finishTunnelChannel(state, true);
+          else this.sendJson({ type: 'tcp_eof', id: state.id });
+          return;
+        }
+        if (!value || value.length === 0) continue;
+        for (let offset = 0; offset < value.length;) {
+          const length = Math.min(TUNNEL_MAX_DATA, value.length - offset);
+          while (!state.closed && state.credit < length) await this.waitForTunnelCredit(state);
+          if (state.closed) return;
+          if (!this.sendTunnelFrame(state, value, offset, length)) {
+            this.finishTunnelChannel(state, false);
+            return;
+          }
+          state.credit -= length;
+          offset += length;
+        }
+      }
+    } catch (error) {
+      if (!state.closed) {
+        this.sendJson({ type: 'tcp_error', id: state.id, message: error instanceof Error ? error.message : 'Tunnel closed' });
+        this.finishTunnelChannel(state, false);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* channel already closed */ }
+    }
+  }
+
+  private finishTunnelChannel(state: TunnelChannelState, notifyClosed: boolean): void {
+    if (state.closed) return;
+    state.closed = true;
+    const wake = state.wake;
+    state.wake = undefined;
+    wake?.();
+    if (this.tunnelChannels.get(state.id) === state) this.tunnelChannels.delete(state.id);
+    void state.forward?.close().catch(() => undefined);
+    if (notifyClosed) this.sendJson({ type: 'tcp_closed', id: state.id });
+  }
+
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
     if (this.phase === 'closed') return;
     if (message instanceof ArrayBuffer) {
+      if (this.config.mode === 'tunnel') { await this.handleTunnelBinary(message); return; }
       if (this.config.mode) throw new Error('Terminal input is disabled for this session');
       if (message.byteLength > 64 * 1024) throw new Error('Binary terminal input exceeds 64 KiB');
       this.queueInput(new Uint8Array(message));
@@ -343,6 +559,10 @@ export class SSHSession {
     }
     if (value.type === 'ping') {
       this.sendJson({ type: 'pong' });
+      return;
+    }
+    if (this.config.mode === 'tunnel') {
+      await this.handleTunnelControl(value);
       return;
     }
     if (this.config.mode) throw new Error('Terminal input is disabled for this session');
@@ -380,6 +600,12 @@ export class SSHSession {
     this.initialKexComplete = false;
     this.verifiedHostKeyFingerprint = null;
     this.ignoreNextKexPacket = false;
+    for (const state of this.tunnelChannels.values()) {
+      state.closed = true;
+      state.wake?.();
+      state.wake = undefined;
+    }
+    this.tunnelChannels.clear();
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
     this.forwards.clear();
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
@@ -961,7 +1187,7 @@ export class SSHSession {
       this.config.password = undefined;
       this.config.privateKey = undefined;
       this.config.certificate = undefined;
-      if (this.config.mode === 'forward' || this.config.mode === 'sftp') {
+      if (this.config.mode === 'forward' || this.config.mode === 'tunnel' || this.config.mode === 'sftp') {
         this.phase = 'ready';
         this.markTransportReady();
         this.startKeepalive();

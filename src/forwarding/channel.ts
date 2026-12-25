@@ -27,6 +27,7 @@ export class ForwardChannel {
   private wakeWriter?: () => void;
   private failure?: Error;
   private ended = false;
+  private writeEofSent = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly idleTimeoutMs: number;
 
@@ -79,6 +80,16 @@ export class ForwardChannel {
       await this.sendClose();
       this.transport.remove();
     }
+  }
+
+  /** 半关闭写方向（SSH CHANNEL_EOF），仍可继续读取远端数据。 */
+  async endWrite(): Promise<void> {
+    await this.opened;
+    if (this.writeEofSent) return;
+    if (this.failure) throw this.failure;
+    if (!this.channel.isOpen()) throw new Error('Forwarding channel is closed');
+    this.writeEofSent = true;
+    await this.transport.send(this.channel.buildEof());
   }
 
   async write(data: Uint8Array): Promise<void> {

@@ -1,10 +1,10 @@
 # EdgeSSH CLI
 
-让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」多跳 ProxyJump（最多 4 跳）。需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
+让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」多跳 ProxyJump（最多 4 跳），并可在本机 127.0.0.1 上提供 TCP 转发与 SOCKS5 代理。需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传与目录递归传输的版本，再安装 CLI 0.4.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，目录递归 `get/put -r` 需要 CLI 0.4.0+ 和配套服务端（`sftp_mkdirp`）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输与通用 TCP 隧道（`tunnel` 模式）的版本，再安装 CLI 0.5.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`（需要配套服务端的 `sftp_mkdirp` 与 `tunnel` 模式）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -39,6 +39,8 @@ edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
 edgessh put "日本服务器" ./config.json /opt/app/config.json --force
 edgessh put -r "日本服务器" ./config-dir /opt/app/config-dir
 edgessh get -r "日本服务器" /opt/app/config-dir ./config-dir
+edgessh forward "日本服务器" -L 5432:10.0.0.5:5432
+edgessh forward "日本服务器" -L 15432:10.0.0.5:5432 --socks5 1080
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh rm "日本服务器" /tmp/new.txt
@@ -46,7 +48,19 @@ edgessh rm -r "日本服务器" /opt/app/old-directory
 edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 
-`exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+`exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP / `forward` 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+
+## 通用 TCP 转发与 SOCKS5
+
+```sh
+edgessh forward HOST_ID -L 5432:db.internal:5432
+edgessh forward HOST_ID -L 15432:10.0.0.5:5432 -L 16379:10.0.0.6:6379 --socks5 1080 --json
+```
+
+- `-L/--local <localPort>:<targetHost>:<targetPort>` 可重复指定目标（域名、IPv4 或 `[IPv6]`，端口 1..65535）；`--socks5 <port>` 启动本地 SOCKS5 代理（仅无认证 CONNECT，地址类型支持 IPv4 / 域名 / IPv6，不支持 BIND 或 UDP）。
+- 监听**只绑定 `127.0.0.1`**；命令前台运行，Ctrl+C / SIGTERM 或 `--timeout`（默认 21600 秒，最多 86400 秒）停止；`--json` 启动后输出一行 `{"local":[{"address","port","targetHost","targetPort"}],"socks5":{"address","port"}|null}` 并保持运行，之后不再输出其他内容。
+- 每个 SSH 会话最多 24 个并发隧道通道，双向各 1 MiB 窗口流控；目标连接由远端 SSH 服务器通过 `direct-tcpip` 发起并受其转发策略约束，Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接、不额外对隧道目标做公网/私网 SSRF 校验（仅已认证管理员 CLI 可用，目标主机/端口格式仍校验）。
+- 转发期间整个 SSH/Durable Object 会话持续活跃，会计入 Workers Free duration 配额；断线、超时或 Ctrl+C 会关闭本地监听与隧道连接，不自动重连、不留下后台 daemon。
 
 `--json` 的执行结果示例：
 
@@ -94,7 +108,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
 - 成功、错误、超时、SIGINT/SIGTERM 都会关闭本地 WebSocket，复用 Durable Object 原有的关闭清理释放 SSH TCP。SSH 命令结束也会主动关闭服务端会话。
-- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
+- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 与 `forward` 默认 6 小时（21600 秒，`get/put` 含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令、长时间 `forward` 和长期交互不会免费。
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
@@ -134,4 +148,4 @@ npx wrangler deploy --dry-run
 
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码、二进制文件往返、覆盖保护、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp` 等），不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp|tunnel`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 SFTP 控制消息（续传字段、`sftp_mkdirp` 等）与 `tunnel` 模式的 JSON 控制帧/二进制 TCP 数据帧，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { createConnection } from 'node:net';
+import { createServer as createNetServer, createConnection } from 'node:net';
 import { Readable, Writable } from 'node:stream';
 import { once } from 'node:events';
 import { build } from 'esbuild';
@@ -170,6 +170,86 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('get', 'fixture', remoteTree, localOut, '-r', '--force');
       assert.equal(result.code, 0, result.stderr);
       assert.equal(JSON.parse(result.stdout).files, 3);
+    });
+    await t.test('local TCP forward and SOCKS5 proxy reach a TCP service through the tunnel', { timeout: 40_000 }, async () => {
+      async function freeTcpPort() {
+        const server = createNetServer();
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        const port = server.address().port;
+        await new Promise(resolve => server.close(resolve));
+        return port;
+      }
+      const echoSockets = new Set();
+      const echoServer = createNetServer(socket => {
+        echoSockets.add(socket);
+        socket.on('close', () => echoSockets.delete(socket));
+        socket.on('error', () => {});
+        socket.on('data', chunk => socket.write(chunk));
+      });
+      await new Promise(resolve => echoServer.listen(0, '127.0.0.1', resolve));
+      const echoPort = echoServer.address().port;
+      const localPort = await freeTcpPort();
+      let socksPort = await freeTcpPort();
+      while (socksPort === localPort) socksPort = await freeTcpPort();
+      const child = spawn(process.execPath, [
+        join(root, 'cli/bin.mjs'), '--url', origin, 'forward', 'fixture',
+        '-L', `${localPort}:127.0.0.1:${echoPort}`, '--socks5', String(socksPort),
+        '--json', '--timeout', '30',
+      ], { env: environment });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', value => { stdout += value; });
+      child.stderr.on('data', value => { stderr += value; });
+      const readExact = (socket, length) => new Promise((resolve, reject) => {
+        let buffer = Buffer.alloc(0);
+        const cleanup = () => { clearTimeout(timer); socket.off('data', onData); socket.off('error', onError); socket.off('close', onClose); };
+        const onData = chunk => {
+          buffer = Buffer.concat([buffer, chunk]);
+          if (buffer.length >= length) { cleanup(); resolve(buffer.subarray(0, length)); }
+        };
+        const onError = error => { cleanup(); reject(error); };
+        const onClose = () => { cleanup(); reject(new Error(`socket closed with ${buffer.length}/${length} bytes`)); };
+        const timer = setTimeout(() => { cleanup(); reject(new Error('forward read timed out')); }, 5000);
+        socket.on('data', onData); socket.on('error', onError); socket.on('close', onClose);
+      });
+      const connect = port => new Promise((resolve, reject) => {
+        const socket = createConnection({ host: '127.0.0.1', port }, () => resolve(socket));
+        socket.once('error', reject);
+      });
+      try {
+        for (let attempt = 0; attempt < 100 && !stdout.includes('\n'); attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.ok(stdout.includes('\n'), `forward command did not start: ${stderr}`);
+        const startup = JSON.parse(stdout.slice(0, stdout.indexOf('\n')));
+        assert.equal(startup.socks5.port, socksPort);
+        assert.equal(startup.local[0].port, localPort);
+
+        const direct = await connect(localPort);
+        const directRead = readExact(direct, 13);
+        direct.write('hello-forward');
+        assert.equal((await directRead).toString(), 'hello-forward');
+        direct.destroy();
+
+        const socks = await connect(socksPort);
+        socks.write(Buffer.from([5, 1, 0]));
+        assert.deepEqual(await readExact(socks, 2), Buffer.from([5, 0]));
+        const portBytes = Buffer.from([echoPort >> 8, echoPort & 0xff]);
+        socks.write(Buffer.concat([Buffer.from([5, 1, 0, 1, 127, 0, 0, 1]), portBytes]));
+        assert.deepEqual(await readExact(socks, 10), Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+        const socksRead = readExact(socks, 11);
+        socks.write('hello-socks');
+        assert.equal((await socksRead).toString(), 'hello-socks');
+        socks.destroy();
+      } finally {
+        child.kill('SIGTERM');
+        const [code] = await once(child, 'close');
+        for (const socket of echoSockets) socket.destroy();
+        await new Promise(resolve => echoServer.close(resolve));
+        for (let attempt = 0; tcp.size && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(tcp.size, 0, `leaked SSH socket after forward: ${stderr}`);
+        assert.equal(code, 143, stderr);
+        assert.equal(stdout.trim().split('\n').length, 1, stderr);
+      }
     });
     await t.test('recursive rm removes nested directories without following symlinks', async () => {
       const tree = join(directory, 'tree');

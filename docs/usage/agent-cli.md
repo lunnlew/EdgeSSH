@@ -4,13 +4,13 @@ description: 安装 EdgeSSH Agent CLI，通过 GitHub OAuth 或 Cloudflare Acces
 
 # Agent CLI
 
-EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令和 SFTP 文件操作，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
+EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、SFTP 文件操作和本机 TCP/SOCKS5 转发，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
 
 ## 使用前准备
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump 支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输和通用 TCP / SOCKS5 隧道支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -124,6 +124,21 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 
 覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。递归上传默认拒绝覆盖已存在的远端文件，递归下载默认拒绝已存在的本地目标目录；两者都只显式 `--force` 才覆盖，`--force` 对递归操作同样生效。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
 
+### 通用 TCP 转发与 SOCKS5
+
+CLI **0.5.0+** 和配套更新的服务端支持把本机 TCP 连接通过所选主机的 SSH `direct-tcpip` 转发到该服务器网络可达的目标（例如数据库隧道或本地 SOCKS5 代理）：
+
+```sh
+edgessh forward HOST_ID -L 5432:db.internal:5432
+edgessh forward HOST_ID -L 15432:10.0.0.5:5432 -L 16379:10.0.0.6:6379 --socks5 1080
+edgessh forward HOST_ID --socks5 1080 --timeout 86400
+```
+
+- `-L <localPort>:<targetHost>:<targetPort>`（或 `--local`）可重复指定；目标主机支持域名、IPv4 和带方括号的 IPv6 字面量（如 `[::1]`），端口为 1..65535。
+- `--socks5 <port>` 启动本地 SOCKS5 代理，仅支持无认证的 CONNECT（不支持 BIND 或 UDP ASSOCIATE），地址类型支持 IPv4、域名与 IPv6。
+- 所有本地监听**只绑定 `127.0.0.1`**，不暴露到局域网或公网。`forward` 在前台运行，Ctrl+C / SIGTERM 或 `--timeout`（默认 21600 秒，最多 86400 秒）停止；`--json` 启动后会在 stdout 输出一行 `{"local":[{"address","port","targetHost","targetPort"}],"socks5":{"address","port"}|null}` 并保持运行。
+- 每个 SSH 会话最多 **24** 个并发隧道通道，每个方向有 1 MiB 窗口与 ACK 流控；Worker 仍只建立到 SSH 服务器的**单个出站 TCP 连接**，目标连接由远端 SSH 服务器发起并受其 `AllowTcpForwarding` / `PermitOpen` 策略约束（Worker 不对隧道目标做公网/私网 SSRF 校验）。转发期间整个 Durable Object 会话持续活跃，会计入 Workers Free 的 duration 配额；断线、超时或 Ctrl+C 会关闭本地监听和已建立的隧道连接，不会在后台重连或保留 daemon。
+
 ### 大文件上传
 
 CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。传输中断自动重试与续传需要 CLI **0.3.0+** 和配套服务端；递归目录传输（`get/put -r`）需要 CLI **0.4.0+** 和配套服务端（新增 `sftp_mkdirp` 控制消息）；旧 CLI 仍可单次单文件传输。先更新服务端，再升级 CLI：
@@ -178,11 +193,12 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 项目 | 行为 |
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/forward 默认 21600 秒（get/put 含重试与续传），最多 86400 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 复用同一 SSH/SFTP 会话逐文件传输；成功/失败后释放 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 复用同一 SSH/SFTP 会话逐文件传输；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` 通道（最多 24 个并发通道），成功/失败后释放 |
+| 端口转发 | `forward -L` / `--socks5` 仅绑定 `127.0.0.1`，目标连接由 SSH 服务器发起；转发期间持续占用 DO duration，不自动重连、无后台 daemon |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |
 
