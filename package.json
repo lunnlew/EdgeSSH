@@ -18,6 +18,7 @@
     "test:cli": "npm --prefix cli test",
     "test:cli:ssh": "node --test tests/cli-ssh.integration.mjs",
     "test:ssh:kex": "node --test tests/ssh-kex.integration.mjs",
+    "test:proxy:jump": "node --test tests/proxy-jump.integration.mjs",
     "test:cli:production": "node scripts/test-cli-production.mjs"
   },
   "dependencies": {

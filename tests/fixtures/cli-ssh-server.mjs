@@ -4,8 +4,9 @@ const { Server, utils } = ssh2;
 import * as fs from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { connect as netConnect } from 'node:net';
 
-export async function sshFixture(hostKey, directory) {
+export async function sshFixture(hostKey, directory, options = {}) {
   const clients = new Set();
   const children = new Set();
   const server = new Server({ hostKeys: [hostKey] }, client => {
@@ -13,11 +14,22 @@ export async function sshFixture(hostKey, directory) {
     client.on('error', () => {});
     client.on('close', () => clients.delete(client));
     client.on('authentication', context => context.method === 'publickey' ? context.accept() : context.reject(['publickey']));
+    client.on('tcpip', (accept, reject, info) => {
+      const channel = accept();
+      const target = options.forwardToLoopback ? '127.0.0.1' : info.destIP;
+      const upstream = netConnect(info.destPort, target);
+      channel.pipe(upstream); upstream.pipe(channel);
+      channel.on('error', () => upstream.destroy());
+      upstream.on('error', () => channel.end());
+      upstream.on('close', () => channel.end());
+    });
     client.on('ready', () => client.on('session', accept => {
       const session = accept();
       session.on('exec', (acceptExec, _reject, info) => {
         const channel = acceptExec();
-        const command = spawn('/bin/sh', ['-c', info.command], { detached: true });
+        const command = process.platform === 'win32'
+          ? spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', info.command], { detached: true })
+          : spawn('/bin/sh', ['-c', info.command], { detached: true });
         children.add(command);
         command.stdout.pipe(channel, { end: false }); command.stderr.pipe(channel.stderr, { end: false });
         channel.pipe(command.stdin); command.stdin.on('error', () => {});
