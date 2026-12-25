@@ -138,6 +138,9 @@ GitHub OAuth App 必须由用户在 GitHub 创建；普通 GitHub Token 没有�
 | 账户（Account） | 账户设置（Account Settings） | 读取（Read） | 未配置 `CLOUDFLARE_ACCOUNT_ID` 时需要 | 通过 `/accounts` 自动发现唯一账户；显式配置账户 ID 后可省略 |
 | 账户（Account） | Access：应用和策略（Access: Apps and Policies） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 查找/创建 Access 应用，读取及更新邮箱策略 |
 | 账户（Account） | Access：组织、身份提供程序和组（Access: Organizations, Identity Providers, and Groups） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 读取 Zero Trust 团队域，查找身份提供程序，缺少时创建 OTP |
+| 账户（Account） | 连接目录、帐户（Connectivity Directory, Accounts） | 管理员（Admin） | 启用 Mesh VPC 绑定时 | 允许 Worker 绑定 Workers VPC 网络（`vpc_networks`）；缺失时部署报 `10196` |
+
+若启用控制台的 Mesh 节点自动入网，还需单独创建 `MESH_API_TOKEN`（GitHub Secret），权限仅包含 **Cloudflare One 连接器：WARP：编辑（Cloudflare One Connector: WARP: Edit）** 与 **Zero Trust：读取（Zero Trust: Read）**，账户资源限定到部署账户。它用于 `POST/GET/DELETE /accounts/{id}/warp_connector` 与 `GET /accounts/{id}/devices/registrations`；不要复用主部署 Token，也不要把 Token 填进 Run workflow 输入框。
 
 Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登录模式下已经找不到表中的两项精确名称，可使用兼容兜底：在 **账户（Account）** 权限中，将英文名称以 **`Access:`** 开头的权限全部设为 **编辑（Edit）**。中文界面也可能保留 `Access:` 英文前缀；该做法授权范围比上表更宽，仅在界面变化导致无法按最小权限配置时使用。GitHub 登录模式不需要这样设置。
 
@@ -176,7 +179,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。
 7. 已有 `ENCRYPTION_KEY` 则保留；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节密钥。
 8. 执行远程 migration，仅应用增量 schema，不清空数据；单行 `workspace_state` 永久保存资料所有者、当前认证方式和会话代次。
-9. 自动沿用旧库唯一资料所有者 ID，新库使用固定 `admin`。即使主机表后来清空，工作区 ID 也不再重新推断。新增 Secret 通过标准输入交给 Wrangler；部署后核对当前模式必需的 Secret，并输出入口和 GitHub 回调地址。
+9. 自动沿用旧库唯一资料所有者 ID，新库使用固定 `admin`。即使主机表后来清空，工作区 ID 也不再重新推断。新增 Secret 通过标准输入交给 Wrangler；若配置了 `MESH_API_TOKEN` 会一并写入 Worker Secret，`CLOUDFLARE_ACCOUNT_ID` 作为运行时变量写入。部署后核对当前模式必需的 Secret，并输出入口和 GitHub 回调地址。
 
 生产任务通过 concurrency 串行运行，失败可修正原因后重跑，已创建的资源会复用。请勿用多个仓库同时管理同一个 Worker。
 
@@ -199,7 +202,8 @@ EdgeSSH-Auto-Update: true
 | 名称 | GitHub 位置 | 默认/示例 |
 | --- | --- | --- |
 | `ADMIN_EMAIL` | Variable，兼容 Secret | `you@example.com`；Run workflow 输入优先 |
-| `CLOUDFLARE_ACCOUNT_ID` | Variable，兼容 Secret | 仅多账户 Token 需要指定 |
+| `CLOUDFLARE_ACCOUNT_ID` | Variable，兼容 Secret | 仅多账户 Token 或 Mesh 节点自动创建需要指定 |
+| `MESH_API_TOKEN` | Secret | 仅启用 Mesh 节点自动入网时填写；见 [Cloudflare Mesh 私有节点](#cloudflare-mesh-私有节点可选) |
 | `WORKER_NAME` | Variable | `edgessh` |
 | `D1_DATABASE_NAME` | Variable | `<Worker 名>-accounts` |
 | `D1_DATABASE_ID` | Variable | 指定已有 D1 UUID，不填则按名称查找 |
@@ -208,7 +212,41 @@ EdgeSSH-Auto-Update: true
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空为 `<WORKER_NAME>-preview.<账户子域>.workers.dev` |
 | `ENCRYPTION_KEY` | Secret，仅恢复/迁移使用 | 仅 Worker 尚无密钥时使用；已有密钥不会覆盖 |
 
-`DB`、`SSH_SESSIONS`、`ASSETS` 是资源绑定，不是需要用户创建的变量。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
+`DB`、`SSH_SESSIONS`、`ASSETS`、`MESH` 是资源绑定，不是需要用户创建的变量。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
+
+## Cloudflare Mesh 私有节点（可选）
+
+Mesh 让没有公网 IP 的 Linux 服务器通过 Cloudflare One 私有网络加入 EdgeSSH。Worker 与 Durable Object 使用 `wrangler.toml` 中的 Workers VPC 绑定直连 Mesh 地址：
+
+```toml
+[[vpc_networks]]
+binding = "MESH"
+network_id = "cf1:network"
+remote = true
+```
+
+`src/backend/security.ts` 的 `isMeshAddress()` 仅放行 `100.96.0.0/12`；该地址段跳过公网 SSRF 校验，改由 `env.MESH.connect()` 拨号，其余主机仍走原有公网校验与 `cloudflare:sockets`。
+
+### 前置条件
+
+- 账户已开通 Cloudflare One Mesh；控制台路径：`https://dash.cloudflare.com/?to=/:account/mesh`
+- 主 `CLOUDFLARE_API_TOKEN` 含 **连接目录、帐户：管理员**，否则部署失败并报 `10196`
+- 若使用自动创建节点，另配 `MESH_API_TOKEN`（Secret）和 `CLOUDFLARE_ACCOUNT_ID`（Variable）；`/api/mesh/config` 返回 `{"enabled":true}` 时「添加主机」才会显示 **Mesh 节点（自动入网）**
+
+### 目标机要求与安装命令
+
+目标机需 **Debian 12/13 或 Ubuntu 22.04+，≥3 vCPU**，且能访问 `pkg.cloudflareclient.com` 与 Cloudflare WARP UDP 端口。生成命令会先校验 `$VERSION_CODENAME`（仅允许 `jammy`、`noble`、`bookworm`、`trixie`、`questing`、`forky`），不支持的系统直接报错退出，不会写入失效的 apt 源。例如 Ubuntu 20.04（`focal`）不在 Cloudflare 软件源中，且 `jammy` 包依赖 `GLIBC_2.34`，不能简单替换代号套用。
+
+安装命令会完成：安装 `gnupg` 与 Cloudflare apt 源、安装 `cloudflare-mesh`、开启 IP 转发 sysctl、用 connector token 注册并连接。无 systemd 的容器需要自行启动 `dbus-daemon` 与 `/bin/warp-svc` 后再执行 `warp-cli --accept-tos connector new <token>`；普通 Debian/Ubuntu 主机会由 systemd 自动拉起。
+
+### 入网流程与清理
+
+1. 「添加主机」→ 连接方式选 **Mesh 节点（自动入网）** → 填写名称与 Mesh 节点标识 → 点击「创建 Mesh 节点并生成命令」。
+2. 复制命令到目标机执行；界面每 4 秒轮询 `/api/mesh/nodes/{id}`，通过 `GET /accounts/{id}/devices/registrations?id=<client_id>` 解析 `virtual_ipv4`，上线后自动回填主机地址。
+3. 填写 SSH 凭据（建议私钥）与主机指纹，测试连接并加密保存。
+4. 「清理节点」会调用 `DELETE /api/mesh/nodes/{id}` 删除 Cloudflare Mesh 节点并重置表单，同时显示成功/失败反馈；取消或关闭弹窗也会静默清理未完成的节点，避免留下孤儿节点。已保存的 EdgeSSH 主机不会因此自动删除。
+
+手动方式：也可先在 Cloudflare Mesh 面板创建节点、拿到 Mesh IP，再在 EdgeSSH 里以「常规 SSH 主机」填写该 IP（前提是 `MESH` 绑定已启用）。
 
 <a id="worker-runtime-secrets"></a>
 
@@ -261,6 +299,10 @@ Cloudflare 模式仍可用 `ACCESS_IDP_IDS` 为新 Access 应用选择现成 IdP
 - **GitHub 授权返回后仍报 500/502**：检查失败请求是否为 `/auth/callback`、GitHub 连通性、OAuth App 的 Client Secret 与 D1 状态；从首页重新发起流程。不要把 callback URL、Cookie 或 Secret 发给他人。
 - **Deploy 的入口验收无法连接**：检查自定义域名是否位于同一 Cloudflare 账户、DNS/证书是否就绪，待就绪后重跑；不要跳过验收或因超时重建数据库。
 - **GitHub 拒绝管理员**：`GH_ADMIN` 应填个人用户名，不是邮箱或组织；用该账号重新授权。
+- **Deploy 报 `10196`（Workers VPC binding configuration failed）**：主 `CLOUDFLARE_API_TOKEN` 缺少 **连接目录、帐户：管理员**，补上后重跑 Deploy；该权限只与主部署 Token 有关，不是 `MESH_API_TOKEN` 的问题。
+- **Mesh 节点安装报 `does not have a Release file`**：目标系统代号（如 `focal`、`bionic`、`bullseye`）已被 Cloudflare 软件源移除；升级到 Ubuntu 22.04+ 或 Debian 12+，不要手动把 apt 源改成 `jammy`。
+- **Mesh 节点报 `Unable to connect to the CloudflareWARP daemon` / TOS 提示**：确认 systemd 已启动 `warp-svc`，或使用 `--accept-tos` 接受服务条款；无 systemd 的容器需手动启动 `dbus-daemon` 与 `/bin/warp-svc`。
+- **Mesh 节点一直显示「尚未连接」**：确认目标机已执行安装命令、能访问 `pkg.cloudflareclient.com` 与 Cloudflare UDP 2408，并在 Cloudflare Mesh 面板核对节点在线状态与 Mesh IP。
 - 手工配置、截图与 Access JWT 排查见 [Zero Trust 指南](docs/ZERO_TRUST.md)。
 
 需要反馈时只提供：出错的步骤、正式入口（如可公开）、失败请求的**路径和 HTTP 状态码**、Deploy 提交 SHA/运行链接、脱敏错误截图。不要提供 API Token、Client Secret、ENCRYPTION_KEY、完整回调查询参数、请求 Cookie 或未经脱敏的整份网络日志。第三方服务故障、账户限制或 DNS 尚未生效时，应先解决对应问题；文档与自动检查不能替代真实授权验收。
@@ -275,3 +317,4 @@ Cloudflare 模式仍可用 `ACCESS_IDP_IDS` 为新 Access 应用选择现成 IdP
 - 真实 SSH、SFTP 与进程面板必须使用已获授权目标；未提供目标和登录会话时不声称验收完成。
 - 文件管理浏览器回归：`npx playwright install chromium` 后运行 `npm run test:browser`，覆盖桌面/375px 手机的入口、目录导航、上传/下载字节、新建/重命名/删除、主机切换、指纹确认与传输期间导航。测试只模拟 API 和 WebSocket，不替代真实服务器验收。
 - 线上登录后，从左侧「文件管理」选择授权主机，在专用临时目录验证上传、下载、新建、重命名与删除空目录，再切换到终端确认同一会话仍可用。不得用既有生产文件验证删除或覆盖。
+- Mesh 模式（启用 `MESH` 与 `MESH_API_TOKEN` 时）：创建节点 → 在 Debian 12/13 或 Ubuntu 22.04+ 目标机执行生成命令 → 轮询自动回填 Mesh IP → SSH 测试连接与指纹确认 → 保存并打开终端；点击「清理节点」应显示反馈并重置表单，Cloudflare Mesh 面板中节点消失。

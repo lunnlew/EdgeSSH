@@ -6,6 +6,8 @@
 >
 > 本页保留控制台操作，供排障、维护既有应用或扩展 GitHub 等登录方式使用。部署脚本不会覆盖已有应用的 IdP 配置。
 
+> **内网主机不需要 Access TCP 应用**：若目标服务器没有公网 IP，使用 Cloudflare Mesh + Workers VPC 绑定让 Worker 直连 Mesh 地址即可，详见 [Cloudflare Mesh 私有节点](../DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。EdgeSSH 的 SSH 连接走原始 TCP，不携带 Access JWT；另外 Free 套餐开启 Bot Fight Mode 可能导致 EdgeSSH 请求被质询拦截。
+
 EdgeSSH **不提供本地用户名 / 密码登录**。为了避免任何人直接打开你的 WebSSH，生产环境必须把访问入口放在 Cloudflare Zero Trust Access 后面。
 
 EdgeSSH 会在 Worker 内再次校验 Cloudflare Access 注入的 `Cf-Access-Jwt-Assertion`，包括签名、Issuer、Audience、有效期、用户 `sub` 和邮箱。因此，仅仅给域名加一个普通登录页还不够：**Access 应用、身份策略、`ACCESS_TEAM_DOMAIN` 和 `ACCESS_AUD` 必须对应同一个应用。**

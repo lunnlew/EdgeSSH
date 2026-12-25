@@ -153,6 +153,20 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 
 主机资料与连接凭据会先用 **AES-256-GCM** 加密，再写入 D1。
 
+### Mesh 节点入网（内网 / NAT 主机）
+
+没有公网 IP、位于 NAT 或防火墙后的 Linux 服务器，可以通过 Cloudflare Mesh 加入同一工作台：
+
+1. 在「添加主机」中选择 **Mesh 节点（自动入网）**，填写主机名称与 Mesh 节点标识。
+2. 点击「创建 Mesh 节点并生成命令」，把生成的安装命令复制到目标 Linux 服务器执行。
+3. 界面每 4 秒轮询节点状态；上线后自动解析 Mesh IP（`100.96.0.0/12`）并填入主机地址。
+4. 填写 SSH 凭据、测试连接并加密保存，即可像普通主机一样使用终端与文件管理。
+5. 若尚未执行安装命令或想放弃，点击「清理节点」删除 Cloudflare Mesh 节点并重置表单；取消或关闭弹窗也会静默清理未完成的节点。
+
+目标机要求 Debian 12/13 或 Ubuntu 22.04+（≥3 vCPU）。生成命令会先校验 `$VERSION_CODENAME`，不支持的系统（如 Ubuntu 20.04 `focal`）会直接报错退出，不会写入失效的 apt 源。
+
+Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网，也不需要 Cloudflare Access TCP 应用。自动创建节点需要额外的 `MESH_API_TOKEN`；未配置时该选项不显示，仍可手动添加已有 Mesh IP 的主机。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
+
 ### 密钥链
 
 - 直接粘贴或上传未设口令的 OpenSSH Ed25519 / RSA / ECDSA 私钥；也可点击「生成」将 Ed25519 公私钥填入输入框，确认后保存
@@ -313,7 +327,7 @@ EdgeSSH 会根据服务器的公网 IP,估算出大致地理位置,并画在 Das
 
 **VPS · Cloud VM · NAS · Home Server · Development Machine**
 
-只要它能通过公网 SSH 访问,就可以加入 EdgeSSH。
+只要它能通过公网 SSH 访问，或已接入 Cloudflare Mesh，就可以加入 EdgeSSH。
 
 ---
 
@@ -338,9 +352,8 @@ Cloudflare Worker
         ▼
 Durable Object
 │
-│ Cloudflare TCP Socket
-▼
-SSH Server
+├── Cloudflare TCP Socket ─────────→ 公网 SSH Server
+└── Workers VPC (MESH) ────────────→ Mesh 节点（100.96.0.0/12）
 ```
 
 SSH 握手、认证、密钥交换以及 Channel 通信,都在 Worker 一侧完成。
@@ -374,6 +387,10 @@ SSH 握手、认证、密钥交换以及 Channel 通信,都在 Worker 一侧完�
 **TCP Sockets**
 
 从 Cloudflare 网络出发,建立到 SSH Server 的 TCP 连接。
+
+**Workers VPC + Cloudflare Mesh**
+
+通过 `env.MESH.connect()` 从 Worker / Durable Object 直连 Mesh 私有地址（`100.96.0.0/12`），让非公网服务器也能进入控制台；Mesh 节点可由控制台一键创建并输出安装命令。
 
 ---
 
@@ -453,6 +470,8 @@ EdgeSSH 不开放注册,也没有多租户的数据隔离逻辑。
 
 连接目标必须解析到允许访问的公网地址,并且会在建立连接前检查解析结果。
 
+Mesh 地址（`100.96.0.0/12`）是例外：它只能通过 Workers VPC 绑定拨号，访问范围由该账户的 Mesh 网络限定，不经过公网 DNS 解析。
+
 ---
 
 ### 信任边界
@@ -506,6 +525,8 @@ ADMIN_EMAIL=<管理员邮箱>       # Variable
 ### 03 · 添加 Cloudflare Token
 
 无论选择哪种认证方式,都要在 GitHub Actions Secrets 里加入 `CLOUDFLARE_API_TOKEN`。
+
+如果还需要把内网 / NAT 主机通过 Mesh 加入控制台，另加 `MESH_API_TOKEN`（Secret）与 `CLOUDFLARE_ACCOUNT_ID`（Variable），并给主 Token 补上 Workers VPC 所需权限；见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
 
 ### 04 · Run workflow
 
