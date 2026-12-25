@@ -45,13 +45,21 @@ function accountPath(env: Env, suffix: string): string {
 
 function installCommand(token: string): string {
   return [
+    'set -e',
+    '. /etc/os-release',
+    'case "$VERSION_CODENAME" in',
+    '  jammy|noble|bookworm|trixie|questing|forky) ;;',
+    '  *) echo "不支持的发行版：$VERSION_CODENAME。Mesh 节点需要 Ubuntu 22.04+ 或 Debian 12+（>=3 vCPU），请先升级系统。" >&2; exit 1 ;;',
+    'esac',
     'sudo apt-get update -qq && sudo apt-get install -y -qq gnupg',
     'curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg',
-    'echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list',
+    'echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $VERSION_CODENAME main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list',
     'sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-mesh',
-    "printf 'net.ipv4.ip_forward = 1\\nnet.ipv6.conf.all.forwarding = 1\\nnet.ipv6.conf.all.accept_ra = 2\\n' | sudo tee /etc/sysctl.d/99-zzz-cloudflare-warp-connector.conf && sudo sysctl --system",
-    `sudo warp-cli --accept-tos connector new ${token} && sudo warp-cli --accept-tos connect`,
-  ].join(' && ');
+    "printf 'net.ipv4.ip_forward = 1\\nnet.ipv6.conf.all.forwarding = 1\\nnet.ipv6.conf.all.accept_ra = 2\\n' | sudo tee /etc/sysctl.d/99-zzz-cloudflare-warp-connector.conf",
+    'sudo sysctl --system',
+    `sudo warp-cli --accept-tos connector new ${token}`,
+    'sudo warp-cli --accept-tos connect',
+  ].join('\n');
 }
 
 export async function createMeshNode(env: Env, name: string): Promise<{ id: string; token: string; command: string }> {

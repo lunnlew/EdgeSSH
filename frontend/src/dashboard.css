@@ -223,8 +223,9 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 .host-advanced summary { padding: 6px 0 12px; cursor: pointer; }
 .host-form-disclosure { margin-top: 18px; font-size: 11px; color: var(--home-muted); }
 #mesh-onboarding { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
+#mesh-onboarding .dialog-actions { margin-top: 14px; }
 #mesh-status.is-success { color: var(--home-success, #15803d); }
-#mesh-command { font-family: ui-monospace, monospace; font-size: 11px; }
+#mesh-command { font-family: var(--home-mono); font-size: 11px; min-height: 190px; resize: vertical; }
 .host-form-error { color: var(--home-danger); font-size: 12px; }
 .host-form-error.is-success { color: var(--home-success, #15803d); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }

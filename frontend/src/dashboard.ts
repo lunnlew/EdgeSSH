@@ -128,7 +128,7 @@ export class Dashboard {
               <label class="wide">Mesh 节点标识<input name="meshNodeName" maxlength="60" placeholder="例如：home-server" spellcheck="false"></label>
             </div>
             <div class="dialog-actions"><button class="home-button" id="create-mesh-node" type="button">创建 Mesh 节点并生成命令</button><button class="home-button" id="copy-mesh-command" type="button" hidden>复制命令</button><button class="home-button" id="cleanup-mesh-node" type="button" hidden>清理节点</button></div>
-            <label class="wide" id="mesh-command-field" hidden>在目标 Linux 服务器执行以下命令<textarea id="mesh-command" rows="5" readonly spellcheck="false"></textarea><small class="credential-help">目标机需 Debian 12/13、Ubuntu 22.04+ 或 RHEL 9+（≥3 vCPU）；执行完成后界面会自动等待节点上线。</small></label>
+            <div class="host-form-grid"><label class="wide" id="mesh-command-field" hidden>在目标 Linux 服务器执行以下命令<textarea id="mesh-command" rows="5" readonly spellcheck="false"></textarea><small class="credential-help">目标机需 Debian 12/13 或 Ubuntu 22.04+（≥3 vCPU）；执行完成后界面会自动等待节点上线。</small></label></div>
             <p id="mesh-status" class="host-form-disclosure" hidden></p>
           </div>
           <details class="host-advanced"><summary>高级设置</summary><div class="host-form-grid">

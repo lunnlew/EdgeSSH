@@ -19,6 +19,7 @@ async function dashboardFixture(page: Page) {
     if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
     if (path === '/api/forwarding') return route.fulfill({ json: { previewAvailable: false } });
+    if (path === '/api/mesh/config') return route.fulfill({ json: { enabled: true } });
     return route.fulfill({ json: {} });
   });
   await page.goto('/');
@@ -211,3 +212,34 @@ for (const [palette, background, surface] of [
       terminal === 'light' ? 'rgb(255, 255, 255)' : 'rgb(8, 13, 18)');
   });
 }
+
+test('Mesh 节点命令框沿用表单网格与输入框样式', async ({ page }) => {
+  const nodeId = '11111111-2222-3333-4444-555555555555';
+  await page.route('**/api/mesh/nodes', route => {
+    if (route.request().method() === 'POST') {
+      return route.fulfill({ json: { id: nodeId, token: 'test-token', command: 'sudo apt-get update -qq && sudo warp-cli --accept-tos connect' } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.route(`**/api/mesh/nodes/${nodeId}`, route => route.fulfill({ json: { status: 'down', meshIp: null } }));
+  await dashboardFixture(page);
+
+  await page.locator('.home-section-heading [data-add]').click();
+  await page.locator('select[name="onboardingMode"]').selectOption('mesh');
+  await page.locator('#cloud-host-form input[name="name"]').fill('mesh-probe');
+  await page.locator('input[name="meshNodeName"]').fill('mesh-probe');
+  await page.locator('#create-mesh-node').click();
+
+  const field = page.locator('#mesh-command-field');
+  const textarea = page.locator('#mesh-command');
+  await expect(field).toBeVisible();
+  await expect(field).toHaveCSS('display', 'flex');
+  await expect(field).toHaveCSS('flex-direction', 'column');
+  await expect(textarea).toHaveCSS('border-radius', '6px');
+  const box = await textarea.boundingBox();
+  const fieldBox = await field.boundingBox();
+  expect(box).not.toBeNull();
+  expect(fieldBox).not.toBeNull();
+  expect(box!.width).toBeCloseTo(fieldBox!.width, 0);
+  expect(box!.height).toBeGreaterThan(90);
+});
