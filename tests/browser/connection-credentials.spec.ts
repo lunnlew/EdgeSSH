@@ -196,6 +196,9 @@ test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增
     },
   };
   const f = await fixture(page, { keychainId: keyId }, 'ready', { jump });
+  const badge = page.locator('.host-row .host-jump-badge');
+  await expect(badge).toHaveText('经 2 跳');
+  await expect(badge).toHaveAttribute('title', /outer@jump\.example\.com:22 → inner@10\.0\.0\.6:2223 → deploy@192\.0\.2\.10:22/);
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
   const rows = dialog.locator('#jump-upstream-hops [data-jump-hop]');
@@ -206,6 +209,10 @@ test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增
   await expect(rows.nth(0).locator('[data-hop-field="password"]')).toHaveValue('inner-jump-pass');
   await expect(dialog.locator('[name="jumpHost"]')).toHaveValue('jump.example.com');
   await expect(dialog.locator('[name="jumpPassword"]')).toHaveValue('outer-jump-pass');
+  await expect(dialog.locator('#jump-chain-route')).toContainText('Worker');
+  await expect(dialog.locator('#jump-chain-route')).toContainText('#2 内网');
+  await expect(dialog.locator('#jump-chain-route')).toContainText('内网目标');
+  await expect(dialog.locator('.jump-target-note')).toContainText('内网目标请填写私网 IP');
 
   await dialog.getByRole('button', { name: '测试连接', exact: true }).click();
   await expect(dialog.locator('#host-form-error')).toContainText('SSH 认证成功');
@@ -217,6 +224,7 @@ test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增
   await dialog.locator('#add-jump-hop').click();
   await expect(rows).toHaveCount(2);
   await expect(rows.nth(1).locator('[data-hop-label]')).toHaveText('#3');
+  await expect(dialog.locator('#jump-chain-route')).toContainText('#3 内网');
   await rows.nth(1).locator('[data-hop-field="host"]').fill('10.0.0.7');
   await rows.nth(1).locator('[data-hop-field="port"]').fill('2224');
   await rows.nth(1).locator('[data-hop-field="username"]').fill('third');

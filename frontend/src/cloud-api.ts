@@ -136,6 +136,12 @@ export function jumpAtHop<T extends { jump?: T }>(jump: T | undefined, hopIndex 
   return current;
 }
 
+export function jumpHopCount(jump?: CloudHostJump): number {
+  let count = 0;
+  for (let hop = jump; hop; hop = hop.jump) count++;
+  return count;
+}
+
 export const refreshHostLocation = async (id: string): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/location`, 'POST')).host;
 export const updateHostSystem = async (id: string, system: HostSystemInfo): Promise<CloudHost> =>

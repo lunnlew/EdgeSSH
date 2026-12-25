@@ -145,6 +145,9 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 #dashboard .host-os-tile svg { width: 20px; height: 20px; fill: currentColor; stroke: none; }
 #dashboard .host-os-tile path { fill: currentColor; stroke: none; }
 .host-copy { min-width: 0; }
+.host-name-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.host-name-line strong { min-width: 0; }
+.host-jump-badge { flex: none; padding: 1px 6px; border-radius: 999px; color: var(--home-accent-hover); background: var(--home-accent-soft); font-size: 10px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
 .host-copy strong { display: block; font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host-copy > span { display: block; font-size: 12px; color: var(--home-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; font-family: var(--home-mono); }
 .host-location { display: grid; grid-template-columns: 30px minmax(0, 1fr) 30px; align-items: center; gap: 6px; width: min(190px, 100%); font-size: 12px; color: var(--home-muted); white-space: nowrap; }
@@ -208,7 +211,8 @@ body[data-view]:not([data-view='workspace']) .toast-region {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.host-dialog { width: min(540px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); padding: 28px; border: 1px solid var(--home-line); border-radius: 14px; color: var(--home-ink); background: var(--home-surface); box-shadow: 0 20px 80px var(--home-shadow); }
+.host-dialog { width: min(540px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); overflow-y: auto; overscroll-behavior: contain; padding: 28px; border: 1px solid var(--home-line); border-radius: 14px; color: var(--home-ink); background: var(--home-surface); box-shadow: 0 20px 80px var(--home-shadow); }
+.host-dialog.is-jump-mode { width: min(640px, calc(100vw - 32px)); }
 .host-dialog::backdrop { background: var(--home-overlay); backdrop-filter: blur(3px); }
 .dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .dialog-heading h2 { margin: 0; font-size: 23px; }
@@ -222,7 +226,38 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 .host-advanced { margin-top: 20px; font-size: 12px; }
 .host-advanced summary { padding: 6px 0 12px; cursor: pointer; }
 .host-form-disclosure { margin-top: 18px; font-size: 11px; color: var(--home-muted); }
-#mesh-onboarding, #jump-onboarding { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
+#mesh-onboarding { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
+#jump-onboarding { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--home-line); }
+.jump-chain-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.jump-chain-head > div { display: grid; gap: 4px; min-width: 0; }
+.jump-chain-head strong { font-family: var(--home-display); font-size: 15px; line-height: 1.35; }
+.jump-chain-head small { color: var(--home-muted); font-size: 11px; line-height: 1.55; }
+.jump-chain-limit { flex: none; padding: 3px 8px; border: 1px solid var(--home-line); border-radius: 999px; color: var(--home-muted); background: var(--home-bg); font-family: var(--home-mono); font-size: 10px; line-height: 1.5; white-space: nowrap; }
+.jump-chain-route { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 12px 0 0; padding: 0; list-style: none; }
+.jump-route-step { display: inline-flex; align-items: center; gap: 6px; }
+.jump-route-node { padding: 4px 8px; border: 1px solid var(--home-line); border-radius: 6px; color: var(--home-muted); background: var(--home-bg); font-size: 11px; line-height: 1.4; white-space: nowrap; }
+.jump-route-node.is-worker, .jump-route-node.is-target { color: var(--home-ink); font-weight: 600; }
+.jump-route-node.is-public { border-color: var(--home-accent); color: var(--home-accent-hover); background: var(--home-accent-soft); font-weight: 600; }
+.jump-route-arrow { color: var(--home-muted); font-family: var(--home-mono); font-size: 11px; }
+.jump-target-note { margin: 10px 0 0; color: var(--home-muted); font-size: 11px; line-height: 1.55; }
+.jump-hop-card, .jump-hop { margin-top: 12px; padding: 14px; border: 1px solid var(--home-line); border-radius: 10px; background: var(--home-bg); }
+.jump-hop-public { margin-top: 14px; }
+.jump-hop-list { display: grid; gap: 10px; }
+.jump-hop-list:not([hidden]) { margin-top: 12px; }
+.jump-hop-list .jump-hop { margin-top: 0; }
+.jump-hop-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
+.jump-hop-badge { display: inline-flex; align-items: center; justify-content: center; flex: none; min-width: 28px; height: 24px; padding: 0 6px; border-radius: 6px; color: var(--home-accent-hover); background: var(--home-accent-soft); font-family: var(--home-mono); font-size: 11px; font-weight: 700; }
+.jump-hop-title { display: grid; gap: 2px; flex: 1; min-width: 0; }
+.jump-hop-title strong { font-size: 13px; line-height: 1.4; }
+.jump-hop-title small { color: var(--home-muted); font-size: 11px; line-height: 1.45; }
+.jump-hop-tag { flex: none; padding: 2px 7px; border: 1px solid var(--home-line); border-radius: 999px; color: var(--home-muted); background: var(--home-surface); font-size: 10px; line-height: 1.5; }
+#dashboard .jump-hop-remove { flex: none; min-height: 30px; padding: 4px 10px; border: 1px solid var(--home-line); border-radius: 6px; color: var(--home-muted); background: var(--home-surface); font-size: 11px; font-weight: 600; white-space: nowrap; }
+#dashboard .jump-hop-remove:hover { border-color: var(--home-danger); color: var(--home-danger); background: var(--home-surface); }
+.jump-hop .host-form-grid, .jump-hop-card .host-form-grid { gap: 12px; }
+#dashboard .jump-hop .host-form-grid :is(input, select, textarea), #dashboard .jump-hop-card .host-form-grid :is(input, select, textarea) { background: var(--home-surface); }
+.jump-hop-add { display: flex; margin-top: 12px; }
+#dashboard #add-jump-hop { width: 100%; border-style: dashed; color: var(--home-accent-hover); background: transparent; }
+#dashboard #add-jump-hop:hover { border-color: var(--home-accent); background: var(--home-accent-soft); }
 #mesh-onboarding .dialog-actions { margin-top: 14px; }
 #mesh-status.is-success { color: var(--home-success, #15803d); }
 #mesh-command { font-family: var(--home-mono); font-size: 11px; min-height: 190px; resize: vertical; }

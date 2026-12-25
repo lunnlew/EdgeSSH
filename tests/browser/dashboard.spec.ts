@@ -8,7 +8,7 @@ const host = {
   hasCredential: true, updatedAt: Date.now(),
 };
 
-async function dashboardFixture(page: Page) {
+async function dashboardFixture(page: Page, options: { mesh?: boolean } = {}) {
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/me') {
@@ -19,7 +19,7 @@ async function dashboardFixture(page: Page) {
     if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
     if (path === '/api/forwarding') return route.fulfill({ json: { previewAvailable: false } });
-    if (path === '/api/mesh/config') return route.fulfill({ json: { enabled: true } });
+    if (path === '/api/mesh/config') return route.fulfill({ json: { enabled: options.mesh ?? true } });
     return route.fulfill({ json: {} });
   });
   await page.goto('/');
@@ -290,6 +290,34 @@ test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ pa
   await expect.poll(() => saved).not.toBeNull();
   expect(saved!.host).toBe('100.96.0.9');
   expect(saved!.locationHost).toBe('8.8.8.8');
+});
+
+test('编辑常规主机时可切换为跳板机模式并要求填写新的跳板机凭据', async ({ page }) => {
+  await dashboardFixture(page);
+  await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
+  const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
+  const mode = dialog.locator('select[name="onboardingMode"]');
+  await expect(mode).toBeVisible();
+  await expect(mode.locator('option[value="mesh"]')).toHaveAttribute('disabled', '');
+  await mode.selectOption('jump');
+  await expect(dialog.locator('#jump-onboarding')).toBeVisible();
+  await expect(dialog.locator('[name="jumpHost"]')).toHaveAttribute('required', '');
+  await expect(dialog.locator('[name="jumpPrivateKey"]')).toHaveAttribute('required', '');
+  await dialog.locator('[name="jumpAuthMethod"]').selectOption('password');
+  await expect(dialog.locator('[name="jumpPassword"]')).toHaveAttribute('required', '');
+});
+
+test('未启用 Mesh 时添加主机仍可选择公网跳板机模式', async ({ page }) => {
+  await dashboardFixture(page, { mesh: false });
+  await page.locator('.home-section-heading [data-add]').click();
+  const mode = page.locator('#cloud-host-form select[name="onboardingMode"]');
+  await expect(mode).toBeVisible();
+  await expect(mode.locator('option[value="mesh"]')).toHaveAttribute('disabled', '');
+  await mode.selectOption('jump');
+  await expect(page.locator('#jump-onboarding')).toBeVisible();
+  await expect(page.locator('#jump-chain-route')).toContainText('Worker');
+  await expect(page.locator('#jump-chain-route')).toContainText('#1 公网');
+  await expect(page.locator('#jump-chain-route')).toContainText('内网目标');
 });
 
 test('公网跳板机模式收集两层凭据并保存跳板机配置', async ({ page }) => {

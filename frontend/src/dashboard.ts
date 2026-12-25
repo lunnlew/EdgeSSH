@@ -30,6 +30,11 @@ const STATIC_JUMP_FIELDS: Record<string, string> = {
   hostCaKey: 'jumpHostCaKey',
 };
 const palettes = ['mint', 'orange', 'blue', 'white'] as const;
+function jumpChainHops(jump?: CloudHostJump): CloudHostJump[] {
+  const hops: CloudHostJump[] = [];
+  for (let hop = jump; hop; hop = hop.jump) hops.push(hop);
+  return hops;
+}
 
 const icons = {
   home: '<path d="m3 10 9-7 9 7v10H3Z"/><path d="M9 20v-7h6v7"/>',
@@ -124,19 +129,19 @@ export class Dashboard {
           <div class="dialog-heading"><div><p class="home-eyebrow">ENCRYPTED HOST</p><h2 id="host-dialog-title">添加主机</h2></div><button type="button" class="home-button close-dialog" aria-label="关闭">×</button></div>
           <p class="dialog-intro">保存到你的云端主机库，不会写入浏览器本地存储。</p>
           <div class="host-form-grid">
-            <label class="wide" id="cloud-mode-field" hidden>连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option><option value="jump">公网跳板机 → 内网主机</option></select></label>
+            <label class="wide" id="cloud-mode-field">连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option><option value="jump">公网跳板机 → 内网主机</option></select></label>
             <label>名称<input name="name" maxlength="80" placeholder="例如：Tokyo VPS" required></label>
             <label>分组<input name="group" maxlength="40" value="个人" list="host-groups"><datalist id="host-groups"></datalist></label>
             <label class="wide">主机地址<input name="host" maxlength="253" placeholder="IP 地址或域名" required spellcheck="false"></label>
             <label>SSH 用户名<input name="username" value="root" maxlength="128" required spellcheck="false"></label>
             <label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label>
             <label class="wide">认证方式<select name="authMethod"><option value="password">密码</option><option value="publickey">上传 / 填写私钥</option><option value="keychain">密钥链</option></select></label>
-            <label class="wide" id="cloud-password-field">密码<input name="password" type="password" maxlength="4096" autocomplete="new-password"><small class="credential-help">密码会由 Worker 加密后保存。</small></label>
-            <label class="wide" id="cloud-key-field" hidden>私钥<textarea name="privateKey" rows="5" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea><small class="credential-help">OpenSSH、PEM、PKCS#8 私钥；若设了口令，请在下方填写。</small></label>
+            <label class="wide" id="cloud-password-field">密码<input name="password" type="password" maxlength="4096" autocomplete="new-password"><small class="credential-help" data-credential-hint>密码会由 Worker 加密后保存。</small></label>
+            <label class="wide" id="cloud-key-field" hidden>私钥<textarea name="privateKey" rows="5" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea><small class="credential-help" data-credential-hint>OpenSSH、PEM、PKCS#8 私钥；若设了口令，请在下方填写。</small></label>
             <label class="wide" id="cloud-key-file-field" hidden>私钥文件<input name="privateKeyFile" type="file" accept=".pem,.key,.openssh,text/plain"></label>
             <label class="wide" id="cloud-keychain-field" hidden>已有密钥<select name="keychainId"><option value="">选择密钥</option></select></label>
-            <label class="wide" id="cloud-certificate-field" hidden>SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help">OpenSSH 用户证书（*.pub），需与私钥或密钥链中的私钥配对。</small></label>
-            <label class="wide" id="cloud-key-passphrase-field" hidden>私钥口令<input name="keyPassphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help">私钥带口令时填写，与凭据一起加密保存；未加密则留空。</small></label>
+            <label class="wide" id="cloud-certificate-field" hidden>SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help" data-credential-hint>OpenSSH 用户证书（*.pub），需与私钥或密钥链中的私钥配对。</small></label>
+            <label class="wide" id="cloud-key-passphrase-field" hidden>私钥口令<input name="keyPassphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help" data-credential-hint>私钥带口令时填写，与凭据一起加密保存；未加密则留空。</small></label>
           </div>
           <div id="mesh-onboarding" hidden>
             <div class="host-form-grid">
@@ -147,29 +152,52 @@ export class Dashboard {
             <p id="mesh-status" class="host-form-disclosure" hidden></p>
           </div>
           <div id="jump-onboarding" hidden>
-            <div class="host-form-grid">
-              <p class="credential-help wide">Worker 仅连接公网跳板机；内网目标作为 direct-tcpip 通道参数交给跳板机，两层均需校验主机指纹。</p>
-              <label class="wide">跳板机地址（公网）<input name="jumpHost" maxlength="253" placeholder="公网 IP 或域名" spellcheck="false"></label>
-              <label>跳板机端口<input name="jumpPort" type="number" min="1" max="65535" value="22"></label>
-              <label>跳板机用户名<input name="jumpUsername" maxlength="128" value="root" spellcheck="false"></label>
-              <label class="wide">跳板机认证方式<select name="jumpAuthMethod"><option value="publickey">上传 / 填写私钥</option><option value="password">密码</option><option value="keychain">密钥链</option></select></label>
-              <label class="wide" id="jump-password-field" hidden>跳板机密码<input name="jumpPassword" type="password" maxlength="4096" autocomplete="new-password"></label>
-              <label class="wide" id="jump-key-field" hidden>跳板机私钥<textarea name="jumpPrivateKey" rows="4" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
-              <label class="wide" id="jump-keychain-field" hidden>跳板机密钥<select name="jumpKeychainId"><option value="">选择密钥</option></select></label>
-              <label class="wide" id="jump-certificate-field" hidden>跳板机 SSH 证书（可选）<textarea name="jumpCertificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
-              <label class="wide" id="jump-key-passphrase-field" hidden>跳板机私钥口令<input name="jumpKeyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
-              <label class="wide">跳板机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
-              <label class="wide">跳板机主机 CA 公钥（可选）<textarea name="jumpHostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 跳板机主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
-              <small class="credential-help wide">内网主机请填私网 IP（如 10.0.0.5）或 .internal / .local 域名，端口可自行指定。</small>
-              <div id="jump-upstream-hops" class="wide"></div>
-              <div class="wide"><button id="add-jump-hop" class="home-button" type="button">添加上游跳板机</button></div>
-              <small class="credential-help wide">多跳顺序：Worker → 第一跳（上方公网跳板机）→ 上游跳板机 → 内网目标。上游跳板机必须是私网 IP 或内部域名，最多共 4 跳。</small>
+            <div class="jump-chain-head">
+              <div>
+                <strong>跳板机链</strong>
+                <small>Worker 只直连第 1 跳公网跳板机，后续跳转与内网目标通过 direct-tcpip 通道逐跳建立；每一跳都会校验主机指纹。</small>
+              </div>
+              <span class="jump-chain-limit">最多 4 跳</span>
             </div>
+            <ol class="jump-chain-route" id="jump-chain-route" aria-label="连接顺序"></ol>
+            <p class="jump-target-note">内网目标请填写私网 IP（如 10.0.0.5）或 .internal / .local 域名，端口可自行指定。</p>
+            <section class="jump-hop-card jump-hop-public" aria-labelledby="jump-hop-public-title">
+              <div class="jump-hop-head">
+                <span class="jump-hop-badge" aria-hidden="true">#1</span>
+                <div class="jump-hop-title">
+                  <strong id="jump-hop-public-title">公网跳板机</strong>
+                  <small>Worker 直接连接的第一跳，必须是公网 IP 或域名</small>
+                </div>
+                <span class="jump-hop-tag">公网</span>
+              </div>
+              <div class="host-form-grid">
+                <label class="wide"><span class="sr-only">跳板机</span>地址<input name="jumpHost" maxlength="253" placeholder="公网 IP 或域名" spellcheck="false"></label>
+                <label><span class="sr-only">跳板机</span>端口<input name="jumpPort" type="number" min="1" max="65535" value="22"></label>
+                <label><span class="sr-only">跳板机</span>用户名<input name="jumpUsername" maxlength="128" value="root" spellcheck="false"></label>
+                <label class="wide"><span class="sr-only">跳板机</span>认证方式<select name="jumpAuthMethod"><option value="publickey">上传 / 填写私钥</option><option value="password">密码</option><option value="keychain">密钥链</option></select></label>
+                <label class="wide" id="jump-password-field" hidden><span class="sr-only">跳板机</span>密码<input name="jumpPassword" type="password" maxlength="4096" autocomplete="new-password"></label>
+                <label class="wide" id="jump-key-field" hidden><span class="sr-only">跳板机</span>私钥<textarea name="jumpPrivateKey" rows="4" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
+                <label class="wide" id="jump-keychain-field" hidden><span class="sr-only">跳板机</span>密钥<select name="jumpKeychainId"><option value="">选择密钥</option></select></label>
+                <label class="wide" id="jump-certificate-field" hidden><span class="sr-only">跳板机</span>SSH 证书（可选）<textarea name="jumpCertificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
+                <label class="wide" id="jump-key-passphrase-field" hidden><span class="sr-only">跳板机</span>私钥口令<input name="jumpKeyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
+                <label class="wide"><span class="sr-only">跳板机</span>主机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
+                <label class="wide"><span class="sr-only">跳板机</span>主机 CA 公钥（可选）<textarea name="jumpHostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 跳板机主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
+              </div>
+            </section>
+            <div id="jump-upstream-hops" class="jump-hop-list"></div>
+            <div class="jump-hop-add"><button id="add-jump-hop" class="home-button" type="button">＋ 添加下一跳</button></div>
           </div>
           <template id="jump-hop-template">
-            <div class="jump-hop" data-jump-hop>
+            <section class="jump-hop" data-jump-hop aria-label="上游跳板机">
+              <div class="jump-hop-head">
+                <span class="jump-hop-badge" data-hop-label></span>
+                <div class="jump-hop-title">
+                  <strong>上游跳板机</strong>
+                  <small>私网地址或内部域名，由上一跳通过 direct-tcpip 连接</small>
+                </div>
+                <button type="button" class="jump-hop-remove" data-remove-jump-hop>移除</button>
+              </div>
               <div class="host-form-grid">
-                <p class="credential-help wide">上游跳板机 <span data-hop-label></span> <button type="button" class="home-button" data-remove-jump-hop>移除</button></p>
                 <label class="wide">地址（私网）<input data-hop-field="host" maxlength="253" placeholder="10.0.0.6 或 jump.internal" required spellcheck="false"></label>
                 <label>端口<input data-hop-field="port" type="number" min="1" max="65535" value="22" required></label>
                 <label>用户名<input data-hop-field="username" maxlength="128" value="root" required spellcheck="false"></label>
@@ -179,10 +207,10 @@ export class Dashboard {
                 <label class="wide" data-hop-field-wrap="keychainId" hidden>密钥<select data-hop-field="keychainId"><option value="">选择密钥</option></select></label>
                 <label class="wide" data-hop-field-wrap="certificate" hidden>SSH 证书（可选）<textarea data-hop-field="certificate" rows="2" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
                 <label class="wide" data-hop-field-wrap="keyPassphrase" hidden>私钥口令<input data-hop-field="keyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
-                <label class="wide">上游跳板机指纹<input data-hop-field="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
+                <label class="wide">主机指纹<input data-hop-field="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
                 <label class="wide">主机 CA 公钥（可选）<textarea data-hop-field="hostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea></label>
               </div>
-            </div>
+            </section>
           </template>
           <details class="host-advanced"><summary>高级设置</summary><div class="host-form-grid">
             <label class="wide">主机指纹<input name="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
@@ -213,8 +241,9 @@ export class Dashboard {
       }
     });
     this.get('#add-jump-hop').addEventListener('click', () => {
-      this.appendJumpHop();
+      const row = this.appendJumpHop();
       this.updateJumpFieldVisibility();
+      row?.querySelector<HTMLInputElement>('[data-hop-field="host"]')?.focus();
     });
     this.dialog = this.get<HTMLDialogElement>('#host-editor-dialog');
     this.form = this.get<HTMLFormElement>('#cloud-host-form');
@@ -261,8 +290,8 @@ export class Dashboard {
     this.get('#cleanup-mesh-node').addEventListener('click', () => void this.cleanupMeshNode(false));
     void meshConfig().then(({ enabled }) => {
       this.meshAvailable = enabled;
-      this.get('#cloud-mode-field').hidden = !enabled;
-    }).catch(() => { this.meshAvailable = false; });
+      this.updateModeOptions();
+    }).catch(() => { this.meshAvailable = false; this.updateModeOptions(); });
     this.field('privateKeyFile').addEventListener('change', async () => {
       const input = this.field('privateKeyFile') as HTMLInputElement;
       const file = input.files?.[0]; input.setCustomValidity(''); if (!file) return;
@@ -524,7 +553,8 @@ export class Dashboard {
   private renderList(): void {
     const query = this.get<HTMLInputElement>('#host-search').value.trim().toLowerCase();
     const hosts = this.hosts.filter((host) => (!this.group || host.group === this.group)
-      && [host.name, host.host, host.username, host.group, host.location?.city ?? ''].join(' ').toLowerCase().includes(query));
+      && [host.name, host.host, host.username, host.group, host.location?.city ?? '',
+        ...jumpChainHops(host.jump).map((hop) => `${hop.username}@${hop.host}:${hop.port}`)].join(' ').toLowerCase().includes(query));
     const list = this.get('#host-list'); list.replaceChildren();
     if (!hosts.length) {
       const empty = document.createElement('div'); empty.className = 'home-empty';
@@ -547,9 +577,18 @@ export class Dashboard {
         symbol.setAttribute('role', 'img');
         symbol.setAttribute('aria-label', systemLabel);
         const copy = document.createElement('div'); copy.className = 'host-copy';
+        const nameLine = document.createElement('div'); nameLine.className = 'host-name-line';
         const name = document.createElement('strong'); name.textContent = host.name;
+        nameLine.append(name);
+        const hops = jumpChainHops(host.jump);
+        if (hops.length) {
+          const badge = document.createElement('span'); badge.className = 'host-jump-badge';
+          badge.textContent = `经 ${hops.length} 跳`;
+          badge.title = `跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`;
+          nameLine.append(badge);
+        }
         const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;
-        copy.append(name, address);
+        copy.append(nameLine, address);
         const location = document.createElement('span'); location.className = 'host-location';
         const locationText = document.createElement('span'); locationText.className = 'host-location-text';
         if (host.location) {
@@ -614,6 +653,7 @@ export class Dashboard {
     this.returnFocus = document.activeElement as HTMLElement;
     this.editing = host; this.form.reset();
     this.field('onboardingMode').value = host?.jump ? 'jump' : 'direct';
+    this.updateModeOptions();
     (this.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
     this.get('#host-dialog-title').textContent = host ? '编辑主机' : '添加主机';
     for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'initialCommand', 'termType', 'encoding'] as const) {
@@ -642,7 +682,7 @@ export class Dashboard {
       void this.loadJumpCredentials(host);
     }
     this.field('certificate').value = host?.certificate ?? '';
-    this.root.querySelectorAll('.credential-help').forEach((node) => { node.textContent = host ? '留空保留已保存的凭据；切换认证方式时需填写新凭据。' : '凭据仅由 Worker 加密后存入 D1。'; });
+    this.root.querySelectorAll('[data-credential-hint]').forEach((node) => { node.textContent = host ? '留空保留已保存的凭据；切换认证方式时需填写新凭据。' : '凭据仅由 Worker 加密后存入 D1。'; });
     const groups = this.get('#host-groups'); groups.replaceChildren();
     for (const group of new Set(this.hosts.map((item) => item.group))) {
       const option = document.createElement('option'); option.value = group; groups.append(option);
@@ -673,6 +713,12 @@ export class Dashboard {
           : name === 'keychainId' ? method !== 'keychain'
             : method === 'password';
     }
+    const meta = this.jumpHopMeta.get(row);
+    const selected = method === 'keychain' ? 'publickey' : method;
+    const reuse = Boolean(this.editing && meta && meta.authMethod === selected);
+    (this.hopField(row, 'password') as HTMLInputElement).required = method === 'password' && !reuse;
+    (this.hopField(row, 'privateKey') as HTMLTextAreaElement).required = method === 'publickey' && !(reuse && !meta?.keychainId);
+    (this.hopField(row, 'keychainId') as HTMLSelectElement).required = method === 'keychain';
   }
 
   private appendJumpHop(meta?: CloudHostJump, originalIndex?: number): HTMLElement | undefined {
@@ -708,13 +754,42 @@ export class Dashboard {
     return row;
   }
 
+  private renderJumpRoute(hopCount: number): void {
+    const route = this.get('#jump-chain-route');
+    const labels = ['Worker', ...Array.from({ length: hopCount }, (_, index) => index === 0 ? '#1 公网' : `#${index + 1} 内网`), '内网目标'];
+    route.replaceChildren();
+    labels.forEach((label, index) => {
+      const step = document.createElement('li');
+      step.className = 'jump-route-step';
+      const item = document.createElement('span');
+      item.className = 'jump-route-node';
+      if (index === 0) item.classList.add('is-worker');
+      else if (index === labels.length - 1) item.classList.add('is-target');
+      else if (index === 1) item.classList.add('is-public');
+      item.textContent = label;
+      step.append(item);
+      if (index < labels.length - 1) {
+        const arrow = document.createElement('span');
+        arrow.className = 'jump-route-arrow';
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = '→';
+        step.append(arrow);
+      }
+      route.append(step);
+    });
+  }
+
   private updateJumpFieldVisibility(): void {
     const jump = this.field('onboardingMode').value === 'jump';
     const rows = [...this.get('#jump-upstream-hops').querySelectorAll<HTMLElement>('[data-jump-hop]')];
     rows.forEach((row, index) => {
       const label = row.querySelector('[data-hop-label]');
       if (label) label.textContent = `#${index + 2}`;
+      for (const control of row.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea')) {
+        control.disabled = !jump;
+      }
     });
+    this.renderJumpRoute(rows.length + 1);
     const addButton = this.get<HTMLButtonElement>('#add-jump-hop');
     addButton.hidden = !jump || rows.length >= MAX_JUMP_HOPS - 1;
     addButton.disabled = rows.length >= MAX_JUMP_HOPS - 1;
@@ -723,8 +798,7 @@ export class Dashboard {
 
   private async loadJumpCredentials(host: CloudHost): Promise<void> {
     if (this.editing?.id !== host.id) return;
-    const hops: CloudHostJump[] = [];
-    for (let hop = host.jump; hop; hop = hop.jump) hops.push(hop);
+    const hops = jumpChainHops(host.jump);
     try {
       const loaded = await Promise.all(hops.map((_, index) => hostJumpCredentials(host.id, index)));
       if (this.editing?.id !== host.id) return;
@@ -782,6 +856,18 @@ export class Dashboard {
     node.classList.toggle('is-success', ok);
     node.hidden = false;
   }
+  private updateModeOptions(): void {
+    const select = this.field('onboardingMode') as HTMLSelectElement;
+    const meshOption = select.querySelector<HTMLOptionElement>('option[value="mesh"]');
+    const meshAllowed = this.meshAvailable && !this.editing;
+    if (meshOption) {
+      meshOption.hidden = !meshAllowed;
+      meshOption.disabled = !meshAllowed;
+    }
+    if (!meshAllowed && select.value === 'mesh') select.value = 'direct';
+    this.get('#cloud-mode-field').hidden = false;
+  }
+
   private updateMeshFields(): void {
     const mesh = this.meshAvailable && this.field('onboardingMode').value === 'mesh' && !this.editing;
     this.get('#mesh-onboarding').hidden = !mesh;
@@ -878,6 +964,7 @@ export class Dashboard {
 
   private updateJumpFields(): void {
     const jump = this.field('onboardingMode').value === 'jump';
+    this.dialog.classList.toggle('is-jump-mode', jump);
     this.get('#jump-onboarding').hidden = !jump;
     for (const name of ['jumpHost', 'jumpPort', 'jumpUsername'] as const) this.field(name).required = jump;
     this.updateJumpCredentialFields();
@@ -893,8 +980,10 @@ export class Dashboard {
     this.get('#jump-keychain-field').hidden = method !== 'keychain';
     this.get('#jump-key-passphrase-field').hidden = method === 'password';
     this.get('#jump-certificate-field').hidden = method === 'password';
-    this.field('jumpPassword').required = jump && method === 'password' && !this.editing;
-    this.field('jumpPrivateKey').required = jump && method === 'publickey' && !this.editing;
+    const selected = method === 'keychain' ? 'publickey' : method;
+    const reuse = Boolean(this.editing && this.firstJumpMeta && this.firstJumpMeta.authMethod === selected);
+    this.field('jumpPassword').required = jump && method === 'password' && !reuse;
+    this.field('jumpPrivateKey').required = jump && method === 'publickey' && !(reuse && !this.firstJumpMeta?.keychainId);
     this.field('jumpKeychainId').required = jump && method === 'keychain';
     if (jump && method === 'keychain') void this.actions.keychain.load();
   }

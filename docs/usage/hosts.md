@@ -20,10 +20,10 @@
 
 ## 内网主机：Mesh 与多跳 ProxyJump
 
-新增主机时可选择「Cloudflare Mesh 节点」或「公网跳板机（ProxyJump，最多 4 跳）」：
+新增或编辑主机时均可选择「常规 SSH 主机」或「公网跳板机（ProxyJump，最多 4 跳）」；部署启用 Mesh 时，新增主机还可选择「Cloudflare Mesh 节点」：
 
 - **Mesh 模式**：填写节点名称后，向导生成合规系统的安装命令；在目标机执行后界面等待联通并解析 Mesh IP（`100.96.0.0/12`）和公网出口 IP（用于位置显示），再自动加入主机列表。节点需 Debian 12/13 或 Ubuntu 22.04+（≥3 vCPU），且所在平台允许运行 VPN/隧道客户端；instabox 免费套餐等禁止 `warp-svc` 的沙箱不可使用。
-- **ProxyJump 模式**：填写第一跳公网跳板机（地址、端口、凭据）与内网目标（私网 IP 或 `.internal` / `.local` / `.localhost` 域名、端口、凭据）；如需多跳，点击「添加上游跳板机」逐跳填写，最多共 4 跳，后续跳与目标都必须是私网地址，顺序为 Worker → 第一跳 → 上游跳板机…… → 目标。每跳端口均可独立配置为 1–65535（排除 25），不强制 22；链中不能重复 `host:port`。每跳与目标都可各自填写「主机 CA 公钥」以验证对应主机证书；未配置时按普通主机指纹确认。Worker 只拨号第一跳公网跳板机，后续跳与目标经上一层已认证会话的 `direct-tcpip` 通道逐级传递；每跳独立校验主机身份并按 `hopIndex` 分别确认。每跳凭据分别加密保存，编辑时留空保留已保存凭据。详细配置与逐跳 `PermitOpen` 加固见 [DEPLOYMENT.md](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#公网跳板机proxyjump)。
+- **ProxyJump 模式**：填写第一跳公网跳板机（地址、端口、凭据）与内网目标（私网 IP 或 `.internal` / `.local` / `.localhost` 域名、端口、凭据）。配置区顶部会用流程条展示连接顺序，并逐跳以卡片分组；如需多跳，点击「添加下一跳」按连接顺序逐跳填写后续私网跳板机，最多共 4 跳，后续跳与目标都必须是私网地址，顺序为 Worker → 第一跳（公网）→ 第 2 跳…… → 内网目标。每跳端口均可独立配置为 1–65535（排除 25），不强制 22；链中不能重复 `host:port`。每跳与目标都可各自填写「主机 CA 公钥」以验证对应主机证书；未配置时按普通主机指纹确认。Worker 只拨号第一跳公网跳板机，后续跳与目标经上一层已认证会话的 `direct-tcpip` 通道逐级传递；每跳独立校验主机身份并按 `hopIndex` 分别确认。每跳凭据分别加密保存，编辑时留空保留已保存凭据。保存后主机列表会显示「经 N 跳」标记，端口转发与工作台历史主机也会标明跳板机跳数。详细配置与逐跳 `PermitOpen` 加固见 [DEPLOYMENT.md](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#公网跳板机proxyjump)。
 
 ## 凭据更新规则
 

@@ -1,4 +1,4 @@
-import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, toWireJump, type CloudHost, type JumpHostInput } from './cloud-api';
+import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump, type CloudHost, type JumpHostInput } from './cloud-api';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from './auth-prompt';
 import './forward-page.css';
 
@@ -158,7 +158,10 @@ export class ForwardPage {
     this.hosts = hosts;
     const selected = this.select.value;
     this.select.replaceChildren(new Option(hosts.length ? '请选择主机' : '暂无主机，请先在总览添加', ''));
-    for (const host of hosts) this.select.add(new Option(`${host.name} · ${host.username}@${host.host}`, host.id));
+    for (const host of hosts) {
+      const hops = jumpHopCount(host.jump);
+      this.select.add(new Option(`${host.name}${hops ? `（经 ${hops} 跳）` : ''} · ${host.username}@${host.host}`, host.id));
+    }
     this.select.value = hosts.some((host) => host.id === selected) ? selected : '';
     this.render();
   }
@@ -185,8 +188,9 @@ export class ForwardPage {
     const connection = this.get('[data-connection]');
     connection.hidden = !selected && !this.ready && !this.busy;
     this.get('[data-selected-name]').textContent = selected?.name ?? '当前转发';
+    const selectedHops = jumpHopCount(host?.jump);
     this.get('[data-selected-target]').textContent = selected
-      ? `${host?.name ?? '主机已删除'} · ${host?.host ?? '无法连接'} → 127.0.0.1:${selected.port}`
+      ? `${host?.name ?? '主机已删除'}${selectedHops ? `（经 ${selectedHops} 跳）` : ''} · ${host?.host ?? '无法连接'} → 127.0.0.1:${selected.port}`
       : `127.0.0.1:${this.port.value}`;
     this.get('[data-new-rule]').toggleAttribute('disabled', this.busy || this.ready || this.rulesLoading);
     const switcher = this.get<HTMLElement>('.forward-switch');
@@ -235,8 +239,9 @@ export class ForwardPage {
       const symbol = document.createElement('span'); symbol.className = 'forward-rule-symbol'; symbol.textContent = rule.name.slice(0, 1).toUpperCase();
       const copy = document.createElement('span'); copy.className = 'forward-rule-copy';
       const name = document.createElement('strong'); name.textContent = rule.name;
+      const ruleHops = jumpHopCount(host?.jump);
       const target = document.createElement('small'); target.textContent = host
-        ? `${host.name} · ${host.host} → 127.0.0.1:${rule.port}` : '主机已删除 · 编辑规则以重新选择主机';
+        ? `${host.name}${ruleHops ? `（经 ${ruleHops} 跳）` : ''} · ${host.host} → 127.0.0.1:${rule.port}` : '主机已删除 · 编辑规则以重新选择主机';
       copy.append(name, target); choose.append(symbol, copy);
       choose.addEventListener('click', () => {
         this.selectedRuleId = rule.id; this.select.value = rule.hostId; this.port.value = String(rule.port);
