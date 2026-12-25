@@ -1,5 +1,6 @@
-import { APIError } from './http';
-import type { Env } from '../types';
+import { APIError } from './http.ts';
+import { isPrivateAddress } from '../backend/security.ts';
+import type { Env } from '../types.ts';
 
 const CF_API = 'https://api.cloudflare.com/client/v4';
 const NODE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,59}$/;
@@ -15,6 +16,14 @@ interface MeshNodeResult {
   id: string;
   status?: string;
   connections?: { client_id?: string }[];
+}
+
+interface MeshConnectionResult {
+  conns?: { client_id?: string; origin_ip?: string; colo_name?: string }[];
+}
+
+function isPublicLocationIp(value: string): boolean {
+  return value.length <= 45 && /^[0-9a-fA-F:.]+$/.test(value) && !isPrivateAddress(value);
 }
 
 async function cfFetch<T>(env: Env, path: string, init?: RequestInit): Promise<T> {
@@ -74,7 +83,7 @@ export async function createMeshNode(env: Env, name: string): Promise<{ id: stri
   return { id: node.id, token, command: installCommand(token) };
 }
 
-export async function getMeshNodeStatus(env: Env, id: string): Promise<{ status: string; meshIp: string | null }> {
+export async function getMeshNodeStatus(env: Env, id: string): Promise<{ status: string; meshIp: string | null; originIp: string | null; coloName: string | null }> {
   if (!UUID_RE.test(id)) throw new APIError('节点 ID 无效。', 400);
   const node = await cfFetch<MeshNodeResult>(env, accountPath(env, `/warp_connector/${id}`));
   const clientId = node.connections?.[0]?.client_id;
@@ -87,7 +96,19 @@ export async function getMeshNodeStatus(env: Env, id: string): Promise<{ status:
     const ip = registrations[0]?.virtual_ipv4;
     if (typeof ip === 'string' && /^100\.(9[6-9]|10[0-9]|11[01])\.\d{1,3}\.\d{1,3}$/.test(ip)) meshIp = ip;
   }
-  return { status: node.status ?? 'unknown', meshIp };
+  let originIp: string | null = null;
+  let coloName: string | null = null;
+  try {
+    // 节点详情里的 connections 已废弃，公网出口 IP 需从 /connections 端点获取。
+    const connections = await cfFetch<MeshConnectionResult[]>(env, accountPath(env, `/warp_connector/${id}/connections`));
+    for (const entry of connections) {
+      for (const conn of entry.conns ?? []) {
+        if (!coloName && typeof conn.colo_name === 'string' && /^[A-Za-z0-9]{2,8}$/.test(conn.colo_name)) coloName = conn.colo_name;
+        if (!originIp && typeof conn.origin_ip === 'string' && isPublicLocationIp(conn.origin_ip)) originIp = conn.origin_ip;
+      }
+    }
+  } catch { /* 连接详情不可用时仍返回节点状态与 Mesh IP */ }
+  return { status: node.status ?? 'unknown', meshIp, originIp, coloName };
 }
 
 export async function deleteMeshNode(env: Env, id: string): Promise<void> {

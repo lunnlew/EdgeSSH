@@ -242,7 +242,7 @@ remote = true
 ### 入网流程与清理
 
 1. 「添加主机」→ 连接方式选 **Mesh 节点（自动入网）** → 填写名称与 Mesh 节点标识 → 点击「创建 Mesh 节点并生成命令」。
-2. 复制命令到目标机执行；界面每 4 秒轮询 `/api/mesh/nodes/{id}`，通过 `GET /accounts/{id}/devices/registrations?id=<client_id>` 解析 `virtual_ipv4`，上线后自动回填主机地址。
+2. 复制命令到目标机执行；界面每 4 秒轮询 `/api/mesh/nodes/{id}`，通过 `GET /accounts/{id}/devices/registrations?id=<client_id>` 解析 `virtual_ipv4`，上线后自动回填主机地址；同时调用 `GET /accounts/{id}/warp_connector/{id}/connections` 读取 `conns[].origin_ip`，保存主机时作为 `locationHost` 用于地理定位（`/warp_connector/{id}` 的 `connections` 字段已废弃）。
 3. 填写 SSH 凭据（建议私钥）与主机指纹，测试连接并加密保存。
 4. 「清理节点」会调用 `DELETE /api/mesh/nodes/{id}` 删除 Cloudflare Mesh 节点并重置表单，同时显示成功/失败反馈；取消或关闭弹窗也会静默清理未完成的节点，避免留下孤儿节点。已保存的 EdgeSSH 主机不会因此自动删除。
 
@@ -252,7 +252,7 @@ remote = true
 
 - `isMeshAddress()` 仅放行 `100.96.0.0/12` 的 IPv4 字面量；该段在 `isPrivateAddress()` 中属于私有地址，是「目标地址限制」的唯一例外。非 Mesh 目标仍执行公网解析校验与已校验 IP 直连，防 DNS 重绑定。
 - `env.MESH.connect()` 的范围是当前账户 `cf1:network` Mesh 网络，涵盖向导创建的节点以及账户内其他 Mesh 节点/设备（如 WARP 设备），不限于向导登记的 IP；端口沿用 1–65535（排除 25）校验，不强制为 22。
-- 地理定位 `locateHost()` 会先过滤私有地址，Mesh IP 不会发送给 ipwho.is / geojs.io；主机位置显示「位置未知」。
+- 地理定位 `locateHost()` 会先过滤私有地址，Mesh IP 不会发送给 ipwho.is / geojs.io；主机保存的 `locationHost` 仅来自 `origin_ip` 中的公网地址，解析不到位置时显示「位置未知」。
 - Mesh 管理 API 与主机 API 共用管理员认证、HTTPS 与同源 CSRF 检查；connector token 只在创建时返回给浏览器用于生成安装命令，不写入 D1，弹窗关闭时清空。
 - 单管理员部署中，能登录 EdgeSSH 的主体本就可以在 Mesh 节点上执行任意 SSH 命令。如需进一步收窄，可把 Mesh 目标端口限制为 22，或按 D1 登记的 Mesh IP 白名单放行。
 

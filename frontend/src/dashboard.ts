@@ -57,6 +57,7 @@ export class Dashboard {
   private meshNodeId: string | null = null;
   private meshPoll: ReturnType<typeof setInterval> | null = null;
   private meshIp: string | null = null;
+  private meshOriginIp: string | null = null;
 
   constructor(private readonly actions: DashboardActions) {
     this.root.id = 'dashboard';
@@ -577,6 +578,7 @@ export class Dashboard {
     this.stopMeshPoll();
     this.meshNodeId = null;
     this.meshIp = null;
+    this.meshOriginIp = null;
     this.get<HTMLTextAreaElement>('#mesh-command').value = '';
     this.get('#mesh-command-field').hidden = true;
     this.get('#copy-mesh-command').hidden = true;
@@ -637,7 +639,7 @@ export class Dashboard {
     const id = this.meshNodeId;
     if (!id) return;
     try {
-      const { status, meshIp } = await getMeshNodeStatus(id);
+      const { status, meshIp, originIp } = await getMeshNodeStatus(id);
       if (status === 'down' || status === 'inactive') {
         this.get('#mesh-status').hidden = false;
         this.get('#mesh-status').textContent = '节点尚未连接，等待执行安装命令…';
@@ -645,9 +647,10 @@ export class Dashboard {
       }
       if (meshIp) {
         this.meshIp = meshIp;
+        this.meshOriginIp = originIp;
         this.stopMeshPoll();
         this.field('host').value = meshIp;
-        this.showMeshStatus(`节点已上线，Mesh IP：${meshIp}。请填写 SSH 凭据并测试连接后保存。`, true);
+        this.showMeshStatus(`节点已上线，Mesh IP：${meshIp}${originIp ? `，出口 IP：${originIp}（用于位置解析）` : ''}。请填写 SSH 凭据并测试连接后保存。`, true);
       } else {
         this.showMeshStatus(`节点状态：${status}，正在获取 Mesh IP…`);
       }
@@ -754,6 +757,7 @@ export class Dashboard {
       name: value('name'), group: value('group'), host: value('host').trim(), port: Number(value('port')),
       username: value('username').trim(), authMethod: value('authMethod') === 'password' ? 'password' : 'publickey',
       fingerprint: value('fingerprint').trim(), initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
+      ...(this.meshOriginIp ? { locationHost: this.meshOriginIp } : {}),
     };
     if (value('authMethod') === 'keychain') input.keychainId = value('keychainId');
     else {
@@ -767,7 +771,7 @@ export class Dashboard {
     }
     try {
       await saveHost(input, this.editing?.id);
-      this.meshNodeId = null; this.meshIp = null;
+      this.resetMeshOnboarding();
       this.dialog.close(); await this.refresh();
     } catch (error) {
       this.get('#host-form-error').textContent = error instanceof Error ? error.message : '保存失败。';

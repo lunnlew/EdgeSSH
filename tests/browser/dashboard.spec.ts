@@ -256,3 +256,38 @@ test('Mesh 节点命令框沿用表单网格与输入框样式', async ({ page }
   await expect(page.locator('#create-mesh-node')).toBeVisible();
   expect(deleted).toBe(1);
 });
+
+test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ page }) => {
+  const nodeId = '22222222-3333-4444-5555-666666666666';
+  await dashboardFixture(page);
+  await page.route('**/api/mesh/nodes', route => route.fulfill({ json: { id: nodeId, token: 'test-token', command: 'set -e' } }));
+  await page.route(`**/api/mesh/nodes/${nodeId}`, route => route.fulfill({
+    json: { status: 'healthy', meshIp: '100.96.0.9', originIp: '8.8.8.8', coloName: 'FRA' },
+  }));
+  let saved: Record<string, unknown> | null = null;
+  await page.route('**/api/hosts', route => {
+    if (route.request().method() === 'POST') {
+      saved = route.request().postDataJSON() as Record<string, unknown>;
+      return route.fulfill({ json: { id: 'new-host', ...saved, location: null, system: null, hasCredential: true, updatedAt: Date.now() } });
+    }
+    return route.fulfill({ json: { hosts: [] } });
+  });
+
+  await page.locator('.home-section-heading [data-add]').click();
+  await page.locator('select[name="onboardingMode"]').selectOption('mesh');
+  await page.locator('#cloud-host-form input[name="name"]').fill('mesh-located');
+  await page.locator('input[name="meshNodeName"]').fill('mesh-located');
+  await page.locator('#create-mesh-node').click();
+  await expect(page.locator('#mesh-status')).toContainText('出口 IP：8.8.8.8');
+
+  await page.locator('select[name="authMethod"]').selectOption('publickey');
+  await page.locator('#cloud-host-form textarea[name="privateKey"]').fill('-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----');
+  await page.evaluate(() => {
+    const el = document.querySelector('#cloud-host-form input[name="fingerprint"]') as HTMLInputElement;
+    el.value = `SHA256:${'A'.repeat(43)}`;
+  });
+  await page.locator('#save-cloud-host').click();
+  await expect.poll(() => saved).not.toBeNull();
+  expect(saved!.host).toBe('100.96.0.9');
+  expect(saved!.locationHost).toBe('8.8.8.8');
+});

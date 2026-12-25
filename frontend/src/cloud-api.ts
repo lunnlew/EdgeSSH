@@ -32,7 +32,7 @@ export interface CloudHost {
 }
 
 export interface Credentials { password?: string; privateKey?: string; keychainId?: string; keyPassphrase?: string }
-export type HostInput = Omit<CloudHost, 'id' | 'location' | 'system' | 'hasCredential' | 'updatedAt'> & Credentials;
+export type HostInput = Omit<CloudHost, 'id' | 'location' | 'system' | 'hasCredential' | 'updatedAt'> & Credentials & { locationHost?: string };
 
 export class APIError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -80,7 +80,7 @@ export const exportKeychainKey = (id: string): Promise<{ privateKey: string; pas
 export const generateKeychainKey = (): Promise<{ privateKey: string; publicKey: string }> => api('/api/keychain/generate', 'POST', {});
 
 export interface MeshNodeCreated { id: string; token: string; command: string }
-export interface MeshNodeStatus { status: string; meshIp: string | null }
+export interface MeshNodeStatus { status: string; meshIp: string | null; originIp: string | null; coloName: string | null }
 export const meshConfig = (): Promise<{ enabled: boolean }> => api('/api/mesh/config');
 export const createMeshNode = (name: string): Promise<MeshNodeCreated> => api('/api/mesh/nodes', 'POST', { name });
 export const getMeshNodeStatus = (id: string): Promise<MeshNodeStatus> => api(`/api/mesh/nodes/${id}`);

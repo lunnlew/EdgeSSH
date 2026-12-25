@@ -1,4 +1,5 @@
 import { parseConnectMessage, type Env } from '../types';
+import { isPrivateAddress } from '../backend/security';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost, type HostLocation } from './location';
@@ -21,6 +22,7 @@ export interface HostPayload {
   encoding: string;
   fingerprint: string;
   location: HostLocation | null;
+  locationHost?: string;
   locationCheckedAt?: number;
   system?: SystemInfo | null;
 }
@@ -35,7 +37,9 @@ function metadata(id: string, payload: HostPayload, updatedAt: number) {
 }
 
 async function refreshLocation(payload: HostPayload): Promise<void> {
-  payload.location = await locateHost(payload.host);
+  // Mesh 主机地址是 100.96.0.0/12 私网 IP；位置解析改用节点连接器的公网出口 IP。
+  // locateHost 本身会过滤私有地址，保证地理定位服务只收到公网 IP。
+  payload.location = await locateHost(payload.locationHost || payload.host);
   payload.locationCheckedAt = Date.now();
 }
 
@@ -82,6 +86,10 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
   if (connection.port === 25) throw new APIError('不支持端口 25。');
   const encoding = text(body, 'encoding', 20, 'utf-8');
   if (!['utf-8', 'gb18030', 'big5'].includes(encoding.toLowerCase())) throw new APIError('不支持此终端编码。');
+  const requestedLocationHost = typeof body.locationHost === 'string' ? body.locationHost.trim() : '';
+  const locationHost = requestedLocationHost && requestedLocationHost.length <= 253 && !isPrivateAddress(requestedLocationHost)
+    ? requestedLocationHost
+    : undefined;
   return {
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
     group: text(body, 'group', 40, '个人').trim() || '个人',
@@ -91,6 +99,8 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     keyPassphrase: connection.keyPassphrase,
     initialCommand: text(body, 'initialCommand', 4096), termType: connection.term,
     encoding, fingerprint: connection.expectedFingerprint ?? '', location: previous?.location ?? null,
+    ...(locationHost || (previous?.host === connection.host ? previous?.locationHost : undefined)
+      ? { locationHost: locationHost ?? previous?.locationHost } : {}),
     locationCheckedAt: previous?.locationCheckedAt,
     system: previous?.host === connection.host ? previous.system ?? null : null,
   };
