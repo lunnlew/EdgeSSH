@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WebSocketServer } from 'ws';
+import { Client } from '../lib/client.mjs';
+import { connect } from '../lib/operations.mjs';
+
+const jumpFingerprint = `SHA256:${'A'.repeat(43)}`;
+const targetFingerprint = `SHA256:${'B'.repeat(43)}`;
+
+async function fixture(run) {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-jump-'));
+  const configPath = join(directory, 'config.json');
+  process.env.EDGESSH_CONFIG = configPath;
+  const seen = {};
+  const listener = createServer((request, response) => {
+    const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
+    if (request.url === '/api/hosts') return json({ hosts: [{
+      id: 'h1', name: 'internal', host: '172.30.0.50', port: 2222, username: 'root', authMethod: 'publickey',
+      fingerprint: targetFingerprint,
+      jump: { host: '47.109.159.161', port: 22, username: 'root', authMethod: 'password', fingerprint: jumpFingerprint, hasCredential: true },
+    }] });
+    if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'target-key' });
+    if (request.url === '/api/hosts/h1/jump-credentials') return json({ password: 'jump-secret' });
+    if (request.url === '/api/session') return json({ ticket: 'ticket', sessionId: 'session' });
+    response.writeHead(404); response.end();
+  });
+  const wss = new WebSocketServer({ server: listener });
+  wss.on('connection', socket => {
+    socket.on('message', data => {
+      const message = JSON.parse(data.toString());
+      if (message.type === 'connect') {
+        seen.connect = message;
+        socket.send(JSON.stringify({ type: 'host_key', hop: 'jump', fingerprint: jumpFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+      } else if (message.type === 'host_key_decision') {
+        seen.decisions = [...(seen.decisions ?? []), message];
+        if (!seen.jumpDone) {
+          seen.jumpDone = true;
+          socket.send(JSON.stringify({ type: 'host_key', fingerprint: targetFingerprint, keyType: 'ssh-ed25519', trusted: false }));
+        } else socket.send(JSON.stringify({ type: 'ready' }));
+      }
+    });
+  });
+  listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  const origin = `http://127.0.0.1:${listener.address().port}`;
+  try { await run({ origin, seen, configPath }); }
+  finally {
+    for (const socket of wss.clients) socket.terminate();
+    await new Promise(resolve => wss.close(resolve));
+    listener.closeAllConnections();
+    await new Promise(resolve => listener.close(resolve));
+    delete process.env.EDGESSH_CONFIG;
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test('Bearer mode attaches Authorization header instead of Access cookies', async () => {
+  await fixture(async ({ origin }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    let headers;
+    const server = createServer((request, response) => {
+      headers = request.headers;
+      response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"ok":true}');
+    });
+    // Reuse the fixture origin to verify the header shape through Client.request via an overridden fetch origin.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => originalFetch(String(url).replace(origin, `http://127.0.0.1:${server.address().port}`), init);
+    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    try {
+      assert.deepEqual(await client.request('/api/hosts'), { ok: true });
+      assert.equal(headers.authorization, 'Bearer cli.jwt.token');
+      assert.equal(headers.cookie, undefined);
+      assert.equal(headers['cf-access-token'], undefined);
+      assert.equal(headers.origin, origin);
+    } finally {
+      globalThis.fetch = originalFetch;
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      client.close();
+    }
+  });
+});
+
+test('ProxyJump host fetches jump credentials, confirms both host keys and pins them separately', async () => {
+  await fixture(async ({ origin, seen, configPath }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
+    try {
+      assert.equal(seen.connect.host, '172.30.0.50');
+      assert.equal(seen.connect.port, 2222);
+      assert.equal(seen.connect.privateKey, 'target-key');
+      assert.equal(seen.connect.jump.host, '47.109.159.161');
+      assert.equal(seen.connect.jump.port, 22);
+      assert.equal(seen.connect.jump.password, 'jump-secret');
+      assert.equal(seen.connect.jump.expectedFingerprint, jumpFingerprint);
+      assert.equal(seen.connect.expectedFingerprint, targetFingerprint);
+      assert.deepEqual(seen.decisions, [
+        { type: 'host_key_decision', accept: true, fingerprint: jumpFingerprint },
+        { type: 'host_key_decision', accept: true, fingerprint: targetFingerprint },
+      ]);
+      const known = JSON.parse(await readFile(configPath, 'utf8')).knownHosts;
+      assert.equal(known[`${origin}|jump|47.109.159.161:22`], jumpFingerprint);
+      assert.equal(known[`${origin}|172.30.0.50:2222`], targetFingerprint);
+    } finally { channel.close(); client.close(); }
+  });
+});
+
+test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
+  await fixture(async ({ origin }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    await assert.rejects(
+      connect(client, host, { timeout: 10, 'jump-fingerprint': `SHA256:${'C'.repeat(43)}`, 'accept-new': true }, 'exec', 'hostname'),
+      /Host key changed for 跳板机/,
+    );
+    client.close();
+  });
+});

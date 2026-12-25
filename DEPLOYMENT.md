@@ -293,6 +293,14 @@ remote = true
 - **Workers Free 口径**（以 Cloudflare 官方计费为准）：Workers 100,000 请求/天、10 ms CPU/次调用、WebSocket 消息不计入 Worker 请求；Durable Objects（SQLite 后端）100,000 请求/天（入站 WS 消息按 20:1 折算）、13,000 GB-s/天 ≈ 单个长连接会话持续约 28 小时/天。当前 `acceptWebSocket()` 未使用休眠 API，长连接时长才是 Free 的主要约束，与跳数无关；单跳 ProxyJump 可在 Free 账户运行，但长期保持多个并发会话仍需关注 DO 时长配额。
 - **复用**：同一 Durable Object 内的 SFTP、进程监控与端口转发复用已建立的两层 SSH，不重复认证。
 
+### CLI 调用
+
+CLI 与网页共用同一套主机、凭据和两层 SSH 通道：直连公网、Mesh 与单跳 ProxyJump 主机均可直接执行 `exec` / `connect` / `ls` / `get` / `put`。
+
+- **GitHub OAuth 模式**：`/api/health` 返回 `authProvider: "github"`；`GET /api/cli-token` 由已登录浏览器签发 30 天有效的 CLI 专属 JWT（与 Cookie 会话 audience 隔离，随退出提升 `authRevision` 一并撤销）。`edgessh login` 通过 `/cli-auth?redirect=http://127.0.0.1:<port>/callback&state=...` 在本机回环接收令牌，仅允许 `127.0.0.1` / `localhost` 回调与随机 state；非交互环境可用 `edgessh login --token <JWT>` 或 `EDGESSH_TOKEN`。
+- **Cloudflare Access 模式**：沿用 `cloudflared access login` / `token` 与既有 Access 请求头，CLI 不变。
+- **ProxyJump**：CLI 读取 `host.jump` 并调用 `/api/hosts/{id}/jump-credentials`，在 connect 报文携带 `jump`；跳板机与目标主机密钥按 `hop` 分别确认与固化（`--jump-fingerprint` 可显式固定跳板机指纹）。
+
 ## 密钥生命周期与旧版升级
 
 - `ENCRYPTION_KEY` 的持久化来源是 **Cloudflare Worker Secrets**。Cloudflare 模式自动取得并保存 Team Domain/AUD；GitHub Client Secret 由 GitHub Actions Secret 同步到 Worker。不要保存为 Variable 或明文配置。

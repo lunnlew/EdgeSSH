@@ -338,3 +338,40 @@ test('expired sessions are rejected even with a correct signature and revision',
     .setIssuedAt(1).setExpirationTime(2).sign(key);
   await assert.rejects(currentAccount(request('/api/auth/me', `__Host-edgessh-session=${token}`), env), /过期/);
 });
+
+test('CLI token authenticates Bearer requests and is revoked with workspace sessions', async () => {
+  const runtime = environment();
+  const { cookie } = await login(runtime.env);
+  const issued = await authRoute(request('/api/cli-token', cookie), runtime.env);
+  assert.equal(issued?.status, 200);
+  const { token, username } = await issued!.json();
+  assert.equal(username, 'administrator');
+  const bearer = { Authorization: `Bearer ${token}` };
+  assert.equal((await currentAccount(request('/api/auth/me', '', bearer), runtime.env)).username, 'administrator');
+  // 浏览器 Cookie 令牌与 CLI 令牌用途隔离，不能互换。
+  const browserToken = cookie.slice('__Host-edgessh-session='.length);
+  await assert.rejects(currentAccount(request('/api/auth/me', '', { Authorization: `Bearer ${browserToken}` }), runtime.env), /CLI 登录已过期/);
+  assert.ok((await authRoute(request('/api/cli-token', cookie, bearer), runtime.env))?.ok);
+  runtime.state.auth_revision++;
+  await assert.rejects(currentAccount(request('/api/auth/me', '', bearer), runtime.env), /CLI 登录已过期/);
+});
+
+test('CLI browser authorization only redirects to a loopback callback with valid state', async () => {
+  const runtime = environment();
+  const { cookie } = await login(runtime.env);
+  const state = 'a'.repeat(32);
+  const redirect = 'http://127.0.0.1:54321/callback';
+  const response = await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${state}`, cookie), runtime.env);
+  assert.equal(response?.status, 302);
+  const location = new URL(response!.headers.get('Location')!);
+  assert.equal(location.origin, 'http://127.0.0.1:54321');
+  assert.equal(location.pathname, '/callback');
+  assert.equal(location.searchParams.get('state'), state);
+  assert.equal((await currentAccount(request('/api/auth/me', '', { Authorization: `Bearer ${location.searchParams.get('token')}` }), runtime.env)).username, 'administrator');
+  for (const bad of [`https://evil.example.com/callback`, `http://127.0.0.1:54321/other`, `http://127.0.0.1:70000/callback`]) {
+    const rejected = await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(bad)}&state=${state}`, cookie), runtime.env);
+    assert.equal(rejected?.status, 400);
+  }
+  assert.equal((await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=short`, cookie), runtime.env))?.status, 400);
+  await assert.rejects(authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${state}`), runtime.env), /请先使用 GitHub 登录/);
+});

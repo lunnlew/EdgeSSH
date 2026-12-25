@@ -1,6 +1,6 @@
 # EdgeSSH CLI
 
-让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道。需要 Node.js 22.12+，Access 登录另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
+让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」单跳 ProxyJump。需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
 
 ## 安装与登录
 
@@ -16,7 +16,9 @@ edgessh hosts
 
 `login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令通过 `cloudflared access token` 获取缓存令牌，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会复制到 CLI 配置。
 
-这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。当前版本支持 `AUTH_PROVIDER=cloudflare`，不支持 EdgeSSH 的 GitHub OAuth 登录模式。
+这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。
+
+GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...`；管理员在已登录的浏览器完成授权后，回环回调收到 CLI 专属 JWT（独立签名用途，30 天有效，退出登录即随工作区 `authRevision` 一并撤销）。令牌保存在 CLI 配置（0600），不会打印到标准输出。非交互环境可在浏览器打开 `${origin}/api/cli-token` 获取令牌后执行 `edgessh login --url <site> --token <JWT>`，或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向与随机 `state`，不开放任意跳转。
 
 令牌到期时命令直接报错，用户重新执行 `edgessh login`。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令。
 
@@ -67,11 +69,18 @@ edgessh exec "日本服务器" --accept-new -- 'uname -a'
 
 接受后会保存指纹；`--accept-new` 不接受已知主机的指纹变化。已知指纹变化需要先核实，再显式传入新指纹。支持网页保存的密码、OpenSSH 私钥和密钥链引用，沿用现有凭据解密和 SSH 认证逻辑；不会在主机列表中输出秘密，也不会把 SSH 凭据写入本地。
 
-CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点和主机指纹，文件权限为 0600（Unix）。可用 `EDGESSH_CONFIG` 指定路径。
+**Mesh 与单跳 ProxyJump**：Mesh 主机（`100.96.0.0/12`）由 Worker 的 `env.MESH.connect()` 拨号，CLI 无需额外参数。单跳 ProxyJump 主机（`edgessh hosts` 的 `jump` 字段）会同时调用 `/api/hosts/{id}/credentials` 与 `/api/hosts/{id}/jump-credentials`，在 connect 报文附带 `jump` 配置；跳板机与目标各自独立做 SSH 主机密钥确认，分别以 `${origin}|jump|${host}:${port}` 和 `${origin}|${host}:${port}` 固化指纹。可用 `--jump-fingerprint` 显式固定跳板机指纹：
 
-`edgessh logout` 清除 CLI 站点和指纹配置，**不删除 cloudflared 的共享令牌缓存，也不撤销已签发的 Access 令牌**。需要立即撤销时使用 Access 管理端的会话撤销功能，或网页原有的退出功能（会撤销整个工作区会话）。
+```sh
+edgessh hosts
+edgessh exec "内网 NAS" --jump-fingerprint 'SHA256:跳板机指纹' --fingerprint 'SHA256:目标指纹' -- 'hostname'
+```
 
-自动化环境可通过 `EDGESSH_ACCESS_TOKEN` 注入有效的用户 Access JWT；它只在进程内使用。CLI 和网页进入同一个管理员工作区，拥有相同的远端权限。
+CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点、按 origin 隔离的登录令牌和主机/跳板机指纹，文件权限为 0600（Unix）。可用 `EDGESSH_CONFIG` 指定路径。
+
+`edgessh logout` 清除 CLI 站点、令牌和指纹配置，**不删除 cloudflared 的共享令牌缓存，也不撤销已签发的 Access 令牌**。GitHub 模式下要立即撤销 CLI 令牌，在网页执行退出登录（提升 `authRevision`，同时作废浏览器与 CLI 令牌）。
+
+自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式）注入有效 JWT；它们只在进程内使用。CLI 和网页进入同一个管理员工作区，拥有相同的远端权限。
 
 ## 资源消耗与连接释放
 
@@ -99,7 +108,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 在 Agent 项目指令中加入：
 
-> 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/get/put` 处理文件。先缩小输出范围，按需查询。认证失效时提示用户手动执行 `edgessh login --url <site>`。未知指纹交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access 令牌。修改和删除远端内容遵循用户当前授权范围。
+> 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/get/put` 处理文件。先缩小输出范围，按需查询。认证失效时提示用户手动执行 `edgessh login --url <site>`。未知指纹（含跳板机指纹）交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access / CLI 令牌。修改和删除远端内容遵循用户当前授权范围。
 
 CLI 本身不带 MCP Server，也不内置 AI。Agent 使用它已有的本地命令执行工具调用即可。
 

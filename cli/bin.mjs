@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { accessToken, cloudflared, loadConfig, saveConfig, siteOrigin } from './lib/config.mjs';
+import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
 import { connect, download, execute, hostByName, sftp, terminal, upload } from './lib/operations.mjs';
 
-const help = `EdgeSSH CLI — Node.js >=22.12 and cloudflared required
+const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
-  edgessh login --url https://ssh.example.com  Open Access login and save site
+  edgessh login --url https://ssh.example.com  Open browser login and save site
   edgessh status                             Show authenticated workspace
   edgessh logout                             Forget local CLI configuration
   edgessh hosts                              List hosts (JSON, no credentials)
@@ -20,17 +20,20 @@ const help = `EdgeSSH CLI — Node.js >=22.12 and cloudflared required
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
 
-Host: exact ID or unique name. Options:
+Host: exact ID or unique name. Mesh and single-hop ProxyJump hosts are supported.
+Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
   --timeout <seconds>      Lifetime including connection (exec:60, get/put:21600, others:600)
                           get/put allow 1..86400; other commands allow 1..600
   --max-output <bytes>     Exec output limit, default 1048576, max 16777216
-  --fingerprint <SHA256:…> Verify a known fingerprint
-  --accept-new             Explicitly trust and pin a first-seen host key
+  --fingerprint <SHA256:…> Verify a known target host fingerprint
+  --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
+  --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file
+  --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
-No daemon, polling or automatic retries. Run login explicitly when Access expires.
+No daemon, polling or automatic retries. Run login explicitly when the session expires.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
@@ -41,6 +44,7 @@ try {
   const parsed = parseArgs({ allowPositionals: true, options: {
     url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
+    'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
   } });
   const options = parsed.values;
@@ -56,7 +60,9 @@ try {
     options['max-output'] = Number(options['max-output'] ?? 1024 * 1024);
     if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw new Error(`--timeout must be 1..${maxTimeout} seconds`);
     if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > 16 * 1024 * 1024) throw new Error('--max-output must be 1..16777216 bytes');
-    if (options.fingerprint && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options.fingerprint)) throw new Error('Invalid SHA256 fingerprint');
+    for (const key of ['fingerprint', 'jump-fingerprint']) {
+      if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw new Error(`Invalid ${key}`);
+    }
     const config = await loadConfig();
     if (command === 'logout') {
       await saveConfig({ knownHosts: {} });
@@ -64,33 +70,49 @@ try {
     } else {
       const origin = siteOrigin(options.url || config.origin || (() => { throw new Error('Run edgessh login --url https://ssh.example.com first'); })());
       timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), options.timeout * 1000);
-      const token = command === 'login' ? await cloudflared(['login', origin], options.timeout * 1000, controller.signal) : await accessToken(origin, controller.signal);
-      client = new Client(origin, token, controller.signal);
-      if (command === 'login' || command === 'status') {
+      const { authProvider } = await health(origin, controller.signal);
+      if (command === 'login') {
+        const token = authProvider === 'github'
+          ? (options.token || await githubBrowserLogin(origin, controller.signal, options.timeout * 1000))
+          : await cloudflared(['login', origin], options.timeout * 1000, controller.signal);
+        client = new Client(origin, token, controller.signal, authProvider === 'github' ? 'bearer' : 'access');
         const identity = await client.request('/api/auth/me');
-        if (identity.provider !== 'cloudflare') throw new Error('This CLI version requires AUTH_PROVIDER=cloudflare');
+        if (authProvider === 'github') {
+          if (identity.provider !== 'github') throw new Error('Expected GitHub login mode');
+          await saveToken(origin, token);
+        } else if (identity.provider !== 'cloudflare') throw new Error('This CLI version requires AUTH_PROVIDER=cloudflare');
         if (command === 'login') await saveConfig({ ...config, origin });
         process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
-      } else if (command === 'hosts') {
-        const { hosts } = await client.request('/api/hosts');
-        process.stdout.write(`${JSON.stringify({ hosts: hosts.map(({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint }) => ({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint })) })}\n`);
       } else {
-        const host = await hostByName(client, args[0]);
-        if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
-        const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
-        if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
-        else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
-        else {
-          const channel = await sftp(client, main);
-          let result;
-          if (command === 'get') result = await download(channel, args[1], args[2], options.force || false);
-          else if (command === 'put') result = await upload(channel, args[1], args[2], options.force || false);
+        const auth = await authFor(origin, controller.signal);
+        client = new Client(origin, auth.token, controller.signal, auth.mode);
+        if (command === 'status') {
+          const identity = await client.request('/api/auth/me');
+          process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
+        } else if (command === 'hosts') {
+          const { hosts } = await client.request('/api/hosts');
+          process.stdout.write(`${JSON.stringify({ hosts: hosts.map(({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint, jump }) => ({
+            id, name, group, host, port, username, authMethod, hasCredential, fingerprint,
+            ...(jump ? { jump } : {}),
+          })) })}\n`);
+        } else {
+          const host = await hostByName(client, args[0]);
+          if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
+          const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
+          if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
+          else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
           else {
-            const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
-            channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
-            result = await channel.until(`sftp_${action}_result`);
+            const channel = await sftp(client, main);
+            let result;
+            if (command === 'get') result = await download(channel, args[1], args[2], options.force || false);
+            else if (command === 'put') result = await upload(channel, args[1], args[2], options.force || false);
+            else {
+              const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
+              channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
+              result = await channel.until(`sftp_${action}_result`);
+            }
+            process.stdout.write(`${JSON.stringify(result)}\n`);
           }
-          process.stdout.write(`${JSON.stringify(result)}\n`);
         }
       }
     }

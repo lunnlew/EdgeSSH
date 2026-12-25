@@ -146,7 +146,7 @@ export default {
         return corsResponse(corsPreflightResponse());
       }
       if (url.pathname === '/api/health' && request.method === 'GET') {
-        return corsResponse(secureResponse(Response.json({ status: 'ok', runtime: 'cloudflare-workers', ssh: true }, { headers: { 'Cache-Control': 'no-store' } })));
+        return corsResponse(secureResponse(Response.json({ status: 'ok', runtime: 'cloudflare-workers', ssh: true, authProvider: authProvider(env) }, { headers: { 'Cache-Control': 'no-store' } })));
       }
       const authentication = await authRoute(request, env);
       if (authentication) return secureResponse(authentication);

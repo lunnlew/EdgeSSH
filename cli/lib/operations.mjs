@@ -12,25 +12,43 @@ export async function hostByName(client, selector) {
 }
 export async function connect(client, host, options, mode, command) {
   const key = `${client.origin}|${host.host}:${host.port}`;
+  const jump = host.jump;
+  const jumpKey = jump ? `${client.origin}|jump|${jump.host}:${jump.port}` : undefined;
   const config = await loadConfig();
   const pinned = options.fingerprint || config.knownHosts?.[key] || host.fingerprint || undefined;
-  const credential = await client.request(`/api/hosts/${host.id}/credentials`, {});
+  const jumpPinned = jump ? (options['jump-fingerprint'] || config.knownHosts?.[jumpKey] || jump.fingerprint || undefined) : undefined;
+  const [credential, jumpCredential] = await Promise.all([
+    client.request(`/api/hosts/${host.id}/credentials`, {}),
+    jump ? client.request(`/api/hosts/${host.id}/jump-credentials`, {}) : Promise.resolve({}),
+  ]);
   const ticket = await client.request('/api/session', {});
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
     type: 'connect', host: host.host, port: host.port, username: host.username, authMethod: host.authMethod,
     ...credential, cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
     term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
+    ...(jump ? { jump: {
+      host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
+      ...jumpCredential, ...(jumpPinned ? { expectedFingerprint: jumpPinned } : {}),
+    } } : {}),
     ...(mode ? { mode } : {}), ...(command ? { command } : {}), timeoutMs: options.timeout * 1000,
   });
   const trust = async message => {
     if (message.type !== 'host_key') return;
-    if (pinned && message.fingerprint !== pinned || message.expectedFingerprint && message.expectedFingerprint !== message.fingerprint) throw new Error(`Host key changed for ${host.name}: ${message.fingerprint}`);
-    if (!pinned && !options['accept-new']) throw new Error(`Unknown host key for ${host.name}: ${message.fingerprint}. Verify it and pass --fingerprint <SHA256:...>, or explicitly use --accept-new`);
+    const isJump = message.hop === 'jump';
+    const expected = isJump ? jumpPinned : pinned;
+    const label = isJump ? `跳板机 ${jump.host}:${jump.port} (${host.name})` : host.name;
+    const knownKey = isJump ? jumpKey : key;
+    if (expected && message.fingerprint !== expected || message.expectedFingerprint && message.expectedFingerprint !== message.fingerprint) {
+      throw new Error(`Host key changed for ${label}: ${message.fingerprint}`);
+    }
+    if (!expected && !options['accept-new']) {
+      throw new Error(`Unknown host key for ${label}: ${message.fingerprint}. Verify it and pass ${isJump ? '--jump-fingerprint' : '--fingerprint'} <SHA256:...>, or explicitly use --accept-new`);
+    }
     if (!message.trusted) channel.send({ type: 'host_key_decision', accept: true, fingerprint: message.fingerprint });
-    // Never store SSH passwords, keys or Access tokens in this config.
+    // Never store SSH passwords, keys or login tokens in this config.
     const current = await loadConfig();
-    current.knownHosts = { ...current.knownHosts, [key]: message.fingerprint };
+    current.knownHosts = { ...current.knownHosts, [knownKey]: message.fingerprint };
     await saveConfig(current);
   };
   await channel.until('ready', trust);

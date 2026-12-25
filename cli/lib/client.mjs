@@ -68,10 +68,12 @@ export class Channel {
   }
 }
 export class Client {
-  constructor(origin, token, signal) {
+  constructor(origin, token, signal, mode = 'access') {
     this.origin = origin;
     this.signal = signal;
-    this.headers = { Origin: origin, Cookie: `CF_Authorization=${token}`, 'cf-access-token': token };
+    this.headers = mode === 'bearer'
+      ? { Origin: origin, Authorization: `Bearer ${token}` }
+      : { Origin: origin, Cookie: `CF_Authorization=${token}`, 'cf-access-token': token };
     this.channels = [];
   }
   async request(path, body) {
@@ -83,9 +85,9 @@ export class Client {
     });
     if (response.status >= 300 && response.status < 400 || response.status === 401 || response.status === 403) {
       await response.body?.cancel();
-      throw new Error('Access login is required or expired; run edgessh login --url <site>');
+      throw new Error('Login is required or expired; run edgessh login --url <site>');
     }
-    if (!response.headers.get('content-type')?.includes('application/json')) { await response.body?.cancel(); throw new Error('Expected an EdgeSSH JSON response; check the site URL and Access policy'); }
+    if (!response.headers.get('content-type')?.includes('application/json')) { await response.body?.cancel(); throw new Error('Expected an EdgeSSH JSON response; check the site URL and login mode'); }
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
     return result;

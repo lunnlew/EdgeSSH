@@ -55,7 +55,7 @@
 
 ## CLI / Agent 调用
 
-本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，使用 Cloudflare Access 浏览器登录并复用令牌。需要先部署本次代码并安装 Node.js 22.12+ 与 cloudflared。
+本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，支持直连公网、Cloudflare Mesh 与单跳 ProxyJump 主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权签发 CLI 令牌，`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
 
 ```sh
 npm --prefix cli ci
@@ -66,7 +66,7 @@ edgessh exec "主机名" --json -- 'uname -a'
 edgessh get "主机名" /var/log/app.log ./app.log
 ```
 
-支持交互终端、目录查看、上传下载、创建目录、重命名和删除。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。安装、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、上传下载、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取跳板机凭据、分别确认并固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定跳板机指纹）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 

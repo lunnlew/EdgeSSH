@@ -1,13 +1,13 @@
 import type { Env } from '../types.ts';
 import { authProvider } from './auth-provider.ts';
-import { githubCallback, githubLogin, clearGithubCookies } from './github-auth.ts';
+import { githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenResponse } from './github-auth.ts';
 import { json } from './http.ts';
 import { currentAccount } from './auth.ts';
 import { revokeWorkspaceSessions, workspaceState } from './workspace.ts';
 
 export async function authRoute(request: Request, env: Env): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!['/auth/login', '/auth/callback', '/api/auth/logout'].includes(path)) return null;
+  if (!['/auth/login', '/auth/callback', '/api/auth/logout', '/api/cli-token', '/cli-auth'].includes(path)) return null;
   const provider = authProvider(env);
   if (path === '/api/auth/logout') {
     if (request.method !== 'POST') return json({ error: '请使用 POST 退出登录。' }, 405);
@@ -18,9 +18,12 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
   }
   if (request.method !== 'GET') return json({ error: 'Method not allowed' }, 405);
   if (provider === 'github') {
+    if (path === '/api/cli-token') return await cliTokenResponse(request, env);
+    if (path === '/cli-auth') return await cliAuthPage(request, env);
     return path === '/auth/login' ? await githubLogin(request, env) : await githubCallback(request, env);
   }
   // Cloudflare 模式不接受 GitHub 回调或会话；登录入口由域名前的 Access 网关处理。
+  if (path === '/api/cli-token' || path === '/cli-auth') return json({ error: '当前未启用 GitHub 登录。' }, 404);
   return path === '/auth/login' ? new Response(null, { status: 302, headers: { Location: '/', 'Cache-Control': 'no-store' } })
     : json({ error: '当前未启用 GitHub 登录。' }, 404);
 }

@@ -1,7 +1,8 @@
 import { base64url, jwtVerify, SignJWT, type JWTPayload } from 'jose';
 import type { Env } from '../types.ts';
-import { APIError, apiFailure } from './http.ts';
+import { APIError, apiFailure, json } from './http.ts';
 import { secureResponse } from '../http-security.ts';
+import { authProvider } from './auth-provider.ts';
 import { workspaceState } from './workspace.ts';
 import { encryptionKeyBytes } from './crypto.ts';
 
@@ -132,6 +133,19 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
 
 export async function githubAccount(request: Request, env: Env, authRevision: number): Promise<{ username: string }> {
   const settings = config(env);
+  const authorization = request.headers.get('Authorization');
+  if (authorization) {
+    const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(authorization);
+    if (!match) throw new APIError('CLI 登录凭据无效，请重新运行 edgessh login。', 401);
+    try {
+      const payload = await verify(settings, 'cli-session', match[1]);
+      if (payload.sub !== settings.GH_ADMIN_ID || typeof payload.username !== 'string'
+        || payload.revision !== authRevision) throw new Error('Invalid identity');
+      return { username: payload.username };
+    } catch {
+      throw new APIError('CLI 登录已过期，请重新运行 edgessh login。', 401);
+    }
+  }
   const token = cookie(request, sessionCookie);
   if (!token) throw new APIError('请先使用 GitHub 登录。', 401);
   try {
@@ -142,6 +156,47 @@ export async function githubAccount(request: Request, env: Env, authRevision: nu
   } catch {
     throw new APIError('登录已过期，请重新登录。', 401);
   }
+}
+
+// 已登录的管理员可签发独立的 CLI 令牌；退出登录会提升 authRevision，同时作废浏览器与 CLI 令牌。
+export async function cliTokenResponse(request: Request, env: Env): Promise<Response> {
+  const settings = config(env);
+  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
+  if (new URL(request.url).origin !== settings.APP_ORIGIN) throw new APIError('请从配置的正式入口登录。', 400);
+  const workspace = await workspaceState(env);
+  const identity = await githubAccount(request, env, workspace.authRevision);
+  const token = await sign(settings, 'cli-session', {
+    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision,
+  }, sessionSeconds);
+  return json({ token, username: identity.username, expiresIn: sessionSeconds });
+}
+
+// 浏览器授权页：只允许把一次性 CLI 令牌回传到本机回环回调地址，避免开放重定向。
+export async function cliAuthPage(request: Request, env: Env): Promise<Response> {
+  const settings = config(env);
+  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
+  const url = new URL(request.url);
+  if (url.origin !== settings.APP_ORIGIN) throw new APIError('请从配置的正式入口登录。', 400);
+  const workspace = await workspaceState(env);
+  const identity = await githubAccount(request, env, workspace.authRevision);
+  const redirect = url.searchParams.get('redirect') ?? '';
+  const state = url.searchParams.get('state') ?? '';
+  const match = /^http:\/\/(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})\/callback$/.exec(redirect);
+  if (!match || Number(match[1]) > 65535 || !/^[A-Za-z0-9_-]{16,128}$/.test(state)) {
+    return secureResponse(new Response('<h1>CLI 授权链接无效</h1><p>请在终端重新运行 edgessh login 获取新链接。</p>', {
+      status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    }));
+  }
+  const token = await sign(settings, 'cli-session', {
+    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision,
+  }, sessionSeconds);
+  const target = new URL(redirect);
+  target.searchParams.set('state', state);
+  target.searchParams.set('token', token);
+  return secureResponse(new Response(null, {
+    status: 302,
+    headers: { Location: target.toString(), 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
+  }));
 }
 
 export function clearGithubCookies(response: Response): Response {
