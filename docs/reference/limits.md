@@ -9,8 +9,8 @@
 | SSH | SSH 2.0、交互式 Shell、PTY、窗口尺寸同步、Keepalive |
 | 密钥交换 | `mlkem768x25519-sha256`（运行时支持时优先）、`curve25519-sha256`、`ecdh-sha2-nistp256`；支持 strict KEX 与服务端发起的会话内 Rekey（重新校验主机密钥） |
 | 密码认证 | password 与单密码提示 keyboard-interactive |
-| 私钥 | 未加密 OpenSSH Ed25519、RSA、ECDSA P-256/P-384/P-521 |
-| 加密私钥 | OpenSSH 新格式（`-----BEGIN OPENSSH PRIVATE KEY-----`），bcrypt KDF + aes128/192/256-ctr/cbc，口令经 AES-256-GCM 加密存入 D1 |
+| 私钥 | OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA、ECDSA P-256/P-384/P-521 |
+| 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
 | 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB |
 | 目录 | 浏览、新建、重命名、删除空目录 |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
@@ -22,7 +22,8 @@
 
 ## 暂不支持
 
-- PEM 或 PKCS#8 私钥。
+- 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
+- P-256/P-384/P-521 以外的 ECDSA 曲线。
 - SSH Agent。
 - 多因素或多轮 keyboard-interactive。
 - 多跳 ProxyJump（仅支持单跳公网跳板机）。

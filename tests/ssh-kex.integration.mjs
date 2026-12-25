@@ -120,6 +120,7 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
   );
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-kex-'));
   const key = join(directory, 'user-key');
+  const pemKey = join(directory, 'user-pem-key');
   const hostKey = join(directory, 'host-key');
   let mf;
   try {
@@ -173,15 +174,20 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       await mf.ready;
     }
     for (const path of [key, hostKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
-    await writeFile(join(directory, 'authorized_keys'), `restrict ${await readFile(`${key}.pub`, 'utf8')}`);
+    execFileSync('ssh-keygen', ['-q', '-t', 'rsa', '-b', '2048', '-N', '', '-f', pemKey]);
+    execFileSync('ssh-keygen', ['-q', '-p', '-m', 'PKCS8', '-P', '', '-N', '', '-f', pemKey]);
+    await writeFile(join(directory, 'authorized_keys'),
+      `restrict ${await readFile(`${key}.pub`, 'utf8')}restrict ${await readFile(`${pemKey}.pub`, 'utf8')}`);
     const privateKey = await readFile(key, 'utf8');
+    const pemPrivateKey = await readFile(pemKey, 'utf8');
+    assert.match(pemPrivateKey, /BEGIN PRIVATE KEY/);
     const hostBlob = Buffer.from((await readFile(`${hostKey}.pub`, 'utf8')).trim().split(/\s+/)[1], 'base64');
     const fingerprint = `SHA256:${createHash('sha256').update(hostBlob).digest('base64').replace(/=+$/, '')}`;
 
-    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000) {
+    async function connect(server, expectedFingerprint = fingerprint, command = "printf 'edgessh-kex-ok'", timeoutMs = 10_000, keyOverride = privateKey) {
       const config = parseConnectMessage({
         type: 'connect', host: '127.0.0.1', port: server.port,
-        username: userInfo().username, authMethod: 'publickey', privateKey,
+        username: userInfo().username, authMethod: 'publickey', privateKey: keyOverride,
         expectedFingerprint, mode: 'exec', command, timeoutMs,
       });
       if (mf) {
@@ -275,6 +281,18 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
         } finally { await server.close(); }
       });
     }
+    await t.test('authenticates with a PKCS#8 PEM private key', async () => {
+      const server = await startOpenSSH(directory, [legacy[0]]);
+      try {
+        const result = await connect(server, fingerprint, "printf 'edgessh-pem-ok'", 10_000, pemPrivateKey);
+        assert.equal(result.code, 1000, JSON.stringify(result.messages));
+        assert.equal(result.messages.some(message => message.type === 'error'), false);
+        assert.deepEqual(result.messages.find(message => message.type === 'exec_result'), { type: 'exec_result', exitCode: 0, signal: null });
+        const stdout = result.messages.filter(message => message.type === 'exec_output' && message.stream === 'stdout')
+          .map(message => Buffer.from(message.data, 'base64').toString()).join('');
+        assert.equal(stdout, 'edgessh-pem-ok');
+      } finally { await server.close(); }
+    });
     await t.test('hybrid still rejects a changed host key before authentication', {
       skip: !nativeHybrid || !serverSupportsHybrid ? 'requires OpenSSH 9.9+ and a runtime with native ML-KEM' : false,
     }, async () => {

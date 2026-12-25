@@ -39,7 +39,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 
 ## 认证方式
 
-支持密码、单密码提示的 keyboard-interactive，以及 OpenSSH 新格式私钥（含带 passphrase 的 bcrypt + AES-CTR/CBC 加密私钥，Ed25519 / RSA / ECDSA）。更复杂的 MFA、多轮键盘交互、SSH Agent 和 PEM/PKCS#8 私钥暂不支持。
+支持密码、单密码提示的 keyboard-interactive，以及 OpenSSH 新格式与 PEM / PKCS#8 私钥（含带口令的加密私钥，Ed25519 / RSA / ECDSA）。更复杂的 MFA、多轮键盘交互和 SSH Agent 暂不支持。
 
 交互终端在连续 30 分钟无输入、无 PTY 输出且无窗口变化时会由服务端自动断开，以控制 Workers Free 配额；心跳不计入活动，CLI `exec` / SFTP 不受影响。
 

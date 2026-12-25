@@ -7,6 +7,7 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { decryptHost, encryptHost } from '../src/accounts/crypto.ts';
 import { MISSING_SSH_KEYGEN, encryptedKeyFixture, hasSshKeygen } from './fixtures/encrypted-keys.ts';
+import { pemKeyFixture } from './fixtures/pem-keys.ts';
 
 const bundle = await build({
   stdin: { contents: `export * from './src/accounts/keychain.ts'; export * from './src/accounts/hosts.ts';
@@ -295,4 +296,16 @@ test('未加密私钥导出时不带口令字段', async (context) => {
   assert.match(exported.privateKey, /^-----BEGIN OPENSSH PRIVATE KEY-----/);
   assert.equal('passphrase' in exported, false);
   assert.equal(f.keyInfoCalls.length, 0);
+});
+
+test('密钥链接受 PEM / PKCS#8 私钥并沿用 DO 口令校验', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const key = pemKeyFixture('ed25519Pkcs8Encrypted');
+  const created = await f.request('POST', '', { name: 'PKCS#8 密钥', privateKey: key.pem, passphrase: key.passphrase });
+  const { key: saved } = await created.json();
+  assert.equal(saved.fingerprint, key.fingerprint);
+  assert.equal(f.keyInfoCalls.length, 1);
+  assert.equal((await readKeychainKey(f.env, 'owner', saved.id)).privateKey, key.pem.trim());
+  await assert.rejects(f.request('POST', '', { name: '错误口令', privateKey: key.pem, passphrase: 'definitely-wrong' }), /私钥口令不正确/);
+  await assert.rejects(f.request('POST', '', { name: '错误格式', privateKey: 'not a key', passphrase: 'x' }), /仅支持 OpenSSH、PEM 或 PKCS#8/);
 });

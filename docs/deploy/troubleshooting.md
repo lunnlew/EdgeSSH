@@ -67,9 +67,16 @@
 
 ## 私钥认证失败
 
-支持 OpenSSH 新格式（`-----BEGIN OPENSSH PRIVATE KEY-----`）的 Ed25519、RSA、ECDSA P-256/P-384/P-521 私钥；带 passphrase 的加密私钥需填写「私钥口令」，服务端使用 bcrypt KDF 解密并支持 aes128/192/256-ctr/cbc。不支持：
+支持的密钥类型为 Ed25519、RSA、ECDSA P-256/P-384/P-521，私钥格式包括：
 
-- PEM 或 PKCS#8 私钥（如 `BEGIN ENCRYPTED PRIVATE KEY`）。
+- OpenSSH 新格式（`-----BEGIN OPENSSH PRIVATE KEY-----`）：带口令的加密私钥使用 bcrypt KDF + aes128/192/256-ctr/cbc。
+- PKCS#1 RSA（`-----BEGIN RSA PRIVATE KEY-----`）与 SEC1 EC（`-----BEGIN EC PRIVATE KEY-----`）。
+- PKCS#8（`-----BEGIN PRIVATE KEY-----`）与加密 PKCS#8（`-----BEGIN ENCRYPTED PRIVATE KEY-----`，PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）。
+
+带口令的加密私钥需填写「私钥口令」。不支持：
+
+- 旧式 OpenSSL 加密 PEM（带 `Proc-Type` / `DEK-Info` 头，EVP_BytesToKey）；请先执行 `openssl pkcs8 -topk8 -v2 aes-256-cbc` 转成加密 PKCS#8。
+- P-256/P-384/P-521 以外的 ECDSA 曲线。
 - SSH Agent。
 - 需要多轮交互的 MFA 登录。
 

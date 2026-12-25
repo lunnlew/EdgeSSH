@@ -158,7 +158,7 @@ export class Keychain extends EventTarget {
     this.dialog.querySelector<HTMLElement>('[role="alert"]')!.hidden = true;
     this.dialog.querySelector('[data-key-help]')!.textContent = this.editing
       ? '私钥留空保留原值；更换私钥时请更新公钥或将公钥留空。'
-      : '支持未加密与带口令的 OpenSSH 私钥 · 公钥留空时自动提取 · 私钥加密保存。';
+      : '支持未加密与带口令的 OpenSSH、PEM、PKCS#8 私钥 · 公钥留空时自动提取 · 私钥加密保存。';
     this.dialog.showModal(); this.field('name').focus();
   }
 

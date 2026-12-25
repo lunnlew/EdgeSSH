@@ -180,7 +180,7 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 
 ### 密钥链
 
-- 直接粘贴或上传未设口令的 OpenSSH Ed25519 / RSA / ECDSA 私钥；也可点击「生成」将 Ed25519 公私钥填入输入框，确认后保存
+- 直接粘贴或上传未设口令的 OpenSSH / PEM / PKCS#8 Ed25519 / RSA / ECDSA 私钥；也可点击「生成」将 Ed25519 公私钥填入输入框，确认后保存
 - 公钥可填写并校验，也可从私钥自动提取；支持复制公钥和按需下载私钥
 - 私钥加密保存在 D1，列表不返回私钥；主机只保存密钥引用，连接时由 Worker 解密
 - 同一密钥可用于多台主机，以及终端、文件管理和端口转发；仍被主机引用时不可删除
@@ -205,7 +205,7 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 - UTF-8 / GB18030 / Big5
 - 密码认证
 - keyboard-interactive
-- OpenSSH 私钥认证
+- OpenSSH / PEM / PKCS#8 私钥认证
 
 ![EdgeSSH 终端命令工作流](docs/images/showcase/03-terminal-command-workflow.png)
 
@@ -593,9 +593,9 @@ Random Encryption Key
 | SCP | ❌ |
 | ProxyJump (单跳公网跳板机) | ✅ |
 | SSH Agent | ❌ |
-| Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC） |
+| Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
 
-加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc，Ed25519 / RSA / ECDSA），口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 PEM `BEGIN ENCRYPTED PRIVATE KEY`（PKCS#8）与 SSH Agent。
+加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）与 SSH Agent。
 
 单一管理员工作区,最多可以保存 **200 台主机**。
 

@@ -55,6 +55,9 @@ function describeFailure(message: ServerMessage): string {
   if (lower.includes('incorrect private key passphrase') || lower.includes('bad password')) {
     return '私钥口令不正确：请检查「私钥口令」是否填写无误。';
   }
+  if (lower.includes('provide its passphrase')) {
+    return '私钥已加密：请填写「私钥口令」。';
+  }
   if (lower.includes('private key') || lower.includes('unsupported')) {
     return `凭据格式不正确：${raw}`;
   }
