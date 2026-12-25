@@ -10,7 +10,7 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输/增量同步、通用 TCP / SOCKS5 隧道、SFTP 元数据操作和反向端口转发（`forwarded-tcpip`）支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输/增量同步、通用 TCP / SOCKS5 隧道、SFTP 元数据操作、反向端口转发（`forwarded-tcpip`）和 SSH Agent 认证支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -98,6 +98,20 @@ edgessh exec HOST_ID --json --timeout 120 --max-output 2097152 -- 'tail -n 200 /
 - CLI、认证、超时和输出上限错误返回 1；`--json` 时 stderr 为 `{"error":"..."}`。
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。
 - SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
+
+### SSH Agent 认证（--agent）
+
+CLI **0.9.0+** 和配套服务端支持用本机 SSH agent 完成公钥认证，私钥不发送给 EdgeSSH：
+
+```sh
+edgessh exec HOST_ID --agent --json -- 'uname -a'
+edgessh get HOST_ID --agent --agent-key 'SHA256:...' /var/log/app.log ./app.log
+edgessh exec HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock -- 'hostname'
+```
+
+- `--agent` 默认连接 `$SSH_AUTH_SOCK`（Windows 使用 `\\.\pipe\openssh-ssh-agent`）；可用 `--agent-socket <path>` 指定其他 agent 路径。agent 中只有 1 个受支持原始 key 时自动使用，多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 选定，避免误用。
+- 支持 Ed25519、RSA（`rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1 签名）和 ECDSA P-256/P-384/P-521 原始 key；agent 中的证书 key 与其他类型会被忽略。Worker 只发送待签名的 `publickey` 认证数据，CLI 会核对其中的用户名、服务、算法和公钥必须与当前连接/所选 key 一致后，才调用本机 agent 签名。
+- 使用 `--agent` 时该次连接**不读取/不发送**主机保存的密码或私钥凭据；也不写入主机记录。`--agent` 可用于 exec/connect/文件/同步/转发等主机命令，但**暂不支持 ProxyJump 主机**（按服务器配置选择代理），网页终端不支持；需要交互 MFA 时使用 `edgessh connect --agent`（非交互命令会明确失败）。Web 端仍只支持密码或保存的私钥；agent 解锁/确认由本机 SSH agent 处理。
 
 ### 文件管理
 
@@ -236,7 +250,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 | 项目 | 行为 |
 | --- | --- |
-| 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access |
+| 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（不支持 ProxyJump 主机与网页端） |
 | 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/sync/forward 默认 21600 秒（get/put/sync 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |

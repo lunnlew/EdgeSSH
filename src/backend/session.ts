@@ -280,6 +280,13 @@ export class SSHSession {
     resolve: (responses: string[] | null) => void;
   } | null = null;
   private nextAuthPromptId = 0;
+  private pendingAgentSign: {
+    id: string;
+    timeout: ReturnType<typeof setTimeout>;
+    resolve: (signature: string) => void;
+    reject: (error: Error) => void;
+  } | null = null;
+  private nextAgentSignId = 0;
   private pendingChannelRequest: 'pty' | 'shell' | 'exec' | null = null;
   private nextChannelID = 1;
   private sftpChannel: SSHChannel | null = null;
@@ -1041,6 +1048,29 @@ export class SSHSession {
       pending.resolve(value.accept);
       return;
     }
+    if (value.type === 'agent_sign_response') {
+      const pending = this.pendingAgentSign;
+      if (!pending || value.id !== pending.id) throw new Error('Invalid SSH agent signature response');
+      this.pendingAgentSign = null;
+      clearTimeout(pending.timeout);
+      if (value.error !== undefined) {
+        pending.reject(new SSHAuthDefectError(typeof value.error === 'string' && value.error ? value.error.slice(0, 512) : 'SSH agent signing failed'));
+        return;
+      }
+      if (typeof value.signature !== 'string' || value.signature.length === 0 || value.signature.length > 44 * 1024
+        || value.signature.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.signature)) {
+        pending.reject(new SSHAuthDefectError('Invalid SSH agent signature'));
+        return;
+      }
+      let decodedLength = 0;
+      try { decodedLength = atob(value.signature).length; } catch { decodedLength = 0; }
+      if (decodedLength < 10 || decodedLength > 32 * 1024) {
+        pending.reject(new SSHAuthDefectError('Invalid SSH agent signature'));
+        return;
+      }
+      pending.resolve(value.signature);
+      return;
+    }
     if (value.type === 'ping') {
       this.sendJson({ type: 'pong' });
       return;
@@ -1074,6 +1104,12 @@ export class SSHSession {
     this.idleTimer = null;
     this.failReady(new Error('SSH session closed'));
     this.clearEphemeralKeys();
+    if (this.pendingAgentSign) {
+      clearTimeout(this.pendingAgentSign.timeout);
+      const pending = this.pendingAgentSign;
+      this.pendingAgentSign = null;
+      pending.reject(new SSHAuthDefectError('SSH session closed'));
+    }
     this.deferredOutbound = [];
     this.deferredOutboundBytes = 0;
     this.deferOutbound = false;
@@ -1661,10 +1697,17 @@ export class SSHSession {
       if (this.authRequestSent) throw new Error('Duplicate SSH user authentication service acceptance');
       const request = this.config.authMethod === 'publickey'
         ? await SSHAuth.buildPublicKeyAuthRequest(this.config.username, this.config.privateKey!, this.sessionId!, this.serverSigAlgs, this.config.keyPassphrase, this.config.certificate)
-        : SSHAuth.buildPasswordAuthRequest(this.config.username, this.config.password!);
+        : this.config.authMethod === 'agent'
+          ? await SSHAuth.buildAgentPublicKeyAuthRequest(
+            this.config.username, this.config.agentPublicKey!, this.sessionId!, this.serverSigAlgs,
+            (algorithm, dataToSign) => this.requestAgentSignature(algorithm, dataToSign),
+          )
+          : SSHAuth.buildPasswordAuthRequest(this.config.username, this.config.password!);
+      if (this.phase === 'closed') return;
       this.authRequestSent = true;
       // 私钥与口令一经使用即从内存清除，避免后续交互期间泄漏。
       if (this.config.authMethod === 'publickey') { this.config.privateKey = undefined; this.config.keyPassphrase = undefined; this.config.certificate = undefined; }
+      else if (this.config.authMethod === 'agent') { this.config.agentPublicKey = undefined; }
       await this.sendEncrypted(request);
       return;
     }
@@ -1704,6 +1747,7 @@ export class SSHSession {
       this.config.password = undefined;
       this.config.privateKey = undefined;
       this.config.certificate = undefined;
+      this.config.agentPublicKey = undefined;
       if (this.config.mode === 'forward' || this.config.mode === 'tunnel' || this.config.mode === 'sftp') {
         this.phase = 'ready';
         this.markTransportReady();
@@ -1721,6 +1765,7 @@ export class SSHSession {
     if (type === SSH_MSG_USERAUTH_FAILURE) {
       if (!this.authRequestSent) throw new Error('SSH authentication failed before credentials were sent');
       const { methods, partialSuccess } = this.validateAuthFailure(payload);
+      this.config.agentPublicKey = undefined;
       if (partialSuccess) {
         if (methods.includes('keyboard-interactive')) {
           if (this.keyboardInteractiveRounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS) {
@@ -1748,6 +1793,28 @@ export class SSHSession {
       this.config.password = undefined;
       throw new SSHAuthDefectError('SSH authentication failed');
     }
+  }
+
+  private async requestAgentSignature(algorithm: string, dataToSign: Uint8Array): Promise<string> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new SSHAuthDefectError('SSH agent authentication requires the CLI connection');
+    }
+    if (this.pendingAgentSign) throw new Error('Duplicate SSH agent signature request');
+    const id = String(++this.nextAgentSignId);
+    this.status('auth_agent', 'Requesting SSH agent signature');
+    return await new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (this.pendingAgentSign?.id !== id) return;
+        this.pendingAgentSign = null;
+        reject(new SSHAuthDefectError('SSH agent signature request timed out'));
+      }, 60_000);
+      this.pendingAgentSign = { id, timeout, resolve, reject };
+      const encodedData = this.base64(dataToSign);
+      this.sendJson({
+        type: 'agent_sign', id, algorithm, key: this.config.agentPublicKey,
+        data: `${encodedData}${'='.repeat((4 - (encodedData.length % 4)) % 4)}`,
+      });
+    });
   }
 
   private async promptKeyboardInteractive(challenge: KeyboardInteractiveChallenge): Promise<string[] | null> {

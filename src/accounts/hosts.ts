@@ -132,6 +132,7 @@ function parseJumpChain(j: Record<string, unknown>, depth = 0): JumpConnectionCo
     throw new Error('Invalid jump host configuration');
   }
   const parsed = parseConnectMessage(toJumpConnectInput(j));
+  if (parsed.authMethod === 'agent') throw new Error('SSH agent authentication is not supported with jump hosts');
   if (parsed.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
   if (depth === 0) {
     if (isInternalTarget(parsed.host) || isMeshAddress(parsed.host)) throw new Error('The first jump host must be a public address');
@@ -140,7 +141,8 @@ function parseJumpChain(j: Record<string, unknown>, depth = 0): JumpConnectionCo
   }
   const nested = j.jump !== undefined ? parseJumpChain(j.jump as Record<string, unknown>, depth + 1) : undefined;
   return {
-    host: parsed.host, port: parsed.port, username: parsed.username, authMethod: parsed.authMethod,
+    host: parsed.host, port: parsed.port, username: parsed.username,
+    authMethod: parsed.authMethod as 'password' | 'publickey',
     ...(parsed.password !== undefined ? { password: parsed.password } : {}),
     ...(parsed.privateKey !== undefined ? { privateKey: parsed.privateKey } : {}),
     ...(parsed.certificate !== undefined ? { certificate: parsed.certificate } : {}),
@@ -232,7 +234,7 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
     group: text(body, 'group', 40, '个人').trim() || '个人',
     host: connection.host, port: connection.port, username: connection.username,
-    authMethod: connection.authMethod, password: connection.password, privateKey: connection.privateKey,
+    authMethod: connection.authMethod as 'password' | 'publickey', password: connection.password, privateKey: connection.privateKey,
     certificate: connection.certificate,
     keychainId: connection.keychainId,
     keyPassphrase: connection.keyPassphrase,

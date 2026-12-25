@@ -10,6 +10,7 @@
 | 密钥交换 | `mlkem768x25519-sha256`（运行时支持时优先）、`curve25519-sha256`、`ecdh-sha2-nistp256`；支持 strict KEX 与服务端发起的会话内 Rekey（重新校验主机密钥） |
 | 密码认证 | password 与 keyboard-interactive：支持单密码提示自动复用、多轮交互与 MFA（partial success）；网页终端、连接测试、端口转发与 CLI `connect` 提供交互提示 |
 | 私钥 | OpenSSH、PEM 或 PKCS#8 的 Ed25519、RSA、ECDSA P-256/P-384/P-521 |
+| SSH Agent | CLI `--agent` 通过本机 SSH agent 完成公钥认证（`--agent-socket`、`--agent-key`；`SSH_AUTH_SOCK` 或 Windows OpenSSH agent 管道）；Worker 只收公钥与签名结果，私钥不离开本机；仅支持原始 Ed25519 / RSA SHA-2 / ECDSA P-256/384/521 key，不支持 ProxyJump 与 agent 证书 key |
 | 加密私钥 | OpenSSH 新格式（bcrypt KDF + aes128/192/256-ctr/cbc）、PKCS#8（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC）；口令经 AES-256-GCM 加密存入 D1 |
 | SSH 证书 | 用户证书：OpenSSH Ed25519、RSA、ECDSA P-256/P-384/P-521，证书内嵌公钥须与私钥匹配；主机证书：在主机或跳板机配置 CA 公钥后校验 OpenSSH 主机证书（Ed25519、ECDSA P-256/P-384/P-521、RSA SHA-2 CA），校验 CA 签名、有效期、主机名 principal 与 critical options，拒绝 RSA SHA-1 证书签名 |
 | 文件 | SFTP v3，单文件上传上限为 2 GiB，下载上限为 64 MiB；网页与 CLI 支持中断续传与自动重试 |
@@ -28,7 +29,6 @@
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
-- SSH Agent。
 - UDP 转发。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令。
 - SSH 压缩。
@@ -52,6 +52,7 @@
 - CLI 通用 TCP / SOCKS5 转发：`edgessh forward <host> -L <localPort>:<targetHost>:<targetPort>` 可重复，`--socks5 <port>` 启动本地 SOCKS5（仅无认证 CONNECT，不支持 BIND/UDP），两种监听都只绑定 `127.0.0.1`。所有本地连接经主 SSH WebSocket 的 `tunnel` 模式与 SSH `direct-tcpip` 通道转发，由远端 SSH 服务器发起目标连接；因此目标可达性与 `AllowTcpForwarding` / `PermitOpen` 等限制由 SSH 服务器决定，Worker 不会像直连主机那样对隧道目标再做公网/私网 SSRF 校验（只有已认证的管理员 CLI 能创建通道，目标主机/端口仍会校验格式，会话复用同一条到 SSH 服务器的出站 TCP 连接）。每会话最多 24 个并发隧道通道，双向各 1 MiB 窗口并通过 ACK 流控限制 Durable Object 内存；每个 32 KiB 数据帧与 ACK 都作为主 WebSocket 消息传输，会计入 Workers Free 的入站消息折算、DO CPU 与会话活跃时长；命令在前台运行，Ctrl+C 或 `--timeout`（默认 21600 秒，范围 1..86400）结束，期间整个 SSH/DO 会话持续计入 Workers Free duration 配额，断线会关闭已建立的本地 TCP 连接。大流量隧道建议使用目标服务器已有工具或非免费账户。网页端仍只提供 HTTP 端口转发，不提供本地 TCP/SOCKS 监听或反向转发界面。
 - CLI 反向端口转发：`edgessh forward <host> -R [bindAddress:]remotePort:localHost:localPort` 可重复；`bindAddress` 默认 `127.0.0.1`，IPv6 使用方括号，`remotePort` 可为 `0` 由 SSH 服务器分配并在启动 JSON 的 `remote[].port` 返回；`localPort` 必须为 1..65535，`localHost` 支持域名/IPv4/裸 IPv6。重复的非零 `remotePort` 会被拒绝；每会话最多 24 个反向转发注册、24 个并发通道；未实现的 `cancel-tcpip-forward` 单端口解绑只有整个命令/会话退出时由 SSH 连接关闭回收。入站 `forwarded-tcpip` 通道只按已注册的服务器端口匹配并桥接到 CLI 预先配置的固定本地目标，不会让远端把 CLI 当任意代理；服务端为每个反向通道使用 256 KiB SSH 接收窗口 + 1 MiB WebSocket ACK 流控限制 DO 内存（每个 32 KiB 数据帧与 ACK 同样计入 Workers Free 入站消息折算和 DO 活跃时长）。远端监听地址是否允许非回环、以及端口访问范围由 SSH 服务器的 `AllowTcpForwarding`、`PermitListen`、`GatewayPorts` 等策略决定；非回环绑定可能将本地服务暴露给远端网络，只在可信服务器上使用。启动/请求超时为 15 秒（客户端注册请求保护 20 秒），断线或 `--timeout` 会关闭已建立连接。
 - CLI 目录增量同步：`edgessh sync <host> push <localDir> <remoteDir>` 或 `pull <remoteDir> <localDir>`；递归遍历同样跳过符号链接与特殊文件，单次最多 10,000 项、64 层，push 本地源目录总量 ≤2 GiB，pull 远端源目录总量 ≤64 MiB。先完整扫描两侧再执行：未变化（大小与秒级 mtime 相同）跳过；缺失文件新增；不同文件默认中止并报告 conflict，只有 `--force` 才覆盖（push 覆盖仍要求服务器支持 `sftp_mkdirp`/`posix-rename@openssh.com`）；`--delete` 删除目标侧多余文件与空目录（破坏性，需显式确认）；文件/目录类型不一致或涉及特殊/符号链接的冲突始终中止，实际运行发现任何冲突时不会写入或删除任何内容；`--dry-run` 只输出计划与冲突列表。上传/下载后通过 `sftp_settime`/本地 `utimes` 同步 mtime 以便下次跳过；秒级精度内同大小修改可能漏检，重要发布建议 `--force` 或额外校验。同步复用单条 SSH/SFTP 会话并在中断时按当前文件重试/续传（默认 3 次、`--retries 0..10`）；不是事务，失败或 `--delete` 不回滚已完成项。`--dry-run`、`--delete`、`--force` 仅 CLI 支持，网页端没有增量同步或删除界面。
+- SSH Agent 认证（CLI 专用）：`edgessh --agent` 连接本机 agent（`--agent-socket` 可指定路径，默认读取 `SSH_AUTH_SOCK` 或 Windows OpenSSH 管道 `\\.\pipe\openssh-ssh-agent`）；agent 中只有 1 个受支持原始 key 时自动选择，多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，避免误用。支持 ssh-ed25519、RSA（请求 rsa-sha2-256/512，拒绝旧 ssh-rsa SHA-1 签名）和 ecdsa-sha2-nistp256/384/521；忽略 agent 中的证书 key 与其他类型。签名往返仅在认证阶段进行（每次最多 60 秒，单次请求 base64 数据上限 32 KiB、签名上限 32 KiB），Worker 只持有公钥 blob；私钥永不发送到 Worker/D1/网络。CLI 会校验 server 请求的 key/算法及待签数据必须是当前主机用户的 `publickey` 认证请求且公钥匹配，避免把 agent 变成任意数据签名 oracle。`--agent` 跳过读取主机保存的密码/私钥凭据，不写入主机记录；暂不支持 ProxyJump 主机（明确报错），也不支持网页终端；认证后仍可出现 keyboard-interactive MFA（`connect` 可交互完成，非交互命令会明确失败）。本机 agent 自身权限与解锁提示由本机 SSH agent 管理，EdgeSSH 不读取或导出私钥。
 - SFTP 元数据操作：`chmod` 权限位只接受 0..07777（网页要求 3–4 位八进制数）；`chown` 只接受数值 uid/gid（0..4294967295），CLI 不解析用户名；`stat` 默认 `lstat` 不跟随符号链接，`--follow` 才读取链接目标属性；`symlink` 仅创建链接本身（不跟随、不自动创建父目录），目标字符串与链接路径同普通远端路径一样限制 4096 字节并拒绝 NUL；`readlink` 返回目标字符串；递归上传/下载/删除始终跳过符号链接；CLI `chmod`/`chown` 通过 SFTP `SETSTAT` 完成，是否跟随符号链接由远端 SFTP 服务器的 SETSTAT 语义决定（通常作用于链接目标），网页权限对话框只对文件/目录条目启用。`df` 仅在 SFTP VERSION 公告 `statvfs@openssh.com` = `2` 时发送 EXTENDED 请求，否则明确失败；字段是服务器返回的 uint64（可能以字符串返回超大值）。所有元数据操作复用当前 SFTP 会话、只产生很小的控制消息，但每次枚举或操作仍计入 DO 请求与相应命令超时；同时遵循远端文件系统与 SSH 账号权限，不绕过文件的属主/权限检查。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

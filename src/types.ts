@@ -36,12 +36,13 @@ export interface SSHConnectionConfig {
   host: string;
   port: number;
   username: string;
-  authMethod: 'password' | 'publickey';
+  authMethod: 'password' | 'publickey' | 'agent';
   password?: string;
   privateKey?: string;
   certificate?: string;
   keychainId?: string;
   keyPassphrase?: string;
+  agentPublicKey?: string;
   cols: number;
   rows: number;
   term: string;
@@ -188,6 +189,7 @@ function parseJumpConfig(value: unknown, depth = 0): JumpConnectionConfig {
   const raw = value as Record<string, unknown>;
   const { jump: nestedRaw, ...baseRaw } = raw;
   const base = parseConnectMessage({ type: 'connect', ...baseRaw, cols: 120, rows: 40 });
+  if (base.authMethod === 'agent') throw new Error('SSH agent authentication is not supported with jump hosts');
   if (base.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
   if (depth === 0) {
     if (isInternalTarget(base.host) || isMeshAddress(base.host)) throw new Error('The first jump host must be a public address');
@@ -196,7 +198,7 @@ function parseJumpConfig(value: unknown, depth = 0): JumpConnectionConfig {
   }
   const nested = nestedRaw !== undefined ? parseJumpConfig(nestedRaw, depth + 1) : undefined;
   return {
-    host: base.host, port: base.port, username: base.username, authMethod: base.authMethod,
+    host: base.host, port: base.port, username: base.username, authMethod: base.authMethod as 'password' | 'publickey',
     ...(base.password !== undefined ? { password: base.password } : {}),
     ...(base.privateKey !== undefined ? { privateKey: base.privateKey } : {}),
     ...(base.certificate !== undefined ? { certificate: base.certificate } : {}),
@@ -215,8 +217,8 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.host !== 'string' || !isValidHost(raw.host.trim())) throw new Error('Invalid SSH host');
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
-  if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'timeoutMs', 'jump']);
+  if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey' && raw.authMethod !== 'agent') throw new Error('Invalid authentication method');
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'tunnel', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
@@ -238,6 +240,20 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     || raw.authMethod !== 'publickey' || raw.privateKey !== undefined || raw.password !== undefined)) throw new Error('Invalid keychain reference');
   const keyPassphrase = typeof raw.keyPassphrase === 'string' ? raw.keyPassphrase : undefined;
   if (keyPassphrase !== undefined && (keyPassphrase.length < 1 || keyPassphrase.length > 1024)) throw new Error('Invalid private key passphrase');
+  const agentPublicKey = typeof raw.agentPublicKey === 'string' ? raw.agentPublicKey : undefined;
+  if (raw.agentPublicKey !== undefined && agentPublicKey === undefined) throw new Error('Invalid SSH agent public key');
+  if (agentPublicKey !== undefined) {
+    if (agentPublicKey.length < 8 || agentPublicKey.length > 32 * 1024 || agentPublicKey.length % 4 !== 0
+      || !/^[A-Za-z0-9+/]+={0,2}$/.test(agentPublicKey)) throw new Error('Invalid SSH agent public key');
+    if (raw.authMethod !== 'agent') throw new Error('An SSH agent public key requires agent authentication');
+  }
+  if (raw.authMethod === 'agent') {
+    if (agentPublicKey === undefined) throw new Error('SSH agent authentication requires an agent public key');
+    if (password !== undefined || privateKey !== undefined || certificate !== undefined || keychainId !== undefined || keyPassphrase !== undefined) {
+      throw new Error('Agent authentication must be the only credential');
+    }
+    if (raw.jump !== undefined) throw new Error('SSH agent authentication is not supported with jump hosts');
+  }
   if (raw.authMethod === 'password' && (password === undefined || password.length > 4096 || privateKey !== undefined)) throw new Error('Password is required and must be the only credential');
   if (raw.authMethod === 'publickey' && !keychainId && (!privateKey || privateKey.length > 128 * 1024 || !SUPPORTED_PRIVATE_KEY_PATTERN.test(privateKey) || password !== undefined)) throw new Error('A supported OpenSSH, PEM, or PKCS#8 private key is required and must be the only credential');
   // 口令只有配上私钥（直传或密钥链引用）才有意义
@@ -272,6 +288,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     ...(certificate !== undefined ? { certificate } : {}),
     ...(keychainId ? { keychainId: keychainId as string } : {}),
     ...(keyPassphrase !== undefined ? { keyPassphrase } : {}),
+    ...(agentPublicKey !== undefined ? { agentPublicKey } : {}),
     cols: size.cols, rows: size.rows, term, expectedFingerprint: raw.expectedFingerprint as string | undefined,
     ...(hostCaKey !== undefined ? { hostCaKey } : {}),
     ...(raw.mode ? { mode: raw.mode as SSHConnectionConfig['mode'] } : {}),

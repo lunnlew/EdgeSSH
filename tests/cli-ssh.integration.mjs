@@ -297,6 +297,74 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(existsSync(join(pulled, 'local-extra.txt')), false);
       assert.equal(existsSync(join(pulled, 'local-extra-dir')), false);
     });
+    await t.test('CLI authenticates with a local SSH agent without sending a private key', async t => {
+      const sshString = value => {
+        const bytes = typeof value === 'string' ? Buffer.from(value) : Buffer.from(value);
+        const result = Buffer.alloc(4 + bytes.length); result.writeUInt32BE(bytes.length, 0); bytes.copy(result, 4); return result;
+      };
+      const frame = body => {
+        const result = Buffer.alloc(4 + body.length); result.writeUInt32BE(body.length, 0); body.copy(result, 4); return result;
+      };
+      const agentPath = join(tmpdir(), `edgessh-agent-${process.pid}-${Date.now()}`);
+      const agentSockets = new Set();
+      const signRequests = [];
+      const identityBlob = Buffer.concat([sshString('ssh-ed25519'), Buffer.alloc(32, 3)]);
+      const otherBlob = Buffer.concat([sshString('ssh-ed25519'), Buffer.alloc(32, 4)]);
+      const agentServer = createNetServer(socket => {
+        agentSockets.add(socket);
+        socket.on('close', () => agentSockets.delete(socket));
+        socket.on('error', () => {});
+        let buffer = Buffer.alloc(0);
+        socket.on('data', chunk => {
+          buffer = Buffer.concat([buffer, chunk]);
+          for (;;) {
+            if (buffer.length < 4) return;
+            const length = buffer.readUInt32BE(0);
+            if (buffer.length < 4 + length) return;
+            const message = buffer.subarray(4, 4 + length);
+            buffer = buffer.subarray(4 + length);
+            if (message[0] === 11) {
+              const count = Buffer.alloc(4); count.writeUInt32BE(2, 0);
+              socket.write(frame(Buffer.concat([
+                Buffer.from([12]), count,
+                sshString(identityBlob), sshString('test'),
+                sshString(otherBlob), sshString('other'),
+              ])));
+            } else if (message[0] === 13) {
+              const keyLen = message.readUInt32BE(1);
+              const key = message.subarray(5, 5 + keyLen);
+              const dataLen = message.readUInt32BE(5 + keyLen);
+              const data = message.subarray(9 + keyLen, 9 + keyLen + dataLen);
+              const flags = message.readUInt32BE(9 + keyLen + dataLen);
+              signRequests.push({ key: Buffer.from(key), data: Buffer.from(data), flags });
+              const signatureBlob = Buffer.concat([sshString('ssh-ed25519'), sshString('agent-signature')]);
+              socket.write(frame(Buffer.concat([Buffer.from([14]), sshString(signatureBlob)])));
+            } else {
+              socket.write(frame(Buffer.from([5])));
+            }
+          }
+        });
+      });
+      await new Promise(resolve => agentServer.listen(agentPath, resolve));
+      try {
+        let result = await cli('exec', 'fixture', '--agent', '--agent-socket', agentPath, '--agent-key', 'test', '--json', '--', 'printf agent-ok');
+        assert.equal(result.code, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { stdout: 'agent-ok', stderr: '', exitCode: 0, signal: null });
+        assert.equal(signRequests.length, 1);
+        assert.equal(signRequests[0].key.equals(identityBlob), true);
+        assert.equal(signRequests[0].flags, 0);
+        assert.ok(signRequests[0].data.length > 32);
+        const config = await readFile(environment.EDGESSH_CONFIG, 'utf8');
+        assert.ok(!config.includes('PRIVATE KEY'));
+        result = await cli('exec', 'fixture', '--agent', '--agent-socket', agentPath, '--json', '--', 'true');
+        assert.equal(result.code, 1);
+        assert.match(result.stderr, /multiple identities/);
+      } finally {
+        for (const socket of agentSockets) socket.destroy();
+        await new Promise(resolve => agentServer.close(resolve));
+        await rm(agentPath, { force: true });
+      }
+    });
     await t.test('local TCP forward, SOCKS5 proxy and remote forwarding reach a TCP service through the tunnel', { timeout: 40_000 }, async () => {
       async function freeTcpPort() {
         const server = createNetServer();

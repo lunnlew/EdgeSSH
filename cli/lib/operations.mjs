@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { resolve as resolvePath, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { loadConfig, saveConfig } from './config.mjs';
+import { agentSignFlags, SUPPORTED_AGENT_KEY_TYPES } from './agent.mjs';
 
 function safePromptText(value) {
   return String(value)
@@ -137,7 +138,72 @@ export function parseOwnershipSpec(value) {
   }
   return { uid, gid };
 }
-export async function connect(client, host, options, mode, command) {
+const AGENT_SIGN_ALGORITHMS = new Set([...SUPPORTED_AGENT_KEY_TYPES, 'rsa-sha2-256', 'rsa-sha2-512']);
+AGENT_SIGN_ALGORITHMS.delete('ssh-rsa');
+
+function parseAgentSshString(buffer, offset, label, maxLength = 1024) {
+  if (offset + 4 > buffer.length) throw new Error(`Invalid SSH agent signing ${label}`);
+  const length = buffer.readUInt32BE(offset);
+  if (length > maxLength || offset + 4 + length > buffer.length) throw new Error(`Invalid SSH agent signing ${label}`);
+  return { value: buffer.subarray(offset + 4, offset + 4 + length), next: offset + 4 + length };
+}
+
+function validateAgentSigningData(data, message, agentIdentity, username) {
+  let offset = 0;
+  const sessionId = parseAgentSshString(data, offset, 'session identifier', 64);
+  if (sessionId.value.length < 32) throw new Error('Invalid SSH agent signing session identifier');
+  offset = sessionId.next;
+  if (data[offset] !== 50) throw new Error('Invalid SSH agent signing request packet');
+  offset++;
+  const user = parseAgentSshString(data, offset, 'username', 128); offset = user.next;
+  if (user.value.toString('utf8') !== username) throw new Error('SSH agent signing username mismatch');
+  const service = parseAgentSshString(data, offset, 'service', 64); offset = service.next;
+  if (service.value.toString('ascii') !== 'ssh-connection') throw new Error('Invalid SSH agent signing service');
+  const method = parseAgentSshString(data, offset, 'authentication method', 64); offset = method.next;
+  if (method.value.toString('ascii') !== 'publickey') throw new Error('Invalid SSH agent signing method');
+  if (data[offset] !== 1) throw new Error('Invalid SSH agent signing request flag');
+  offset++;
+  const algorithm = parseAgentSshString(data, offset, 'algorithm', 64); offset = algorithm.next;
+  if (algorithm.value.toString('ascii') !== message.algorithm) throw new Error('SSH agent signing algorithm mismatch');
+  const publicKey = parseAgentSshString(data, offset, 'public key', 16 * 1024); offset = publicKey.next;
+  if (!publicKey.value.equals(agentIdentity.blob)) throw new Error('SSH agent signing public key mismatch');
+  if (offset !== data.length) throw new Error('Invalid SSH agent signing request packet');
+  if (agentIdentity.keyType === 'ssh-rsa') {
+    if (message.algorithm !== 'rsa-sha2-256' && message.algorithm !== 'rsa-sha2-512') {
+      throw new Error('SSH agent requires an RSA SHA-2 signature algorithm');
+    }
+  } else if (message.algorithm !== agentIdentity.keyType) {
+    throw new Error('SSH agent signing algorithm does not match the selected key');
+  }
+}
+
+async function answerAgentSign(channel, message, agentIdentity, username) {
+  if (!agentIdentity) throw new Error('Unexpected SSH agent signature request');
+  if (typeof message.id !== 'string' || message.id.length < 1 || message.id.length > 32) {
+    throw new Error('Invalid SSH agent signature request identifier');
+  }
+  if (message.key !== agentIdentity.publicKey) throw new Error('SSH agent requested a different public key');
+  if (typeof message.algorithm !== 'string' || !AGENT_SIGN_ALGORITHMS.has(message.algorithm)) {
+    throw new Error('SSH agent requested an unsupported signature algorithm');
+  }
+  if (typeof message.data !== 'string' || message.data.length === 0 || message.data.length > 44 * 1024
+    || message.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(message.data)) {
+    throw new Error('Invalid SSH agent signing data');
+  }
+  const data = Buffer.from(message.data, 'base64');
+  if (data.length === 0 || data.length > 32 * 1024) throw new Error('Invalid SSH agent signing data');
+  validateAgentSigningData(data, message, agentIdentity, username);
+  try {
+    const signature = await agentIdentity.client.sign(agentIdentity.blob, data, agentSignFlags(message.algorithm));
+    channel.send({ type: 'agent_sign_response', id: message.id, signature: signature.toString('base64') });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.slice(0, 512) : 'SSH agent signing failed';
+    try { channel.send({ type: 'agent_sign_response', id: message.id, error: reason }); } catch { /* channel closing */ }
+    throw error instanceof Error ? error : new Error(reason);
+  }
+}
+
+export async function connect(client, host, options, mode, command, agentIdentity = null) {
   const key = `${client.origin}|${host.host}:${host.port}`;
   const config = await loadConfig();
   const pinned = options.fingerprint || config.knownHosts?.[key] || host.fingerprint || undefined;
@@ -146,14 +212,17 @@ export async function connect(client, host, options, mode, command) {
     const knownKey = `${client.origin}|jump${hopIndex > 1 ? hopIndex : ''}|${hop.host}:${hop.port}`;
     jumpHops.push({ hop, hopIndex, knownKey });
   }
+  if (jumpHops.length > 0 && agentIdentity) throw new Error('SSH agent authentication is not supported with ProxyJump hosts yet');
   for (const entry of jumpHops) {
     const known = config.knownHosts?.[entry.knownKey];
     entry.pinned = (entry.hopIndex === 1 ? options['jump-fingerprint'] : undefined) || known || entry.hop.fingerprint || undefined;
   }
-  const [credential, ...jumpCredentials] = await Promise.all([
-    client.request(`/api/hosts/${host.id}/credentials`, {}),
-    ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
-  ]);
+  const [credential, ...jumpCredentials] = agentIdentity
+    ? [{}]
+    : await Promise.all([
+      client.request(`/api/hosts/${host.id}/credentials`, {}),
+      ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
+    ]);
   let wireJump;
   for (let index = jumpHops.length - 1; index >= 0; index--) {
     const { hop, pinned: hopPinned, credential: jumpCredential } = {
@@ -169,8 +238,11 @@ export async function connect(client, host, options, mode, command) {
   const ticket = await client.request('/api/session', {});
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
-    type: 'connect', host: host.host, port: host.port, username: host.username, authMethod: host.authMethod,
-    ...credential, cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
+    type: 'connect', host: host.host, port: host.port, username: host.username,
+    ...(agentIdentity
+      ? { authMethod: 'agent', agentPublicKey: agentIdentity.publicKey }
+      : { authMethod: host.authMethod, ...credential }),
+    cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
     term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
     ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
     ...(wireJump ? { jump: wireJump } : {}),
@@ -209,6 +281,7 @@ export async function connect(client, host, options, mode, command) {
     await saveConfig(current);
   };
   await channel.until('ready', async message => {
+    if (message.type === 'agent_sign') { await answerAgentSign(channel, message, agentIdentity, host.username); return; }
     if (message.type === 'auth_prompt') { await answerAuthPrompt(channel, message, mode, host, host.jump); return; }
     await trust(message);
   });

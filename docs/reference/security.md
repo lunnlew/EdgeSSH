@@ -90,6 +90,8 @@ SFTP 元数据操作同样走受控的远端 SFTP 通道：`sftp_chmod` 仅接�
 
 CLI `sync push/pull` 在写入前先完整遍历双方目录树并计算计划：递归条目名沿用受控校验，远端/本地目标路径都必须留在指定根目录内（`localPathFor` 检查解析后的绝对路径前缀）；符号链接与特殊文件一律跳过，不跟随；文件与目录类型不一致、特殊项冲突或未使用 `--force` 的变化文件会中止整个同步，**存在冲突时不会写入或删除任何内容**；`--delete` 才删除目标侧多余项，删除本地/远端空目录前会检查是否包含冲突或特殊项；`--dry-run` 不执行写入。push 覆盖仍要求服务器支持 `posix-rename@openssh.com`（OpenSSH），非覆盖上传/下载继续使用临时文件或原子落位避免覆盖刚出现的文件；完成上传/下载后通过 SFTP `SETSTAT` 或本地 `utimes` 同步 mtime，不传输或执行任意命令。同步不是双向合并/事务，失败或删除阶段不会回滚已完成项，需由使用者核对。
 
+CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签名结果带到 Worker，私钥始终留在用户本机 SSH agent 中，不写入 CLI 配置、D1 或 Worker 内存；Worker 仅发送待签名的 SSH 认证请求数据，CLI 会校验该数据必须是针对当前用户名、所选公钥、`ssh-connection` 和所选算法构造的 `publickey` 认证请求，且只能使用已选择的本机 key 签名（RSA 仅允许 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1）。CLI 不读取主机存储的密码/私钥凭据，也不把这些凭据发送给 Worker；agent 签名请求限时 60 秒、数据/签名大小有上限，非 ProxyJump 主机才可用。信任边界仍是用户自己的 EdgeSSH Worker 能够请求该 key 为当前主机的 SSH 用户公钥认证请求签名，因此只应对可信站点使用 `--agent`；本机 agent 的解锁、key 权限与用户确认由用户的 SSH agent 管理。
+
 ## 会话边界
 
 每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/跳板机内部转发会话不受此限制。

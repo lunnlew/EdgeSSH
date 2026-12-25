@@ -43,6 +43,13 @@ const SSH_RSA = 'ssh-rsa';
 const ECDSA_SHA2_NISTP256 = 'ecdsa-sha2-nistp256';
 const ECDSA_SHA2_NISTP384 = 'ecdsa-sha2-nistp384';
 const ECDSA_SHA2_NISTP521 = 'ecdsa-sha2-nistp521';
+const AGENT_KEY_TYPES = new Set([
+  SSH_ED25519,
+  SSH_RSA,
+  ECDSA_SHA2_NISTP256,
+  ECDSA_SHA2_NISTP384,
+  ECDSA_SHA2_NISTP521,
+]);
 
 // Web Crypto algorithm names
 const ED25519_ALGO = 'Ed25519';
@@ -192,6 +199,66 @@ export class SSHAuth {
     // Full auth packet: requestBody || string signature_blob
     return concat(requestBody, encodeString(signatureBlob));
   }
+  static async buildAgentPublicKeyAuthRequest(
+    username: string,
+    publicKeyBase64: string,
+    sessionID: Uint8Array,
+    serverSigAlgs: string[] | undefined,
+    sign: (algorithm: string, dataToSign: Uint8Array) => Promise<string>,
+  ): Promise<Uint8Array> {
+    const publicKeyBlob = this.decodeAgentBase64(publicKeyBase64, 'SSH agent public key', 16 * 1024);
+    if (publicKeyBlob.length < 4) throw new Error('Invalid SSH agent public key');
+    const keyTypeLength = readUint32(publicKeyBlob, 0);
+    if (keyTypeLength < 1 || keyTypeLength > 64 || 4 + keyTypeLength > publicKeyBlob.length) {
+      throw new Error('Invalid SSH agent public key');
+    }
+    const keyType = new TextDecoder('ascii').decode(publicKeyBlob.subarray(4, 4 + keyTypeLength));
+    if (!AGENT_KEY_TYPES.has(keyType)) throw new Error('Unsupported SSH agent key type');
+    const requestAlgo = keyType === SSH_RSA ? this.selectRsaSigAlgorithm(serverSigAlgs) : keyType;
+
+    const requestBody = concat(
+      new Uint8Array([SSH_MSG_USERAUTH_REQUEST]),
+      encodeString(username),
+      encodeString('ssh-connection'),
+      encodeString('publickey'),
+      new Uint8Array([0x01]),
+      encodeString(requestAlgo),
+      encodeString(publicKeyBlob),
+    );
+    const dataToSign = concat(encodeString(sessionID), requestBody);
+    const signatureBase64 = await sign(requestAlgo, dataToSign);
+    const signatureBlob = this.decodeAgentBase64(signatureBase64, 'SSH agent signature', 32 * 1024);
+    if (signatureBlob.length < 12) throw new Error('Invalid SSH agent signature');
+    const signatureAlgorithmLength = readUint32(signatureBlob, 0);
+    if (signatureAlgorithmLength < 1 || signatureAlgorithmLength > 64 || 4 + signatureAlgorithmLength + 4 > signatureBlob.length) {
+      throw new Error('Invalid SSH agent signature');
+    }
+    const signatureAlgorithm = new TextDecoder('ascii').decode(
+      signatureBlob.subarray(4, 4 + signatureAlgorithmLength),
+    );
+    if (signatureAlgorithm !== requestAlgo) {
+      throw new Error(`SSH agent signature algorithm mismatch: expected ${requestAlgo}, got ${signatureAlgorithm}`);
+    }
+    const signatureLength = readUint32(signatureBlob, 4 + signatureAlgorithmLength);
+    if (signatureLength < 1 || 4 + signatureAlgorithmLength + 4 + signatureLength !== signatureBlob.length) {
+      throw new Error('Invalid SSH agent signature');
+    }
+    return concat(requestBody, encodeString(signatureBlob));
+  }
+
+  private static decodeAgentBase64(value: string, label: string, maxBytes: number): Uint8Array {
+    if (typeof value !== 'string' || value.length === 0 || value.length > Math.ceil(maxBytes / 3) * 4
+      || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+      throw new Error(`Invalid ${label}`);
+    }
+    let binary: string;
+    try { binary = atob(value); } catch { throw new Error(`Invalid ${label}`); }
+    if (binary.length < 1 || binary.length > maxBytes) throw new Error(`Invalid ${label}`);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index) & 0xff;
+    return bytes;
+  }
+
   private static selectRsaSigAlgorithm(
     serverSigAlgs: string[] | undefined,
   ): string {

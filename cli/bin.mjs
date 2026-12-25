@@ -4,6 +4,7 @@ import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfi
 import { Client } from './lib/client.mjs';
 import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, parseModeSpec, parseOwnershipSpec, sftp, syncDirectoryResumable, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
 import { parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
+import { openAgentIdentity } from './lib/agent.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
@@ -51,6 +52,9 @@ Options:
   --remote, -R <[bind:]port:<localHost>:<localPort>>  forward: remote forward via SSH server (repeatable; bind defaults to 127.0.0.1; port 0 lets server choose)
   --socks5 <port>          forward: local SOCKS5 proxy on 127.0.0.1
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
+  --agent                  Authenticate with the local SSH agent (private key stays local)
+  --agent-socket <path>    SSH agent socket (default $SSH_AUTH_SOCK / Windows OpenSSH agent pipe)
+  --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
 Recursive get/put and sync skip symlinks and special files; max 10,000 entries, 64 levels,
@@ -61,17 +65,20 @@ both are recursive and never follow symlinks. Forward local listeners bind only 
 and connects back to the fixed local target. Supports one SOCKS5 port and repeated -L/-R
 options per connection; Ctrl+C or --timeout stops it.
 No daemon or polling. Remote commands are not retried; get/put/sync transfers reconnect and resume automatically.
+--agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
+It is not supported with ProxyJump hosts yet; pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
-let client, timer, forwardConfig = null, sftpConfig = null;
+let client, timer, forwardConfig = null, sftpConfig = null, agentIdentity = null;
 let json = false;
 try {
   const parsed = parseArgs({ allowPositionals: true, options: {
     url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
+    agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
     delete: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     recursive: { type: 'boolean', short: 'r' },
@@ -91,6 +98,8 @@ try {
     if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
     if ((options.delete || options['dry-run']) && command !== 'sync') throw new Error('--delete and --dry-run are only valid with sync');
     if (command === 'sync' && !['push', 'pull'].includes(args[1])) throw new Error('sync direction must be push or pull');
+    if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw new Error('--agent-socket and --agent-key require --agent');
+    if (options.agent && ['login', 'logout', 'status', 'hosts'].includes(command)) throw new Error('--agent is only valid for host connection commands');
     if (options.follow && command !== 'stat') throw new Error('--follow is only valid with stat');
     if ((options.local !== undefined || options.remote !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local, -R/--remote and --socks5 are only valid with forward');
     const fileTransfer = command === 'get' || command === 'put' || command === 'sync';
@@ -182,14 +191,18 @@ try {
         } else {
           const host = await hostByName(client, args[0]);
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
+          if (options.agent) {
+            if (host.jump) throw new Error('SSH agent authentication is not supported with ProxyJump hosts yet');
+            agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] });
+          }
           if (command === 'forward') {
-            const main = await connect(client, host, options, 'tunnel');
+            const main = await connect(client, host, options, 'tunnel', undefined, agentIdentity);
             await runForwardCommand(main, { local: forwardConfig.local, socksPort: forwardConfig.socksPort, remote: forwardConfig.remote, hostName: host.name }, {
               signal: controller.signal, json, stdout: process.stdout, stderr: process.stderr,
             });
           } else if (command === 'get' || command === 'put' || command === 'sync') {
             const openChannel = async () => {
-              const main = await connect(client, host, options, 'sftp');
+              const main = await connect(client, host, options, 'sftp', undefined, agentIdentity);
               try {
                 const channel = await sftp(client, main);
                 let closed = false;
@@ -232,7 +245,7 @@ try {
                   : await uploadResumable(openChannel, args[1], args[2], force, transferOptions));
             process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
-            const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined);
+            const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined, agentIdentity);
             if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
@@ -259,4 +272,4 @@ try {
   if (json) process.stderr.write(`${JSON.stringify({ error: message })}\n`);
   else process.stderr.write(`edgessh: ${message}\n`);
   process.exitCode ||= 1;
-} finally { clearTimeout(timer); client?.close(); }
+} finally { clearTimeout(timer); try { agentIdentity?.client.close(); } catch { /* best-effort close */ } client?.close(); }
