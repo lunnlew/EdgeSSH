@@ -215,14 +215,21 @@ for (const [palette, background, surface] of [
 
 test('Mesh 节点命令框沿用表单网格与输入框样式', async ({ page }) => {
   const nodeId = '11111111-2222-3333-4444-555555555555';
+  await dashboardFixture(page);
   await page.route('**/api/mesh/nodes', route => {
     if (route.request().method() === 'POST') {
       return route.fulfill({ json: { id: nodeId, token: 'test-token', command: 'sudo apt-get update -qq && sudo warp-cli --accept-tos connect' } });
     }
     return route.fulfill({ json: {} });
   });
-  await page.route(`**/api/mesh/nodes/${nodeId}`, route => route.fulfill({ json: { status: 'down', meshIp: null } }));
-  await dashboardFixture(page);
+  let deleted = 0;
+  await page.route(`**/api/mesh/nodes/${nodeId}`, route => {
+    if (route.request().method() === 'DELETE') {
+      deleted += 1;
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({ json: { status: 'down', meshIp: null } });
+  });
 
   await page.locator('.home-section-heading [data-add]').click();
   await page.locator('select[name="onboardingMode"]').selectOption('mesh');
@@ -242,4 +249,10 @@ test('Mesh 节点命令框沿用表单网格与输入框样式', async ({ page }
   expect(fieldBox).not.toBeNull();
   expect(box!.width).toBeCloseTo(fieldBox!.width, 0);
   expect(box!.height).toBeGreaterThan(90);
+
+  await page.locator('#cleanup-mesh-node').click();
+  await expect(page.locator('#mesh-status')).toHaveText('Mesh 节点已清理。');
+  await expect(field).toBeHidden();
+  await expect(page.locator('#create-mesh-node')).toBeVisible();
+  expect(deleted).toBe(1);
 });

@@ -193,7 +193,7 @@ export class Dashboard {
     });
     this.get('#create-mesh-node').addEventListener('click', () => void this.createNode());
     this.get('#copy-mesh-command').addEventListener('click', () => void this.copyMeshCommand());
-    this.get('#cleanup-mesh-node').addEventListener('click', () => void this.cleanupMeshNode());
+    this.get('#cleanup-mesh-node').addEventListener('click', () => void this.cleanupMeshNode(false));
     void meshConfig().then(({ enabled }) => {
       this.meshAvailable = enabled;
       this.get('#cloud-mode-field').hidden = !enabled;
@@ -545,8 +545,7 @@ export class Dashboard {
 
   private openEditor(host?: CloudHost): void {
     if (this.busy) return;
-    this.stopMeshPoll();
-    this.meshNodeId = null; this.meshIp = null;
+    this.resetMeshOnboarding();
     this.returnFocus = document.activeElement as HTMLElement;
     this.editing = host; this.form.reset();
     this.field('onboardingMode').value = 'direct';
@@ -568,11 +567,25 @@ export class Dashboard {
 
   private closeEditor(): void {
     if (this.busy) return;
-    void this.cleanupMeshNode();
+    void this.cleanupMeshNode(true);
     this.dialog.close();
   }
   private stopMeshPoll(): void {
     if (this.meshPoll) { clearInterval(this.meshPoll); this.meshPoll = null; }
+  }
+  private resetMeshOnboarding(): void {
+    this.stopMeshPoll();
+    this.meshNodeId = null;
+    this.meshIp = null;
+    this.get<HTMLTextAreaElement>('#mesh-command').value = '';
+    this.get('#mesh-command-field').hidden = true;
+    this.get('#copy-mesh-command').hidden = true;
+    this.get('#cleanup-mesh-node').hidden = true;
+    this.get('#create-mesh-node').hidden = false;
+    const status = this.get('#mesh-status');
+    status.hidden = true;
+    status.textContent = '';
+    status.classList.remove('is-success');
   }
   private showMeshStatus(message: string, ok = false): void {
     const node = this.get('#mesh-status');
@@ -642,13 +655,22 @@ export class Dashboard {
       this.showMeshStatus(error instanceof Error ? error.message : '查询节点状态失败。');
     }
   }
-  private async cleanupMeshNode(): Promise<void> {
+  private async cleanupMeshNode(silent = false): Promise<void> {
     this.stopMeshPoll();
     const id = this.meshNodeId;
     this.meshNodeId = null; this.meshIp = null;
     if (!id) return;
-    try { await deleteMeshNode(id); }
-    catch { /* best-effort cleanup */ }
+    const button = this.get<HTMLButtonElement>('#cleanup-mesh-node');
+    if (!silent) { button.disabled = true; button.textContent = '清理中…'; }
+    try {
+      await deleteMeshNode(id);
+      this.resetMeshOnboarding();
+      if (!silent) this.showMeshStatus('Mesh 节点已清理。');
+    } catch (error) {
+      if (!silent) this.showMeshStatus(error instanceof Error ? error.message : '清理 Mesh 节点失败，请到 Cloudflare 面板手动删除。');
+    } finally {
+      if (!silent) { button.disabled = false; button.textContent = '清理节点'; }
+    }
   }
   private updateCredentialFields(): void {
     const method = this.field('authMethod').value;
