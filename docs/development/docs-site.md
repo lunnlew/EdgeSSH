@@ -26,7 +26,7 @@ VitePress 文档源码与 EdgeSSH 应用同仓库，位于 `docs/`，发布到 *
 
 ## 维护约定
 
-应用代码与文档均推送 `main`，各自通过对应的 Actions 工作流验证与发布；不把 Pages 构建产物或部署凭据提交到仓库。
+应用代码与文档均推送 `main`，各自通过对应的 Actions 工作流验证与发布；`Deploy` 工作流忽略 `docs/**`、`**/*.md` 与 `.github/workflows/docs.yml` 的纯文档推送，不会重复部署 Worker。不把 Pages 构建产物或部署凭据提交到仓库。
 
 ### 首页与搜索信息
 
