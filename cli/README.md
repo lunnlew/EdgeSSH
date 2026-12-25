@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.9.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证（需要配套服务端的 `authMethod: agent` 与 `agent_sign` 往返支持）：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.10.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`（需要配套服务端的既有 `sftp_list` 与 `sftp_mkdirp`/`sftp_settime` 等支持）：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -36,6 +36,7 @@ edgessh exec "日本服务器" --agent -- 'uname -a'
 edgessh exec "日本服务器" -- 'systemctl status nginx'
 edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
+edgessh find "日本服务器" /var/log --name '*.log' --type file --max-depth 3
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
 edgessh put "日本服务器" ./config.json /opt/app/config.json --force
 edgessh put -r "日本服务器" ./config-dir /opt/app/config-dir
@@ -61,6 +62,18 @@ edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP / `forward` 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+
+## 远程文件查找（find）
+
+```sh
+edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
+edgessh find HOST_ID /opt/app --name 'config*' --type any
+```
+
+- 只读递归遍历远端目录（默认从 `.` 开始），复用 SFTP `sftp_list`；不读取文件内容、不跟随符号链接。结果固定为 JSON：`{ path, entries: [{ path, name, type, size, mtime, permissions, permissionsRaw }], scanned, skipped, truncated, filters: { name, type, maxDepth } }`。
+- `--name <glob>` 按**文件名（不含路径）大小写敏感**匹配，仅支持 `*` 与 `?` 通配及字面特殊字符；模式最长 128 字节。`--type any|file|directory|symlink|other` 过滤类型（默认 `any`）。`--max-depth 1..64` 限制遍历深度（默认 64；`1` 只列起点目录的直接子项）。
+- 最多扫描 10,000 项；超过上限或某层目录列表被服务器截断（>2000 项）时停止并返回已扫描部分，`truncated: true`。符号链接/特殊项在匹配时仍出现在 `entries` 中，但不会递归进入；`skipped` 统计未跟随的此类项。
+- 复用单条 SSH/SFTP 会话并在读取目录时按现有重试策略重试（`--retries 0..10`）；默认超时 21600 秒，最多 86400 秒。查找仅产生小型列表/JSON 消息，不改变远端任何内容，也不建立额外 SSH/DO 会话。
 
 ## SSH Agent 认证（--agent）
 
@@ -166,14 +179,15 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
 - 成功、错误、超时、SIGINT/SIGTERM 都会关闭本地 WebSocket，复用 Durable Object 原有的关闭清理释放 SSH TCP。SSH 命令结束也会主动关闭服务端会话。
-- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put/sync` 与 `forward` 默认 6 小时（21600 秒，`get/put/sync` 含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令、长时间 `forward` 和长期交互不会免费。
+- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put/sync/find` 与 `forward` 默认 6 小时（21600 秒，`get/put/sync` 含重试与续传、`find` 重试目录读取），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令、长时间 `forward` 和长期交互不会免费。
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
-- `get/put/sync` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
+- `get/put/sync/find` 在连接中断后会自动重建 SSH/SFTP 会话并重试：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime，`find` 重试当前目录读取；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
 - `get/put -r`（`--recursive`）递归传输目录：`put -r <本地目录> <远端目录>` 用 `sftp_mkdirp` 创建远端目录树并逐文件上传；`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。单次最多 10,000 项、64 层，上传合计最多 2 GiB、下载合计最多 64 MiB，跳过符号链接与特殊文件并在 JSON 结果中返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试（重试次数按当前文件计算），不是事务，中途失败不回滚已完成项；默认拒绝覆盖已存在的远端文件或本地目标，显式 `--force` 才覆盖。
 - `stat/chmod/chown/symlink/readlink/df` 复用单次 SFTP 会话完成小型元数据操作，默认超时 600 秒；不打开 PTY/Shell/监控，不新增 Durable Object 或出站 TCP；`stat` 的 `--follow` 仅在指定时跟随链接，递归遍历仍永不跟随符号链接。SFTP 元数据请求同样计入 Worker/DO 请求配额，但不读取或传输文件内容。
 - `sync push/pull` 先读取目标树做计划（`sftp_list`/`sftp_stat` 等小请求），只为新增/变化文件发起上传或下载；`--dry-run` 不写入；`--force` 覆盖变化文件；`--delete` 删除多余项且需显式确认。push 的本地树按 2 GiB、pull 的远端树按 64 MiB 限制；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；同步不是批量双向合并/差异合并工具，不保存历史基线，也不做内容哈希校验，按大小 + 秒级 mtime 判断。
 - `--agent` 不读取或上传私钥；只向 Worker/网络发送公钥 blob，并由本机 agent 对结构化 SSH 用户认证数据签名。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；ProxyJump 主机暂不支持。
+- `find` 只读遍历远端目录树：每次 `sftp_list` 都是普通 SFTP 请求，单次最多扫描 10,000 项/64 层，输出超大时返回 `truncated: true` 的部分结果；不下载文件内容、不修改远端、不跟随符号链接。`--name` 仅按 basename 的通配匹配，`--type`/`--max-depth` 可缩小扫描范围，仍计入 Worker/DO 请求配额。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar
@@ -190,7 +204,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 在 Agent 项目指令中加入：
 
-> 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/get/put/sync` 处理文件。先缩小输出范围，按需查询。认证失效时提示用户手动执行 `edgessh login --url <site>`。未知指纹（含跳板机指纹）交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access / CLI 令牌。修改和删除远端内容遵循用户当前授权范围。
+> 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/find/get/put/sync` 处理文件。先缩小输出范围，按需查询。认证失效时提示用户手动执行 `edgessh login --url <site>`。未知指纹（含跳板机指纹）交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access / CLI 令牌。修改和删除远端内容遵循用户当前授权范围。
 
 CLI 本身不带 MCP Server，也不内置 AI。Agent 使用它已有的本地命令执行工具调用即可。
 

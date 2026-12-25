@@ -99,6 +99,20 @@ edgessh exec HOST_ID --json --timeout 120 --max-output 2097152 -- 'tail -n 200 /
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。
 - SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
+### 远程查找（find）
+
+CLI **0.10.0+** 支持只读递归查找远端文件（复用既有 SFTP 列表，不需要额外服务端协议）：
+
+```sh
+edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
+edgessh find HOST_ID /opt/app --name 'config*'
+```
+
+- 只读遍历目录，不读取文件内容、不修改远端、不跟随符号链接；符号链接/特殊项匹配时仍出现在 `entries` 中（`type` 为 `symlink`/`other`），但不递归进入；`skipped` 统计未跟随项。
+- `--name <glob>` 按 basename 做大小写敏感匹配，仅支持 `*`/`?` 与字面特殊字符，模式 ≤128 字节；`--type any|file|directory|symlink|other`；`--max-depth` 1..64（默认 64，1 只列起点目录直接子项）。
+- 最多扫描 10,000 项/64 层；超过上限或目录列表被服务器截断（>2000 项）时停止并返回部分结果，`truncated: true`。结果 JSON：`{ path, entries: [{ path, name, type, size, mtime, permissions, permissionsRaw }], scanned, skipped, truncated, filters }`。
+- 复用单条 SSH/SFTP 会话与现有重试；默认超时 21600 秒（最多 86400 秒）；只产生小型只读 SFTP/JSON 请求，计入 Worker/DO 请求配额（大目录建议用 `--max-depth`/`--type`/`--name` 缩小范围）。
+
 ### SSH Agent 认证（--agent）
 
 CLI **0.9.0+** 和配套服务端支持用本机 SSH agent 完成公钥认证，私钥不发送给 EdgeSSH：
@@ -117,6 +131,7 @@ edgessh exec HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock -- 'ho
 
 ```sh
 edgessh ls HOST_ID /var/log
+edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
 edgessh get HOST_ID /var/log/app.log ./app.log
 edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
@@ -251,11 +266,11 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 项目 | 行为 |
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（不支持 ProxyJump 主机与网页端） |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/sync/forward 默认 21600 秒（get/put/sync 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/sync/find/forward 默认 21600 秒（get/put/sync 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 与 `sync push/pull` 复用同一 SSH/SFTP 会话逐文件传输；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r`、`sync push/pull` 与只读 `find` 复用同一 SSH/SFTP 会话；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
 | 端口转发 | `forward -L` / `--socks5` 仅绑定 `127.0.0.1`；`-R` 由 SSH 服务器在远端监听并桥接到固定本地目标（默认绑定 `127.0.0.1`，受服务器策略限制）；转发及 `-R` 监听期间持续占用 DO duration，不自动重连、无后台 daemon、无单独解绑命令 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |

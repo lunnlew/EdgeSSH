@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { downloadDirectoryResumable, syncDirectoryResumable, uploadDirectoryResumable } from '../lib/operations.mjs';
+import { compileFindNameFilter, downloadDirectoryResumable, findRemoteEntries, syncDirectoryResumable, uploadDirectoryResumable } from '../lib/operations.mjs';
 
 const CHUNK = 64 * 1024;
 
@@ -85,7 +85,7 @@ class FakeFs {
       });
     }
     entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-    return { path: normalized, entries, isTruncated: false };
+    return { path: normalized, entries, isTruncated: this.listTruncated === true };
   }
 
   mkdirp(path) {
@@ -609,6 +609,72 @@ test('递归上传中途断线后复用 uploadId 续传当前文件，且后续�
   assert.match(resumed.uploadId, /^[A-Za-z0-9_-]{16,64}$/);
   assert.equal(retries.length, 1);
   assert.match(retries[0].message, /big\.bin: /);
+});
+
+test('find name filter supports wildcards, literal special chars and rejects invalid patterns', () => {
+  assert.equal(compileFindNameFilter(undefined), null);
+  const txt = compileFindNameFilter('*.txt');
+  assert.equal(txt('a.txt'), true);
+  assert.equal(txt('a.txt.bak'), false);
+  assert.equal(txt('a.TXT'), false);
+  const single = compileFindNameFilter('?.txt');
+  assert.equal(single('a.txt'), true);
+  assert.equal(single('ab.txt'), false);
+  const literal = compileFindNameFilter('a.b[1]');
+  assert.equal(literal('a.b[1]'), true);
+  assert.equal(literal('axb1'), false);
+  for (const invalid of ['', 'x\0y', 'a'.repeat(129)]) assert.throws(() => compileFindNameFilter(invalid), /Invalid find name pattern/);
+});
+
+test('findRemoteEntries filters by name/type/depth without following symlinks and reports truncation', async t => {
+  const fs = setupFs();
+  fs.addDir('/remote');
+  fs.addDir('/remote/sub');
+  fs.addDir('/remote/sub/deep');
+  fs.addFile('/remote/a.txt', 'aaa', { mtime: 1_700_000_000 });
+  fs.addFile('/remote/b.log', 'bb');
+  fs.addFile('/remote/sub/c.txt', 'ccc', { mtime: 1_700_000_001 });
+  fs.addFile('/remote/sub/deep/d.txt', 'dddd');
+  fs.addSymlink('/remote/link.txt');
+
+  const filtered = await findRemoteEntries(fakeOpenChannel(fs), '/remote/', {
+    retries: 0, namePattern: '*.txt', typeFilter: 'file', maxDepth: 2,
+  });
+  assert.equal(filtered.path, '/remote');
+  assert.equal(filtered.truncated, false);
+  assert.equal(filtered.skipped, 1);
+  assert.equal(filtered.scanned, 6);
+  assert.deepEqual(filtered.entries.map((entry) => entry.path), ['/remote/a.txt', '/remote/sub/c.txt']);
+  assert.equal(filtered.entries[0].name, 'a.txt');
+  assert.equal(filtered.entries[0].type, 'file');
+  assert.equal(filtered.entries[0].size, 3);
+  assert.equal(filtered.entries[0].mtime, 1_700_000_000);
+  assert.equal(filtered.entries[0].permissions, '0644');
+  assert.equal(filtered.entries[1].size, 3);
+  assert.equal(filtered.entries[1].mtime, 1_700_000_001);
+  assert.deepEqual(filtered.filters, { name: '*.txt', type: 'file', maxDepth: 2 });
+
+  const shallow = await findRemoteEntries(fakeOpenChannel(fs), '/remote', { retries: 0, maxDepth: 1 });
+  assert.equal(shallow.truncated, false);
+  assert.deepEqual(shallow.entries.map((entry) => [entry.path, entry.type]), [
+    ['/remote/a.txt', 'file'],
+    ['/remote/b.log', 'file'],
+    ['/remote/link.txt', 'symlink'],
+    ['/remote/sub', 'directory'],
+  ]);
+  assert.equal(shallow.skipped, 1);
+
+  const dirs = await findRemoteEntries(fakeOpenChannel(fs), '/remote', { retries: 0, typeFilter: 'directory', maxDepth: 3 });
+  assert.deepEqual(dirs.entries.map((entry) => entry.path), ['/remote/sub', '/remote/sub/deep']);
+  const links = await findRemoteEntries(fakeOpenChannel(fs), '/remote', { retries: 0, typeFilter: 'symlink' });
+  assert.deepEqual(links.entries.map((entry) => entry.path), ['/remote/link.txt']);
+
+  fs.listTruncated = true;
+  const truncated = await findRemoteEntries(fakeOpenChannel(fs), '/remote', { retries: 0 });
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.entries.length, 4);
+  assert.equal(truncated.scanned, 4);
+  await assert.rejects(findRemoteEntries(fakeOpenChannel(fs), '/missing', { retries: 0 }), /No such file/);
 });
 
 test('sync push plans/executes additions, mtime preservation, force updates, conflicts and deletes', async t => {

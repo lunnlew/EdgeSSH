@@ -512,6 +512,22 @@ function joinRemoteRelative(base, rel) {
   return base.endsWith('/') ? `${base}${rel}` : `${base}/${rel}`;
 }
 
+export function compileFindNameFilter(pattern) {
+  if (pattern === undefined) return null;
+  if (typeof pattern !== 'string' || pattern.length === 0 || Buffer.byteLength(pattern) > 128 || pattern.includes('\0')) {
+    throw new Error('Invalid find name pattern');
+  }
+  let expression = '^';
+  for (const char of pattern) {
+    if (char === '*') expression += '.*';
+    else if (char === '?') expression += '.';
+    else expression += char.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+  }
+  expression += '$';
+  const regex = new RegExp(expression);
+  return (name) => regex.test(name);
+}
+
 function parseRemoteMtime(value) {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff) return value;
   if (typeof value === 'string' && /^\d+$/.test(value) && value.length <= 10) {
@@ -810,6 +826,89 @@ export async function downloadDirectoryResumable(openChannel, remoteRoot, localR
     return {
       path: localRoot, files: tree.files.length, directories: tree.directories.length,
       skipped: tree.skipped, size: downloadedSize,
+    };
+  } finally { session.close(); }
+}
+
+/**
+ * 只读递归查找远端条目；不跟随符号链接、不读取文件内容，最多扫描 10,000 项 / 64 层。
+ * 超出限制或目录列表被服务器截断时返回 truncated: true 的部分结果。
+ */
+export async function findRemoteEntries(openChannel, root, options = {}) {
+  const base = normalizeRemoteBase(root);
+  const maxDepth = options.maxDepth ?? MAX_RECURSIVE_DEPTH;
+  if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > MAX_RECURSIVE_DEPTH) {
+    throw new Error(`--max-depth must be 1..${MAX_RECURSIVE_DEPTH}`);
+  }
+  const typeFilter = options.typeFilter ?? 'any';
+  if (!['any', 'file', 'directory', 'symlink', 'other'].includes(typeFilter)) {
+    throw new Error('--type must be any, file, directory, symlink or other');
+  }
+  const nameMatches = compileFindNameFilter(options.namePattern);
+  const session = new TransferSession(openChannel, options);
+  try {
+    const entries = [];
+    const queue = [{ remotePath: base, depth: 0 }];
+    let scanned = 0;
+    let skipped = 0;
+    let truncated = false;
+    outer: while (queue.length > 0) {
+      const current = queue.shift();
+      const listing = await listRemote(session, current.remotePath, options);
+      if (!listing || typeof listing !== 'object' || !Array.isArray(listing.entries)) {
+        throw new Error('Invalid remote directory listing');
+      }
+      if (listing.isTruncated === true) truncated = true;
+      const resolvedBase = validateRemotePath(listing.path ?? current.remotePath, 'Invalid remote directory path');
+      for (const entry of listing.entries) {
+        if (scanned >= MAX_RECURSIVE_ENTRIES) {
+          truncated = true;
+          break outer;
+        }
+        if (!entry || typeof entry !== 'object') throw new Error('Invalid remote directory entry');
+        const name = validateRemoteEntryName(entry.name);
+        scanned++;
+        const type = entry.type === 'directory' || entry.type === 'file' || entry.type === 'symlink' || entry.type === 'other'
+          ? entry.type
+          : (() => { throw new Error('Invalid remote directory entry type'); })();
+        const remotePath = joinRemotePath(resolvedBase, name);
+        const matchedName = nameMatches ? nameMatches(name) : true;
+        if ((typeFilter === 'any' || typeFilter === type) && matchedName) {
+          let size = null;
+          if (type === 'file') size = parseRemoteFileSize(entry.size);
+          else if (typeof entry.size === 'number' && Number.isSafeInteger(entry.size) && entry.size >= 0) size = entry.size;
+          entries.push({
+            path: remotePath,
+            name,
+            type,
+            size,
+            mtime: parseRemoteMtime(entry.mtime),
+            permissions: entry.permissions ?? null,
+            permissionsRaw: typeof entry.permissionsRaw === 'number' ? entry.permissionsRaw : null,
+          });
+        }
+        if (type === 'directory') {
+          const childDepth = current.depth + 1;
+          if (childDepth < maxDepth && childDepth <= MAX_RECURSIVE_DEPTH) {
+            queue.push({ remotePath, depth: childDepth });
+          } else if (childDepth > MAX_RECURSIVE_DEPTH) {
+            truncated = true;
+          }
+        } else if (type === 'symlink' || type === 'other') {
+          // Symlinks and special files are reported when matched but never followed.
+          skipped++;
+        }
+      }
+      if (truncated && listing.isTruncated === true) break;
+    }
+    entries.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+    return {
+      path: base,
+      entries,
+      scanned,
+      skipped,
+      truncated,
+      filters: { name: options.namePattern ?? null, type: typeFilter, maxDepth },
     };
   } finally { session.close(); }
 }

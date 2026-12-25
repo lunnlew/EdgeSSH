@@ -171,6 +171,42 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(result.code, 0, result.stderr);
       assert.equal(JSON.parse(result.stdout).files, 3);
     });
+    await t.test('find searches remote trees by name/type/depth without following symlinks', async () => {
+      const findRoot = join(directory, 'find-tree');
+      await mkdir(join(findRoot, 'sub', 'deep'), { recursive: true });
+      await writeFile(join(findRoot, 'find-a.txt'), 'aaa');
+      await writeFile(join(findRoot, 'find-b.log'), 'b');
+      await writeFile(join(findRoot, 'sub', 'find-c.txt'), 'cccc');
+      await writeFile(join(findRoot, 'sub', 'deep', 'find-d.txt'), 'ddddd');
+      await symlink(join(findRoot, 'sub'), join(findRoot, 'find-link.txt'));
+      let result = await cli('find', 'fixture', findRoot, '--name', '*.txt', '--type', 'file', '--max-depth', '2');
+      assert.equal(result.code, 0, result.stderr);
+      let found = JSON.parse(result.stdout);
+      assert.equal(found.path, findRoot);
+      assert.equal(found.truncated, false);
+      assert.equal(found.scanned, 6);
+      assert.equal(found.skipped, 1);
+      assert.deepEqual(found.entries.map((entry) => entry.path), [
+        join(findRoot, 'find-a.txt'), join(findRoot, 'sub', 'find-c.txt'),
+      ]);
+      assert.deepEqual(found.entries.map((entry) => entry.size), [3, 4]);
+      assert.deepEqual(found.filters, { name: '*.txt', type: 'file', maxDepth: 2 });
+
+      result = await cli('find', 'fixture', findRoot, '--max-depth', '1');
+      assert.equal(result.code, 0, result.stderr);
+      found = JSON.parse(result.stdout);
+      assert.deepEqual(found.entries.map((entry) => [entry.name, entry.type]), [
+        ['find-a.txt', 'file'], ['find-b.log', 'file'], ['find-link.txt', 'symlink'], ['sub', 'directory'],
+      ]);
+      result = await cli('find', 'fixture', findRoot, '--name', '*.txt', '--type', 'symlink');
+      assert.equal(result.code, 0, result.stderr);
+      found = JSON.parse(result.stdout);
+      assert.deepEqual(found.entries.map((entry) => entry.path), [join(findRoot, 'find-link.txt')]);
+      result = await cli('find', 'fixture', findRoot, '--type', 'directory', '--max-depth', '3');
+      assert.equal(result.code, 0, result.stderr);
+      found = JSON.parse(result.stdout);
+      assert.deepEqual(found.entries.map((entry) => entry.path), [join(findRoot, 'sub'), join(findRoot, 'sub', 'deep')]);
+    });
     await t.test('sync push/pull skips unchanged files, preserves mtime, supports dry-run/force/delete', { timeout: 60_000 }, async t => {
       const localBase = await mkdtemp(join(tmpdir(), 'edgessh-sync-'));
       t.after(() => rm(localBase, { recursive: true, force: true }));
