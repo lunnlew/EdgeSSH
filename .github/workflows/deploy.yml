@@ -64,7 +64,8 @@ jobs:
             exit 0
           fi
           before="${{ github.event.before }}"
-          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]]; then
+          # 强制推送后 before 可能已不在提交图中，回退到 HEAD~1。
+          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "$before^{commit}" 2>/dev/null; then
             before="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
           fi
           changed="$(git diff --name-only "$before" HEAD)"
