@@ -79,9 +79,12 @@ try {
         const identity = await client.request('/api/auth/me');
         if (authProvider === 'github') {
           if (identity.provider !== 'github') throw new Error('Expected GitHub login mode');
+          if (command === 'login') await saveConfig({ ...config, origin });
           await saveToken(origin, token);
-        } else if (identity.provider !== 'cloudflare') throw new Error('This CLI version requires AUTH_PROVIDER=cloudflare');
-        if (command === 'login') await saveConfig({ ...config, origin });
+        } else {
+          if (identity.provider !== 'cloudflare') throw new Error('This CLI version requires AUTH_PROVIDER=cloudflare');
+          if (command === 'login') await saveConfig({ ...config, origin });
+        }
         process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
       } else {
         const auth = await authFor(origin, controller.signal);

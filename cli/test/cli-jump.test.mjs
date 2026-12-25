@@ -5,6 +5,8 @@ import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { Client } from '../lib/client.mjs';
 import { connect } from '../lib/operations.mjs';
@@ -120,4 +122,45 @@ test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
     );
     client.close();
   });
+});
+
+test('GitHub login --token persists the token and status reads it back', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-login-'));
+  const configPath = join(directory, 'config.json');
+  const server = createServer((request, response) => {
+    const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
+    if (request.url === '/api/health') return json({ status: 'ok', authProvider: 'github' });
+    if (request.url === '/api/auth/me') {
+      assert.equal(request.headers.authorization, 'Bearer cli.jwt.token');
+      return json({ provider: 'github', account: { id: 'admin', username: 'lunnlew' } });
+    }
+    response.writeHead(404); response.end();
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const run = (...args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../bin.mjs', import.meta.url)), '--url', origin, ...args], {
+      env: { ...process.env, EDGESSH_CONFIG: configPath },
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', value => { stdout += value; });
+    child.stderr.on('data', value => { stderr += value; });
+    child.once('error', reject);
+    child.once('close', code => resolve({ code, stdout, stderr }));
+  });
+  try {
+    const login = await run('login', '--token', 'cli.jwt.token');
+    assert.equal(login.code, 0, login.stderr);
+    assert.equal(JSON.parse(login.stdout).provider, 'github');
+    assert.ok(!login.stdout.includes('cli.jwt.token'));
+    const stored = JSON.parse(await readFile(configPath, 'utf8'));
+    assert.equal(stored.tokens[origin], 'cli.jwt.token');
+    const status = await run('status');
+    assert.equal(status.code, 0, status.stderr);
+    assert.equal(JSON.parse(status.stdout).account.username, 'lunnlew');
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
 });

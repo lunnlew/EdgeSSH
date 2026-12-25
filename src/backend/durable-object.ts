@@ -266,7 +266,7 @@ export class SSHSessionDO implements DurableObject {
       }
       const viaMesh = Boolean(this.env.MESH) && isMeshAddress(config.host);
       const [targetAddresses, jumpAddresses] = await Promise.all([
-        viaMesh || jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
+        viaMesh ? Promise.resolve([config.host]) : jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
         jump ? assertPublicTarget(jump.host) : Promise.resolve([] as string[]),
       ]);
       this.assertConnectionActive(ws, pending);
