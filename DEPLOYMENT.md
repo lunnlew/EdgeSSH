@@ -248,6 +248,14 @@ remote = true
 
 手动方式：也可先在 Cloudflare Mesh 面板创建节点、拿到 Mesh IP，再在 EdgeSSH 里以「常规 SSH 主机」填写该 IP（前提是 `MESH` 绑定已启用）。
 
+### 安全边界
+
+- `isMeshAddress()` 仅放行 `100.96.0.0/12` 的 IPv4 字面量；该段在 `isPrivateAddress()` 中属于私有地址，是「目标地址限制」的唯一例外。非 Mesh 目标仍执行公网解析校验与已校验 IP 直连，防 DNS 重绑定。
+- `env.MESH.connect()` 的范围是当前账户 `cf1:network` Mesh 网络，涵盖向导创建的节点以及账户内其他 Mesh 节点/设备（如 WARP 设备），不限于向导登记的 IP；端口沿用 1–65535（排除 25）校验，不强制为 22。
+- 地理定位 `locateHost()` 会先过滤私有地址，Mesh IP 不会发送给 ipwho.is / geojs.io；主机位置显示「位置未知」。
+- Mesh 管理 API 与主机 API 共用管理员认证、HTTPS 与同源 CSRF 检查；connector token 只在创建时返回给浏览器用于生成安装命令，不写入 D1，弹窗关闭时清空。
+- 单管理员部署中，能登录 EdgeSSH 的主体本就可以在 Mesh 节点上执行任意 SSH 命令。如需进一步收窄，可把 Mesh 目标端口限制为 22，或按 D1 登记的 Mesh IP 白名单放行。
+
 <a id="worker-runtime-secrets"></a>
 
 ## 密钥生命周期与旧版升级
