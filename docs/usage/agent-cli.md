@@ -149,7 +149,6 @@ edgessh ls HOST_ID /var/log
 edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
 edgessh get HOST_ID /var/log/app.log ./app.log
 edgessh mkdir HOST_ID /tmp/my-agent-task
-edgessh mkdir -p HOST_ID /tmp/my-agent-task/releases/2026-12
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh put -r HOST_ID ./config-dir /tmp/my-agent-task/config-dir
 edgessh get -r HOST_ID /tmp/my-agent-task/config-dir ./config-dir
@@ -166,7 +165,7 @@ edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 edgessh rm -r HOST_ID /tmp/my-agent-task
 ```
 
-`get/put` 默认传输单个文件；加 `-r`（或 `--recursive`）后递归传输目录：`put -r <本地目录> <远端目录>` 创建远端目录树并逐文件上传，`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。递归操作会跳过符号链接与特殊文件并在结果的 `skipped` 中计数，不是批量同步或差异比较工具；单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB，结果 JSON 返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试；中途失败不回滚，已完成项会保留，需要人工检查。文件操作结果为 JSON。`mkdir` 默认只创建最后一级目录，目标已存在时报错；加 `-p`（或 `--parents`，CLI **0.14.0+**）递归创建缺失父目录，已存在目录可继续，任一级组件是普通文件或符号链接时明确报错，路径含 `..` 段直接拒绝；该选项复用服务端既有的 `sftp_mkdirp` 控制消息，只能用于 `mkdir`。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
+`get/put` 默认传输单个文件；加 `-r`（或 `--recursive`）后递归传输目录：`put -r <本地目录> <远端目录>` 创建远端目录树并逐文件上传，`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。递归操作会跳过符号链接与特殊文件并在结果的 `skipped` 中计数，不是批量同步或差异比较工具；单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB，结果 JSON 返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试；中途失败不回滚，已完成项会保留，需要人工检查。文件操作结果为 JSON。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -233,7 +232,7 @@ edgessh forward HOST_ID -R 127.0.0.1:0:127.0.0.1:3000 --json
 
 ### 大文件上传
 
-CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。传输中断自动重试与续传需要 CLI **0.3.0+** 和配套服务端；递归目录传输（`get/put -r`）需要 CLI **0.4.0+** 和配套服务端（新增 `sftp_mkdirp` 控制消息，`mkdir -p` 也从 CLI 0.14.0 起复用该消息）；旧 CLI 仍可单次单文件传输。先更新服务端，再升级 CLI：
+CLI **0.2.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。旧 CLI 0.1.0 仍限制 64 MiB，新 CLI 的长传输期限不兼容旧服务端。传输中断自动重试与续传需要 CLI **0.3.0+** 和配套服务端；递归目录传输（`get/put -r`）需要 CLI **0.4.0+** 和配套服务端（新增 `sftp_mkdirp` 控制消息）；旧 CLI 仍可单次单文件传输。先更新服务端，再升级 CLI：
 
 ```sh
 npm install --global @aozorae/edgessh
