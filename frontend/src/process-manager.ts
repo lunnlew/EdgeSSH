@@ -7,8 +7,6 @@ import type {
   ResourceUsage,
 } from '../../src/shared/protocol';
 
-export type { NetworkSample } from '../../src/shared/protocol';
-
 export interface ProcessManagerElements {
   panel: HTMLElement;
   tableBody: HTMLTableSectionElement;

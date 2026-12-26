@@ -592,7 +592,8 @@ export class FileManager {
     }
     if (socket) {
       if (socket.readyState === WebSocket.OPEN) {
-        try { socket.send(JSON.stringify({ type: 'sftp_close' })); } catch { /* Socket is already unusable. */ }
+        const close: SftpClientMessage = { type: 'sftp_close' };
+        try { socket.send(JSON.stringify(close)); } catch { /* Socket is already unusable. */ }
       }
       if (socket.readyState < WebSocket.CLOSING) socket.close(1000, 'SFTP client reset');
     }
@@ -1038,7 +1039,7 @@ export class FileManager {
     }
     if (expectedMtime === undefined && expectedMtimeFor(document.mtime) === null) {
       editor.pauseAutosave();
-      if (origin === 'manual') void this.handleEditorConflict(content, false);
+      if (origin === 'manual') void this.handleEditorConflict(false);
       done?.(false);
       return 'failed';
     }
@@ -1186,7 +1187,7 @@ export class FileManager {
    * mtime 冲突：绝不静默覆盖。自动保存触发的冲突会暂停自动保存；
    * 选「放弃我的修改」时自动保存场景改为重新读取远端版本（手动保存保留草稿）。
    */
-  private async handleEditorConflict(content: string, fromAutosave: boolean): Promise<void> {
+  private async handleEditorConflict(fromAutosave: boolean): Promise<void> {
     const editor = this.editor;
     if (!editor) return;
     editor.pauseAutosave();
@@ -2393,13 +2394,6 @@ export class FileManager {
     return cell;
   }
 
-  private localizedCell(copy: LocalizedText): HTMLTableCellElement {
-    const cell = this.cell(this.localize(copy));
-    cell.dataset.i18nZh = copy.zh;
-    cell.dataset.i18nEn = copy.en;
-    return cell;
-  }
-
   private rowFromEvent(event: Event): HTMLTableRowElement | null {
     const target = event.target instanceof Element ? event.target.closest<HTMLTableRowElement>('tr[data-index]') : null;
     if (!target || !this.elements.tableBody.contains(target)) return null;
@@ -2626,7 +2620,7 @@ export class FileManager {
     if (savingEditor && this.editor && this.editorDocument) {
       // An unavailable post-save version pauses automatic writes until explicitly resolved.
       this.editorDocument.mtime = nextMtimeBaseline(mtime);
-      this.editor.markSaved(state.editorContent!, mtime);
+      this.editor.markSaved(mtime);
     }
     if (savingEditor) this.completeEditorSave(state, true);
     this.setStatus(savingEditor
@@ -2896,7 +2890,7 @@ export class FileManager {
     }
     if (upload?.editorContent !== undefined) {
       if (message.conflict === true) {
-        void this.handleEditorConflict(upload.editorContent, upload.autoSave === true);
+        void this.handleEditorConflict(upload.autoSave === true);
         return;
       }
       this.editor?.markSaveFailed(serverMessage);

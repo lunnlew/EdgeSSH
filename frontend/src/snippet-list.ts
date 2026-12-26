@@ -1,5 +1,6 @@
 import { createElement, SquareTerminal, Copy, Pencil, Trash2 } from 'lucide';
-import { SnippetStore, type Snippet } from './snippet-store';
+import { SnippetStore } from './snippet-store';
+import type { Snippet } from '../../src/accounts/snippet-data';
 import { SnippetEditor } from './snippet-editor';
 
 interface SnippetListOptions {

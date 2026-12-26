@@ -1,7 +1,5 @@
 import type { HostSystemInfo } from '../shared/host-contracts';
 
-export type SystemInfo = HostSystemInfo;
-
 const KERNEL_MARKER = '__EDGESSH_KERNEL__=';
 const ARCH_MARKER = '__EDGESSH_ARCH__=';
 
@@ -19,7 +17,7 @@ function clean(value: string | undefined, maxLength: number): string {
   return (value ?? '').replace(/[\0\r\n]/g, ' ').trim().slice(0, maxLength);
 }
 
-export function parseSystemProbe(output: string): SystemInfo | null {
+export function parseSystemProbe(output: string): HostSystemInfo | null {
   const values = new Map<string, string>();
   let kernel = '';
   let architecture = '';
@@ -37,7 +35,7 @@ export function parseSystemProbe(output: string): SystemInfo | null {
   }
 
   const normalizedKernel = kernel.toLowerCase();
-  const family: SystemInfo['family'] = normalizedKernel === 'linux' ? 'linux'
+  const family: HostSystemInfo['family'] = normalizedKernel === 'linux' ? 'linux'
     : normalizedKernel === 'darwin' ? 'darwin'
       : normalizedKernel === 'freebsd' ? 'freebsd'
         : /^(mingw|msys|cygwin|windows)/.test(normalizedKernel) ? 'windows'

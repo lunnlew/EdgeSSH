@@ -1,8 +1,6 @@
 import { api } from './cloud-api';
 import type { Snippet, SnippetInput } from '../../src/accounts/snippet-data';
 
-export type { Snippet, SnippetInput };
-
 export class SnippetStore extends EventTarget {
   items: Snippet[] = [];
   loaded = false;

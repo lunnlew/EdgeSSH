@@ -1,7 +1,6 @@
 import { isPrivateAddress, resolvePublicAddresses } from '../backend/security.ts';
 
 import type { HostLocation } from '../shared/host-contracts';
-export type { HostLocation };
 
 function createLocation(address: string, city: unknown, region: unknown, country: unknown, countryCode: unknown,
   latitude: unknown, longitude: unknown): HostLocation | null {

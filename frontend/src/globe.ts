@@ -1,5 +1,5 @@
 import { isLand } from 'mappo';
-import type { CloudHost } from './cloud-api';
+import type { CloudHost } from '../../src/shared/host-contracts';
 import { countryFlagEmoji } from './flags';
 
 type Point = [number, number, number];

@@ -291,7 +291,7 @@ function parseAttrs(reader: Reader, maxExtended: number): SFTPAttrs {
   return { flags, size, uid, gid, permissions, atime, mtime, extended };
 }
 
-function parseStatus(reader: Reader, requestId: number): { code: number; description: string; language: string } {
+function parseStatus(reader: Reader): { code: number; description: string; language: string } {
   const code = reader.readUint32('status code');
   const description = reader.readText('status description');
   const language = reader.readText('status language');
@@ -586,7 +586,7 @@ export class SFTPClient {
   private statusRequest(type: number, fields: readonly Uint8Array[]): Promise<void> {
     return this.request(type, fields, (responseType, reader, id) => {
       if (responseType !== SFTP_PACKET_TYPES.STATUS) this.unexpected(responseType, SFTP_PACKET_TYPES.STATUS);
-      const status = parseStatus(reader, id);
+      const status = parseStatus(reader);
       if (status.code !== SFTP_STATUS.OK) {
         throw new SFTPStatusError(status.code, id, status.description, status.language);
       }
@@ -661,7 +661,7 @@ export class SFTPClient {
   }
 
   private parseEofStatus(reader: Reader, id: number): null {
-    const status = parseStatus(reader, id);
+    const status = parseStatus(reader);
     if (status.code === SFTP_STATUS.EOF) return null;
     throw new SFTPStatusError(status.code, id, status.description, status.language);
   }
@@ -669,7 +669,7 @@ export class SFTPClient {
   private throwStatusOrUnexpected(type: number, reader: Reader, id: number, expected: number): void {
     if (type === expected) return;
     if (type !== SFTP_PACKET_TYPES.STATUS) this.unexpected(type, expected);
-    const status = parseStatus(reader, id);
+    const status = parseStatus(reader);
     throw new SFTPStatusError(status.code, id, status.description, status.language);
   }
 

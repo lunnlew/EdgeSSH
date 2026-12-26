@@ -3,8 +3,7 @@ import { isInternalTarget, isMeshAddress, isPrivateAddress } from '../backend/se
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost } from './location';
-import type { CloudHost, CloudHostJump, HostLocation } from '../shared/host-contracts';
-import type { SystemInfo } from '../backend/system-info';
+import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo } from '../shared/host-contracts';
 import { readKeychainKey } from './keychain';
 
 export interface JumpPayload {
@@ -42,7 +41,7 @@ export interface HostPayload {
   location: HostLocation | null;
   locationHost?: string;
   locationCheckedAt?: number;
-  system?: SystemInfo | null;
+  system?: HostSystemInfo | null;
   jump?: JumpPayload;
 }
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
@@ -86,11 +85,11 @@ function text(body: Record<string, unknown>, key: string, max: number, fallback 
   return value;
 }
 
-function systemInfo(body: Record<string, unknown>): SystemInfo {
+function systemInfo(body: Record<string, unknown>): HostSystemInfo {
   const family = body.family;
   if (!['linux', 'darwin', 'freebsd', 'windows', 'unknown'].includes(String(family))) throw new APIError('系统类型无效。');
   return {
-    family: family as SystemInfo['family'],
+    family: family as HostSystemInfo['family'],
     distribution: text(body, 'distribution', 40).toLowerCase(),
     name: text(body, 'name', 120),
     version: text(body, 'version', 80),

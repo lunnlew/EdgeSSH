@@ -59,10 +59,10 @@ test('2 MiB editing never serializes the full document on keystrokes; in-flight 
       editor.markSaving();
       const sent = editor.content();
       view.dispatch({ changes: { from: 0, insert: 'new' } });
-      editor.markSaved(sent, 2);
+      editor.markSaved(2);
       const dirtyDuringSave = editor.isDirty();
       editor.markSaving();
-      editor.markSaved(editor.content(), 3);
+      editor.markSaved(3);
       return { serializations, editingMs, dirtyDuringSave, cleanAfterSave: !editor.isDirty() };
     } finally { proto.toString = original; editor.destroy(); }
   });

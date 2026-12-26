@@ -1,4 +1,5 @@
-import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type CloudHost, type CloudHostJump, type Credentials, type HostInput, type JumpHostInput } from './cloud-api';
+import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type Credentials, type HostInput, type JumpHostInput } from './cloud-api';
+import type { CloudHost, CloudHostJump } from '../../src/shared/host-contracts';
 import type { HostGlobe } from './globe';
 import type { FilePage } from './file-page';
 import type { Snippets } from './snippets';

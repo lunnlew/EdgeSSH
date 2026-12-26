@@ -1,7 +1,5 @@
 import type { NetworkSample, ProcessEntry, ProcessMetrics, ProcessSnapshot, ResourceUsage } from '../shared/protocol';
 
-export type { NetworkSample, ProcessEntry, ProcessMetrics, ProcessSnapshot, ResourceUsage };
-
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
 const MAX_PROCESSES = 512;
 // Upper bound on the number of network interface rows the shell may emit per

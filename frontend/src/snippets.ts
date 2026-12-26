@@ -1,4 +1,5 @@
-import { SnippetStore, type Snippet } from './snippet-store';
+import { SnippetStore } from './snippet-store';
+import type { Snippet } from '../../src/accounts/snippet-data';
 import { SnippetEditor } from './snippet-editor';
 import { SnippetList } from './snippet-list';
 import { SnippetPanel } from './snippet-panel';

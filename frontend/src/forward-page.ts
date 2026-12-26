@@ -1,4 +1,5 @@
-import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump, type CloudHost, type JumpHostInput } from './cloud-api';
+import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump } from './cloud-api';
+import type { CloudHost } from '../../src/shared/host-contracts';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from './auth-prompt';
 import './forward-page.css';
 

@@ -31,7 +31,7 @@ export async function createTicket(secret: Uint8Array, ip: string): Promise<{ ti
   return { ticket: `${encodedPayload}.${toBase64Url(signature)}`, expiresAt };
 }
 
-export async function verifyTicket(secret: Uint8Array, ticket: string, ip: string): Promise<boolean> {
+export async function verifyTicket(secret: Uint8Array, ticket: string, _ip: string): Promise<boolean> {
   const parts = ticket.split('.');
   if (parts.length !== 2 || parts[0].length > 1024 || parts[1].length > 128) return false;
   try {

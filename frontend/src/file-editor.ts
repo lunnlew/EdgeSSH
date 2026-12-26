@@ -394,7 +394,7 @@ export class FileEditor {
     this.renderState();
   }
 
-  markSaved(content: string, mtime: number | null): void {
+  markSaved(mtime: number | null): void {
     this.saving = false;
     this.savedDocument = this.savingDocument;
     this.savingDocument = null;

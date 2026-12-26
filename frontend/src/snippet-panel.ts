@@ -1,6 +1,7 @@
 import { SnippetList } from './snippet-list';
 import { SnippetEditor } from './snippet-editor';
-import { SnippetStore, type Snippet } from './snippet-store';
+import { SnippetStore } from './snippet-store';
+import type { Snippet } from '../../src/accounts/snippet-data';
 
 export class SnippetPanel {
   readonly root = document.createElement('aside');

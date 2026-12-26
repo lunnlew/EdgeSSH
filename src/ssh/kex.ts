@@ -27,10 +27,6 @@ export function isStrictKexMarker(name: string): boolean {
     || name === KEX_STRICT_CLIENT_PRE_STANDARD;
 }
 
-export function filterKexMarkers(list: string[]): string[] {
-  return list.filter(a => !isStrictKexMarker(a));
-}
-
 export class KEXInitBuilder {
   static build(
     enableMlKem768 = supportsMlKem768(),

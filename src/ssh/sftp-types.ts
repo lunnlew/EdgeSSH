@@ -192,6 +192,3 @@ export function formatSFTPPermissions(value: SFTPAttrs | number | undefined): st
   if (permissions & 0o1000) bits[8] = permissions & 0o001 ? 't' : 'T';
   return prefix[getSFTPFileKind(permissions)] + bits.join('');
 }
-
-export const getFileKind = getSFTPFileKind;
-export const formatPermissions = formatSFTPPermissions;

@@ -1,4 +1,4 @@
-import type { CloudHost } from './cloud-api';
+import type { CloudHost } from '../../src/shared/host-contracts';
 
 const now = Date.now();
 

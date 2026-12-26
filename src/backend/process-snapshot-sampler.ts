@@ -1,5 +1,6 @@
 import { LinuxCPUSampler } from './linux-cpu-sampler';
-import { parseTopSnapshot, type ProcessSnapshot } from './top-parser';
+import { parseTopSnapshot } from './top-parser';
+import type { ProcessSnapshot } from '../shared/protocol';
 
 export const PROCESS_LINUX_CPU_MARKER = '__CF_WEBSSH_LINUX_CPU__';
 

@@ -1,8 +1,6 @@
 import { demoApiResult } from './demo-hosts';
 
-import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo } from '../../src/shared/host-contracts';
-
-export type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo };
+import type { CloudHost, CloudHostJump, HostSystemInfo } from '../../src/shared/host-contracts';
 
 export interface JumpHostInput {
   host: string;

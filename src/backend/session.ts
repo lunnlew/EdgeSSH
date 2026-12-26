@@ -104,7 +104,6 @@ export class SSHSession {
   private execInputFlushedBytes = 0;
   private execInputEofRequested = false;
   private execInputEofSent = false;
-  private readTask: Promise<void> | null = null;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
   constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks) {
@@ -168,7 +167,7 @@ export class SSHSession {
     if (this.config.timeoutMs) this.lifetimeTimer = setTimeout(() => this.fail(new Error('CLI session timed out'), 'session_timeout'), this.config.timeoutMs);
     this.status('version_exchange', 'Exchanging SSH protocol versions');
     await this.client.sendVersion();
-    this.readTask = this.readLoop();
+    void this.readLoop();
   }
 
   isForwardReady(): boolean { return this.config.mode === 'forward' && this.state === 'ready'; }

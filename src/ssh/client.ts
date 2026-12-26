@@ -1,13 +1,4 @@
 import {
-  SSH_MSG_CHANNEL_CLOSE,
-  SSH_MSG_CHANNEL_DATA,
-  SSH_MSG_CHANNEL_EOF,
-  SSH_MSG_CHANNEL_EXTENDED_DATA,
-  SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
-  SSH_MSG_CHANNEL_OPEN_FAILURE,
-  SSH_MSG_CHANNEL_REQUEST,
-  SSH_MSG_CHANNEL_SUCCESS,
-  SSH_MSG_CHANNEL_WINDOW_ADJUST,
   SSH_MSG_DEBUG,
   SSH_MSG_DISCONNECT,
   SSH_MSG_EXT_INFO,
@@ -138,7 +129,6 @@ const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
  */
 export class SSHClient {
   private readonly decoder = new TextDecoder();
-  private readonly encoder = new TextEncoder();
   readonly transport = new SSHTransport();
   private readonly parser = new SSHPacketParser();
   private readonly config: SSHConnectionConfig;

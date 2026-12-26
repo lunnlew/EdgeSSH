@@ -22,17 +22,13 @@ interface PendingConnection {
   socket?: Socket;
   closedSockets: WeakSet<Socket>;
 }
-interface SFTPAttachToken {
+interface AttachToken {
   mainWebSocket: WebSocket;
   attachUrl: string;
-  expiresAt: number;
-  timeout: ReturnType<typeof setTimeout> | null;
   session?: SSHSession;
 }
-type AuxiliaryAttachToken = SFTPAttachToken;
 const TICKET_STORAGE_KEY = 'session-ticket';
-const SFTP_ATTACH_TOKEN_TTL_MS = 10 * 60 * 1000;
-const SFTP_ATTACH_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ATTACH_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
 interface PendingJumpHostKey {
   fingerprint: string;
@@ -75,12 +71,12 @@ export class SSHSessionDO implements DurableObject {
   private readonly forwarding = new ForwardingState();
   private readonly pendingConnections = new Map<WebSocket, PendingConnection>();
   private readonly deadlines = new Map<WebSocket, ReturnType<typeof setTimeout>>();
-  private readonly sftpAttachTokens = new Map<string, SFTPAttachToken>();
+  private readonly sftpAttachTokens = new Map<string, AttachToken>();
   private readonly sftpTokenByMainWebSocket = new Map<WebSocket, string>();
   private readonly sftpSessions = new Map<WebSocket, SSHSession>();
   private readonly sftpOwners = new Map<WebSocket, WebSocket>();
   private readonly sftpWebSocketsByMain = new Map<WebSocket, Set<WebSocket>>();
-  private readonly processAttachTokens = new Map<string, AuxiliaryAttachToken>();
+  private readonly processAttachTokens = new Map<string, AttachToken>();
   private readonly processTokenByMainWebSocket = new Map<WebSocket, string>();
   private readonly processSessions = new Map<WebSocket, SSHSession>();
   private readonly processOwners = new Map<WebSocket, WebSocket>();
@@ -168,9 +164,9 @@ export class SSHSessionDO implements DurableObject {
     const sftpAttachUrl = request.headers.get('x-sftp-attach-url');
     const processAttachToken = request.headers.get('x-process-attach-token');
     const processAttachUrl = request.headers.get('x-process-attach-url');
-    if (!sftpAttachToken || !SFTP_ATTACH_TOKEN_PATTERN.test(sftpAttachToken)
+    if (!sftpAttachToken || !ATTACH_TOKEN_PATTERN.test(sftpAttachToken)
       || !sftpAttachUrl || !this.isValidAttachUrl(sftpAttachUrl, sftpAttachToken, '/api/sftp')
-      || !processAttachToken || !SFTP_ATTACH_TOKEN_PATTERN.test(processAttachToken)
+      || !processAttachToken || !ATTACH_TOKEN_PATTERN.test(processAttachToken)
       || !processAttachUrl || !this.isValidAttachUrl(processAttachUrl, processAttachToken, '/api/processes')) {
       return Response.json({ error: 'Invalid attachment authorization' }, { status: 400 });
     }
@@ -539,13 +535,13 @@ export class SSHSessionDO implements DurableObject {
       return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
     }
     const token = request.headers.get('x-sftp-attach-token');
-    if (!token || !SFTP_ATTACH_TOKEN_PATTERN.test(token)) {
+    if (!token || !ATTACH_TOKEN_PATTERN.test(token)) {
       return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
     }
     const attach = this.sftpAttachTokens.get(token);
-    if (!attach || attach.expiresAt < Date.now() || attach.mainWebSocket.readyState !== WebSocket.OPEN) {
+    if (!attach || attach.mainWebSocket.readyState !== WebSocket.OPEN) {
       if (attach) this.deleteSFTPAttachToken(token, attach);
-      return Response.json({ error: 'Invalid or expired SFTP attachment token' }, { status: 401 });
+      return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
     }
     if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
 
@@ -579,13 +575,13 @@ export class SSHSessionDO implements DurableObject {
       return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
     }
     const token = request.headers.get('x-process-attach-token');
-    if (!token || !SFTP_ATTACH_TOKEN_PATTERN.test(token)) {
+    if (!token || !ATTACH_TOKEN_PATTERN.test(token)) {
       return Response.json({ error: 'Invalid process attachment token' }, { status: 401 });
     }
     const attach = this.processAttachTokens.get(token);
     if (!attach || attach.mainWebSocket.readyState !== WebSocket.OPEN) {
       if (attach) this.deleteProcessAttachToken(token, attach);
-      return Response.json({ error: 'Invalid or expired process attachment token' }, { status: 401 });
+      return Response.json({ error: 'Invalid process attachment token' }, { status: 401 });
     }
     if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
     // Keep the token valid after attach so the client can auto-reconnect the process monitor.
@@ -611,11 +607,9 @@ export class SSHSessionDO implements DurableObject {
     // (e.g. WebSocket code 1006) instead of being locked out by a one-time
     // token. The SSH session setup still gates attach on attach.session
     // being ready.
-    const attach: SFTPAttachToken = {
+    const attach: AttachToken = {
       mainWebSocket,
       attachUrl,
-      expiresAt: Number.MAX_SAFE_INTEGER,
-      timeout: null,
     };
     this.sftpAttachTokens.set(token, attach);
     this.sftpTokenByMainWebSocket.set(mainWebSocket, token);
@@ -626,30 +620,26 @@ export class SSHSessionDO implements DurableObject {
     // session (it is removed in cleanup() when that session closes). This lets the client
     // re-attach the process monitor after a transient drop instead of being locked out by a
     // one-time token. The SSH session setup still gates attach on attach.session being ready.
-    const attach: AuxiliaryAttachToken = {
+    const attach: AttachToken = {
       mainWebSocket,
       attachUrl,
-      expiresAt: Number.MAX_SAFE_INTEGER,
-      timeout: null,
     };
     this.processAttachTokens.set(token, attach);
     this.processTokenByMainWebSocket.set(mainWebSocket, token);
   }
 
-  private deleteProcessAttachToken(token: string, expected?: AuxiliaryAttachToken): void {
+  private deleteProcessAttachToken(token: string, expected?: AttachToken): void {
     const attach = this.processAttachTokens.get(token);
     if (!attach || (expected && attach !== expected)) return;
-    if (attach.timeout !== null) clearTimeout(attach.timeout);
     this.processAttachTokens.delete(token);
     if (this.processTokenByMainWebSocket.get(attach.mainWebSocket) === token) {
       this.processTokenByMainWebSocket.delete(attach.mainWebSocket);
     }
   }
 
-  private deleteSFTPAttachToken(token: string, expected?: SFTPAttachToken): void {
+  private deleteSFTPAttachToken(token: string, expected?: AttachToken): void {
     const attach = this.sftpAttachTokens.get(token);
     if (!attach || (expected && attach !== expected)) return;
-    if (attach.timeout !== null) clearTimeout(attach.timeout);
     this.sftpAttachTokens.delete(token);
     if (this.sftpTokenByMainWebSocket.get(attach.mainWebSocket) === token) {
       this.sftpTokenByMainWebSocket.delete(attach.mainWebSocket);

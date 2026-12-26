@@ -97,7 +97,7 @@ async function sftpUpgrade(request: Request, env: Env, accountId: string): Promi
     method: 'GET',
     headers,
   }));
-  if (response.status === 401) return jsonError('Invalid, expired, or already used SFTP attachment token', 401);
+  if (response.status === 401) return jsonError('Invalid SFTP attachment token', 401);
   return response;
 }
 
@@ -122,7 +122,7 @@ async function processUpgrade(request: Request, env: Env, accountId: string): Pr
     method: 'GET',
     headers,
   }));
-  if (response.status === 401) return jsonError('Invalid, expired, or already used process attachment token', 401);
+  if (response.status === 401) return jsonError('Invalid process attachment token', 401);
   return response;
 }
 

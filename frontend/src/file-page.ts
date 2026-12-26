@@ -1,4 +1,4 @@
-import type { CloudHost } from './cloud-api';
+import type { CloudHost } from '../../src/shared/host-contracts';
 import type { FileManager } from './file-manager';
 import type { ArboristFileList } from './file-list';
 import './file-page.css';

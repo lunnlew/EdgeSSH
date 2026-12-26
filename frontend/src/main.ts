@@ -3,7 +3,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { createElement, Maximize, Minimize } from 'lucide';
 import { historyKey, historyLabel } from './history';
-import { listHosts, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, saveHost, removeHost, updateHostSystem, toWireJump, type CloudHost, type Credentials, type HostSystemInfo, type JumpHostInput } from './cloud-api';
+import { listHosts, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, saveHost, removeHost, updateHostSystem, toWireJump, type Credentials, type JumpHostInput } from './cloud-api';
+import type { CloudHost, HostSystemInfo } from '../../src/shared/host-contracts';
 import { Dashboard } from './dashboard';
 import { FilePage } from './file-page';
 import { Snippets } from './snippets';
@@ -13,7 +14,8 @@ import { classifyHostKey, SSH_FINGERPRINT_RE, type HostKeyPrompt } from './host-
 import { FileManager, collectFileManagerElements } from './file-manager';
 import { FileTree } from './file-tree';
 import { countryFlag } from './flags';
-import { ProcessManager, collectProcessManagerElements, type NetworkSample } from './process-manager';
+import { ProcessManager, collectProcessManagerElements } from './process-manager';
+import type { NetworkSample } from '../../src/shared/protocol';
 import { resetTerminalForConnection } from './terminal-session';
 import { installTerminalClipboard } from './terminal-clipboard';
 import { attachTerminalHighlights } from './terminal-highlights';
@@ -1840,8 +1842,8 @@ async function issueTicket(signal: AbortSignal): Promise<{ ticket: string; sessi
 }
 
 /** Factory that builds a fresh SSH WebSocket for reconnection attempts. */
-function createSshReconnectFactory(): (attempt: number) => Promise<WebSocket> {
-  return async (attempt: number): Promise<WebSocket> => {
+function createSshReconnectFactory(): () => Promise<WebSocket> {
+  return async (): Promise<WebSocket> => {
     const params = reconnectParams!;
     const abortController = new AbortController();
     const { ticket, sessionId } = await issueTicket(abortController.signal);
