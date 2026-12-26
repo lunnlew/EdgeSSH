@@ -14,13 +14,13 @@ function fixture(mode: string, extra = {}) {
   const ws = { readyState: WebSocket.OPEN, send: (value: string) => messages.push(JSON.parse(value)), close() {} };
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
   const session = new SSHSession(ws, socket, config);
-  session.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
+  session.client.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
   session.sendChannelData = async (channel: any, chunk: any) => {
     const payload = new Uint8Array(chunk.payloadLength);
     channel.writeChannelDataPayload(payload, 0, chunk.source, chunk.sourceOffset, chunk.bytesConsumed);
     sent.push(payload);
   };
-  session.phase = 'auth'; session.authRequestSent = true;
+  session.client.phase = 'auth'; session.client.authRequestSent = true;
   return { session, messages, sent, closed: () => closed };
 }
 function frame(type: number, values: number[] = []) {
@@ -59,7 +59,7 @@ test('exec stdin is opt-in, boolean, and only valid in exec mode', () => {
 });
 test('exec stdin streams bounded binary input with flow control and deferred EOF', async () => {
   const f = fixture('exec', { command: 'cat', stdin: true });
-  await f.session.handleAuth(52, new Uint8Array([52]));
+  await f.session.client.handleAuth(52, new Uint8Array([52]));
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /not ready/);
   await f.session.handleChannel(91, frame(91, [0, 42, 4, 32768]));
   await f.session.handleChannel(99, frame(99, [0]));
@@ -89,7 +89,7 @@ test('exec stdin streams bounded binary input with flow control and deferred EOF
 });
 test('exec stdin enforces frame and total limits and stays disabled by default', async () => {
   const f = fixture('exec', { command: 'cat', stdin: true });
-  await f.session.handleAuth(52, new Uint8Array([52]));
+  await f.session.client.handleAuth(52, new Uint8Array([52]));
   await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
   await f.session.handleChannel(99, frame(99, [0]));
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(64 * 1024 + 1)), /exceeds 64 KiB/);
@@ -97,7 +97,7 @@ test('exec stdin enforces frame and total limits and stays disabled by default',
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /16 MiB/);
   f.session.close(true);
   const g = fixture('exec', { command: 'cat' });
-  await g.session.handleAuth(52, new Uint8Array([52]));
+  await g.session.client.handleAuth(52, new Uint8Array([52]));
   await g.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
   await g.session.handleChannel(99, frame(99, [0]));
   assert.equal(g.sent.at(-1)![0], 96);
@@ -107,7 +107,7 @@ test('exec stdin enforces frame and total limits and stays disabled by default',
 });
 test('exec uses no PTY/probe, separates streams, reads exit status, and closes TCP', async () => {
   const f = fixture('exec', { command: 'printf hello; exit 7' });
-  await f.session.handleAuth(52, new Uint8Array([52]));
+  await f.session.client.handleAuth(52, new Uint8Array([52]));
   assert.equal(f.sent[0][0], 90);
   await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
   assert.ok(new TextDecoder().decode(f.sent[1]).includes('exec'));
@@ -128,7 +128,7 @@ test('exec uses no PTY/probe, separates streams, reads exit status, and closes T
 });
 test('SFTP-only authentication opens no shell or monitoring channel', async () => {
   const f = fixture('sftp'); f.session.setSFTPAttachUrl('/api/sftp?session=test&token=test');
-  await f.session.handleAuth(52, new Uint8Array([52]));
+  await f.session.client.handleAuth(52, new Uint8Array([52]));
   assert.equal(f.sent.length, 0);
   assert.deepEqual(f.messages, [{ type: 'ready' }, { type: 'sftp_attach', url: '/api/sftp?session=test&token=test' }]);
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /disabled/);
@@ -136,22 +136,22 @@ test('SFTP-only authentication opens no shell or monitoring channel', async () =
 });
 test('SFTP upload control validates permissions and forwards them only for new destinations', async () => {
   const f = fixture('sftp');
-  f.session.phase = 'ready';
+  f.session.client.phase = 'ready';
   const calls: unknown[][] = [];
-  f.session.sftpHandler = {
+  f.session.sftp.handler = {
     startUpload: async (...args: unknown[]) => { calls.push(args); },
     dispose() {},
   } as any;
   for (const permissions of [-1, 1.5, 0o1000, 0o7777, 0o100000, '644', null]) {
-    await assert.rejects(f.session.handleSFTPControl({
+    await assert.rejects(f.session.sftp.handleControl({
       type: 'sftp_upload_start', requestId: 'u1', path: '/tmp/x', size: 1, overwrite: false, permissions,
     }), /Invalid upload permissions/);
   }
   assert.equal(calls.length, 0);
-  await f.session.handleSFTPControl({
+  await f.session.sftp.handleControl({
     type: 'sftp_upload_start', requestId: 'u1', path: '/tmp/x', size: 1, overwrite: false, permissions: 0o751,
   });
-  await f.session.handleSFTPControl({
+  await f.session.sftp.handleControl({
     type: 'sftp_upload_start', requestId: 'u2', path: '/tmp/y', size: 1, overwrite: true,
   });
   assert.equal(calls.length, 2);

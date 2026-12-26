@@ -73,3 +73,60 @@ export function x25519SecretToSSHMPInt(bytes: Uint8Array): Uint8Array {
   if (bytes.length !== 32) throw new Error(`X25519 shared secret must be 32 bytes, got ${bytes.length}`);
   return toSSHMPInt(bytes);
 }
+
+export interface SSHByteField {
+  value: Uint8Array;
+  next: number;
+}
+
+/** Reads an SSH length-prefixed binary field and bounds it to the containing message. */
+export function readSSHBytes(bytes: Uint8Array, offset: number): SSHByteField {
+  if (offset + 4 > bytes.length) throw new Error('Malformed SSH key data');
+  const length = readUint32(bytes, offset);
+  if (length > bytes.length - offset - 4) throw new Error('Malformed SSH key data');
+  return { value: bytes.subarray(offset + 4, offset + 4 + length), next: offset + 4 + length };
+}
+
+/** Reads an SSH length-prefixed binary field as strict UTF-8 text. */
+export function readSSHString(bytes: Uint8Array, offset: number): { value: string; next: number } {
+  const field = readSSHBytes(bytes, offset);
+  try {
+    return { value: new TextDecoder('utf-8', { fatal: true }).decode(field.value), next: field.next };
+  } catch {
+    throw new Error('Malformed SSH text field');
+  }
+}
+
+/** Converts an RFC 5656 SSH ECDSA signature (two mpints) to WebCrypto's fixed-width r||s form. */
+export function sshEcdsaSignatureToRaw(signature: Uint8Array, coordinateBytes: number): Uint8Array {
+  const rField = readSSHBytes(signature, 0);
+  const sField = readSSHBytes(signature, rField.next);
+  if (sField.next !== signature.length) throw new Error('Malformed ECDSA signature trailing data');
+  const trim = (value: Uint8Array): Uint8Array => {
+    if (value.length === 0 || (value[0] & 0x80) !== 0) throw new Error('ECDSA signature integers must be positive');
+    if (value.length > 1 && value[0] === 0 && (value[1] & 0x80) === 0) throw new Error('ECDSA signature integer is not minimally encoded');
+    const normalized = value.length > 1 && value[0] === 0 ? value.subarray(1) : value;
+    if (normalized.every((byte) => byte === 0)) throw new Error('ECDSA signature integers must be non-zero');
+    return normalized;
+  };
+  const r = trim(rField.value);
+  const s = trim(sField.value);
+  if (r.length > coordinateBytes || s.length > coordinateBytes) throw new Error('Invalid ECDSA signature');
+  const result = new Uint8Array(coordinateBytes * 2);
+  result.set(r, coordinateBytes - r.length);
+  result.set(s, coordinateBytes * 2 - s.length);
+  return result;
+}
+
+export function base64Bytes(bytes: Uint8Array): string {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/=+$/, '');
+}
+
+/** Base64Url-encodes an unsigned big-endian integer for JWK coordinates. */
+export function base64UrlUnsigned(bytes: Uint8Array): string {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  return base64Bytes(bytes.subarray(start)).replace(/\+/g, '-').replace(/\//g, '_');
+}

@@ -1,10 +1,6 @@
-export interface SystemInfo {
-  family: 'linux' | 'darwin' | 'freebsd' | 'windows' | 'unknown';
-  distribution: string;
-  name: string;
-  version: string;
-  architecture: string;
-}
+import type { HostSystemInfo } from '../shared/host-contracts';
+
+export type SystemInfo = HostSystemInfo;
 
 const KERNEL_MARKER = '__EDGESSH_KERNEL__=';
 const ARCH_MARKER = '__EDGESSH_ARCH__=';

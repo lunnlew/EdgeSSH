@@ -1,29 +1,8 @@
 import { demoApiResult } from './demo-hosts';
 
-export interface HostLocation {
-  ip?: string; city: string; region?: string; country: string; countryCode: string; latitude: number; longitude: number;
-}
+import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo } from '../../src/shared/host-contracts';
 
-export interface HostSystemInfo {
-  family: 'linux' | 'darwin' | 'freebsd' | 'windows' | 'unknown';
-  distribution: string;
-  name: string;
-  version: string;
-  architecture: string;
-}
-
-export interface CloudHostJump {
-  host: string;
-  port: number;
-  username: string;
-  authMethod: 'password' | 'publickey';
-  keychainId?: string;
-  certificate?: string;
-  fingerprint: string;
-  hostCaKey?: string;
-  hasCredential: boolean;
-  jump?: CloudHostJump;
-}
+export type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo };
 
 export interface JumpHostInput {
   host: string;
@@ -38,28 +17,6 @@ export interface JumpHostInput {
   fingerprint?: string;
   hostCaKey?: string;
   jump?: JumpHostInput;
-}
-
-export interface CloudHost {
-  id: string;
-  name: string;
-  group: string;
-  host: string;
-  port: number;
-  username: string;
-  authMethod: 'password' | 'publickey';
-  keychainId?: string;
-  certificate?: string;
-  initialCommand: string;
-  termType: string;
-  encoding: string;
-  fingerprint: string;
-  hostCaKey?: string;
-  location: HostLocation | null;
-  system: HostSystemInfo | null;
-  hasCredential: boolean;
-  jump?: CloudHostJump;
-  updatedAt: number;
 }
 
 /** 前端表单字段与 Worker 的 SSH 连接报文字段对齐。 */

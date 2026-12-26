@@ -148,18 +148,18 @@ async function fixture(configOverrides: Record<string, unknown> = {}) {
   const session = new SSHSession(ws, socket, parseConnectMessage({
     ...base, authMethod: 'agent', password: undefined, agentPublicKey: publicKey, ...configOverrides,
   }));
-  (session as any).sessionId = Buffer.alloc(32, 7);
-  (session as any).encryptor = {};
-  session.sendEncrypted = async (payload: Uint8Array) => { outbound.push(Buffer.from(payload)); };
-  session.phase = 'auth';
-  session.authRequestSent = false;
+  (session as any).client.sessionId = Buffer.alloc(32, 7);
+  (session as any).client.encryptor = {};
+  session.client.sendEncrypted = async (payload: Uint8Array) => { outbound.push(Buffer.from(payload)); };
+  session.client.phase = 'auth';
+  session.client.authRequestSent = false;
   return { session, messages, outbound, publicKey };
 }
 
 test('session agent authentication exchanges a signature request and sends USERAUTH_REQUEST', async () => {
   const f = await fixture();
   const accept = Buffer.concat([Buffer.from([SSH_MSG_SERVICE_ACCEPT]), sshString('ssh-userauth')]);
-  const pending = f.session.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
+  const pending = f.session.client.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
   await waitFor(() => f.messages.some((message) => message.type === 'agent_sign'));
   const request = f.messages.find((message) => message.type === 'agent_sign');
   assert.equal(request.algorithm, ED25519);
@@ -170,14 +170,14 @@ test('session agent authentication exchanges a signature request and sends USERA
     signature: signatureBlob(ED25519).toString('base64'),
   }));
   await pending;
-  assert.equal((f.session as any).authRequestSent, true);
+  assert.equal((f.session as any).client.authRequestSent, true);
   assert.equal((f.session as any).config.agentPublicKey, undefined);
   assert.equal(f.outbound.length, 1);
   assert.equal(f.outbound[0][0], SSH_MSG_USERAUTH_REQUEST);
   assert.ok(f.outbound[0].includes(Buffer.from(ED25519)));
   assert.ok(f.outbound[0].includes(signatureBlob(ED25519)));
 
-  await f.session.handleAuth(SSH_MSG_USERAUTH_SUCCESS, new Uint8Array([SSH_MSG_USERAUTH_SUCCESS]));
+  await f.session.client.handleAuth(SSH_MSG_USERAUTH_SUCCESS, new Uint8Array([SSH_MSG_USERAUTH_SUCCESS]));
   assert.equal(f.outbound.at(-1)![0], 90);
   f.session.close(true);
 });
@@ -186,7 +186,7 @@ test('session agent failures clear pending state and reject authentication safel
   {
     const f = await fixture();
     const accept = Buffer.concat([Buffer.from([SSH_MSG_SERVICE_ACCEPT]), sshString('ssh-userauth')]);
-    const pending = f.session.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
+    const pending = f.session.client.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
     await waitFor(() => f.messages.some((message) => message.type === 'agent_sign'));
     const request = f.messages.find((message) => message.type === 'agent_sign');
     await assert.rejects(f.session.handleClientMessage(JSON.stringify({
@@ -203,7 +203,7 @@ test('session agent failures clear pending state and reject authentication safel
   {
     const f = await fixture();
     const accept = Buffer.concat([Buffer.from([SSH_MSG_SERVICE_ACCEPT]), sshString('ssh-userauth')]);
-    const pending = f.session.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
+    const pending = f.session.client.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
     await waitFor(() => f.messages.some((message) => message.type === 'agent_sign'));
     const request = f.messages.find((message) => message.type === 'agent_sign');
     await f.session.handleClientMessage(JSON.stringify({
@@ -216,7 +216,7 @@ test('session agent failures clear pending state and reject authentication safel
   {
     const f = await fixture();
     const accept = Buffer.concat([Buffer.from([SSH_MSG_SERVICE_ACCEPT]), sshString('ssh-userauth')]);
-    const pending = f.session.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
+    const pending = f.session.client.handleAuth(SSH_MSG_SERVICE_ACCEPT, accept);
     await waitFor(() => f.messages.some((message) => message.type === 'agent_sign'));
     f.session.close(true);
     await assert.rejects(pending, /SSH session closed/);
@@ -228,9 +228,9 @@ test('session rejects unsolicited agent responses and SSH auth failure clears th
   await assert.rejects(f.session.handleClientMessage(JSON.stringify({
     type: 'agent_sign_response', id: '1', signature: signatureBlob(ED25519).toString('base64'),
   })), /Invalid SSH agent signature response/);
-  f.session.authRequestSent = true;
+  f.session.client.authRequestSent = true;
   const failure = Buffer.concat([Buffer.from([51]), sshString('publickey'), Buffer.from([0])]);
-  await assert.rejects(f.session.handleAuth(SSH_MSG_USERAUTH_FAILURE, failure), /SSH authentication failed/);
+  await assert.rejects(f.session.client.handleAuth(SSH_MSG_USERAUTH_FAILURE, failure), /SSH authentication failed/);
   assert.equal((f.session as any).config.agentPublicKey, undefined);
   f.session.close(true);
 });

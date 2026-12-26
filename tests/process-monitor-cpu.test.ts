@@ -30,7 +30,7 @@ function fixture() {
   );
   const messages: any[] = [];
   session.phase = 'ready';
-  session.processWebSocket = {};
+  session.process.webSocket = {};
   session.sendProcessJson = (message: unknown) => messages.push(message);
   session.sendEncrypted = async () => {};
   return { session, messages };
@@ -71,29 +71,29 @@ test('session frames fragmented output and flushes last interval once at EOF', (
   const { session, messages } = fixture();
   const raw = PROCESS_SNAPSHOT_MARKER + '\n' + linux(100, 900) + PROCESS_SNAPSHOT_MARKER + '\n' + linux(101, 999);
   const bytes = new TextEncoder().encode(raw);
-  for (let i = 0; i < bytes.length; i += 7) session.consumeProcessOutput(bytes.slice(i, i + 7));
+  for (let i = 0; i < bytes.length; i += 7) session.process.consumeOutput(bytes.slice(i, i + 7));
   assert.equal(messages.length, 1);
   assert.equal(messages[0].cpuPercent, undefined);
   assert.equal(messages[0].metrics.cpuPercent, null);
-  session.flushProcessBuffer();
+  session.process.flushBuffer();
   assert.equal(messages.length, 2);
   assert.equal(messages[1].metrics.cpuPercent, 1);
-  session.flushProcessBuffer();
+  session.process.flushBuffer();
   assert.equal(messages.length, 2);
 });
 
 test('session process stop/start resets baseline, separate sessions never share counters', async () => {
   const { session, messages } = fixture();
-  session.emitProcessSnapshot(linux(100, 900));
-  session.emitProcessSnapshot(linux(101, 999));
+  session.process.emitSnapshot(linux(100, 900));
+  session.process.emitSnapshot(linux(101, 999));
   assert.equal(messages.at(-1).metrics.cpuPercent, 1);
-  await session.closeProcessChannel();
-  await session.openProcessChannel();
-  session.clearPendingProcessChannelOpen();
-  session.emitProcessSnapshot(linux(200, 1800));
+  await session.process.closeChannel();
+  await session.process.openChannel();
+  session.process.clearPending();
+  session.process.emitSnapshot(linux(200, 1800));
   assert.equal(messages.at(-1).metrics.cpuPercent, null);
   const other = fixture();
-  other.session.emitProcessSnapshot(linux(300, 2700));
+  other.session.process.emitSnapshot(linux(300, 2700));
   assert.equal(other.messages[0].metrics.cpuPercent, null);
   session.close(true);
 });

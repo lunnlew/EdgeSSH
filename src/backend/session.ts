@@ -9,116 +9,33 @@ import {
   SSH_MSG_CHANNEL_OPEN_FAILURE,
   SSH_MSG_CHANNEL_SUCCESS,
   SSH_MSG_CHANNEL_WINDOW_ADJUST,
-  SSH_MSG_DEBUG,
-  SSH_MSG_DISCONNECT,
-  SSH_MSG_EXT_INFO,
   SSH_MSG_GLOBAL_REQUEST,
-  SSH_MSG_IGNORE,
-  SSH_MSG_KEXINIT,
-  SSH_MSG_KEX_ECDH_REPLY,
-  SSH_MSG_NEWKEYS,
   SSH_MSG_REQUEST_FAILURE,
-  SSH_MSG_REQUEST_SUCCESS,
-  SSH_MSG_SERVICE_ACCEPT,
-  SSH_MSG_SERVICE_REQUEST,
-  SSH_MSG_UNIMPLEMENTED,
-  SSH_MSG_USERAUTH_FAILURE,
-  SSH_MSG_USERAUTH_INFO_REQUEST,
-  SSH_MSG_USERAUTH_SUCCESS,
   type SSHConnectionConfig,
   type SSHByteStream,
   type SSHSessionHooks,
-  type SSHPacket,
-  type SessionKeys,
 } from '../types';
-import { isSSH2Identification, SSHTransport } from '../ssh/transport';
-import { SSHPacketBuilder, SSHPacketParser, nextSequenceNumber } from '../ssh/packet';
-import { KEXInitBuilder, filterExtInfo, isStrictKexServerMarker, negotiate, parseKEXInit, parseServerSigAlgs } from '../ssh/kex';
 import {
-  KEX_ALGORITHM_ECDH_NISTP256,
-  KEX_ALGORITHM_MLKEM768X25519_SHA256,
-  getCipherSpec,
-  getMacSpec,
-  isCurve25519KEXAlgorithm,
-} from '../ssh/algorithms';
-import { ECDHKeyExchange } from '../ssh/kex-ecdh';
-import { Curve25519KeyExchange, type Curve25519KeyPair } from '../ssh/kex-curve25519';
-import { MlKem768X25519KeyExchange, type MlKem768X25519KeyPair } from '../ssh/kex-mlkem768x25519';
-import { KeyDerivation } from '../ssh/keys';
-import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from '../ssh/crypto';
-import { SSHAuth } from '../ssh/auth';
+  SSHAuthDefectError,
+  SSHClient,
+  SSHKeyExchangeError,
+  type SSHClientPhase,
+  type SSHHostKeyNotice,
+} from '../ssh/client';
 import {
-  MAX_KEYBOARD_INTERACTIVE_RESPONSE_LENGTH,
-  MAX_KEYBOARD_INTERACTIVE_TOTAL_RESPONSE_LENGTH,
   parseKeyboardInteractiveResponse,
   type KeyboardInteractiveChallenge,
 } from '../ssh/auth-password';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
-import { SFTPHandler } from './sftp-handler';
-import { classifyHostKey } from '../ssh/host-key';
-import { COMPOSITE_HOST_KEY, verifyCompositeHostSignature } from '../ssh/host-key-composite';
-import {
-  hostCertificateSignatureAlgorithm,
-  isHostCertificateAlgorithmCompatible,
-  isHostCertificateKeyType,
-  parseHostCaKey,
-  parseSSHHostCertificateBlob,
-  verifyHostCertificate,
-  type HostCaKey,
-} from '../ssh/host-certificate';
-import { concat, encodeString, encodeUint32, readUint32, toBufferSource } from '../ssh/utils';
-import { ProcessSnapshotSampler } from './process-snapshot-sampler';
-import { PROCESS_MONITOR_COMMAND, PROCESS_SNAPSHOT_MARKER } from './process-monitor-command';
-import { retainTrailingMarkerPrefix } from './process-framing';
+import { SftpController } from './sftp-controller';
+import { ProcessController } from './process-controller';
+import { base64Bytes, readSSHString, readUint32 } from '../ssh/utils';
 import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
 
-type Cipher = SSHAESGCMCipher | SSHAESCTRCipher;
-
-// 凭据或主机信任已被拒绝时，重复连接不能解决问题，还可能触发远端账户锁定。
-export class SSHAuthDefectError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SSHAuthDefectError';
-  }
-}
-
-export class SSHKeyExchangeError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SSHKeyExchangeError';
-  }
-}
+export { SSHAuthDefectError, SSHKeyExchangeError } from '../ssh/client';
 
 type Phase = 'version' | 'kex' | 'host-confirm' | 'auth' | 'pty' | 'shell' | 'ready' | 'closed';
-interface PendingSFTPChannelOpen {
-  readonly channelID: number;
-  readonly channel: SSHChannel;
-  timeout: ReturnType<typeof setTimeout> | null;
-  cancelled: boolean;
-}
-interface PendingProcessChannelOpen {
-  readonly channelID: number;
-  readonly channel: SSHChannel;
-  timeout: ReturnType<typeof setTimeout> | null;
-  cancelled: boolean;
-}
-interface PendingProcessKillChannel {
-  readonly channelID: number;
-  readonly channel: SSHChannel;
-  readonly requestId: string;
-  readonly pid: number;
-  timeout: ReturnType<typeof setTimeout> | null;
-  cancelled: boolean;
-  openConfirmed: boolean;
-  stdoutDecoder: TextDecoder;
-  stderrDecoder: TextDecoder;
-  stdout: string;
-  stderr: string;
-  stdoutBytes: number;
-  stderrBytes: number;
-  finalized: boolean;
-}
 interface PendingSystemProbeChannel {
   readonly channelID: number;
   readonly channel: SSHChannel;
@@ -130,25 +47,11 @@ interface PendingSystemProbeChannel {
   reported: boolean;
 }
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
-const MAX_VERSION_BYTES = 8192;
 const MAX_QUEUED_INPUT = 1024 * 1024;
 const MAX_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
-const MAX_QUEUED_SFTP_UPLOAD = 1024 * 1024;
-// 只读 SFTP 请求（目录列表、下载、文本读取）可并发；写入/变更仍走串行链。
-const MAX_CONCURRENT_SFTP_READS = 8;
-const MAX_DEFERRED_OUTBOUND_BYTES = 8 * 1024 * 1024;
-const SFTP_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
-const PROCESS_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
-const PROCESS_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
-const PROCESS_KILL_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
-// Bound the per-kill stdout/stderr payload returned to the browser. `kill` usually produces no
-// output on success, but a hostile or buggy server could dump arbitrary data through the exec
-// channel; cap the bytes we keep per stream so one bad request cannot exhaust worker memory.
-const PROCESS_KILL_MAX_BUFFER_BYTES = 4 * 1024;
 const SYSTEM_PROBE_TIMEOUT_MS = 10_000;
 const SYSTEM_PROBE_MAX_BUFFER_BYTES = 16 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
-const MAX_KEYBOARD_INTERACTIVE_ROUNDS = 16;
 const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
 // Workers Free 的 DO duration 按活跃会话全时长计费；交互终端无输入且无输出 30 分钟后自动断开，
 // 避免浏览器标签页长期挂着耗尽 13,000 GB-s/天配额。心跳 ping 不算活动。
@@ -156,9 +59,6 @@ const INTERACTIVE_IDLE_TIMEOUT_MS = 30 * 60_000;
 
 export class SSHSession {
   private readonly encoder = new TextEncoder();
-  private readonly decoder = new TextDecoder();
-  private readonly transport = new SSHTransport();
-  private readonly parser = new SSHPacketParser();
   private readonly shellChannel = new SSHChannel();
   private readonly channels = new Map<number, SSHChannel>([[0, this.shellChannel]]);
   private readonly forwards = new Map<number, ForwardChannel>();
@@ -166,45 +66,14 @@ export class SSHSession {
   private readonly ws: WebSocket | null;
   private readonly socket: SSHByteStream;
   private readonly hooks?: SSHSessionHooks;
+  private readonly client: SSHClient;
+  private readonly sftp: SftpController;
+  private readonly process: ProcessController;
   readonly ready: Promise<void>;
   private settleReady?: () => void;
   private rejectReady?: (error: Error) => void;
   private readySettled = false;
-  private phase: Phase = 'version';
-  private versionBuffer = new Uint8Array();
-  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
-  private sendSequence = 0;
-  private sendChain: Promise<void> = Promise.resolve();
-  private localKex: Uint8Array | null = null;
-  private remoteKex: Uint8Array | null = null;
-  private kexName: string | null = null;
-  private hostKeyAlgorithm: string | null = null;
-  private ecdhPair: CryptoKeyPair | null = null;
-  private curvePair: Curve25519KeyPair | null = null;
-  private hybridPair: MlKem768X25519KeyPair | null = null;
-  private clientPublic: Uint8Array | null = null;
-  private sessionId: Uint8Array | null = null;
-  private keys: SessionKeys | null = null;
-  private cipherC2S = 'aes128-gcm@openssh.com';
-  private cipherS2C = 'aes128-gcm@openssh.com';
-  private macC2S = 'none';
-  private macS2C = 'none';
-  // Algorithms framing the currently active cipher objects. During a rekey the
-  // negotiated values above may already describe the next keys while packets
-  // must still be framed with the old transport until NEWKEYS is sent/received.
-  private cipherC2SActive = this.cipherC2S;
-  private cipherS2CActive = this.cipherS2C;
-  private macC2SActive = this.macC2S;
-  private macS2CActive = this.macS2C;
-  private encryptor: Cipher | null = null;
-  private decryptor: Cipher | null = null;
-  private signer: SSHHMAC | null = null;
-  private verifier: SSHHMAC | null = null;
-  private serverSigAlgs: string[] = [];
-  private authRequestSent = false;
-  private passwordAuthMethod: 'password' | 'keyboard-interactive' = 'password';
-  private keyboardInteractiveRounds = 0;
-  private keyboardInteractivePasswordSent = false;
+  private workspacePhase: Exclude<Phase, 'version' | 'kex' | 'host-confirm' | 'auth'> | null = null;
   private pendingAuthPrompt: {
     id: string;
     promptCount: number;
@@ -221,39 +90,7 @@ export class SSHSession {
   private nextAgentSignId = 0;
   private pendingChannelRequest: 'pty' | 'shell' | 'exec' | null = null;
   private nextChannelID = 1;
-  private sftpChannel: SSHChannel | null = null;
-  private sftpHandler: SFTPHandler | null = null;
-  private sftpWebSocket: WebSocket | null = null;
-  private sftpAttachUrl = '';
-  private sftpTaskChain: Promise<void> = Promise.resolve();
-  private sftpConcurrentReads = 0;
-  private sftpReadWaiters: Array<() => void> = [];
-  private sftpQueuedUploadBytes = 0;
-  private pendingSFTPChannelOpen: PendingSFTPChannelOpen | null = null;
-  private processChannel: SSHChannel | null = null;
-  private processWebSocket: WebSocket | null = null;
-  private processAttachUrl = '';
-  private processBuffer = '';
-  private readonly processSnapshotSampler = new ProcessSnapshotSampler();
-  private processDecoder = new TextDecoder();
-  private pendingProcessChannelOpen: PendingProcessChannelOpen | null = null;
-  // Concurrent `kill -TERM <pid>` requests, keyed by local channel ID. Each request gets its
-  // own exec channel so the top-monitor channel stays undisturbed.
-  private readonly pendingProcessKillChannels = new Map<number, PendingProcessKillChannel>();
   private systemProbe: PendingSystemProbeChannel | null = null;
-  private ignoreNextKexPacket = false;
-  private strictKex = false;
-  private initialKexComplete = false;
-  private firstReceivedPacketType: number | null = null;
-  private receivedPacketCount = 0;
-  private rekeying = false;
-  private kexReplyReceived = false;
-  private newKeysReceived = false;
-  private deferOutbound = false;
-  private deferredOutbound: Uint8Array[] = [];
-  private deferredOutboundBytes = 0;
-  private verifiedHostKeyFingerprint: string | null = null;
-  private hostCaKey: HostCaKey | null = null;
   private inputQueue: Uint8Array[] = [];
   private queueHeadOffset = 0;
   private queuedBytes = 0;
@@ -286,6 +123,55 @@ export class SSHSession {
       this.rejectReady = reject;
     });
     void this.ready.catch(() => undefined);
+    this.sftp = new SftpController({
+      isClosed: () => this.phase === 'closed',
+      isReady: () => this.phase === 'ready',
+      allocateChannelID: () => this.nextChannelID++,
+      registerChannel: (id, channel) => { this.channels.set(id, channel); },
+      unregisterChannel: (id) => { this.channels.delete(id); },
+      sendEncrypted: (payload) => this.sendEncrypted(payload),
+      sendChannelData: (channel, chunk) => this.sendChannelData(channel, chunk),
+      closeAuxiliaryChannel: (channel) => this.sendAuxiliaryChannelClose(channel),
+    });
+    this.process = new ProcessController({
+      isClosed: () => this.phase === 'closed',
+      isReady: () => this.phase === 'ready',
+      allocateChannelID: () => this.nextChannelID++,
+      registerChannel: (id, channel) => { this.channels.set(id, channel); },
+      unregisterChannel: (id) => { this.channels.delete(id); },
+      sendEncrypted: (payload) => this.sendEncrypted(payload),
+      closeAuxiliaryChannel: (channel) => this.sendAuxiliaryChannelClose(channel),
+      sendJson: (value) => this.sendProcessJson(value),
+    });
+    this.client = new SSHClient(socket, config, {
+      status: (event, message) => this.status(event, message),
+      notifyHostKey: (notice) => this.notifyHostKey(notice),
+      confirmHostKey: (fingerprint, keyType, expectedFingerprint) => this.confirmHostKey(fingerprint, keyType, expectedFingerprint),
+      promptKeyboardInteractive: (challenge) => this.promptKeyboardInteractive(challenge),
+      requestAgentSignature: (algorithm, dataToSign) => this.requestAgentSignature(algorithm, dataToSign),
+      authenticated: () => this.handleAuthenticated(),
+      channelMessage: (type, payload) => this.handleChannel(type, payload),
+      keepaliveReply: () => { this.keepalivePending = 0; },
+      remoteClosed: (event, message) => {
+        this.status(event, message);
+        this.close(true);
+      },
+    });
+  }
+
+  get phase(): Phase {
+    if (this.workspacePhase !== null) return this.workspacePhase;
+    return this.client.phase === 'authenticated' ? 'auth' : this.client.phase;
+  }
+
+  /** 本地工作台阶段优先于传输阶段；供测试与连接状态检查统一读取。 */
+  set phase(value: Phase) {
+    if (value === 'pty' || value === 'shell' || value === 'ready' || value === 'closed') {
+      this.workspacePhase = value;
+      return;
+    }
+    this.workspacePhase = null;
+    this.client.phase = value as SSHClientPhase;
   }
 
   private markTransportReady(): void {
@@ -303,7 +189,7 @@ export class SSHSession {
   async start(): Promise<void> {
     if (this.config.timeoutMs) this.lifetimeTimer = setTimeout(() => this.fail(new Error('CLI session timed out'), 'session_timeout'), this.config.timeoutMs);
     this.status('version_exchange', 'Exchanging SSH protocol versions');
-    await this.write(this.transport.getLocalIdentification());
+    await this.client.sendVersion();
     this.readTask = this.readLoop();
   }
 
@@ -422,26 +308,16 @@ export class SSHSession {
   close(normal = false, failureCode = 1011): void {
     if (this.phase === 'closed') return;
     this.phase = 'closed';
+    this.client.close();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
     this.failReady(new Error('SSH session closed'));
-    this.clearEphemeralKeys();
     if (this.pendingAgentSign) {
       clearTimeout(this.pendingAgentSign.timeout);
       const pending = this.pendingAgentSign;
       this.pendingAgentSign = null;
       pending.reject(new SSHAuthDefectError('SSH session closed'));
     }
-    this.deferredOutbound = [];
-    this.deferredOutboundBytes = 0;
-    this.deferOutbound = false;
-    this.rekeying = false;
-    this.kexReplyReceived = false;
-    this.newKeysReceived = false;
-    this.strictKex = false;
-    this.initialKexComplete = false;
-    this.verifiedHostKeyFingerprint = null;
-    this.ignoreNextKexPacket = false;
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
     this.forwards.clear();
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
@@ -456,33 +332,17 @@ export class SSHSession {
     this.execInputFlushedBytes = 0;
     this.execInputEofRequested = false;
     this.execInputEofSent = false;
-    this.sftpHandler?.dispose();
-    this.sftpHandler = null;
-    this.sftpChannel = null;
-    this.clearPendingSFTPChannelOpen();
-    this.clearPendingProcessChannelOpen();
-    this.processChannel = null;
-    this.processBuffer = '';
-    this.processSnapshotSampler.reset();
-    for (const kill of this.pendingProcessKillChannels.values()) {
-      if (kill.timeout) clearTimeout(kill.timeout);
-    }
-    this.pendingProcessKillChannels.clear();
+    this.sftp.shutdown(normal);
+    this.process.shutdown(normal);
     if (this.systemProbe?.timeout) clearTimeout(this.systemProbe.timeout);
     this.systemProbe = null;
     this.channels.clear();
-    try { this.sftpWebSocket?.close(normal ? 1000 : 1011, normal ? 'SSH session closed' : 'SSH session failed'); } catch { /* already closed */ }
-    this.sftpWebSocket = null;
-    try { this.processWebSocket?.close(normal ? 1000 : 1011, normal ? 'SSH session closed' : 'SSH session failed'); } catch { /* already closed */ }
-    this.processWebSocket = null;
     this.pendingHostConfirmation?.resolve(false);
     this.pendingHostConfirmation = null;
     this.settleAuthPrompt(null);
     this.config.password = undefined;
     this.config.privateKey = undefined;
     this.config.certificate = undefined;
-    try { this.writer?.releaseLock(); } catch { /* already released */ }
-    this.writer = null;
     try { this.socket.close(); } catch { /* already closed */ }
     try { this.ws?.close(normal ? 1000 : failureCode, normal ? 'Session closed' : 'SSH session failed'); } catch { /* already closed */ }
   }
@@ -497,7 +357,7 @@ export class SSHSession {
           this.close(true);
           return;
         }
-        if (value.length > 0) await this.consume(value);
+        if (value.length > 0) await this.client.consume(value);
       }
     } catch (error) {
       this.fail(error, 'read_error');
@@ -506,385 +366,10 @@ export class SSHSession {
     }
   }
 
-  private async consume(data: Uint8Array): Promise<void> {
-    if (this.phase === 'version') {
-      const merged = new Uint8Array(this.versionBuffer.length + data.length);
-      merged.set(this.versionBuffer);
-      merged.set(data, this.versionBuffer.length);
-      if (merged.length > MAX_VERSION_BYTES) throw new Error('SSH identification banner is too large');
-      this.versionBuffer = merged;
-      let start = 0;
-      while (true) {
-        const newline = this.versionBuffer.indexOf(0x0a, start);
-        if (newline < 0) return;
-        const bytes = this.versionBuffer.subarray(start, newline + 1);
-        start = newline + 1;
-        const line = this.decoder.decode(bytes).replace(/\r?\n$/, '');
-        if (!line.startsWith('SSH-')) continue;
-        if (!isSSH2Identification(line)) throw new Error('The server does not support SSH 2.0');
-        this.transport.setRemoteVersion(line);
-        const remaining = this.versionBuffer.subarray(start);
-        this.versionBuffer = new Uint8Array();
-        this.phase = 'kex';
-        this.status('version_ready', 'Version exchange complete; negotiating keys');
-        await this.startKex();
-        if (remaining.length > 0) {
-          this.parser.feed(remaining);
-          await this.processPackets();
-        }
-        return;
-      }
-    }
-    this.parser.feed(data);
-    await this.processPackets();
-  }
-
-  private async startKex(): Promise<void> {
-    this.localKex = KEXInitBuilder.build(undefined, undefined, Boolean(this.config.hostCaKey));
-    await this.sendPlain(this.localKex);
-  }
-
-  private async processPackets(): Promise<void> {
-    while (this.phase !== 'closed') {
-      // NEWKEYS may enable inbound encryption while this same TCP chunk still
-      // contains encrypted packets, so recompute framing on every iteration.
-      const spec = this.decryptor ? getCipherSpec(this.cipherS2CActive) : null;
-      const mac = this.decryptor ? getMacSpec(this.macS2CActive) : null;
-      const packet = await this.parser.nextPacket(
-        spec?.blockSize ?? 8,
-        this.decryptor ? (data, sequence, aad, commit) => this.decryptor!.decrypt(data, sequence, aad, commit) : (data) => data,
-        spec?.aead ? 'gcm' : mac?.etm ? 'etm' : 'standard',
-        mac?.length ?? 0,
-        this.verifier ? (data, mac, sequence) => this.verifier!.verify(data, sequence, mac) : undefined,
-      );
-      if (!packet) return;
-      await this.handlePacket(packet);
-    }
-  }
-
-  private async handlePacket(packet: SSHPacket): Promise<void> {
-    const type = packet.payload[0];
-    if (this.firstReceivedPacketType === null) this.firstReceivedPacketType = type;
-    this.receivedPacketCount++;
-    if (this.strictKex && !this.initialKexComplete) {
-      if (this.receivedPacketCount > 0xffffffff) {
-        throw new SSHKeyExchangeError('Strict KEX violation: SSH sequence number wrapped during initial key exchange');
-      }
-      if (!this.isAllowedStrictInitialKexMessage(type)) {
-        throw new SSHKeyExchangeError(`Strict KEX violation: unexpected SSH message ${type} during initial key exchange`);
-      }
-    }
-    if (type === SSH_MSG_DISCONNECT) {
-      this.validateDisconnect(packet.payload);
-      this.status('remote_closed', 'The SSH server closed the connection');
-      this.close(true);
-      return;
-    }
-    if (type === SSH_MSG_IGNORE) {
-      const data = this.readBytes(packet.payload, 1);
-      if (data.next !== packet.payload.length) throw new Error('Malformed SSH ignore message');
-      return;
-    }
-    if (type === SSH_MSG_DEBUG) {
-      this.validateDebug(packet.payload);
-      return;
-    }
-    if (type === SSH_MSG_UNIMPLEMENTED) {
-      if (packet.payload.length !== 5) throw new Error('Malformed SSH unimplemented message');
-      return;
-    }
-    if (type === SSH_MSG_GLOBAL_REQUEST) {
-      await this.handleGlobalRequest(packet.payload);
-      return;
-    }
-    if (type === SSH_MSG_REQUEST_SUCCESS || type === SSH_MSG_REQUEST_FAILURE) {
-      this.keepalivePending = 0;
-      return;
-    }
-    if (type === SSH_MSG_KEXINIT) {
-      if (this.phase === 'kex' || this.phase === 'host-confirm') {
-        await this.handleKex(type, packet.payload);
-      } else if (this.rekeying) {
-        throw new SSHKeyExchangeError('Duplicate SSH KEXINIT during key re-exchange');
-      } else {
-        await this.beginRekey(type, packet.payload);
-      }
-      return;
-    }
-    if (this.rekeying) {
-      if (type === SSH_MSG_KEX_ECDH_REPLY || type === SSH_MSG_NEWKEYS || (type >= 30 && type <= 49)) {
-        await this.handleKex(type, packet.payload);
-        return;
-      }
-      // RFC 4253 section 7.1 forbids non-KEX messages after sending KEXINIT
-      // until NEWKEYS. Generic transport messages were handled above.
-      throw new Error(`Unexpected SSH message ${type} during key re-exchange`);
-    }
-    if (this.phase === 'kex' || this.phase === 'host-confirm') await this.handleKex(type, packet.payload);
-    else if (this.phase === 'auth') await this.handleAuth(type, packet.payload);
-    else if (this.phase === 'pty' || this.phase === 'shell' || this.phase === 'ready') await this.handleChannel(type, packet.payload);
-  }
-
-  private isAllowedStrictInitialKexMessage(type: number): boolean {
-    if (type === SSH_MSG_KEXINIT || type === SSH_MSG_KEX_ECDH_REPLY
-      || type === SSH_MSG_NEWKEYS || type === SSH_MSG_DISCONNECT) return true;
-    // A wrong first_kex_packet_follows guess is discarded once; it may use any
-    // KEX method message number (30-49).
-    return this.ignoreNextKexPacket && type >= 30 && type <= 49;
-  }
-
-  private async beginRekey(type: number, payload: Uint8Array): Promise<void> {
-    if (!this.sessionId || !this.encryptor) {
-      throw new Error('Received SSH KEXINIT before the initial key exchange completed');
-    }
-    this.rekeying = true;
-    this.deferOutbound = true;
-    this.remoteKex = null;
-    this.localKex = null;
-    this.kexName = null;
-    this.hostKeyAlgorithm = null;
-    this.kexReplyReceived = false;
-    this.newKeysReceived = false;
-    this.ignoreNextKexPacket = false;
-    this.clearEphemeralKeys();
-    this.status('rekey_started', 'SSH key re-exchange started');
-    this.localKex = KEXInitBuilder.build(undefined, undefined, Boolean(this.config.hostCaKey));
-    await this.sendKexControlPacket(this.localKex);
-    await this.handleKex(type, payload);
-  }
-
-  private async handleKex(type: number, payload: Uint8Array): Promise<void> {
-    if (this.ignoreNextKexPacket) {
-      this.ignoreNextKexPacket = false;
-      return;
-    }
-    if (type === SSH_MSG_KEXINIT) {
-      if (this.remoteKex) throw new SSHKeyExchangeError('Duplicate SSH KEXINIT');
-      if (!this.localKex) throw new Error('Missing local SSH KEXINIT');
-      this.remoteKex = payload;
-      const client = parseKEXInit(this.localKex);
-      const server = parseKEXInit(payload);
-      if (!this.initialKexComplete && !this.rekeying && server.kexAlgorithms.some(isStrictKexServerMarker)) {
-        if (this.firstReceivedPacketType !== SSH_MSG_KEXINIT) {
-          throw new SSHKeyExchangeError('Strict KEX violation: server KEXINIT was not the first packet received');
-        }
-        this.strictKex = true;
-      }
-      this.kexName = negotiate(filterExtInfo(client.kexAlgorithms), filterExtInfo(server.kexAlgorithms), 'key exchange algorithm');
-      this.hostKeyAlgorithm = negotiate(client.hostKeyAlgorithms, server.hostKeyAlgorithms, 'host key algorithm');
-      this.ignoreNextKexPacket = server.firstKexPacketFollows
-        && (filterExtInfo(server.kexAlgorithms)[0] !== this.kexName || server.hostKeyAlgorithms[0] !== this.hostKeyAlgorithm);
-      this.cipherC2S = negotiate(client.encryptionC2S, server.encryptionC2S, 'client cipher');
-      this.cipherS2C = negotiate(client.encryptionS2C, server.encryptionS2C, 'server cipher');
-      // OpenSSH AEAD ciphers authenticate packets internally, independently per direction.
-      this.macC2S = getCipherSpec(this.cipherC2S).aead
-        ? 'none' : negotiate(client.macC2S, server.macC2S, 'client MAC');
-      this.macS2C = getCipherSpec(this.cipherS2C).aead
-        ? 'none' : negotiate(client.macS2C, server.macS2C, 'server MAC');
-      if (negotiate(client.compressionC2S, server.compressionC2S, 'client compression') !== 'none'
-        || negotiate(client.compressionS2C, server.compressionS2C, 'server compression') !== 'none') {
-        throw new Error('SSH compression is not supported');
-      }
-      if (!this.rekeying) {
-        // Initial exchange has no active cipher yet; activate immediately.
-        this.cipherC2SActive = this.cipherC2S;
-        this.cipherS2CActive = this.cipherS2C;
-        this.macC2SActive = this.macC2S;
-        this.macS2CActive = this.macS2C;
-        this.status('kex_negotiated', this.kexName);
-      }
-    }
-    if (type === SSH_MSG_KEXINIT || type === SSH_MSG_KEX_ECDH_REPLY) {
-      if (type === SSH_MSG_KEX_ECDH_REPLY && this.kexReplyReceived) {
-        throw new SSHKeyExchangeError('Duplicate SSH key exchange reply');
-      }
-      try {
-        if (type === SSH_MSG_KEXINIT) await this.sendEcdhInit();
-        else await this.handleEcdhReply(payload);
-      } catch (error) {
-        if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
-          // RFC 4253 / RFC 10042: SSH_DISCONNECT_KEY_EXCHANGE_FAILED (3).
-          const disconnect = concat(new Uint8Array([SSH_MSG_DISCONNECT]), encodeUint32(3),
-            encodeString('SSH key exchange failed'), encodeString(''));
-          try {
-            await this.sendKexControlPacket(disconnect);
-          } catch { /* The transport may already be closed. */ }
-          // A failed negotiated hybrid exchange is terminal; never reconnect
-          // repeatedly or silently renegotiate a weaker algorithm.
-          if (!(error instanceof SSHAuthDefectError)) {
-            throw new SSHKeyExchangeError(error instanceof Error ? error.message : 'SSH key exchange failed');
-          }
-        }
-        throw error;
-      } finally {
-        if (type === SSH_MSG_KEX_ECDH_REPLY) this.clearEphemeralKeys();
-      }
-      if (type === SSH_MSG_KEX_ECDH_REPLY) this.kexReplyReceived = true;
-      return;
-    }
-    if (type === SSH_MSG_NEWKEYS) {
-      if (!this.kexReplyReceived || this.newKeysReceived || !this.keys || !this.encryptor) {
-        throw new Error('Received NEWKEYS before completing key exchange');
-      }
-      this.newKeysReceived = true;
-      this.cipherS2CActive = this.cipherS2C;
-      this.macS2CActive = this.macS2C;
-      // The server's new keys apply only to subsequent inbound packets.
-      await this.enableInboundEncryption();
-      if (this.strictKex) this.parser.resetSequence();
-      if (this.rekeying) {
-        this.rekeying = false;
-        this.kexReplyReceived = false;
-        this.newKeysReceived = false;
-        this.clearEphemeralKeys();
-        this.status('rekey_complete', 'SSH key re-exchange complete');
-        await this.flushDeferredOutbound();
-        return;
-      }
-      this.initialKexComplete = true;
-      this.kexReplyReceived = false;
-      this.newKeysReceived = false;
-      this.phase = 'auth';
-      this.status('authenticating', 'Encrypted transport established; authenticating');
-      await this.sendEncrypted(new Uint8Array([SSH_MSG_SERVICE_REQUEST, ...encodeString('ssh-userauth')]));
-      return;
-    }
-    if (this.rekeying) throw new SSHKeyExchangeError(`Unexpected SSH key exchange message ${type}`);
-  }
-
-  private async sendEcdhInit(): Promise<void> {
-    if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
-      this.hybridPair = await MlKem768X25519KeyExchange.generateKeyPair();
-      this.clientPublic = this.hybridPair.publicKey;
-      await this.sendKexControlPacket(MlKem768X25519KeyExchange.buildInit(this.clientPublic));
-      return;
-    }
-    if (this.kexName && isCurve25519KEXAlgorithm(this.kexName)) {
-      this.curvePair = await Curve25519KeyExchange.generateKeyPair();
-      this.clientPublic = await Curve25519KeyExchange.exportRawPublicKey(this.curvePair);
-      await this.sendKexControlPacket(Curve25519KeyExchange.buildInit(this.clientPublic));
-      return;
-    }
-    if (this.kexName === KEX_ALGORITHM_ECDH_NISTP256) {
-      this.ecdhPair = await ECDHKeyExchange.generateKeyPair();
-      this.clientPublic = await ECDHKeyExchange.exportRawPublicKey(this.ecdhPair);
-      await this.sendKexControlPacket(ECDHKeyExchange.buildInit(this.clientPublic));
-      return;
-    }
-    throw new Error(`Unsupported key exchange algorithm: ${this.kexName ?? 'none'}`);
-  }
-
-  private async handleEcdhReply(payload: Uint8Array): Promise<void> {
-    if (!this.kexName || !this.clientPublic || !this.localKex || !this.remoteKex) throw new Error('Unexpected key exchange reply');
-    const { hostKey, serverRawPublicKey, signature } = this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256
-      ? MlKem768X25519KeyExchange.parseReply(payload)
-      : ECDHKeyExchange.parseReply(payload);
-    let sharedSecret: Uint8Array;
-    let hash: Uint8Array;
-    if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
-      const pair = this.hybridPair;
-      this.hybridPair = null;
-      if (!pair) throw new Error('Missing hybrid key exchange key');
-      sharedSecret = await MlKem768X25519KeyExchange.computeSharedSecret(pair, serverRawPublicKey);
-      // Same SHA-256 transcript as X25519, but with the hybrid SSH string K.
-      hash = await Curve25519KeyExchange.computeExchangeHash(this.transport.getLocalVersion(), this.transport.getRemoteVersion(), this.localKex, this.remoteKex, hostKey, this.clientPublic, serverRawPublicKey, sharedSecret);
-    } else if (isCurve25519KEXAlgorithm(this.kexName)) {
-      if (!this.curvePair) throw new Error('Missing Curve25519 key');
-      sharedSecret = await Curve25519KeyExchange.computeSharedSecret(this.curvePair.privateKey, serverRawPublicKey);
-      hash = await Curve25519KeyExchange.computeExchangeHash(this.transport.getLocalVersion(), this.transport.getRemoteVersion(), this.localKex, this.remoteKex, hostKey, this.clientPublic, serverRawPublicKey, sharedSecret);
-    } else {
-      if (!this.ecdhPair) throw new Error('Missing ECDH key');
-      sharedSecret = await ECDHKeyExchange.computeSharedSecret(this.ecdhPair.privateKey, serverRawPublicKey);
-      hash = await ECDHKeyExchange.computeExchangeHash(this.transport.getLocalVersion(), this.transport.getRemoteVersion(), this.localKex, this.remoteKex, hostKey, this.clientPublic, serverRawPublicKey, sharedSecret);
-    }
-    const keyTypeLength = readUint32(hostKey, 0);
-    if (keyTypeLength > 128 || keyTypeLength + 4 > hostKey.length) throw new Error('Malformed SSH host key');
-    const keyType = this.decoder.decode(hostKey.subarray(4, 4 + keyTypeLength));
-    const isCertificate = isHostCertificateKeyType(keyType);
-    let signedKey = hostKey;
-    let verifiedByCertificate = false;
-    let expectedSignatureAlgorithm = this.hostKeyAlgorithm;
-    if (isCertificate) {
-      if (!this.hostKeyAlgorithm || !isHostCertificateAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) {
-        throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
-      }
-      if (!this.config.hostCaKey) throw new SSHAuthDefectError('Server presented a host certificate but no host CA key is configured');
-      try {
-        this.hostCaKey ??= parseHostCaKey(this.config.hostCaKey);
-        const certificate = parseSSHHostCertificateBlob(hostKey);
-        await verifyHostCertificate({ certificate, caKey: this.hostCaKey, hostname: this.config.host });
-        signedKey = certificate.publicKeyBlob;
-      } catch (error) {
-        throw new SSHAuthDefectError(error instanceof Error ? error.message : String(error));
-      }
-      expectedSignatureAlgorithm = hostCertificateSignatureAlgorithm(this.hostKeyAlgorithm);
-      if (!expectedSignatureAlgorithm) throw new Error(`Unsupported host certificate algorithm: ${this.hostKeyAlgorithm}`);
-      verifiedByCertificate = true;
-    } else if (!this.isHostKeyAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) {
-      throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
-    }
-    const fingerprint = `SHA256:${this.base64(new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(signedKey))))}`;
-    if (!await this.verifyHostSignature(signedKey, signature, hash, expectedSignatureAlgorithm)) throw new SSHAuthDefectError('SSH host key signature verification failed');
-    if (this.rekeying) {
-      if (this.verifiedHostKeyFingerprint !== fingerprint) {
-        throw new SSHKeyExchangeError('Server host key changed during SSH key re-exchange');
-      }
-    } else if (verifiedByCertificate) {
-      const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
-      if (trust === 'trusted' || trust === 'first-seen') {
-        this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: true, verifiedBy: 'certificate' });
-      } else if (!await this.confirmHostKey(fingerprint, keyType, this.config.expectedFingerprint)) {
-        throw new SSHAuthDefectError('Host key was not accepted');
-      }
-      this.status('host_key_verified', `Host certificate verified (${keyType})`);
-      this.verifiedHostKeyFingerprint = fingerprint;
-    } else {
-      const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
-      if (trust === 'trusted') {
-        this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: true });
-      } else if (!await this.confirmHostKey(fingerprint, keyType, trust === 'changed' ? this.config.expectedFingerprint : undefined)) {
-        throw new SSHAuthDefectError('Host key was not accepted');
-      }
-      this.status('host_key_verified', `Host key verified (${keyType})`);
-      this.verifiedHostKeyFingerprint = fingerprint;
-    }
-
-    this.sessionId ??= hash;
-    const c2s = getCipherSpec(this.cipherC2S);
-    const s2c = getCipherSpec(this.cipherS2C);
-    this.keys = await KeyDerivation.deriveKeys(
-      sharedSecret,
-      hash,
-      this.sessionId,
-      c2s.ivLength,
-      s2c.ivLength,
-      getMacSpec(this.macC2S).keyLength,
-      getMacSpec(this.macS2C).keyLength,
-      c2s.keyLength,
-      s2c.keyLength,
-    );
-    // Each direction switches independently at its NEWKEYS boundary. Sending
-    // ours now also works with servers that wait before sending their NEWKEYS.
-    await this.sendKexControlPacket(new Uint8Array([SSH_MSG_NEWKEYS]));
-    this.cipherC2SActive = this.cipherC2S;
-    this.macC2SActive = this.macC2S;
-    await this.enableOutboundEncryption();
-  }
-
-  private clearEphemeralKeys(): void {
-    this.hybridPair = null;
-    this.curvePair = null;
-    this.ecdhPair = null;
-    this.clientPublic = null;
-  }
-
   private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string): Promise<boolean> {
-    this.phase = 'host-confirm';
     this.status('host_key_confirmation', 'Confirm this host key before credentials are sent');
     if (this.hooks?.confirmHostKey) {
-      const accepted = await this.hooks.confirmHostKey(fingerprint, keyType, expectedFingerprint);
-      if (accepted && (this.phase as Phase) !== 'closed') this.phase = 'kex';
-      return accepted;
+      return await this.hooks.confirmHostKey(fingerprint, keyType, expectedFingerprint);
     }
     return new Promise<boolean>((resolve) => {
       let settled = false;
@@ -893,7 +378,6 @@ export class SSHSession {
         settled = true;
         clearTimeout(timeout);
         if (this.pendingHostConfirmation?.fingerprint === fingerprint) this.pendingHostConfirmation = null;
-        if (accepted && (this.phase as Phase) !== 'closed') this.phase = 'kex';
         resolve(accepted);
       };
       const timeout = setTimeout(() => finish(false), 30_000);
@@ -901,185 +385,6 @@ export class SSHSession {
       // Register the decision handler before notifying the browser.
       this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint });
     });
-  }
-
-  private async verifyHostSignature(hostKey: Uint8Array, signature: Uint8Array, hash: Uint8Array, expectedAlgorithm: string | null): Promise<boolean> {
-    let offset = 0;
-    const keyType = this.readString(hostKey, offset); offset = keyType.next;
-    let sigOffset = 0;
-    const signatureType = this.readString(signature, sigOffset); sigOffset = signatureType.next;
-    const signatureField = this.readBytes(signature, sigOffset);
-    if (signatureField.next !== signature.length) throw new Error('Malformed SSH host signature');
-    const rawSignature = signatureField.value;
-    if (keyType.value === COMPOSITE_HOST_KEY) {
-      if (expectedAlgorithm !== COMPOSITE_HOST_KEY || signatureType.value !== COMPOSITE_HOST_KEY) {
-        throw new Error('Composite host key or signature does not match the negotiated algorithm');
-      }
-      return verifyCompositeHostSignature(hostKey, offset, rawSignature, hash);
-    }
-    if (keyType.value === 'ssh-ed25519') {
-      if (expectedAlgorithm !== 'ssh-ed25519' || signatureType.value !== 'ssh-ed25519') throw new Error('Ed25519 host key or signature does not match the negotiated algorithm');
-      const keyField = this.readBytes(hostKey, offset);
-      if (keyField.next !== hostKey.length || keyField.value.length !== 32 || rawSignature.length !== 64) throw new Error('Malformed Ed25519 host key or signature');
-      const rawKey = keyField.value;
-      const key = await crypto.subtle.importKey('raw', toBufferSource(rawKey), { name: 'Ed25519' }, false, ['verify']);
-      return crypto.subtle.verify('Ed25519', key, toBufferSource(rawSignature), toBufferSource(hash));
-    }
-    if (keyType.value.startsWith('ecdsa-sha2-nistp')) {
-      if (expectedAlgorithm !== keyType.value || signatureType.value !== keyType.value) throw new Error('ECDSA host key or signature does not match the negotiated algorithm');
-      const curveName = this.readString(hostKey, offset); offset = curveName.next;
-      const keyField = this.readBytes(hostKey, offset);
-      if (keyField.next !== hostKey.length) throw new Error('Malformed ECDSA host key');
-      const rawKey = keyField.value;
-      const curve = keyType.value.endsWith('256') ? 'P-256' : keyType.value.endsWith('384') ? 'P-384' : 'P-521';
-      if (curveName.value !== keyType.value.replace('ecdsa-sha2-', '')) throw new Error('ECDSA curve name does not match the host key type');
-      const digest = curve === 'P-256' ? 'SHA-256' : curve === 'P-384' ? 'SHA-384' : 'SHA-512';
-      const coordinateBytes = curve === 'P-256' ? 32 : curve === 'P-384' ? 48 : 66;
-      const key = await crypto.subtle.importKey('raw', toBufferSource(rawKey), { name: 'ECDSA', namedCurve: curve }, false, ['verify']);
-      return crypto.subtle.verify({ name: 'ECDSA', hash: digest }, key, toBufferSource(this.sshEcdsaToRaw(rawSignature, coordinateBytes)), toBufferSource(hash));
-    }
-    if (keyType.value === 'ssh-rsa') {
-      if (signatureType.value !== 'rsa-sha2-256' && signatureType.value !== 'rsa-sha2-512') throw new Error(`Unsupported RSA host signature type: ${signatureType.value}`);
-      if (signatureType.value !== expectedAlgorithm) throw new Error(`RSA signature ${signatureType.value} does not match negotiated ${expectedAlgorithm}`);
-      const exponent = this.readBytes(hostKey, offset); offset = exponent.next;
-      const modulusField = this.readBytes(hostKey, offset);
-      if (modulusField.next !== hostKey.length || exponent.value.length === 0 || modulusField.value.length === 0) throw new Error('Malformed RSA host key');
-      const modulus = modulusField.value;
-      const digest = signatureType.value === 'rsa-sha2-512' ? 'SHA-512' : 'SHA-256';
-      const key = await crypto.subtle.importKey('jwk', { kty: 'RSA', e: this.base64UrlUnsigned(exponent.value), n: this.base64UrlUnsigned(modulus), ext: true }, { name: 'RSASSA-PKCS1-v1_5', hash: digest }, false, ['verify']);
-      return crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, toBufferSource(rawSignature), toBufferSource(hash));
-    }
-    throw new Error(`Unsupported host key type: ${keyType.value}`);
-  }
-
-  private async enableOutboundEncryption(): Promise<void> {
-    if (!this.keys) throw new Error('Session keys are not available');
-    const c2s = getCipherSpec(this.cipherC2SActive);
-    this.encryptor = c2s.mode === 'gcm'
-      ? new SSHAESGCMCipher(this.keys.encKeyClientToServer.subarray(0, c2s.keyLength), this.keys.ivClientToServer)
-      : new SSHAESCTRCipher(this.keys.encKeyClientToServer.subarray(0, c2s.keyLength), this.keys.ivClientToServer);
-    await this.encryptor.init();
-    if (!c2s.aead) { this.signer = new SSHHMAC(this.macC2SActive, this.keys.integrityKeyC2S); await this.signer.init(); }
-  }
-
-  private async enableInboundEncryption(): Promise<void> {
-    if (!this.keys) throw new Error('Session keys are not available');
-    const s2c = getCipherSpec(this.cipherS2CActive);
-    this.decryptor = s2c.mode === 'gcm'
-      ? new SSHAESGCMCipher(this.keys.encKeyServerToClient.subarray(0, s2c.keyLength), this.keys.ivServerToClient)
-      : new SSHAESCTRCipher(this.keys.encKeyServerToClient.subarray(0, s2c.keyLength), this.keys.ivServerToClient);
-    await this.decryptor.init();
-    if (!s2c.aead) { this.verifier = new SSHHMAC(this.macS2CActive, this.keys.integrityKeyS2C); await this.verifier.init(); }
-  }
-
-  private async handleAuth(type: number, payload: Uint8Array): Promise<void> {
-    if (type === SSH_MSG_EXT_INFO) {
-      if (this.authRequestSent) throw new Error('Unexpected SSH extension information after authentication started');
-      this.serverSigAlgs = parseServerSigAlgs(payload);
-      return;
-    }
-    if (type === SSH_MSG_SERVICE_ACCEPT) {
-      const service = this.readString(payload, 1);
-      if (service.next !== payload.length || service.value !== 'ssh-userauth') throw new Error('Invalid SSH user authentication service acceptance');
-      if (this.authRequestSent) throw new Error('Duplicate SSH user authentication service acceptance');
-      const request = this.config.authMethod === 'publickey'
-        ? await SSHAuth.buildPublicKeyAuthRequest(this.config.username, this.config.privateKey!, this.sessionId!, this.serverSigAlgs, this.config.keyPassphrase, this.config.certificate)
-        : this.config.authMethod === 'agent'
-          ? await SSHAuth.buildAgentPublicKeyAuthRequest(
-            this.config.username, this.config.agentPublicKey!, this.sessionId!, this.serverSigAlgs,
-            (algorithm, dataToSign) => this.requestAgentSignature(algorithm, dataToSign),
-          )
-          : SSHAuth.buildPasswordAuthRequest(this.config.username, this.config.password!);
-      if (this.phase === 'closed') return;
-      this.authRequestSent = true;
-      // 私钥与口令一经使用即从内存清除，避免后续交互期间泄漏。
-      if (this.config.authMethod === 'publickey') { this.config.privateKey = undefined; this.config.keyPassphrase = undefined; this.config.certificate = undefined; }
-      else if (this.config.authMethod === 'agent') { this.config.agentPublicKey = undefined; }
-      await this.sendEncrypted(request);
-      return;
-    }
-    if (type === SSH_MSG_USERAUTH_INFO_REQUEST) {
-      if (this.passwordAuthMethod !== 'keyboard-interactive' || !this.authRequestSent) {
-        throw new Error('Unexpected SSH keyboard-interactive challenge');
-      }
-      this.keyboardInteractiveRounds++;
-      if (this.keyboardInteractiveRounds > MAX_KEYBOARD_INTERACTIVE_ROUNDS) {
-        throw new SSHAuthDefectError('Too many SSH keyboard-interactive challenge rounds');
-      }
-      const challenge = SSHAuth.parseKeyboardInteractiveChallenge(payload);
-      let responses: string[];
-      if (challenge.prompts.length === 0) {
-        responses = [];
-      } else if (!this.keyboardInteractivePasswordSent
-        && this.config.password !== undefined
-        && SSHAuth.isSupportedPasswordPrompt(challenge, { username: this.config.username, host: this.config.host })) {
-        responses = [this.config.password];
-        this.keyboardInteractivePasswordSent = true;
-        this.config.password = undefined;
-      } else {
-        // 首次交互提示出现后，不再自动复用已保存口令，全部改为用户输入。
-        this.keyboardInteractivePasswordSent = true;
-        this.config.password = undefined;
-        const answers = await this.promptKeyboardInteractive(challenge);
-        if (this.phase === 'closed') return;
-        if (answers === null) throw new SSHAuthDefectError('SSH keyboard-interactive authentication was cancelled or timed out');
-        responses = this.validateKeyboardInteractiveAnswers(answers, challenge.prompts.length);
-      }
-      await this.sendEncrypted(SSHAuth.buildKeyboardInteractiveResponse(responses));
-      return;
-    }
-    if (type === SSH_MSG_USERAUTH_SUCCESS) {
-      if (payload.length !== 1) throw new Error('Malformed SSH authentication success');
-      if (!this.authRequestSent) throw new Error('SSH authentication completed before credentials were sent');
-      this.config.password = undefined;
-      this.config.privateKey = undefined;
-      this.config.certificate = undefined;
-      this.config.agentPublicKey = undefined;
-      if (this.config.mode === 'forward' || this.config.mode === 'sftp') {
-        this.phase = 'ready';
-        this.markTransportReady();
-        this.startKeepalive();
-        this.sendJson({ type: 'ready' });
-        if (this.config.mode === 'sftp' && this.sftpAttachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftpAttachUrl });
-        return;
-      }
-      this.status('auth_success', 'SSH authentication succeeded; opening terminal');
-      this.phase = 'pty';
-      this.startKeepalive();
-      await this.sendEncrypted(this.shellChannel.buildOpenSession(0));
-      return;
-    }
-    if (type === SSH_MSG_USERAUTH_FAILURE) {
-      if (!this.authRequestSent) throw new Error('SSH authentication failed before credentials were sent');
-      const { methods, partialSuccess } = this.validateAuthFailure(payload);
-      this.config.agentPublicKey = undefined;
-      if (partialSuccess) {
-        if (methods.includes('keyboard-interactive')) {
-          if (this.keyboardInteractiveRounds >= MAX_KEYBOARD_INTERACTIVE_ROUNDS) {
-            throw new SSHAuthDefectError('Too many SSH keyboard-interactive authentication rounds');
-          }
-          this.keyboardInteractiveRounds++;
-          this.passwordAuthMethod = 'keyboard-interactive';
-          // 已通过前一因素的凭据不再保留或自动复用，后续提示必须由用户输入。
-          this.config.password = undefined;
-          this.keyboardInteractivePasswordSent = true;
-          await this.sendEncrypted(SSHAuth.buildKeyboardInteractiveAuthRequest(this.config.username));
-          return;
-        }
-        this.config.password = undefined;
-        throw new SSHAuthDefectError('SSH authentication requires an unsupported additional factor');
-      }
-      if (this.config.authMethod === 'password'
-        && this.passwordAuthMethod === 'password'
-        && this.config.password !== undefined
-        && methods.includes('keyboard-interactive')) {
-        this.passwordAuthMethod = 'keyboard-interactive';
-        await this.sendEncrypted(SSHAuth.buildKeyboardInteractiveAuthRequest(this.config.username));
-        return;
-      }
-      this.config.password = undefined;
-      throw new SSHAuthDefectError('SSH authentication failed');
-    }
   }
 
   private async requestAgentSignature(algorithm: string, dataToSign: Uint8Array): Promise<string> {
@@ -1096,7 +401,7 @@ export class SSHSession {
         reject(new SSHAuthDefectError('SSH agent signature request timed out'));
       }, 60_000);
       this.pendingAgentSign = { id, timeout, resolve, reject };
-      const encodedData = this.base64(dataToSign);
+      const encodedData = base64Bytes(dataToSign);
       this.sendJson({
         type: 'agent_sign', id, algorithm, key: this.config.agentPublicKey,
         data: `${encodedData}${'='.repeat((4 - (encodedData.length % 4)) % 4)}`,
@@ -1139,21 +444,6 @@ export class SSHSession {
     pending.resolve(responses);
   }
 
-  private validateKeyboardInteractiveAnswers(value: unknown, promptCount: number): string[] {
-    if (!Array.isArray(value) || value.length !== promptCount) throw new Error('Invalid SSH keyboard-interactive responses');
-    let total = 0;
-    const answers: string[] = [];
-    for (const answer of value) {
-      if (typeof answer !== 'string' || answer.length > MAX_KEYBOARD_INTERACTIVE_RESPONSE_LENGTH) {
-        throw new Error('Invalid SSH keyboard-interactive responses');
-      }
-      total += answer.length;
-      if (total > MAX_KEYBOARD_INTERACTIVE_TOTAL_RESPONSE_LENGTH) throw new Error('Invalid SSH keyboard-interactive responses');
-      answers.push(answer);
-    }
-    return answers;
-  }
-
   private async handleChannel(type: number, payload: Uint8Array): Promise<void> {
     if (payload.length < 5) throw new Error('Malformed SSH channel message');
     const channelID = readUint32(payload, 1);
@@ -1187,75 +477,33 @@ export class SSHSession {
             await this.sendAuxiliaryChannelClose(channel);
           }
         }
-      } else if (this.pendingProcessKillChannels.has(channelID)) {
-        const kill = this.pendingProcessKillChannels.get(channelID)!;
-        kill.openConfirmed = true;
-        if (kill.timeout) { clearTimeout(kill.timeout); kill.timeout = null; }
-        if (kill.cancelled || this.processWebSocket === null) {
-          await this.sendAuxiliaryChannelClose(channel);
-        } else {
-          try {
-            // The PID is a validated safe integer (1..2^31-1); interpolation is safe because
-            // its decimal representation cannot contain shell metacharacters.
-            await this.sendEncrypted(channel.buildExecRequest(`kill -TERM ${kill.pid}`));
-          } catch (error) {
-            this.finalizeProcessKill(kill, error instanceof Error ? error.message : String(error));
-            await this.sendAuxiliaryChannelClose(channel);
-          }
-        }
-      } else if (channel === this.sftpChannel && this.sftpHandler && !this.pendingSFTPChannelOpen?.cancelled) {
-        try {
-          await this.sendEncrypted(channel.buildSubsystemRequest('sftp'));
-        } catch (error) {
-          this.clearPendingSFTPChannelOpen(channel);
-          this.sftpHandler.dispose();
-          this.sftpHandler = null;
-          this.sftpChannel = null;
-          await this.sendSFTPChannelClose(channel);
-          throw error;
-        }
-      } else if (channel === this.processChannel && this.processWebSocket && !this.pendingProcessChannelOpen?.cancelled) {
-        try {
-          await this.sendEncrypted(channel.buildExecRequest(PROCESS_MONITOR_COMMAND));
-        } catch (error) {
-          this.clearPendingProcessChannelOpen(channel);
-          this.processChannel = null;
-          await this.sendAuxiliaryChannelClose(channel);
-          throw error;
-        }
+      } else if (await this.process.handleOpenConfirmation(channel, channelID)) {
+        // handled by process controller (kill channel or top monitor)
+      } else if (await this.sftp.handleOpenConfirmation(channel)) {
+        // handled by SFTP controller
       } else {
         // An attachment WebSocket may close while its channel is opening.
-        this.clearPendingSFTPChannelOpen(channel);
-        this.clearPendingProcessChannelOpen(channel);
+        this.sftp.clearPending(channel);
+        this.process.clearPending(channel);
         await this.sendAuxiliaryChannelClose(channel);
       }
       return;
     }
     if (type === SSH_MSG_CHANNEL_OPEN_FAILURE) {
       channel.handleOpenFailure(payload);
-      this.clearPendingSFTPChannelOpen(channel);
-      this.clearPendingProcessChannelOpen(channel);
       this.channels.delete(channelID);
       if (isShell) throw new Error('SSH server rejected the session channel');
-      if (channel === this.sftpChannel) {
-        this.sftpHandler?.dispose();
-        this.sftpHandler = null;
-        this.sftpChannel = null;
-        this.sendSFTPError('init', 'SSH server rejected the SFTP channel');
-      } else if (channel === this.processChannel) {
-        this.processChannel = null;
-        this.sendProcessError('SSH server rejected the process-monitor channel');
+      if (this.sftp.handleOpenFailure(channel)) {
+        // handled by SFTP controller
+      } else if (this.process.handleOpenFailure(channel, channelID)) {
+        // handled by process controller (monitor channel or kill channel)
       } else if (channel === this.systemProbe?.channel) {
         this.cleanupSystemProbe(this.systemProbe);
-      } else {
-        const kill = this.pendingProcessKillChannels.get(channelID);
-        if (kill) this.finalizeProcessKill(kill, 'SSH server rejected the kill channel');
       }
       return;
     }
     if (type === SSH_MSG_CHANNEL_SUCCESS || type === SSH_MSG_CHANNEL_FAILURE) {
       channel.handleRequestResult(payload);
-      this.clearPendingSFTPChannelOpen(channel);
       if (isShell) {
         const pending = this.pendingChannelRequest;
         if (!pending || (pending === 'exec' ? this.phase !== 'pty' : pending !== this.phase)) throw new Error('Unexpected SSH channel request result');
@@ -1277,28 +525,10 @@ export class SSHSession {
           this.systemProbe.cancelled = true;
           await this.sendAuxiliaryChannelClose(channel);
         }
-      } else if (channel === this.sftpChannel && type === SSH_MSG_CHANNEL_SUCCESS) {
-        const handler = this.sftpHandler;
-        if (handler) {
-          void handler.initialize().then((ready) => {
-            if (!ready && this.sftpHandler === handler) void this.closeSFTPChannel();
-          });
-        }
-      } else if (channel === this.sftpChannel) {
-        this.sftpHandler?.dispose();
-        this.sftpHandler = null;
-        this.sftpChannel = null;
-        this.sendSFTPError('init', 'SSH server rejected the SFTP subsystem');
-        await this.sendSFTPChannelClose(channel);
-      } else if (channel === this.processChannel) {
-        this.clearPendingProcessChannelOpen(channel);
-        if (type === SSH_MSG_CHANNEL_FAILURE) {
-          this.processChannel = null;
-          this.sendProcessError('SSH server rejected the top command');
-          await this.sendAuxiliaryChannelClose(channel);
-        } else {
-          this.sendProcessJson({ type: 'process_ready' });
-        }
+      } else if (this.sftp.handleRequestResult(channel, type)) {
+        // handled by SFTP controller
+      } else if (this.process.handleRequestResult(channel, type)) {
+        // handled by process controller
       }
       return;
     }
@@ -1310,17 +540,10 @@ export class SSHSession {
         else this.sendRaw(output);
       } else if (channel === this.systemProbe?.channel) {
         this.appendSystemProbeOutput(this.systemProbe, output);
-      } else if (channel === this.sftpChannel && this.sftpHandler) {
-        try {
-          this.sftpHandler.feed(output);
-        } catch (error) {
-          this.sendSFTPError('protocol', error instanceof Error ? error.message : String(error));
-          await this.closeSFTPChannel();
-        }
-      } else if (channel === this.processChannel) {
-        this.consumeProcessOutput(output);
-      } else if (this.pendingProcessKillChannels.has(channelID)) {
-        this.appendKillOutput(this.pendingProcessKillChannels.get(channelID)!, output, false);
+      } else if (await this.sftp.handleData(channel, output)) {
+        // handled by SFTP controller
+      } else if (this.process.handleData(channel, channelID, output)) {
+        // handled by process controller
       }
       await this.adjustLocalWindow(channel);
       return;
@@ -1333,26 +556,23 @@ export class SSHSession {
         else this.sendRaw(output);
       } else if (channel === this.systemProbe?.channel) {
         // 探测命令的 stderr 只代表该功能不可用，不应影响已经建立的终端会话。
-      } else if (channel === this.sftpChannel) {
-        this.sendSFTPError('protocol', new TextDecoder().decode(output) || 'SFTP channel reported an error');
-      } else if (channel === this.processChannel) {
-        const message = new TextDecoder().decode(output).trim();
-        if (message) this.sendProcessError(message.slice(0, 512));
-      } else if (this.pendingProcessKillChannels.has(channelID)) {
-        this.appendKillOutput(this.pendingProcessKillChannels.get(channelID)!, output, true);
+      } else if (this.sftp.handleExtendedData(channel, output)) {
+        // handled by SFTP controller
+      } else if (this.process.handleExtendedData(channel, channelID, output)) {
+        // handled by process controller
       }
       await this.adjustLocalWindow(channel);
       return;
     }
     if (type === SSH_MSG_CHANNEL_REQUEST && isShell && this.config.mode === 'exec') {
-      const request = this.readString(payload, 5);
+      const request = readSSHString(payload, 5);
       const offset = request.next;
       if (offset >= payload.length || payload[offset] > 1) throw new Error('Malformed channel request');
       if (request.value === 'exit-status') {
         if (payload.length !== offset + 5) throw new Error('Malformed exit status');
         this.execExitCode = readUint32(payload, offset + 1);
       } else if (request.value === 'exit-signal') {
-        this.execSignal = this.readString(payload, offset + 1).value;
+        this.execSignal = readSSHString(payload, offset + 1).value;
       }
       if (payload[offset]) {
         const reply = new Uint8Array(5);
@@ -1365,7 +585,7 @@ export class SSHSession {
     if (type === SSH_MSG_CHANNEL_WINDOW_ADJUST) {
       channel.handleWindowAdjust(payload);
       if (isShell) void this.flushInput();
-      else if (channel === this.sftpChannel) this.sftpHandler?.onWindowAdjust();
+      else if (this.sftp.handleWindowAdjust(channel)) { /* handled */ }
       return;
     }
     if (type === SSH_MSG_CHANNEL_EOF) {
@@ -1375,8 +595,8 @@ export class SSHSession {
         this.reportSystemProbe(this.systemProbe);
         await this.sendAuxiliaryChannelClose(channel);
       }
-      else if (channel === this.sftpChannel) this.sftpHandler?.onClosed();
-      else if (channel === this.processChannel) this.flushProcessBuffer();
+      else if (this.sftp.handleEof(channel)) { /* handled */ }
+      else if (this.process.handleEof(channel)) { /* handled */ }
       return;
     }
     if (type === SSH_MSG_CHANNEL_CLOSE) {
@@ -1387,23 +607,14 @@ export class SSHSession {
         this.status('session_ended', 'SSH session ended');
         this.close(true);
       } else {
-        this.clearPendingSFTPChannelOpen(channel);
         this.channels.delete(channelID);
         if (channel === this.systemProbe?.channel) {
           this.reportSystemProbe(this.systemProbe);
           this.cleanupSystemProbe(this.systemProbe);
-        } else if (channel === this.sftpChannel) {
-          this.sftpHandler?.onClosed();
-          this.sftpHandler = null;
-          this.sftpChannel = null;
-        } else if (channel === this.processChannel) {
-          this.clearPendingProcessChannelOpen(channel);
-          this.flushProcessBuffer();
-          this.processChannel = null;
-          this.sendProcessError('The process monitor stopped');
-        } else {
-          const kill = this.pendingProcessKillChannels.get(channelID);
-          if (kill) this.finalizeProcessKill(kill);
+        } else if (this.sftp.handleClose(channel)) {
+          // handled by SFTP controller
+        } else if (this.process.handleClose(channel, channelID)) {
+          // handled by process controller
         }
       }
       return;
@@ -1414,7 +625,7 @@ export class SSHSession {
     this.execOutputBytes += output.length;
     if (this.execOutputBytes > 16 * 1024 * 1024) throw new Error('Exec output exceeds 16 MiB');
     // Base64 preserves arbitrary bytes and keeps stdout/stderr separate.
-    this.sendJson({ type: 'exec_output', stream: stderr ? 'stderr' : 'stdout', data: this.base64(output) });
+    this.sendJson({ type: 'exec_output', stream: stderr ? 'stderr' : 'stdout', data: base64Bytes(output) });
   }
 
   private markReady(): void {
@@ -1426,12 +637,12 @@ export class SSHSession {
     this.markTransportReady();
     this.sendJson({
       type: 'ready',
-      negotiated: { kex: this.kexName, cipherC2S: this.cipherC2S, cipherS2C: this.cipherS2C, macC2S: this.macC2S, macS2C: this.macS2C },
+      negotiated: this.client.negotiated(),
     });
     this.status('shell_ready', 'Shell is ready');
     this.touchActivity();
-    if (this.sftpAttachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftpAttachUrl });
-    if (this.processAttachUrl) this.sendJson({ type: 'process_attach', url: this.processAttachUrl });
+    if (this.sftp.attachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftp.attachUrl });
+    if (this.process.attachUrl) this.sendJson({ type: 'process_attach', url: this.process.attachUrl });
     void this.openSystemProbeChannel().catch(() => undefined);
     void this.flushInput();
   }
@@ -1503,565 +714,39 @@ export class SSHSession {
   }
 
   setSFTPAttachUrl(url: string): void {
-    if (!/^\/api\/sftp\?/.test(url)) throw new Error('Invalid SFTP attach URL');
-    this.sftpAttachUrl = url;
+    this.sftp.setAttachUrl(url);
   }
 
   setProcessAttachUrl(url: string): void {
-    if (!/^\/api\/processes\?/.test(url)) throw new Error('Invalid process attach URL');
-    this.processAttachUrl = url;
+    this.process.setAttachUrl(url);
   }
 
   attachProcessWebSocket(ws: WebSocket): void {
-    if (this.phase === 'closed' || this.processWebSocket) {
-      try { ws.close(1008, 'Process monitor is unavailable'); } catch { /* already closed */ }
-      return;
-    }
-    this.processWebSocket = ws;
+    this.process.attachWebSocket(ws);
   }
 
   detachProcessWebSocket(ws: WebSocket): void {
-    if (this.processWebSocket !== ws) return;
-    this.processWebSocket = null;
-    void this.closeProcessChannel();
-    // Outstanding kill requests cannot deliver their result back without the monitor socket;
-    // close them so the server releases the SSH channels.
-    for (const kill of [...this.pendingProcessKillChannels.values()]) {
-      kill.cancelled = true;
-      if (kill.timeout) { clearTimeout(kill.timeout); kill.timeout = null; }
-      if (kill.openConfirmed) {
-        if (kill.channel.isOpen() && !kill.channel.hasSentClose()) void this.sendAuxiliaryChannelClose(kill.channel);
-        this.finalizeProcessKill(kill, 'Process monitor disconnected');
-      }
-      // For channels still opening (openConfirmed=false), do NOT delete the entries
-      // from pendingProcessKillChannels / this.channels here. The SSH server may
-      // still send CHANNEL_OPEN_CONFIRMATION; removing the channel now would cause
-      // handleChannel() to throw "unknown recipient" on that reply and break the
-      // SSH session. The CHANNEL_OPEN_CONFIRMATION handler already checks
-      // kill.cancelled and will close the channel, after which CHANNEL_CLOSE drives
-      // finalize (which releases the maps safely). If the server replies with
-      // CHANNEL_OPEN_FAILURE instead, that handler finalizes directly. Either way
-      // the entries are cleaned up without racing the server.
-    }
+    this.process.detachWebSocket(ws);
   }
 
   async handleProcessClientMessage(message: string | ArrayBuffer): Promise<void> {
-    if (this.phase === 'closed' || !this.processWebSocket) return;
-    if (message instanceof ArrayBuffer || message.length > 4096) throw new Error('Invalid process-monitor message');
-    let decoded: unknown;
-    try { decoded = JSON.parse(message); } catch { throw new Error('Invalid process-monitor JSON'); }
-    if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw new Error('Invalid process-monitor message');
-    const value = decoded as Record<string, unknown>;
-    if (value.type === 'ping') { this.sendProcessJson({ type: 'pong' }); return; }
-    if (value.type === 'process_start') { await this.openProcessChannel(); return; }
-    if (value.type === 'process_stop') { await this.closeProcessChannel(); return; }
-    if (value.type === 'process_kill') {
-      const pid = value.pid;
-      if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > 2_147_483_647) {
-        throw new Error('Invalid process-kill request: PID out of range');
-      }
-      const requestId = value.requestId;
-      if (typeof requestId !== 'string' || requestId.length === 0 || requestId.length > 64) {
-        throw new Error('Invalid process-kill request: requestId is missing or too long');
-      }
-      await this.openProcessKillChannel(pid, requestId);
-      return;
-    }
-    throw new Error('Unsupported process-monitor message');
-  }
-
-  private async openProcessKillChannel(pid: number, requestId: string): Promise<void> {
-    if (!this.processWebSocket) throw new Error('Process-monitor WebSocket is not attached');
-    if (this.phase !== 'ready') throw new Error('SSH connection is not ready');
-    const channelID = this.nextChannelID++;
-    const channel = new SSHChannel();
-    const pending: PendingProcessKillChannel = {
-      channelID,
-      channel,
-      requestId,
-      pid,
-      timeout: null,
-      cancelled: false,
-      openConfirmed: false,
-      stdoutDecoder: new TextDecoder(),
-      stderrDecoder: new TextDecoder(),
-      stdout: '',
-      stderr: '',
-      stdoutBytes: 0,
-      stderrBytes: 0,
-      finalized: false,
-    };
-    this.channels.set(channelID, channel);
-    this.pendingProcessKillChannels.set(channelID, pending);
-    try {
-      await this.sendEncrypted(channel.buildOpenSession(channelID));
-      pending.timeout = setTimeout(() => this.expirePendingProcessKill(pending), PROCESS_KILL_CHANNEL_OPEN_TIMEOUT_MS);
-    } catch (error) {
-      this.clearPendingProcessKill(channel);
-      this.channels.delete(channelID);
-      this.pendingProcessKillChannels.delete(channelID);
-      throw error;
-    }
-  }
-
-  private async openProcessChannel(): Promise<void> {
-    if (!this.processWebSocket) throw new Error('Process-monitor WebSocket is not attached');
-    if (this.phase !== 'ready') throw new Error('SSH connection is not ready');
-    if (this.pendingProcessChannelOpen?.cancelled) throw new Error('The previous process channel is still closing');
-    if (this.processChannel) {
-      this.sendProcessJson({ type: 'process_ready' });
-      return;
-    }
-    const channelID = this.nextChannelID++;
-    const channel = new SSHChannel();
-    const pending: PendingProcessChannelOpen = { channelID, channel, timeout: null, cancelled: false };
-    this.channels.set(channelID, channel);
-    this.processChannel = channel;
-    this.processBuffer = '';
-    this.processDecoder = new TextDecoder();
-    this.processSnapshotSampler.reset();
-    this.pendingProcessChannelOpen = pending;
-    try {
-      await this.sendEncrypted(channel.buildOpenSession(channelID));
-      if (this.pendingProcessChannelOpen === pending) {
-        pending.timeout = setTimeout(() => this.expirePendingProcessChannelOpen(pending), PROCESS_CHANNEL_OPEN_TIMEOUT_MS);
-      }
-    } catch (error) {
-      this.clearPendingProcessChannelOpen(channel);
-      this.channels.delete(channelID);
-      this.processChannel = null;
-      throw error;
-    }
-  }
-
-  private async closeProcessChannel(): Promise<void> {
-    const channel = this.processChannel;
-    const pending = this.pendingProcessChannelOpen;
-    if (pending?.channel === channel) pending.cancelled = true;
-    this.processChannel = null;
-    this.processBuffer = '';
-    this.processSnapshotSampler.reset();
-    if (!channel?.isOpen()) return;
-    await this.sendAuxiliaryChannelClose(channel);
-  }
-
-  private consumeProcessOutput(data: Uint8Array): void {
-    this.processBuffer += this.processDecoder.decode(data, { stream: true });
-    if (this.processBuffer.length > PROCESS_MAX_BUFFER_BYTES) {
-      const marker = this.processBuffer.lastIndexOf(PROCESS_SNAPSHOT_MARKER);
-      this.processBuffer = marker >= 0
-        ? this.processBuffer.slice(marker)
-        : retainTrailingMarkerPrefix(this.processBuffer, PROCESS_SNAPSHOT_MARKER);
-      this.sendProcessError('Process snapshot exceeded the buffer limit');
-      return;
-    }
-    while (true) {
-      const first = this.processBuffer.indexOf(PROCESS_SNAPSHOT_MARKER);
-      if (first < 0) {
-        this.processBuffer = retainTrailingMarkerPrefix(this.processBuffer, PROCESS_SNAPSHOT_MARKER);
-        return;
-      }
-      if (first > 0) this.processBuffer = this.processBuffer.slice(first);
-      const next = this.processBuffer.indexOf(PROCESS_SNAPSHOT_MARKER, PROCESS_SNAPSHOT_MARKER.length);
-      if (next < 0) return;
-      this.emitProcessSnapshot(this.processBuffer.slice(PROCESS_SNAPSHOT_MARKER.length, next));
-      this.processBuffer = this.processBuffer.slice(next);
-    }
-  }
-
-  private flushProcessBuffer(): void {
-    this.processBuffer += this.processDecoder.decode();
-    const marker = this.processBuffer.lastIndexOf(PROCESS_SNAPSHOT_MARKER);
-    if (marker >= 0) this.emitProcessSnapshot(this.processBuffer.slice(marker + PROCESS_SNAPSHOT_MARKER.length));
-    this.processBuffer = '';
-    this.processDecoder = new TextDecoder();
-  }
-
-  private emitProcessSnapshot(raw: string): void {
-    const snapshot = this.processSnapshotSampler.parse(raw);
-    if (snapshot) this.sendProcessJson({ type: 'process_snapshot', ...snapshot });
-  }
-
-  private expirePendingProcessChannelOpen(expected: PendingProcessChannelOpen): void {
-    if (this.pendingProcessChannelOpen !== expected) return;
-    this.pendingProcessChannelOpen = null;
-    expected.timeout = null;
-    expected.cancelled = true;
-    if (this.processChannel === expected.channel) this.processChannel = null;
-    this.sendProcessError('Timed out opening the process-monitor channel');
-    if (expected.channel.isOpen()) void this.sendAuxiliaryChannelClose(expected.channel);
-    try { this.processWebSocket?.close(1011, 'Process channel setup timed out'); } catch { /* already closed */ }
-  }
-
-  private clearPendingProcessChannelOpen(channel?: SSHChannel): void {
-    const pending = this.pendingProcessChannelOpen;
-    if (!pending || (channel && pending.channel !== channel)) return;
-    if (pending.timeout) clearTimeout(pending.timeout);
-    pending.timeout = null;
-    this.pendingProcessChannelOpen = null;
-  }
-
-  private appendKillOutput(kill: PendingProcessKillChannel, output: Uint8Array, isStderr: boolean): void {
-    if (kill.finalized) return;
-    const maxRemaining = PROCESS_KILL_MAX_BUFFER_BYTES - (isStderr ? kill.stderrBytes : kill.stdoutBytes);
-    if (maxRemaining <= 0) return;
-    // Limit input before decoding to prevent large transient string allocations
-    // from oversized SSH DATA / EXTENDED_DATA frames.
-    const input = output.length > maxRemaining ? output.subarray(0, maxRemaining) : output;
-    const text = (isStderr ? kill.stderrDecoder : kill.stdoutDecoder).decode(input, { stream: true });
-    if (!text) return;
-    if (isStderr) {
-      kill.stderr += text;
-      kill.stderrBytes += input.length;
-    } else {
-      kill.stdout += text;
-      kill.stdoutBytes += input.length;
-    }
-  }
-
-  private finalizeProcessKill(kill: PendingProcessKillChannel, errorMessage?: string): void {
-    if (kill.timeout) { clearTimeout(kill.timeout); kill.timeout = null; }
-    const firstFinalize = !kill.finalized;
-    kill.finalized = true;
-    // Always release channel tracking, even on repeat calls. This lets paths that
-    // mark `finalized` manually (e.g. expirePendingProcessKill) defer the actual
-    // cleanup to the eventual CHANNEL_OPEN_CONFIRMATION → CHANNEL_CLOSE → finalize
-    // cycle without leaking the entries.
-    this.pendingProcessKillChannels.delete(kill.channelID);
-    this.channels.delete(kill.channelID);
-    if (!firstFinalize) return;
-    // First-time finalization: flush any buffered decoder tail and deliver the
-    // result to the process monitor. Repeat calls are no-ops for the result but
-    // still release the channel tracking above.
-    const stdoutTail = kill.stdoutDecoder.decode();
-    if (stdoutTail) {
-      const remaining = PROCESS_KILL_MAX_BUFFER_BYTES - kill.stdoutBytes;
-      if (remaining > 0) {
-        const slice = stdoutTail.length > remaining ? stdoutTail.slice(0, remaining) : stdoutTail;
-        kill.stdout += slice;
-        kill.stdoutBytes += slice.length;
-      }
-    }
-    const stderrTail = kill.stderrDecoder.decode();
-    if (stderrTail) {
-      const remaining = PROCESS_KILL_MAX_BUFFER_BYTES - kill.stderrBytes;
-      if (remaining > 0) {
-        const slice = stderrTail.length > remaining ? stderrTail.slice(0, remaining) : stderrTail;
-        kill.stderr += slice;
-        kill.stderrBytes += slice.length;
-      }
-    }
-    const stdout = kill.stdout;
-    const stderr = errorMessage ?? kill.stderr;
-    const ok = errorMessage === undefined && stderr.trim() === '';
-    // The SSH RFC exposes the exit code via a server-sent channel request before close; this
-    // session does not currently decode that request, so we cannot report the real status here.
-    // Surface "null" so the client knows we fell back to the stderr heuristic.
-    const exitStatus: number | null = null;
-    this.sendProcessJson({
-      type: 'process_kill_result',
-      pid: kill.pid,
-      requestId: kill.requestId,
-      ok,
-      exitStatus,
-      stdout,
-      stderr,
-    });
-  }
-
-  private clearPendingProcessKill(channel?: SSHChannel): void {
-    if (!channel) return;
-    const kill = this.pendingProcessKillChannels.get(channel.getLocalChannelID());
-    if (!kill || kill.channel !== channel) return;
-    if (kill.timeout) { clearTimeout(kill.timeout); kill.timeout = null; }
-    kill.cancelled = true;
-  }
-
-  private expirePendingProcessKill(expected: PendingProcessKillChannel): void {
-    const current = this.pendingProcessKillChannels.get(expected.channelID);
-    if (current !== expected) return;
-    expected.timeout = null;
-    expected.cancelled = true;
-    // Do NOT call finalizeProcessKill() here: finalize would delete the channel
-    // from this.channels, and if the SSH server then sends CHANNEL_OPEN_
-    // CONFIRMATION, handleChannel() would throw "unknown recipient" and break
-    // the session. Instead, deliver the timeout result directly (guarded by
-    // `finalized`) and leave the channel tracking in place. The CHANNEL_OPEN_
-    // CONFIRMATION handler will see kill.cancelled and close the channel; the
-    // resulting CHANNEL_CLOSE triggers finalize, which (with the updated
-    // cleanup-on-repeat behavior) releases the maps safely. CHANNEL_OPEN_FAILURE
-    // finalizes directly and cleans up the same way. This preserves the
-    // immediate "timed out" feedback for the client while fixing the race.
-    if (expected.finalized) return;
-    expected.finalized = true;
-    this.sendProcessJson({
-      type: 'process_kill_result',
-      pid: expected.pid,
-      requestId: expected.requestId,
-      ok: false,
-      exitStatus: null,
-      stdout: '',
-      stderr: 'Timed out opening the kill channel',
-    });
-    // Release the pending kill entry (with its decoders + stdout/stderr buffers)
-    // so repeated timeouts cannot accumulate in worker memory. We deliberately
-    // do NOT delete from this.channels here — keeping the SSH channel registered
-    // means a late CHANNEL_OPEN_CONFIRMATION still resolves in handleChannel()
-    // (channel found in this.channels) and falls through to the generic close
-    // branch instead of throwing "unknown recipient". The resulting
-    // CHANNEL_CLOSE handler then finds no pending kill and quietly skips
-    // finalize, so there is no double result-send.
-    this.pendingProcessKillChannels.delete(expected.channelID);
-    if (expected.channel.isOpen()) void this.sendAuxiliaryChannelClose(expected.channel);
+    await this.process.handleClientMessage(message);
   }
 
   private sendProcessJson(value: unknown): void {
-    if (this.processWebSocket?.readyState === WebSocket.OPEN) this.processWebSocket.send(JSON.stringify(value));
-  }
-
-  private sendProcessError(message: string): void {
-    this.sendProcessJson({ type: 'process_error', message });
+    this.process.send(value);
   }
 
   attachSFTPWebSocket(ws: WebSocket): void {
-    if (this.phase === 'closed' || this.sftpWebSocket) {
-      try { ws.close(1008, 'SFTP connection is unavailable'); } catch { /* already closed */ }
-      return;
-    }
-    this.sftpWebSocket = ws;
+    this.sftp.attachWebSocket(ws);
   }
 
   detachSFTPWebSocket(ws: WebSocket): void {
-    if (this.sftpWebSocket !== ws) return;
-    this.sftpWebSocket = null;
-    void this.closeSFTPChannel();
+    this.sftp.detachWebSocket(ws);
   }
 
   async handleSFTPClientMessage(message: string | ArrayBuffer): Promise<void> {
-    if (this.phase === 'closed' || !this.sftpWebSocket) return;
-    if (message instanceof ArrayBuffer) {
-      if (message.byteLength === 0 || message.byteLength > 64 * 1024) {
-        this.sendSFTPError('upload', 'Invalid upload chunk');
-        return;
-      }
-      if (this.sftpQueuedUploadBytes + message.byteLength > MAX_QUEUED_SFTP_UPLOAD) {
-        this.sendSFTPError('upload', 'Upload queue limit exceeded');
-        return;
-      }
-      const chunk = new Uint8Array(message);
-      this.sftpQueuedUploadBytes += chunk.byteLength;
-      // 上传块不再串行排队：SFTPHandler 立即发出 WRITE 并自行按块顺序确认，
-      // 这样窗口内的多块写入才能真正共享同一网络 RTT。
-      void (async () => {
-        try {
-          if (!this.sftpHandler) throw new Error('SFTP is not initialized');
-          await this.sftpHandler.uploadChunk(chunk);
-        } finally {
-          this.sftpQueuedUploadBytes = Math.max(0, this.sftpQueuedUploadBytes - chunk.byteLength);
-        }
-      })().catch((error) => {
-        this.sendSFTPError('upload', error instanceof Error ? error.message : String(error));
-      });
-      return;
-    }
-    if (message.length > 16 * 1024) {
-      this.sendSFTPError('protocol', 'SFTP control message is too large');
-      return;
-    }
-    let value: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(message) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
-      value = parsed as Record<string, unknown>;
-    } catch {
-      this.sendSFTPError('protocol', 'Invalid SFTP control message');
-      return;
-    }
-    if (value.type === 'ping') { this.sendSFTPJson({ type: 'pong' }); return; }
-    if (value.type === 'sftp_download_cancel') {
-      try {
-        const requestId = this.requestId(value.requestId);
-        if (!this.sftpHandler) throw new Error('SFTP is not initialized');
-        this.sftpHandler.cancelDownload(requestId);
-      } catch (error) {
-        this.sendSFTPError('download', error instanceof Error ? error.message : String(error));
-      }
-      return;
-    }
-    const operation = typeof value.type === 'string' ? value.type.replace(/^sftp_/, '') : 'protocol';
-    const requestId = this.requestId(value.requestId, false);
-    if (operation === 'list' || operation === 'download' || operation === 'read_text') {
-      // 只读请求直接调度，避免目录树预取 / 面板加载与传输互相阻塞；
-      // 数量由有界并发槽控制，错误仍在会话内转换为 sftp_error。
-      this.runConcurrentSFTPTask(operation, requestId, () => this.handleSFTPControl(value));
-      return;
-    }
-    await this.queueSFTPTask(operation, requestId, () => this.handleSFTPControl(value));
-  }
-
-  private async handleSFTPControl(value: Record<string, unknown>): Promise<void> {
-    const type = typeof value.type === 'string' ? value.type : '';
-    if (type === 'sftp_close') { await this.closeSFTPChannel(); return; }
-    if (this.phase !== 'ready') throw new Error('SSH connection is not ready');
-    if (type === 'sftp_init') {
-      await this.openSFTPChannel();
-      return;
-    }
-    if (!this.sftpHandler) throw new Error('SFTP is not initialized');
-    const requestId = this.requestId(value.requestId);
-    if (type === 'sftp_list') return this.sftpHandler.list(requestId, this.path(value.path));
-    if (type === 'sftp_read_text') return this.sftpHandler.readText(requestId, this.path(value.path));
-    if (type === 'sftp_download') {
-      const offset = value.offset === undefined ? 0 : value.offset;
-      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid download offset');
-      const expectedSize = this.optionalNonNegativeInteger(value.expectedSize, 'download size');
-      const expectedMtime = this.optionalNonNegativeInteger(value.expectedMtime, 'download modification time');
-      return this.sftpHandler.download(requestId, this.path(value.path), offset, expectedSize, expectedMtime);
-    }
-    if (type === 'sftp_upload_start') {
-      if (typeof value.size !== 'number') throw new Error('Invalid upload size');
-      if (typeof value.overwrite !== 'boolean') throw new Error('Invalid upload overwrite option');
-      const expectedMtime = value.expectedMtime;
-      if (expectedMtime !== undefined && expectedMtime !== null
-        && (typeof expectedMtime !== 'number' || !Number.isSafeInteger(expectedMtime) || expectedMtime < 0)) {
-        throw new Error('Invalid expected modification time');
-      }
-      if (value.resume !== undefined && typeof value.resume !== 'boolean') throw new Error('Invalid upload resume option');
-      if (value.uploadId !== undefined && (typeof value.uploadId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(value.uploadId))) {
-        throw new Error('Invalid upload identifier');
-      }
-      const uploadPermissions = value.permissions;
-      if (uploadPermissions !== undefined
-        && (typeof uploadPermissions !== 'number' || !Number.isSafeInteger(uploadPermissions) || uploadPermissions < 0 || uploadPermissions > 0o777)) {
-        throw new Error('Invalid upload permissions');
-      }
-      return this.sftpHandler.startUpload(requestId, this.path(value.path), value.size, value.overwrite, expectedMtime, {
-        uploadId: value.uploadId as string | undefined,
-        resume: value.resume === true,
-        permissions: uploadPermissions as number | undefined,
-      });
-    }
-    if (type === 'sftp_upload_end') return this.sftpHandler.finishUpload(requestId);
-    if (type === 'sftp_upload_cancel') return this.sftpHandler.cancelUpload(requestId);
-    if (type === 'sftp_delete') return this.sftpHandler.remove(requestId, this.path(value.path), false);
-    if (type === 'sftp_rmdir') return this.sftpHandler.remove(requestId, this.path(value.path), true);
-    if (type === 'sftp_rmtree') return this.sftpHandler.rmtree(requestId, this.path(value.path));
-    if (type === 'sftp_mkdir') return this.sftpHandler.mkdir(requestId, this.path(value.path));
-    if (type === 'sftp_mkdirp') return this.sftpHandler.mkdirp(requestId, this.path(value.path));
-    if (type === 'sftp_rename') return this.sftpHandler.rename(requestId, this.path(value.oldPath), this.path(value.newPath));
-    if (type === 'sftp_chmod') {
-      if (typeof value.mode !== 'number') throw new Error('Invalid permission mode');
-      return this.sftpHandler.chmod(requestId, this.path(value.path), value.mode);
-    }
-    throw new Error('Unsupported SFTP control message');
-  }
-
-  private async openSFTPChannel(): Promise<void> {
-    if (!this.sftpWebSocket) throw new Error('SFTP WebSocket is not attached');
-    if (this.pendingSFTPChannelOpen?.cancelled) throw new Error('The previous SFTP channel is still closing');
-    if (this.sftpHandler) {
-      if (this.sftpHandler.isReady()) this.sftpHandler.announceReady();
-      else this.sendSFTPError('init', 'SFTP initialization is already in progress');
-      return;
-    }
-    const channelID = this.nextChannelID++;
-    const channel = new SSHChannel();
-    this.channels.set(channelID, channel);
-    this.sftpChannel = channel;
-    this.sftpHandler = new SFTPHandler(
-      channel,
-      (target, chunk) => this.sendChannelData(target, chunk),
-      (message) => this.sendSFTPJson(message),
-      (data) => this.sendSFTPBinary(data),
-    );
-    const pending: PendingSFTPChannelOpen = {
-      channelID,
-      channel,
-      cancelled: false,
-      timeout: null,
-    };
-    this.pendingSFTPChannelOpen = pending;
-    try {
-      await this.sendEncrypted(channel.buildOpenSession(channelID));
-      if (this.pendingSFTPChannelOpen === pending) {
-        pending.timeout = setTimeout(() => this.expirePendingSFTPChannelOpen(pending), SFTP_CHANNEL_OPEN_TIMEOUT_MS);
-      }
-    } catch (error) {
-      this.clearPendingSFTPChannelOpen(channel);
-      this.channels.delete(channelID);
-      this.sftpHandler.dispose();
-      this.sftpHandler = null;
-      this.sftpChannel = null;
-      throw error;
-    }
-  }
-
-  private async closeSFTPChannel(): Promise<void> {
-    const handler = this.sftpHandler;
-    if (!handler) return;
-    const channel = this.sftpChannel;
-    const pending = this.pendingSFTPChannelOpen;
-    if (pending?.channel === channel) pending.cancelled = true;
-    this.sftpHandler = null;
-    this.sftpChannel = null;
-    handler.dispose();
-    if (!channel) return;
-    if (!channel.isOpen()) return;
-    await this.sendSFTPChannelClose(channel);
-  }
-
-  private async queueSFTPTask(operation: string, requestId: string | undefined, task: () => Promise<void>): Promise<void> {
-    const run = this.sftpTaskChain.then(task);
-    const handled = run.catch((error) => {
-      this.sendSFTPError(operation, error instanceof Error ? error.message : String(error), requestId);
-    });
-    this.sftpTaskChain = handled;
-    await handled;
-  }
-
-  private runConcurrentSFTPTask(
-    operation: string,
-    requestId: string | undefined,
-    task: () => Promise<void>,
-  ): void {
-    void (async () => {
-      await new Promise<void>((resolve) => {
-        if (this.sftpConcurrentReads < MAX_CONCURRENT_SFTP_READS) {
-          this.sftpConcurrentReads++;
-          resolve();
-        } else {
-          this.sftpReadWaiters.push(resolve);
-        }
-      });
-      try {
-        await task();
-      } catch (error) {
-        this.sendSFTPError(operation, error instanceof Error ? error.message : String(error), requestId);
-      } finally {
-        const next = this.sftpReadWaiters.shift();
-        if (next) next();
-        else this.sftpConcurrentReads = Math.max(0, this.sftpConcurrentReads - 1);
-      }
-    })();
-  }
-
-  private expirePendingSFTPChannelOpen(expected: PendingSFTPChannelOpen): void {
-    if (this.pendingSFTPChannelOpen !== expected) return;
-    this.pendingSFTPChannelOpen = null;
-    expected.timeout = null;
-    expected.cancelled = true;
-    if (this.sftpChannel === expected.channel) {
-      this.sftpHandler?.dispose();
-      this.sftpHandler = null;
-      this.sftpChannel = null;
-    }
-    this.sendSFTPError('init', 'Timed out opening the SFTP channel');
-    if (expected.channel.isOpen()) void this.sendSFTPChannelClose(expected.channel);
-    try { this.sftpWebSocket?.close(1011, 'SFTP channel setup timed out'); } catch { /* already closed */ }
-  }
-
-  private async sendSFTPChannelClose(channel: SSHChannel): Promise<void> {
-    await this.sendAuxiliaryChannelClose(channel);
+    await this.sftp.handleClientMessage(message);
   }
 
   private async sendAuxiliaryChannelClose(channel: SSHChannel): Promise<void> {
@@ -2070,47 +755,6 @@ export class SSHSession {
       await this.sendEncrypted(channel.buildEof());
       await this.sendEncrypted(channel.buildClose());
     } catch { /* The SSH session may already be closing. */ }
-  }
-
-  private clearPendingSFTPChannelOpen(channel?: SSHChannel): void {
-    const pending = this.pendingSFTPChannelOpen;
-    if (!pending || (channel && pending.channel !== channel)) return;
-    if (pending.timeout) clearTimeout(pending.timeout);
-    pending.timeout = null;
-    this.pendingSFTPChannelOpen = null;
-  }
-
-  private requestId(value: unknown): string;
-  private requestId(value: unknown, required: true): string;
-  private requestId(value: unknown, required: false): string | undefined;
-  private requestId(value: unknown, required = true): string | undefined {
-    if (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value)) return value;
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
-    if (!required) return undefined;
-    throw new Error('Invalid SFTP request identifier');
-  }
-
-  private path(value: unknown): string {
-    if (typeof value !== 'string') throw new Error('Invalid remote path');
-    return value;
-  }
-
-  private optionalNonNegativeInteger(value: unknown, label: string): number | undefined {
-    if (value === undefined || value === null) return undefined;
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid ${label}`);
-    return value;
-  }
-
-  private sendSFTPJson(value: unknown): void {
-    if (this.sftpWebSocket?.readyState === WebSocket.OPEN) this.sftpWebSocket.send(JSON.stringify(value));
-  }
-
-  private sendSFTPBinary(data: Uint8Array): void {
-    if (this.sftpWebSocket?.readyState === WebSocket.OPEN) this.sftpWebSocket.send(data);
-  }
-
-  private sendSFTPError(operation: string, message: string, requestId?: string): void {
-    this.sendSFTPJson({ type: 'sftp_error', operation, message, requestId });
   }
 
   private queueInput(data: Uint8Array): void {
@@ -2161,17 +805,6 @@ export class SSHSession {
     if (amount !== null) await this.sendEncrypted(channel.buildWindowAdjust(amount));
   }
 
-  private async handleGlobalRequest(payload: Uint8Array): Promise<void> {
-    if (payload.length < 6) throw new Error('Malformed global request');
-    const nameLength = readUint32(payload, 1);
-    if (5 + nameLength >= payload.length) throw new Error('Malformed global request');
-    try { new TextDecoder('utf-8', { fatal: true }).decode(payload.subarray(5, 5 + nameLength)); }
-    catch { throw new Error('Malformed global request name'); }
-    if (payload[5 + nameLength] > 1) throw new Error('Malformed global request reply flag');
-    const wantsReply = payload[5 + nameLength] === 1;
-    if (wantsReply && this.encryptor) await this.sendEncrypted(new Uint8Array([SSH_MSG_REQUEST_FAILURE]));
-  }
-
   private startKeepalive(): void {
     this.keepaliveTimer = setInterval(() => {
       if (this.phase === 'closed') return;
@@ -2189,184 +822,31 @@ export class SSHSession {
     }, 25_000);
   }
 
-  private async sendPlain(payload: Uint8Array): Promise<void> {
-    await this.serialSend(async () => {
-      const packet = await SSHPacketBuilder.build(payload, 8, null, this.sendSequence);
-      this.sendSequence = nextSequenceNumber(this.sendSequence);
-      if (this.strictKex && payload[0] === SSH_MSG_NEWKEYS) this.sendSequence = 0;
-      await this.write(packet);
-    });
-  }
-
-  private outboundPacketMode(): 'gcm' | 'etm' | 'standard' {
-    if (getCipherSpec(this.cipherC2SActive).aead) return 'gcm';
-    return getMacSpec(this.macC2SActive).etm ? 'etm' : 'standard';
-  }
-
   private async sendEncrypted(payload: Uint8Array): Promise<void> {
-    if (this.deferOutbound) {
-      if (!this.encryptor) throw new Error('SSH encryption is not initialized');
-      this.enqueueDeferredOutbound(payload.slice());
-      return;
-    }
-    await this.serialSend(() => this.sendEncryptedRaw(payload));
-  }
-
-  private async sendKexControlPacket(payload: Uint8Array): Promise<void> {
-    if (!this.encryptor) {
-      await this.sendPlain(payload);
-      return;
-    }
-    await this.serialSend(() => this.sendEncryptedRaw(payload));
-  }
-
-  private async sendEncryptedRaw(payload: Uint8Array): Promise<void> {
-    if (!this.encryptor) throw new Error('SSH encryption is not initialized');
-    const spec = getCipherSpec(this.cipherC2SActive);
-    const packet = await SSHPacketBuilder.build(payload, spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
-      this.outboundPacketMode(),
-      this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
-    this.sendSequence = nextSequenceNumber(this.sendSequence);
-    if (this.strictKex && payload[0] === SSH_MSG_NEWKEYS) this.sendSequence = 0;
-    await this.write(packet);
-  }
-
-  private enqueueDeferredOutbound(payload: Uint8Array): void {
-    if (this.deferredOutboundBytes + payload.length > MAX_DEFERRED_OUTBOUND_BYTES) {
-      this.fail(new Error('SSH deferred output limit exceeded during key re-exchange'), 'rekey_output_limit');
-      return;
-    }
-    this.deferredOutbound.push(payload);
-    this.deferredOutboundBytes += payload.length;
-  }
-
-  private async flushDeferredOutbound(): Promise<void> {
-    await this.serialSend(async () => {
-      while (this.deferredOutbound.length > 0) {
-        const payload = this.deferredOutbound.shift()!;
-        this.deferredOutboundBytes -= payload.length;
-        await this.sendEncryptedRaw(payload);
-      }
-      this.deferOutbound = false;
-    });
+    await this.client.sendEncrypted(payload);
   }
 
   private async sendChannelData(channel: SSHChannel, chunk: ChannelDataChunk): Promise<void> {
-    if (this.deferOutbound) {
-      if (!this.encryptor) throw new Error('SSH encryption is not initialized');
-      const payload = new Uint8Array(chunk.payloadLength);
-      channel.writeChannelDataPayload(payload, 0, chunk.source, chunk.sourceOffset, chunk.bytesConsumed);
-      this.enqueueDeferredOutbound(payload);
+    await this.client.sendChannelData(channel, chunk);
+  }
+
+  private notifyHostKey(notice: SSHHostKeyNotice): void {
+    this.sendJson({ type: 'host_key', ...notice });
+  }
+
+  private async handleAuthenticated(): Promise<void> {
+    if (this.config.mode === 'forward' || this.config.mode === 'sftp') {
+      this.phase = 'ready';
+      this.markTransportReady();
+      this.startKeepalive();
+      this.sendJson({ type: 'ready' });
+      if (this.config.mode === 'sftp' && this.sftp.attachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftp.attachUrl });
       return;
     }
-    await this.serialSend(async () => {
-      if (!this.encryptor) throw new Error('SSH encryption is not initialized');
-      const spec = getCipherSpec(this.cipherC2SActive);
-      const packet = await SSHPacketBuilder.buildWithPayloadWriter(chunk.payloadLength, (target, offset) => channel.writeChannelDataPayload(target, offset, chunk.source, chunk.sourceOffset, chunk.bytesConsumed), spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
-        this.outboundPacketMode(),
-        this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
-      this.sendSequence = nextSequenceNumber(this.sendSequence);
-      await this.write(packet);
-    });
-  }
-
-  private async serialSend(operation: () => Promise<void>): Promise<void> {
-    const next = this.sendChain.then(operation);
-    this.sendChain = next.catch(() => undefined);
-    await next;
-  }
-
-  private async write(data: Uint8Array): Promise<void> {
-    const writer = this.writer ?? this.socket.writable.getWriter();
-    this.writer = writer;
-    await writer.write(data);
-  }
-
-  private readBytes(bytes: Uint8Array, offset: number): { value: Uint8Array; next: number } {
-    if (offset + 4 > bytes.length) throw new Error('Malformed SSH key data');
-    const length = readUint32(bytes, offset);
-    if (length > bytes.length - offset - 4) throw new Error('Malformed SSH key data');
-    return { value: bytes.subarray(offset + 4, offset + 4 + length), next: offset + 4 + length };
-  }
-
-  private readString(bytes: Uint8Array, offset: number): { value: string; next: number } {
-    const field = this.readBytes(bytes, offset);
-    try {
-      return { value: new TextDecoder('utf-8', { fatal: true }).decode(field.value), next: field.next };
-    } catch {
-      throw new Error('Malformed SSH text field');
-    }
-  }
-
-  private sshEcdsaToRaw(signature: Uint8Array, coordinateBytes: number): Uint8Array {
-    const rField = this.readBytes(signature, 0);
-    const sField = this.readBytes(signature, rField.next);
-    if (sField.next !== signature.length) throw new Error('Malformed ECDSA signature trailing data');
-    const trim = (value: Uint8Array): Uint8Array => {
-      if (value.length === 0 || (value[0] & 0x80) !== 0) throw new Error('ECDSA signature integers must be positive');
-      if (value.length > 1 && value[0] === 0 && (value[1] & 0x80) === 0) throw new Error('ECDSA signature integer is not minimally encoded');
-      const normalized = value.length > 1 && value[0] === 0 ? value.subarray(1) : value;
-      if (normalized.every((byte) => byte === 0)) throw new Error('ECDSA signature integers must be non-zero');
-      return normalized;
-    };
-    const r = trim(rField.value); const s = trim(sField.value);
-    if (r.length > coordinateBytes || s.length > coordinateBytes) throw new Error('Invalid ECDSA signature');
-    const result = new Uint8Array(coordinateBytes * 2);
-    result.set(r, coordinateBytes - r.length);
-    result.set(s, coordinateBytes * 2 - s.length);
-    return result;
-  }
-
-  private base64(bytes: Uint8Array): string {
-    let binary = '';
-    for (const byte of bytes) binary += String.fromCharCode(byte);
-    return btoa(binary).replace(/=+$/, '');
-  }
-
-  private base64UrlUnsigned(bytes: Uint8Array): string {
-    let start = 0;
-    while (start < bytes.length - 1 && bytes[start] === 0) start++;
-    return this.base64(bytes.subarray(start)).replace(/\+/g, '-').replace(/\//g, '_');
-  }
-
-  private validateDisconnect(payload: Uint8Array): void {
-    if (payload.length < 13) throw new Error('Malformed SSH disconnect message');
-    let offset = 5;
-    offset = this.readBytes(payload, offset).next;
-    offset = this.readBytes(payload, offset).next;
-    if (offset !== payload.length) throw new Error('Malformed SSH disconnect message');
-  }
-
-  private validateDebug(payload: Uint8Array): void {
-    if (payload.length < 10 || payload[1] > 1) throw new Error('Malformed SSH debug message');
-    let offset = 2;
-    offset = this.readBytes(payload, offset).next;
-    offset = this.readBytes(payload, offset).next;
-    if (offset !== payload.length) throw new Error('Malformed SSH debug message');
-  }
-
-  private validateAuthFailure(payload: Uint8Array): { methods: string[]; partialSuccess: boolean } {
-    if (payload.length < 6) throw new Error('Malformed SSH authentication failure');
-    const methodsLength = readUint32(payload, 1);
-    if (methodsLength > payload.length - 6 || methodsLength + 6 !== payload.length) {
-      throw new Error('Malformed SSH authentication failure');
-    }
-    const partialSuccess = payload[payload.length - 1];
-    if (partialSuccess > 1) throw new Error('Malformed SSH authentication partial-success flag');
-    let methods: string;
-    try { methods = new TextDecoder('utf-8', { fatal: true }).decode(payload.subarray(5, 5 + methodsLength)); }
-    catch { throw new Error('Malformed SSH authentication methods'); }
-    if (methods && methods.split(',').some((method) => method.length === 0 || !/^[A-Za-z0-9@._+-]+$/.test(method))) {
-      throw new Error('Malformed SSH authentication methods');
-    }
-    return { methods: methods ? methods.split(',') : [], partialSuccess: partialSuccess === 1 };
-  }
-
-  private isHostKeyAlgorithmCompatible(negotiated: string | null, keyType: string): boolean {
-    if (!negotiated) return false;
-    if (isHostCertificateAlgorithmCompatible(negotiated, keyType)) return true;
-    if (negotiated === keyType) return true;
-    return keyType === 'ssh-rsa' && (negotiated === 'rsa-sha2-256' || negotiated === 'rsa-sha2-512');
+    this.status('auth_success', 'SSH authentication succeeded; opening terminal');
+    this.phase = 'pty';
+    this.startKeepalive();
+    await this.sendEncrypted(this.shellChannel.buildOpenSession(0));
   }
 
   private status(event: string, message: string): void {

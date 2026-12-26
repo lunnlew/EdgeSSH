@@ -92,6 +92,10 @@ CLI 非交互命令不会把认证提示或进度混入标准输出，也不会�
 CLI 加密备份（`export/import`）在本地处理敏感数据：导出时从受认证的既有 API 获取主机/跳板凭据与密钥链私钥，立即在 CLI 本机以强口令派生密钥（`scrypt N=32768,r=8,p=1`、16 字节盐）并用 `AES-256-GCM`（随机 12 字节 IV、认证 tag、AAD `edgessh-backup:v1`）加密，只有密文写入备份文件（POSIX 0600、临时文件原子 rename）；口令仅来自 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`，不进入 argv、配置、日志、备份文件或网络请求。导入时严格校验 envelope 版本/KDF 参数/密文认证/字段白名单/大小限制/密钥链引用，防止原型污染式字段或缺失 keychain 引用；只通过既有 `/api/keychain` 与 `/api/hosts` 写入，服务端重新校验并用 D1 密钥重新加密；`--dry-run` 不写任何资源。备份文件等同全部主机与密钥链秘密的离线副本，必须使用强口令、与口令分开保管并限制文件权限；弱口令可被离线暴力破解，导入非事务、失败可能部分创建。不会导出 CLI 登录令牌/cookie 或 Durable Object 数据，也不改变单管理员信任边界。
 CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签名结果带到 Worker，私钥始终留在用户本机 SSH agent 中，不写入 CLI 配置、D1 或 Worker 内存；Worker 仅发送待签名的 SSH 认证请求数据，CLI 会校验该数据必须是针对当前用户名、所选公钥、`ssh-connection` 和所选算法构造的 `publickey` 认证请求，且只能使用已选择的本机 key 签名（RSA 仅允许 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1）。CLI 不读取目标主机存储的密码/私钥凭据，也不把这些凭据发送给 Worker；ProxyJump 目标主机可用 agent，跳板机各 hop 仍使用其已保存的独立凭据（agent 不用于跳板机 hop），目标凭据与跳板机凭据仍是不同信任边界。agent 签名请求限时 60 秒、数据/签名大小有上限。信任边界仍是用户自己的 EdgeSSH Worker 能够请求该 key 为当前主机的 SSH 用户公钥认证请求签名，因此只应对可信站点使用 `--agent`；本机 agent 的解锁、key 权限与用户确认由用户的 SSH agent 管理。
 
+## 实现边界
+
+协议握手、认证状态机与数据包分帧位于 `src/ssh/client.ts`；会话编排、SFTP 与进程面板分别位于 `src/backend/session.ts`、`src/backend/sftp-controller.ts` 与 `src/backend/process-controller.ts`。各层通过注入的主机回调通信，跨层主机字段统一来自 `src/shared/host-contracts.ts`。模块职责、协议不变量与加固测试见[模块边界与协议约定](/development/architecture)。
+
 ## 会话边界
 
 每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/跳板机内部转发会话不受此限制。

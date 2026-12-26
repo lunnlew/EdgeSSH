@@ -29,8 +29,8 @@ function fixture(authMethod = 'password', mode?: string) {
   };
   const config = { host: '192.0.2.10', port: 22, username: 'root', authMethod, password: 'test-only', privateKey: 'test-only', mode };
   const session = new SSHSession(ws, socket, config);
-  session.phase = 'auth';
-  session.authRequestSent = true;
+  session.client.phase = 'auth';
+  session.client.authRequestSent = true;
   return { session, config, messages, closes, push: (data: Uint8Array) => controller!.enqueue(data), tcpClosed: () => tcpClosed };
 }
 
@@ -62,12 +62,12 @@ for (const authMethod of ['password', 'publickey']) {
 test('password authentication still falls back to keyboard-interactive before stopping', async () => {
   const f = fixture();
   const sent: Uint8Array[] = [];
-  f.session.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
-  await f.session.handleAuth(51, authFailure('keyboard-interactive'));
-  assert.equal(f.session.passwordAuthMethod, 'keyboard-interactive');
+  f.session.client.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
+  await f.session.client.handleAuth(51, authFailure('keyboard-interactive'));
+  assert.equal(f.session.client.passwordAuthMethod, 'keyboard-interactive');
   assert.equal(sent.length, 1);
   assert.equal(f.config.password, 'test-only');
-  await assert.rejects(f.session.handleAuth(51, authFailure('keyboard-interactive')), SSHAuthDefectError);
+  await assert.rejects(f.session.client.handleAuth(51, authFailure('keyboard-interactive')), SSHAuthDefectError);
 });
 
 test('host trust failures stop retries but transport failures keep their existing policy', () => {
@@ -85,22 +85,22 @@ test('host trust failures stop retries but transport failures keep their existin
 
 test('invalid hybrid reply disconnects with KEY_EXCHANGE_FAILED without downgrade or retry', async () => {
   const f = fixture();
-  f.session.phase = 'kex';
-  f.session.kexName = 'mlkem768x25519-sha256';
-  f.session.localKex = new Uint8Array([20]);
-  f.session.remoteKex = new Uint8Array([20]);
-  f.session.clientPublic = new Uint8Array(1216);
-  f.session.hybridPair = { kemPrivateKey: {}, x25519PrivateKey: {} };
+  f.session.client.phase = 'kex';
+  f.session.client.kexName = 'mlkem768x25519-sha256';
+  f.session.client.localKex = new Uint8Array([20]);
+  f.session.client.remoteKex = new Uint8Array([20]);
+  f.session.client.clientPublic = new Uint8Array(1216);
+  f.session.client.hybridPair = { kemPrivateKey: {}, x25519PrivateKey: {} };
   const sent: Uint8Array[] = [];
-  f.session.sendPlain = async (payload: Uint8Array) => { sent.push(payload); };
+  f.session.client.sendPlain = async (payload: Uint8Array) => { sent.push(payload); };
   f.push(await SSHPacketBuilder.build(new Uint8Array([31]), 8, null, 0));
   await f.session.readLoop();
   assert.equal(sent.length, 1);
   assert.equal(sent[0][0], 1); // SSH_MSG_DISCONNECT; no replacement KEXINIT.
   assert.equal(new DataView(sent[0].buffer, sent[0].byteOffset).getUint32(1), 3);
-  assert.equal(f.session.kexName, 'mlkem768x25519-sha256');
-  assert.equal(f.session.hybridPair, null);
-  assert.equal(f.session.clientPublic, null);
+  assert.equal(f.session.client.kexName, 'mlkem768x25519-sha256');
+  assert.equal(f.session.client.hybridPair, null);
+  assert.equal(f.session.client.clientPublic, null);
   assert.deepEqual(f.closes, [4001]);
   assert.equal(f.messages.at(-1).retryable, false);
   assert.equal(f.tcpClosed(), true);
@@ -108,24 +108,24 @@ test('invalid hybrid reply disconnects with KEY_EXCHANGE_FAILED without downgrad
 
 test('closing a connection releases all ephemeral key references', () => {
   const f = fixture();
-  f.session.hybridPair = { kemPrivateKey: {}, x25519PrivateKey: {} };
-  f.session.curvePair = {};
-  f.session.ecdhPair = {};
-  f.session.clientPublic = new Uint8Array(1216);
+  f.session.client.hybridPair = { kemPrivateKey: {}, x25519PrivateKey: {} };
+  f.session.client.curvePair = {};
+  f.session.client.ecdhPair = {};
+  f.session.client.clientPublic = new Uint8Array(1216);
   f.session.fail(new SSHKeyExchangeError('Invalid hybrid exchange'), 'read_error');
-  for (const key of ['hybridPair', 'curvePair', 'ecdhPair', 'clientPublic']) assert.equal(f.session[key], null);
+  for (const key of ['hybridPair', 'curvePair', 'ecdhPair', 'clientPublic']) assert.equal(f.session.client[key], null);
   assert.equal(f.messages.at(-1).retryable, false);
 });
 
 async function negotiateTransport(c2s: string, s2c: string, outgoing: string, incoming: string) {
   const { session } = fixture();
-  session.phase = 'kex';
-  session.localKex = KEXInitBuilder.build();
-  session.sendEcdhInit = async () => {};
+  session.client.phase = 'kex';
+  session.client.localKex = KEXInitBuilder.build();
+  session.client.sendEcdhInit = async () => {};
   const lists = ['curve25519-sha256', 'ssh-ed25519', c2s, s2c, outgoing, incoming, 'none', 'none', '', ''];
-  const payload = concat(session.localKex.slice(0, 17), ...lists.map(value => encodeString(value)), new Uint8Array(5));
-  await session.handlePacket({ payload });
-  return [session.macC2S, session.macS2C];
+  const payload = concat(session.client.localKex.slice(0, 17), ...lists.map(value => encodeString(value)), new Uint8Array(5));
+  await session.client.handlePacket({ payload });
+  return [session.client.macC2S, session.client.macS2C];
 }
 
 test('AEAD ignores disjoint MAC lists only in the corresponding direction', async () => {
@@ -149,21 +149,21 @@ test('CTR prefers EtM and negotiates each SHA-2 variant independently', async ()
 
 test('a second KEXINIT cannot replace a negotiated hybrid exchange', async () => {
   const { session } = fixture();
-  session.phase = 'kex';
-  session.localKex = KEXInitBuilder.build(true);
-  session.sendEcdhInit = async () => {};
-  await session.handlePacket({ payload: KEXInitBuilder.build(true) });
-  await assert.rejects(session.handlePacket({ payload: KEXInitBuilder.build(false) }), SSHKeyExchangeError);
-  assert.equal(session.kexName, 'mlkem768x25519-sha256');
+  session.client.phase = 'kex';
+  session.client.localKex = KEXInitBuilder.build(true);
+  session.client.sendEcdhInit = async () => {};
+  await session.client.handlePacket({ payload: KEXInitBuilder.build(true) });
+  await assert.rejects(session.client.handlePacket({ payload: KEXInitBuilder.build(false) }), SSHKeyExchangeError);
+  assert.equal(session.client.kexName, 'mlkem768x25519-sha256');
 });
 
 test('hybrid initialization failure stops retries before any credentials are sent', async () => {
   const f = fixture();
-  f.session.phase = 'kex';
-  f.session.localKex = KEXInitBuilder.build(true);
-  f.session.sendEcdhInit = async () => { throw new Error('Key generation failed'); };
+  f.session.client.phase = 'kex';
+  f.session.client.localKex = KEXInitBuilder.build(true);
+  f.session.client.sendEcdhInit = async () => { throw new Error('Key generation failed'); };
   const sent: number[] = [];
-  f.session.sendPlain = async (payload: Uint8Array) => { sent.push(payload[0]); };
+  f.session.client.sendPlain = async (payload: Uint8Array) => { sent.push(payload[0]); };
   f.push(await SSHPacketBuilder.build(KEXInitBuilder.build(true), 8, null, 0));
   await f.session.readLoop();
   assert.deepEqual(sent, [1]);
@@ -190,13 +190,13 @@ function serverKexInit(kexAlgorithms: string[]): Uint8Array {
 test('strict KEX rejects non-KEX messages during initial key exchange', async () => {
   for (const marker of [KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD]) {
     const f = fixture();
-    f.session.phase = 'kex';
-    f.session.localKex = KEXInitBuilder.build(false);
-    f.session.sendEcdhInit = async () => {};
-    await f.session.handlePacket({ payload: serverKexInit([marker, 'curve25519-sha256']) });
-    assert.equal(f.session.strictKex, true, marker);
+    f.session.client.phase = 'kex';
+    f.session.client.localKex = KEXInitBuilder.build(false);
+    f.session.client.sendEcdhInit = async () => {};
+    await f.session.client.handlePacket({ payload: serverKexInit([marker, 'curve25519-sha256']) });
+    assert.equal(f.session.client.strictKex, true, marker);
     await assert.rejects(
-      f.session.handlePacket({ payload: new Uint8Array([2, 0, 0, 0, 0]) }),
+      f.session.client.handlePacket({ payload: new Uint8Array([2, 0, 0, 0, 0]) }),
       (error: unknown) => error instanceof SSHKeyExchangeError && /Strict KEX violation/.test(error.message),
     );
   }
@@ -204,12 +204,12 @@ test('strict KEX rejects non-KEX messages during initial key exchange', async ()
 
 test('strict KEX requires the server KEXINIT to be the first received packet', async () => {
   const f = fixture();
-  f.session.phase = 'kex';
-  f.session.localKex = KEXInitBuilder.build(false);
-  f.session.sendEcdhInit = async () => {};
-  await f.session.handlePacket({ payload: new Uint8Array([2, 0, 0, 0, 0]) });
+  f.session.client.phase = 'kex';
+  f.session.client.localKex = KEXInitBuilder.build(false);
+  f.session.client.sendEcdhInit = async () => {};
+  await f.session.client.handlePacket({ payload: new Uint8Array([2, 0, 0, 0, 0]) });
   await assert.rejects(
-    f.session.handlePacket({ payload: serverKexInit([KEX_STRICT_SERVER, 'curve25519-sha256']) }),
+    f.session.client.handlePacket({ payload: serverKexInit([KEX_STRICT_SERVER, 'curve25519-sha256']) }),
     (error: unknown) => error instanceof SSHKeyExchangeError && /was not the first packet/.test(error.message),
   );
 });
@@ -217,15 +217,15 @@ test('strict KEX requires the server KEXINIT to be the first received packet', a
 test('strict KEX resets outbound sequence numbers after NEWKEYS only when negotiated', async () => {
   for (const strict of [false, true]) {
     const f = fixture();
-    f.session.strictKex = strict;
+    f.session.client.strictKex = strict;
     const written: Uint8Array[] = [];
-    f.session.write = async (data: Uint8Array) => { written.push(data); };
-    await f.session.sendPlain(new Uint8Array([2]));
-    assert.equal(f.session.sendSequence, 1);
-    await f.session.sendPlain(new Uint8Array([21]));
-    assert.equal(f.session.sendSequence, strict ? 0 : 2);
-    await f.session.sendPlain(new Uint8Array([2]));
-    assert.equal(f.session.sendSequence, strict ? 1 : 3);
+    f.session.client.write = async (data: Uint8Array) => { written.push(data); };
+    await f.session.client.sendPlain(new Uint8Array([2]));
+    assert.equal(f.session.client.sendSequence, 1);
+    await f.session.client.sendPlain(new Uint8Array([21]));
+    assert.equal(f.session.client.sendSequence, strict ? 0 : 2);
+    await f.session.client.sendPlain(new Uint8Array([2]));
+    assert.equal(f.session.client.sendSequence, strict ? 1 : 3);
   }
 });
 
@@ -243,27 +243,27 @@ test('SSH packet parser sequence numbers can be reset for strict KEX', async () 
 
 test('outbound messages are deferred during a rekey and flushed in order afterwards', async () => {
   const f = fixture();
-  f.session.phase = 'ready';
-  f.session.encryptor = {};
+  f.session.client.phase = 'ready';
+  f.session.client.encryptor = {};
   const sent: number[] = [];
-  f.session.sendEncryptedRaw = async (payload: Uint8Array) => { sent.push(payload[0]); };
-  f.session.deferOutbound = true;
-  await f.session.sendEncrypted(new Uint8Array([94]));
-  await f.session.sendEncrypted(new Uint8Array([93]));
+  f.session.client.sendEncryptedRaw = async (payload: Uint8Array) => { sent.push(payload[0]); };
+  f.session.client.deferOutbound = true;
+  await f.session.client.sendEncrypted(new Uint8Array([94]));
+  await f.session.client.sendEncrypted(new Uint8Array([93]));
   assert.deepEqual(sent, []);
-  await f.session.flushDeferredOutbound();
+  await f.session.client.flushDeferredOutbound();
   assert.deepEqual(sent, [94, 93]);
-  assert.equal(f.session.deferOutbound, false);
-  await f.session.sendEncrypted(new Uint8Array([2]));
+  assert.equal(f.session.client.deferOutbound, false);
+  await f.session.client.sendEncrypted(new Uint8Array([2]));
   assert.deepEqual(sent, [94, 93, 2]);
 });
 
 test('unexpected non-KEX messages are rejected during key re-exchange', async () => {
   const f = fixture();
-  f.session.phase = 'ready';
-  f.session.rekeying = true;
+  f.session.client.phase = 'ready';
+  f.session.client.rekeying = true;
   await assert.rejects(
-    f.session.handlePacket({ payload: new Uint8Array([94]) }),
+    f.session.client.handlePacket({ payload: new Uint8Array([94]) }),
     /during key re-exchange/,
   );
 });

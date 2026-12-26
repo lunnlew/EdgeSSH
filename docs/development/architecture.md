@@ -1,0 +1,86 @@
+# 模块边界与协议约定
+
+EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资料 API 与票据，`src/backend/durable-object.ts` 为每个会话创建 Durable Object。SSH 与面板逻辑集中在 Durable Object 内的会话对象，但已经按职责拆分，避免单文件继续膨胀。
+
+## 运行时分层
+
+```text
+浏览器前端（frontend/src）
+  ├─ cloud-api.ts：仅使用共享契约类型调用 Worker API
+  ├─ file-manager.ts / main.ts：终端、SFTP 与进程面板界面
+  ▼ HTTPS / WebSocket
+Worker（src/worker.ts）
+  ├─ 身份校验、D1 密文主机库、一次性票据与附着令牌
+  ▼ RPC
+Durable Object（src/backend/durable-object.ts）
+  ▼
+SSHSession（src/backend/session.ts）
+  ├─ SSHClient（src/ssh/client.ts）：协议状态机
+  ├─ SftpController（src/backend/sftp-controller.ts）：SFTP 附着与通道
+  ├─ ProcessController（src/backend/process-controller.ts）：进程面板与 kill 通道
+  └─ 终端工作区、转发、系统探测、WebSocket 生命周期
+        ▼
+公网 SSH 目标 / Mesh / ProxyJump 链
+```
+
+## 各模块负责什么
+
+### `src/ssh/client.ts`：SSH 协议客户端
+
+`SSHClient` 不感知 WebSocket、浏览器消息、终端尺寸、SFTP 或进程面板。它只负责：
+
+- 版本交换（标识横幅总长上限、仅接受 SSH 2.0 服务端标识）。
+- 初始 KEX、strict KEX、协商算法、服务器发起 rekey 与延迟出站队列。
+- 主机密钥/主机证书校验流程中的协议状态，确认结果由注入的 `SSHClientHost` 回调决定。
+- 用户认证方法与失败策略、secret 使用后清零。
+- 数据包分帧、加解密、序列号、通道消息的收发。
+- 将已认证阶段收到的通道消息原样交给 `SSHClientHost.channelMessage`。
+
+`SSHClientHost` 只包含会话层回调：状态通知、主机密钥通知/确认、键盘交互、Agent 签名、认证完成、通道消息、keepalive 回应与远端关闭。新增协议能力应优先放在 `src/ssh/` 并通过该接口通知会话。
+
+### `src/backend/session.ts`：工作区编排
+
+`SSHSession` 保留与用户工作区相关的状态：shell/exec PTY、输入与命令队列、终端窗口、空闲/keepalive 定时器、端口转发、系统探测、浏览器 UI 提示的 Promise 与超时，以及 WebSocket 消息编排。
+
+它不再直接实现 KEX、认证或数据包解析；`phase` 读写会桥接工作区阶段（`pty`/`shell`/`ready`/`closed`）与 `SSHClient` 阶段（`version`/`kex`/`host-confirm`/`auth`/`authenticated`/`closed`）。新增辅助通道时，不要在会话中继续堆叠中继细节，应拆成类似 `SftpController` 的控制器。
+
+### `src/backend/sftp-controller.ts`：SFTP 附着通道
+
+负责 SFTP 附着 WebSocket 的接入与卸载、控制消息校验、SFTP 通道打开/关闭、并发读取上限、待发送上传字节上限、请求 ID 与 JSON/二进制响应。协议解析仍由 `src/ssh/sftp.ts` 完成。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道。
+
+### `src/backend/process-controller.ts`：进程面板附着通道
+
+负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限、进程/系统采集命令通道，以及逐次 kill 的独立 exec 通道追踪。它通过 `ProcessControllerHost` 发送 JSON、通道数据与关闭通道。
+
+### `src/shared/host-contracts.ts`：跨层主机契约
+
+`HostLocation`、`HostSystemInfo`、`CloudHost`、`CloudHostJump` 是 Worker、前端与 CLI 共同依赖的纯类型契约。前端 `cloud-api.ts` 以 `import type` 从该文件引入并再导出，Worker 传输加密前的记录、主机 API 与内置示例都使用同一组字段。新增主机字段时先修改共享契约，再修改 Worker 映射、前端表单和测试；不要在两端各复制一份 interface。
+
+## 协议与资源硬边界
+
+下列不变量由代码与测试共同约束：
+
+- 数据包长度必须在 SSH 最小值与 256 KiB 上限之间，并与协商分组大小对齐；无效帧、padding、MAC 或 AEAD 长度不匹配都会在推进序列号前被拒绝。
+- `KEXINIT`、`EXT_INFO` 的每个算法列表、扩展名与值都严格按 UTF-8 和长度边界解析，拒绝截断、超长、非法字符与尾部多余数据。
+- strict KEX 初始阶段只允许 KEX 消息、NEWKEYS 或 DISCONNECT；rekey 完成前拒绝普通通道和认证消息。
+- 服务器发起的 rekey 使用延迟出站队列并设有字节上限，顺序刷出，不能借 rekey 绕过状态检查。
+- 主机信任失败、认证失败属于不可重试的认证缺陷，不再自动重试；临时传输失败沿用既有重试策略。
+- 认证成功后立即清除配置中的口令、私钥、证书与 Agent 公钥引用。
+- SFTP 上传排队字节、进程监控缓冲、系统探测、键盘交互轮次与响应长度、延迟出站均有明确上限。
+- EdgeSSH 不重新实现 `cat`、`mkdir -p`、`cp`、`scp`、`rsync` 等通用工具；它提供的是让这些工具/现有 SSH 能力在浏览器工作区中可用所需的通道、文件操作与转发支持。
+
+## 协议加固测试
+
+`tests/ssh-protocol-hardening.test.ts` 与 `tests/ssh-client-hardening.test.ts` 覆盖畸形帧、截断 KEX/扩展消息、非法字段、控制消息校验、版本横幅上限与通道消息路由。其余协议测试分布在：
+
+- `tests/ssh-session-failure.test.ts`：认证缺陷、主机信任、strict KEX、rekey 延迟出站与临时密钥清理。
+- `tests/ssh-kex.test.ts`、`tests/ssh-mlkem768x25519.test.ts`：算法协商与混合后量子 KEX。
+- `tests/ssh-etm.test.ts`：EtM 与 GCM 认证帧。
+- `tests/sftp-*.test.ts`、`tests/process-monitor-cpu.test.ts`、`tests/cli-session.test.ts`：控制器与通道行为。
+
+## 修改建议
+
+- 协议行为修改放在 `src/ssh/`，并为畸形输入、状态顺序和资源上限补测试；会话层只负责编排。
+- 新增浏览器与 Worker 共享字段时放进 `src/shared/`，保持 type-only 导出，避免把运行时后端代码打进前端。
+- `tests/*.test.ts` 通过 esbuild 打包真实源码后动态导入；测试里访问控制器内部字段时，遵循现有 fixture（如 `session.client`、`session.sftp`、`session.process`）的写法。
+- 完成修改后运行 `npm run typecheck`、`npm test` 与 `npm run build:web`；涉及界面或连接行为时再按 `docs/development/local.md` 做浏览器与真实目标验收。

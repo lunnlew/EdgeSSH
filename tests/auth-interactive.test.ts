@@ -109,10 +109,10 @@ function fixture(options: {
     mode: options.mode,
   };
   const session: any = new SSHSession(ws, socket, config, options.hooks);
-  session.phase = 'auth';
-  session.authRequestSent = true;
+  session.client.phase = 'auth';
+  session.client.authRequestSent = true;
   const sent: Uint8Array[] = [];
-  session.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
+  session.client.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
   return {
     session, config, messages, closes, sent,
     push: (data: Uint8Array) => controller!.enqueue(data),
@@ -185,13 +185,13 @@ test('auth_response control frames are validated before reaching the SSH protoco
 
 test('unambiguous password prompts reuse the stored password only once', async () => {
   const f = fixture();
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  await f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'Password: ', echo: false }] }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  await f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'Password: ', echo: false }] }));
   assert.equal(f.messages.length, 0);
   assert.deepEqual(readResponses(f.sent[0]), ['test-only']);
   assert.equal(f.config.password, undefined);
 
-  const pending = f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'Password: ', echo: false }] }));
+  const pending = f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'Password: ', echo: false }] }));
   assert.equal(authPrompts(f.messages).length, 1);
   assert.equal(authPrompts(f.messages)[0].type, 'auth_prompt');
   await f.session.handleClientMessage(JSON.stringify({ type: 'auth_response', id: authPrompts(f.messages)[0].id, responses: ['second-factor'] }));
@@ -207,8 +207,8 @@ test('context-specific or echoed password prompts never receive the stored passw
     infoRequest({ prompts: [{ text: 'Password: ', echo: false }, { text: 'OTP: ', echo: false }] }),
   ]) {
     const f = fixture();
-    f.session.passwordAuthMethod = 'keyboard-interactive';
-    const pending = f.session.handleAuth(60, challenge);
+    f.session.client.passwordAuthMethod = 'keyboard-interactive';
+    const pending = f.session.client.handleAuth(60, challenge);
     const prompt = authPrompts(f.messages)[0];
     assert.equal(authPrompts(f.messages).length, 1);
     assert.equal(prompt.type, 'auth_prompt');
@@ -224,8 +224,8 @@ test('context-specific or echoed password prompts never receive the stored passw
 
 test('multiple keyboard-interactive rounds prompt through the WebSocket with distinct ids', async () => {
   const f = fixture();
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  const first = f.session.handleAuth(60, infoRequest({ name: 'MFA', instruction: 'Enter code', prompts: [{ text: 'Verification code: ', echo: false }] }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  const first = f.session.client.handleAuth(60, infoRequest({ name: 'MFA', instruction: 'Enter code', prompts: [{ text: 'Verification code: ', echo: false }] }));
   assert.equal(authPrompts(f.messages).length, 1);
   assert.deepEqual(authPrompts(f.messages)[0], {
     type: 'auth_prompt', id: '1', name: 'MFA', instruction: 'Enter code',
@@ -240,7 +240,7 @@ test('multiple keyboard-interactive rounds prompt through the WebSocket with dis
   await first;
   assert.deepEqual(readResponses(f.sent[0]), ['123456']);
 
-  const second = f.session.handleAuth(60, infoRequest({
+  const second = f.session.client.handleAuth(60, infoRequest({
     name: 'MFA', instruction: 'Confirm backup',
     prompts: [{ text: 'Backup code: ', echo: true }, { text: 'PIN: ', echo: false }],
   }));
@@ -254,8 +254,8 @@ test('multiple keyboard-interactive rounds prompt through the WebSocket with dis
 
 test('zero-prompt keyboard-interactive challenges answer automatically', async () => {
   const f = fixture();
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  await f.session.handleAuth(60, infoRequest({ name: 'Banner', instruction: 'Press continue' }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  await f.session.client.handleAuth(60, infoRequest({ name: 'Banner', instruction: 'Press continue' }));
   assert.equal(f.messages.length, 0);
   assert.deepEqual(readResponses(f.sent[0]), []);
 });
@@ -266,8 +266,8 @@ test('auth_response before a prompt is rejected and cancelled prompts fail witho
     f.session.handleClientMessage(JSON.stringify({ type: 'auth_response', id: '1', responses: [] })),
     /Unexpected SSH authentication response/,
   );
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  const pending = f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  const pending = f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] }));
   const prompt = authPrompts(f.messages)[0];
   await assert.rejects(
     f.session.handleClientMessage(JSON.stringify({ type: 'auth_response', id: prompt.id, cancelled: true, responses: ['x'] })),
@@ -281,8 +281,8 @@ test('auth_response before a prompt is rejected and cancelled prompts fail witho
 
 test('closing the session releases a pending keyboard-interactive prompt', async () => {
   const f = fixture();
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  const pending = f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  const pending = f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] }));
   assert.equal(authPrompts(f.messages).length, 1);
   f.session.close();
   await pending;
@@ -293,9 +293,9 @@ test('closing the session releases a pending keyboard-interactive prompt', async
 test('non-interactive sessions reject keyboard-interactive prompts before contacting the client', async () => {
   for (const options of [{ mode: 'exec' }, { mode: 'sftp' }, { ws: false }]) {
     const f = fixture(options);
-    f.session.passwordAuthMethod = 'keyboard-interactive';
+    f.session.client.passwordAuthMethod = 'keyboard-interactive';
     await assert.rejects(
-      f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
+      f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
       (error: unknown) => error instanceof SSHAuthDefectError && /requires the interactive terminal/.test(error.message),
     );
     assert.equal(f.messages.length, 0);
@@ -306,13 +306,13 @@ test('non-interactive sessions reject keyboard-interactive prompts before contac
 test('partial password or publickey success with keyboard-interactive continues with interactive MFA', async () => {
   for (const authMethod of ['password', 'publickey']) {
     const f = fixture({ authMethod });
-    await f.session.handleAuth(51, authFailure('keyboard-interactive', 1));
-    assert.equal(f.session.passwordAuthMethod, 'keyboard-interactive');
+    await f.session.client.handleAuth(51, authFailure('keyboard-interactive', 1));
+    assert.equal(f.session.client.passwordAuthMethod, 'keyboard-interactive');
     assert.equal(f.config.password, undefined);
     assert.equal(f.sent.length, 1);
     assert.equal(f.sent[0][0], 50);
 
-    const pending = f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'Password: ', echo: false }] }));
+    const pending = f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'Password: ', echo: false }] }));
     const prompt = authPrompts(f.messages)[0];
     assert.equal(prompt?.type, 'auth_prompt');
     await f.session.handleClientMessage(JSON.stringify({
@@ -327,7 +327,7 @@ test('partial success without keyboard-interactive reports an unsupported additi
   for (const methods of ['publickey', 'password,publickey', '']) {
     const f = fixture();
     await assert.rejects(
-      f.session.handleAuth(51, authFailure(methods, 1)),
+      f.session.client.handleAuth(51, authFailure(methods, 1)),
       (error: unknown) => error instanceof SSHAuthDefectError && /unsupported additional factor/.test(error.message),
     );
     assert.equal(f.sent.length, 0);
@@ -337,17 +337,17 @@ test('partial success without keyboard-interactive reports an unsupported additi
 
 test('keyboard-interactive rounds are capped for both challenges and partial success', async () => {
   const challenged = fixture();
-  challenged.session.passwordAuthMethod = 'keyboard-interactive';
-  challenged.session.keyboardInteractiveRounds = 16;
+  challenged.session.client.passwordAuthMethod = 'keyboard-interactive';
+  challenged.session.client.keyboardInteractiveRounds = 16;
   await assert.rejects(
-    challenged.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
+    challenged.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
     (error: unknown) => error instanceof SSHAuthDefectError && /Too many SSH keyboard-interactive challenge rounds/.test(error.message),
   );
 
   const partial = fixture();
-  partial.session.keyboardInteractiveRounds = 16;
+  partial.session.client.keyboardInteractiveRounds = 16;
   await assert.rejects(
-    partial.session.handleAuth(51, authFailure('keyboard-interactive', 1)),
+    partial.session.client.handleAuth(51, authFailure('keyboard-interactive', 1)),
     (error: unknown) => error instanceof SSHAuthDefectError && /Too many SSH keyboard-interactive authentication rounds/.test(error.message),
   );
   assert.equal(partial.sent.length, 0);
@@ -363,8 +363,8 @@ test('jump-host hooks answer prompts without using the WebSocket', async () => {
       },
     },
   });
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  await f.session.handleAuth(60, infoRequest({ name: 'MFA', instruction: 'Jump', prompts: [{ text: 'OTP: ', echo: false }] }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  await f.session.client.handleAuth(60, infoRequest({ name: 'MFA', instruction: 'Jump', prompts: [{ text: 'OTP: ', echo: false }] }));
   assert.equal(f.messages.length, 0);
   assert.deepEqual(readResponses(f.sent[0]), ['hook-answer']);
   assert.deepEqual(challenges, [{
@@ -373,17 +373,17 @@ test('jump-host hooks answer prompts without using the WebSocket', async () => {
   }]);
 
   const cancelled = fixture({ hooks: { promptKeyboardInteractive: async () => null } });
-  cancelled.session.passwordAuthMethod = 'keyboard-interactive';
+  cancelled.session.client.passwordAuthMethod = 'keyboard-interactive';
   await assert.rejects(
-    cancelled.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
+    cancelled.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
     (error: unknown) => error instanceof SSHAuthDefectError && /cancelled or timed out/.test(error.message),
   );
   assert.equal(cancelled.sent.length, 0);
 
   const invalid = fixture({ hooks: { promptKeyboardInteractive: async () => ['one', 'two'] } });
-  invalid.session.passwordAuthMethod = 'keyboard-interactive';
+  invalid.session.client.passwordAuthMethod = 'keyboard-interactive';
   await assert.rejects(
-    invalid.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
+    invalid.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] })),
     /Invalid SSH keyboard-interactive responses/,
   );
   assert.equal(invalid.sent.length, 0);
@@ -391,8 +391,8 @@ test('jump-host hooks answer prompts without using the WebSocket', async () => {
 
 test('forwarding mode accepts interactive prompts while non-forward session modes do not', async () => {
   const f = fixture({ mode: 'forward' });
-  f.session.passwordAuthMethod = 'keyboard-interactive';
-  const pending = f.session.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] }));
+  f.session.client.passwordAuthMethod = 'keyboard-interactive';
+  const pending = f.session.client.handleAuth(60, infoRequest({ prompts: [{ text: 'OTP: ', echo: false }] }));
   const prompt = authPrompts(f.messages)[0];
   assert.equal(authPrompts(f.messages).length, 1);
   await f.session.handleClientMessage(JSON.stringify({ type: 'auth_response', id: prompt.id, responses: ['123456'] }));

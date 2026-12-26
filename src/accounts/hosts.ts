@@ -2,7 +2,8 @@ import { MAX_JUMP_HOPS, parseConnectMessage, type Env, type JumpConnectionConfig
 import { isInternalTarget, isMeshAddress, isPrivateAddress } from '../backend/security';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
-import { locateHost, type HostLocation } from './location';
+import { locateHost } from './location';
+import type { CloudHost, CloudHostJump, HostLocation } from '../shared/host-contracts';
 import type { SystemInfo } from '../backend/system-info';
 import { readKeychainKey } from './keychain';
 
@@ -49,7 +50,7 @@ interface HostRow { id: string; encrypted_payload: string; updated_at: number }
 const LOCATION_RETRY_MS = 24 * 60 * 60 * 1000;
 const LOCATION_REFRESH_BATCH = 8;
 
-function safeJumpMetadata(jump: JumpPayload): Record<string, unknown> {
+function safeJumpMetadata(jump: JumpPayload): CloudHostJump {
   return {
     host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
     ...(jump.keychainId ? { keychainId: jump.keychainId } : {}),
@@ -61,7 +62,7 @@ function safeJumpMetadata(jump: JumpPayload): Record<string, unknown> {
   };
 }
 
-function metadata(id: string, payload: HostPayload, updatedAt: number) {
+function metadata(id: string, payload: HostPayload, updatedAt: number): CloudHost {
   const { password, privateKey, keyPassphrase, locationCheckedAt, jump, ...safe } = payload;
   const safeJump = jump ? safeJumpMetadata(jump) : undefined;
   return {
