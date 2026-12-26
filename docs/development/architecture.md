@@ -44,7 +44,7 @@ SSHSession（src/backend/session.ts）
 
 `SSHSession` 保留与用户工作区相关的状态：shell/exec PTY、输入与命令队列、终端窗口、空闲/keepalive 定时器、端口转发、系统探测、浏览器 UI 提示的 Promise 与超时，以及 WebSocket 消息编排。
 
-它不再直接实现 KEX、认证或数据包解析；`phase` 读写会桥接工作区阶段（`pty`/`shell`/`ready`/`closed`）与 `SSHClient` 阶段（`version`/`kex`/`host-confirm`/`auth`/`authenticated`/`closed`）。新增辅助通道时，不要在会话中继续堆叠中继细节，应拆成类似 `SftpController` 的控制器。
+它不再直接实现 KEX、认证或数据包解析，也不提供与 `SSHClient` 阶段混用的桥接属性；工作区进度由独立的 `SessionPhase`（`pending`/`pty`/`shell`/`ready`/`closed`）字段表达，协议阶段只由 `SSHClient` 自己维护。加密发送、通道数据与辅助通道关闭直接调用 `SSHClient` 方法。新增辅助通道时，不要在会话中继续堆叠中继细节，应拆成类似 `SftpController` 的控制器。
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 
@@ -52,7 +52,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/process-controller.ts`：进程面板附着通道
 
-负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限、进程/系统采集命令通道，以及逐次 kill 的独立 exec 通道追踪。它通过 `ProcessControllerHost` 发送 JSON、通道数据与关闭通道。
+负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限、进程/系统采集命令通道，以及逐次 kill 的独立 exec 通道追踪。它通过 `ProcessControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道，并直接把 JSON 控制报文写到附着 WebSocket。
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 

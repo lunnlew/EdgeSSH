@@ -5,6 +5,7 @@ import {
   SSH_MSG_CHANNEL_REQUEST,
   SSH_MSG_CHANNEL_EOF,
   SSH_MSG_CHANNEL_CLOSE,
+  SSH_MSG_CHANNEL_FAILURE,
 } from '../types.ts';
 import { encodeString, readUint32, writeUint32 } from './utils.ts';
 
@@ -283,6 +284,13 @@ export class SSHChannel {
 
   handleRequestResult(payload: Uint8Array): void {
     this.validateRecipientOnlyMessage(payload, 'channel request result');
+  }
+
+  buildRequestFailure(): Uint8Array {
+    const payload = new Uint8Array(5);
+    payload[0] = SSH_MSG_CHANNEL_FAILURE;
+    writeUint32(payload, 1, this.remoteChannelID);
+    return payload;
   }
 
   handleEof(payload: Uint8Array): void {

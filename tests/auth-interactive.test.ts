@@ -11,7 +11,7 @@ import {
 
 const result = await build({
   stdin: {
-    contents: "export * from './src/backend/session.ts';",
+    contents: "export * from './src/backend/session.ts'; export { SSHAuthDefectError } from './src/ssh/client.ts';",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },

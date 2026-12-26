@@ -15,7 +15,7 @@ function fixture(mode: string, extra = {}) {
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
   const session = new SSHSession(ws, socket, config);
   session.client.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
-  session.sendChannelData = async (channel: any, chunk: any) => {
+  session.client.sendChannelData = async (channel: any, chunk: any) => {
     const payload = new Uint8Array(chunk.payloadLength);
     channel.writeChannelDataPayload(payload, 0, chunk.source, chunk.sourceOffset, chunk.bytesConsumed);
     sent.push(payload);
@@ -136,7 +136,7 @@ test('SFTP-only authentication opens no shell or monitoring channel', async () =
 });
 test('SFTP upload control validates permissions and forwards them only for new destinations', async () => {
   const f = fixture('sftp');
-  f.session.client.phase = 'ready';
+  f.session.state = 'ready';
   const calls: unknown[][] = [];
   f.session.sftp.handler = {
     startUpload: async (...args: unknown[]) => { calls.push(args); },

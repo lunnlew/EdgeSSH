@@ -129,6 +129,7 @@ export interface SSHClientHost {
 const MAX_VERSION_BYTES = 8192;
 const MAX_DEFERRED_OUTBOUND_BYTES = 8 * 1024 * 1024;
 const MAX_KEYBOARD_INTERACTIVE_ROUNDS = 16;
+const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
 
 /**
  * RFC 4251-4253 client transport. It handles version exchange, KEX (including strict
@@ -788,6 +789,16 @@ export class SSHClient {
     return getMacSpec(this.macC2SActive).etm ? 'etm' : 'standard';
   }
 
+  /** Sends a keepalive global request that expects a reply from the server. */
+  async sendKeepalive(): Promise<void> {
+    const name = encodeString(KEEPALIVE_NAME);
+    const payload = new Uint8Array(1 + name.length + 1);
+    payload[0] = SSH_MSG_GLOBAL_REQUEST;
+    payload.set(name, 1);
+    payload[payload.length - 1] = 1;
+    await this.sendEncrypted(payload);
+  }
+
   async sendEncrypted(payload: Uint8Array): Promise<void> {
     if (this.deferOutbound) {
       if (!this.encryptor) throw new Error('SSH encryption is not initialized');
@@ -852,6 +863,15 @@ export class SSHClient {
       this.sendSequence = nextSequenceNumber(this.sendSequence);
       await this.write(packet);
     });
+  }
+
+  /** Closes an auxiliary session channel after EOF; safe when the session is already closing. */
+  async closeAuxiliaryChannel(channel: SSHChannel): Promise<void> {
+    if (!channel.isOpen() || channel.hasSentClose()) return;
+    try {
+      await this.sendEncrypted(channel.buildEof());
+      await this.sendEncrypted(channel.buildClose());
+    } catch { /* The SSH session may already be closing. */ }
   }
 
   private async serialSend(operation: () => Promise<void>): Promise<void> {

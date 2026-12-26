@@ -22,7 +22,7 @@ function fixture(extra = {}, hooks?: any) {
     }, close() {} };
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
   const session = new SSHSession(ws, socket, config, hooks ?? undefined);
-  session.sendEncrypted = async () => {};
+  session.client.sendEncrypted = async () => {};
   return { session, messages, closed: () => closed };
 }
 
@@ -69,7 +69,7 @@ test('CLI exec/SFTP and headless jump sessions are exempt from interactive idle 
   }
   const jump = fixture({ mode: 'forward' }, null);
   jump.session.interactiveIdleTimeoutMs = 40;
-  jump.session.phase = 'ready';
+  jump.session.state = 'ready';
   await new Promise(resolve => setTimeout(resolve, 90));
   assert.equal(jump.closed(), false);
   jump.session.close(true);

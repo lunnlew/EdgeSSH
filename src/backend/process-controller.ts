@@ -47,7 +47,6 @@ export interface ProcessControllerHost {
   unregisterChannel(channelID: number): void;
   sendEncrypted(payload: Uint8Array): Promise<void>;
   closeAuxiliaryChannel(channel: SSHChannel): Promise<void>;
-  sendJson(value: ProcessServerMessage): void;
 }
 
 /**
@@ -120,7 +119,7 @@ export class ProcessController {
     try { decoded = JSON.parse(message); } catch { throw new Error('Invalid process-monitor JSON'); }
     if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) throw new Error('Invalid process-monitor message');
     const value = decoded as Record<string, unknown>;
-    if (value.type === 'ping') { this.host.sendJson({ type: 'pong' }); return; }
+    if (value.type === 'ping') { this.send({ type: 'pong' }); return; }
     if (value.type === 'process_start') { await this.openChannel(); return; }
     if (value.type === 'process_stop') { await this.closeChannel(); return; }
     if (value.type === 'process_kill') {
@@ -177,7 +176,7 @@ export class ProcessController {
     if (!this.host.isReady()) throw new Error('SSH connection is not ready');
     if (this.pendingOpen?.cancelled) throw new Error('The previous process channel is still closing');
     if (this.channel) {
-      this.host.sendJson({ type: 'process_ready' });
+      this.send({ type: 'process_ready' });
       return;
     }
     const channelID = this.host.allocateChannelID();
@@ -247,7 +246,7 @@ export class ProcessController {
 
   emitSnapshot(raw: string): void {
     const snapshot = this.sampler.parse(raw);
-    if (snapshot) this.host.sendJson({ type: 'process_snapshot', ...snapshot });
+    if (snapshot) this.send({ type: 'process_snapshot', ...snapshot });
   }
 
   private expirePendingOpen(expected: PendingChannelOpen): void {
@@ -330,7 +329,7 @@ export class ProcessController {
     // session does not currently decode that request, so we cannot report the real status here.
     // Surface "null" so the client knows we fell back to the stderr heuristic.
     const exitStatus: number | null = null;
-    this.host.sendJson({
+    this.send({
       type: 'process_kill_result',
       pid: kill.pid,
       requestId: kill.requestId,
@@ -366,7 +365,7 @@ export class ProcessController {
     // immediate "timed out" feedback for the client while fixing the race.
     if (expected.finalized) return;
     expected.finalized = true;
-    this.host.sendJson({
+    this.send({
       type: 'process_kill_result',
       pid: expected.pid,
       requestId: expected.requestId,
@@ -387,13 +386,13 @@ export class ProcessController {
     if (expected.channel.isOpen()) void this.host.closeAuxiliaryChannel(expected.channel);
   }
 
-  /** Low-level writer; SSHSession exposes a replaceable sendProcessJson facade for tests. */
+  /** Writes one JSON control message to the attached monitor WebSocket. */
   send(value: ProcessServerMessage): void {
     if (this.webSocket?.readyState === WebSocket.OPEN) this.webSocket.send(JSON.stringify(value));
   }
 
   sendError(message: string): void {
-    this.host.sendJson({ type: 'process_error', message });
+    this.send({ type: 'process_error', message });
   }
 
   // --- SSH channel events routed by SSHSession ---
@@ -454,7 +453,7 @@ export class ProcessController {
       this.sendError('SSH server rejected the top command');
       void this.host.closeAuxiliaryChannel(channel);
     } else if (type === SSH_MSG_CHANNEL_SUCCESS) {
-      this.host.sendJson({ type: 'process_ready' });
+      this.send({ type: 'process_ready' });
     }
     return true;
   }

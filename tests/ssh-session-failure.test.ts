@@ -7,7 +7,7 @@ import { concat, encodeString } from '../src/ssh/utils.ts';
 // 与 Worker 构建一样解析扩展名省略的导入，在内存中测试真实会话代码。
 const result = await build({
   stdin: {
-    contents: "export * from './src/backend/session.ts'; export { KEXInitBuilder, KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD } from './src/ssh/kex.ts'; export { SSHPacketBuilder, SSHPacketParser } from './src/ssh/packet.ts';",
+    contents: "export * from './src/backend/session.ts'; export { SSHAuthDefectError, SSHKeyExchangeError } from './src/ssh/client.ts'; export { KEXInitBuilder, KEX_STRICT_SERVER, KEX_STRICT_SERVER_PRE_STANDARD } from './src/ssh/kex.ts'; export { SSHPacketBuilder, SSHPacketParser } from './src/ssh/packet.ts';",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -243,7 +243,7 @@ test('SSH packet parser sequence numbers can be reset for strict KEX', async () 
 
 test('outbound messages are deferred during a rekey and flushed in order afterwards', async () => {
   const f = fixture();
-  f.session.client.phase = 'ready';
+  f.session.client.phase = 'authenticated';
   f.session.client.encryptor = {};
   const sent: number[] = [];
   f.session.client.sendEncryptedRaw = async (payload: Uint8Array) => { sent.push(payload[0]); };
@@ -260,7 +260,7 @@ test('outbound messages are deferred during a rekey and flushed in order afterwa
 
 test('unexpected non-KEX messages are rejected during key re-exchange', async () => {
   const f = fixture();
-  f.session.client.phase = 'ready';
+  f.session.client.phase = 'authenticated';
   f.session.client.rekeying = true;
   await assert.rejects(
     f.session.client.handlePacket({ payload: new Uint8Array([94]) }),

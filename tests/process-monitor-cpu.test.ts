@@ -29,10 +29,12 @@ function fixture() {
     { host: '192.0.2.1', port: 22, username: 'test', authMethod: 'password', password: 'test-only' },
   );
   const messages: any[] = [];
-  session.phase = 'ready';
-  session.process.webSocket = {};
-  session.sendProcessJson = (message: unknown) => messages.push(message);
-  session.sendEncrypted = async () => {};
+  session.state = 'ready';
+  session.process.webSocket = {
+    readyState: WebSocket.OPEN,
+    send: (raw: string) => messages.push(JSON.parse(raw)),
+  } as unknown as WebSocket;
+  session.client.sendEncrypted = async () => {};
   return { session, messages };
 }
 

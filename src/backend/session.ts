@@ -9,8 +9,6 @@ import {
   SSH_MSG_CHANNEL_OPEN_FAILURE,
   SSH_MSG_CHANNEL_SUCCESS,
   SSH_MSG_CHANNEL_WINDOW_ADJUST,
-  SSH_MSG_GLOBAL_REQUEST,
-  SSH_MSG_REQUEST_FAILURE,
   type SSHConnectionConfig,
   type SSHByteStream,
   type SSHSessionHooks,
@@ -19,24 +17,20 @@ import {
   SSHAuthDefectError,
   SSHClient,
   SSHKeyExchangeError,
-  type SSHClientPhase,
   type SSHHostKeyNotice,
 } from '../ssh/client';
 import {
   parseKeyboardInteractiveResponse,
   type KeyboardInteractiveChallenge,
 } from '../ssh/auth-password';
-import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
+import { SSHChannel } from '../ssh/channel';
 import { SftpController } from './sftp-controller';
 import { ProcessController } from './process-controller';
 import { base64Bytes, readSSHString, readUint32 } from '../ssh/utils';
 import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
-import type { ProcessServerMessage } from '../shared/protocol';
 
-export { SSHAuthDefectError, SSHKeyExchangeError } from '../ssh/client';
-
-type Phase = 'version' | 'kex' | 'host-confirm' | 'auth' | 'pty' | 'shell' | 'ready' | 'closed';
+type SessionPhase = 'pending' | 'pty' | 'shell' | 'ready' | 'closed';
 interface PendingSystemProbeChannel {
   readonly channelID: number;
   readonly channel: SSHChannel;
@@ -53,7 +47,6 @@ const MAX_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
 const SYSTEM_PROBE_TIMEOUT_MS = 10_000;
 const SYSTEM_PROBE_MAX_BUFFER_BYTES = 16 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
-const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
 // Workers Free 的 DO duration 按活跃会话全时长计费；交互终端无输入且无输出 30 分钟后自动断开，
 // 避免浏览器标签页长期挂着耗尽 13,000 GB-s/天配额。心跳 ping 不算活动。
 const INTERACTIVE_IDLE_TIMEOUT_MS = 30 * 60_000;
@@ -74,7 +67,7 @@ export class SSHSession {
   private settleReady?: () => void;
   private rejectReady?: (error: Error) => void;
   private readySettled = false;
-  private workspacePhase: Exclude<Phase, 'version' | 'kex' | 'host-confirm' | 'auth'> | null = null;
+  private state: SessionPhase = 'pending';
   private pendingAuthPrompt: {
     id: string;
     promptCount: number;
@@ -125,24 +118,23 @@ export class SSHSession {
     });
     void this.ready.catch(() => undefined);
     this.sftp = new SftpController({
-      isClosed: () => this.phase === 'closed',
-      isReady: () => this.phase === 'ready',
+      isClosed: () => this.state === 'closed',
+      isReady: () => this.state === 'ready',
       allocateChannelID: () => this.nextChannelID++,
       registerChannel: (id, channel) => { this.channels.set(id, channel); },
       unregisterChannel: (id) => { this.channels.delete(id); },
-      sendEncrypted: (payload) => this.sendEncrypted(payload),
-      sendChannelData: (channel, chunk) => this.sendChannelData(channel, chunk),
-      closeAuxiliaryChannel: (channel) => this.sendAuxiliaryChannelClose(channel),
+      sendEncrypted: (payload) => this.client.sendEncrypted(payload),
+      sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
+      closeAuxiliaryChannel: (channel) => this.client.closeAuxiliaryChannel(channel),
     });
     this.process = new ProcessController({
-      isClosed: () => this.phase === 'closed',
-      isReady: () => this.phase === 'ready',
+      isClosed: () => this.state === 'closed',
+      isReady: () => this.state === 'ready',
       allocateChannelID: () => this.nextChannelID++,
       registerChannel: (id, channel) => { this.channels.set(id, channel); },
       unregisterChannel: (id) => { this.channels.delete(id); },
-      sendEncrypted: (payload) => this.sendEncrypted(payload),
-      closeAuxiliaryChannel: (channel) => this.sendAuxiliaryChannelClose(channel),
-      sendJson: (value) => this.sendProcessJson(value),
+      sendEncrypted: (payload) => this.client.sendEncrypted(payload),
+      closeAuxiliaryChannel: (channel) => this.client.closeAuxiliaryChannel(channel),
     });
     this.client = new SSHClient(socket, config, {
       status: (event, message) => this.status(event, message),
@@ -158,21 +150,6 @@ export class SSHSession {
         this.close(true);
       },
     });
-  }
-
-  get phase(): Phase {
-    if (this.workspacePhase !== null) return this.workspacePhase;
-    return this.client.phase === 'authenticated' ? 'auth' : this.client.phase;
-  }
-
-  /** 本地工作台阶段优先于传输阶段；供测试与连接状态检查统一读取。 */
-  set phase(value: Phase) {
-    if (value === 'pty' || value === 'shell' || value === 'ready' || value === 'closed') {
-      this.workspacePhase = value;
-      return;
-    }
-    this.workspacePhase = null;
-    this.client.phase = value as SSHClientPhase;
   }
 
   private markTransportReady(): void {
@@ -194,21 +171,21 @@ export class SSHSession {
     this.readTask = this.readLoop();
   }
 
-  isForwardReady(): boolean { return this.config.mode === 'forward' && this.phase === 'ready'; }
+  isForwardReady(): boolean { return this.config.mode === 'forward' && this.state === 'ready'; }
 
   async openForward(port: number, host = '127.0.0.1', options?: ForwardChannelOptions): Promise<ForwardChannel> {
     if (!this.isForwardReady()) throw new Error('Forwarding SSH connection is not ready');
     if (this.forwards.size >= 24) throw new Error('Too many forwarding requests');
     const id = this.nextChannelID++;
     const forward = new ForwardChannel({
-      send: (payload) => this.sendEncrypted(payload),
-      data: (channel, chunk) => this.sendChannelData(channel, chunk),
+      send: (payload) => this.client.sendEncrypted(payload),
+      data: (channel, chunk) => this.client.sendChannelData(channel, chunk),
       remove: () => { this.forwards.delete(id); },
     }, options);
     this.forwards.set(id, forward);
     try {
       // 常规端口转发只开放所选主机的回环服务；跳板机模式由 DO 校验后传入私网目标。
-      await this.sendEncrypted(forward.channel.buildOpenDirectTCPIP(id, host, port));
+      await this.client.sendEncrypted(forward.channel.buildOpenDirectTCPIP(id, host, port));
       await forward.opened;
       return forward;
     } catch (error) {
@@ -218,10 +195,10 @@ export class SSHSession {
   }
 
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
-    if (this.phase === 'closed') return;
+    if (this.state === 'closed') return;
     if (message instanceof ArrayBuffer) {
       if (this.config.mode === 'exec' && this.config.stdin) {
-        if (this.phase !== 'ready') throw new Error('Exec session is not ready');
+        if (this.state !== 'ready') throw new Error('Exec session is not ready');
         if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec input is already closed');
         if (message.byteLength > 64 * 1024) throw new Error('Binary exec input exceeds 64 KiB');
         if (this.execInputBytes + message.byteLength > MAX_EXEC_STDIN_BYTES) throw new Error('Exec input exceeds 16 MiB');
@@ -282,7 +259,7 @@ export class SSHSession {
     }
     if (value.type === 'exec_eof') {
       if (this.config.mode !== 'exec' || !this.config.stdin) throw new Error('Exec stdin is disabled for this session');
-      if (this.phase !== 'ready') throw new Error('Exec session is not ready');
+      if (this.state !== 'ready') throw new Error('Exec session is not ready');
       if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec EOF was already sent');
       this.execInputEofRequested = true;
       void this.flushInput();
@@ -307,8 +284,8 @@ export class SSHSession {
   }
 
   close(normal = false, failureCode = 1011): void {
-    if (this.phase === 'closed') return;
-    this.phase = 'closed';
+    if (this.state === 'closed') return;
+    this.state = 'closed';
     this.client.close();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
@@ -351,7 +328,7 @@ export class SSHSession {
   private async readLoop(): Promise<void> {
     const reader = this.socket.readable.getReader();
     try {
-      while (this.phase !== 'closed') {
+      while (this.state !== 'closed') {
         const { value, done } = await reader.read();
         if (done) {
           this.status('remote_closed', 'The SSH server closed the connection');
@@ -456,26 +433,26 @@ export class SSHSession {
     if (type === SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
       channel.handleOpenConfirmation(payload);
       if (isShell) {
-        if (this.phase !== 'pty') throw new Error('Unexpected shell channel open confirmation');
+        if (this.state !== 'pty') throw new Error('Unexpected shell channel open confirmation');
         if (this.config.mode === 'exec') {
           this.pendingChannelRequest = 'exec';
-          await this.sendEncrypted(channel.buildExecRequest(this.config.command!));
+          await this.client.sendEncrypted(channel.buildExecRequest(this.config.command!));
         } else {
           this.pendingChannelRequest = 'pty';
-          await this.sendEncrypted(channel.buildPTYRequest(this.config.cols, this.config.rows, this.config.term));
+          await this.client.sendEncrypted(channel.buildPTYRequest(this.config.cols, this.config.rows, this.config.term));
         }
       } else if (channel === this.systemProbe?.channel) {
         const probe = this.systemProbe;
         if (probe.timeout) { clearTimeout(probe.timeout); probe.timeout = null; }
         if (probe.cancelled) {
-          await this.sendAuxiliaryChannelClose(channel);
+          await this.client.closeAuxiliaryChannel(channel);
         } else {
           try {
-            await this.sendEncrypted(channel.buildExecRequest(SYSTEM_PROBE_COMMAND));
+            await this.client.sendEncrypted(channel.buildExecRequest(SYSTEM_PROBE_COMMAND));
             probe.timeout = setTimeout(() => this.expireSystemProbe(probe), SYSTEM_PROBE_TIMEOUT_MS);
           } catch {
             probe.cancelled = true;
-            await this.sendAuxiliaryChannelClose(channel);
+            await this.client.closeAuxiliaryChannel(channel);
           }
         }
       } else if (await this.process.handleOpenConfirmation(channel, channelID)) {
@@ -486,7 +463,7 @@ export class SSHSession {
         // An attachment WebSocket may close while its channel is opening.
         this.sftp.clearPending(channel);
         this.process.clearPending(channel);
-        await this.sendAuxiliaryChannelClose(channel);
+        await this.client.closeAuxiliaryChannel(channel);
       }
       return;
     }
@@ -507,24 +484,24 @@ export class SSHSession {
       channel.handleRequestResult(payload);
       if (isShell) {
         const pending = this.pendingChannelRequest;
-        if (!pending || (pending === 'exec' ? this.phase !== 'pty' : pending !== this.phase)) throw new Error('Unexpected SSH channel request result');
+        if (!pending || (pending === 'exec' ? this.state !== 'pty' : pending !== this.state)) throw new Error('Unexpected SSH channel request result');
         this.pendingChannelRequest = null;
         if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error(`SSH server rejected the ${pending === 'pty' ? 'PTY' : pending} request`);
         if (pending === 'exec') {
-          this.phase = 'ready';
+          this.state = 'ready';
           this.sendJson({ type: 'ready' });
           // Commands without stdin receive EOF immediately, like ssh -n.
-          if (!this.config.stdin) await this.sendEncrypted(channel.buildEof());
+          if (!this.config.stdin) await this.client.sendEncrypted(channel.buildEof());
         } else if (pending === 'pty') {
-          this.phase = 'shell';
+          this.state = 'shell';
           this.pendingChannelRequest = 'shell';
-          await this.sendEncrypted(channel.buildShellRequest());
+          await this.client.sendEncrypted(channel.buildShellRequest());
           this.shellTimer = setTimeout(() => this.markReady(), 3000);
         } else this.markReady();
       } else if (channel === this.systemProbe?.channel) {
         if (type === SSH_MSG_CHANNEL_FAILURE) {
           this.systemProbe.cancelled = true;
-          await this.sendAuxiliaryChannelClose(channel);
+          await this.client.closeAuxiliaryChannel(channel);
         }
       } else if (this.sftp.handleRequestResult(channel, type)) {
         // handled by SFTP controller
@@ -536,7 +513,7 @@ export class SSHSession {
     if (type === SSH_MSG_CHANNEL_DATA) {
       const output = channel.handleChannelData(payload);
       if (isShell) {
-        if (this.phase === 'shell') this.markReady();
+        if (this.state === 'shell') this.markReady();
         if (this.config.mode === 'exec') this.sendExecOutput(output, false);
         else this.sendRaw(output);
       } else if (channel === this.systemProbe?.channel) {
@@ -552,7 +529,7 @@ export class SSHSession {
     if (type === SSH_MSG_CHANNEL_EXTENDED_DATA) {
       const output = channel.handleExtendedData(payload);
       if (isShell) {
-        if (this.phase === 'shell') this.markReady();
+        if (this.state === 'shell') this.markReady();
         if (this.config.mode === 'exec') this.sendExecOutput(output, true);
         else this.sendRaw(output);
       } else if (channel === this.systemProbe?.channel) {
@@ -575,12 +552,7 @@ export class SSHSession {
       } else if (request.value === 'exit-signal') {
         this.execSignal = readSSHString(payload, offset + 1).value;
       }
-      if (payload[offset]) {
-        const reply = new Uint8Array(5);
-        reply[0] = SSH_MSG_CHANNEL_FAILURE;
-        new DataView(reply.buffer).setUint32(1, channel.getRemoteChannelID());
-        await this.sendEncrypted(reply);
-      }
+      if (payload[offset]) await this.client.sendEncrypted(channel.buildRequestFailure());
       return;
     }
     if (type === SSH_MSG_CHANNEL_WINDOW_ADJUST) {
@@ -594,7 +566,7 @@ export class SSHSession {
       if (isShell) this.status('remote_eof', 'SSH server finished sending output');
       else if (channel === this.systemProbe?.channel) {
         this.reportSystemProbe(this.systemProbe);
-        await this.sendAuxiliaryChannelClose(channel);
+        await this.client.closeAuxiliaryChannel(channel);
       }
       else if (this.sftp.handleEof(channel)) { /* handled */ }
       else if (this.process.handleEof(channel)) { /* handled */ }
@@ -602,7 +574,7 @@ export class SSHSession {
     }
     if (type === SSH_MSG_CHANNEL_CLOSE) {
       channel.handleClose(payload);
-      if (!channel.hasSentClose()) await this.sendEncrypted(channel.buildClose());
+      if (!channel.hasSentClose()) await this.client.sendEncrypted(channel.buildClose());
       if (isShell) {
         if (this.config.mode === 'exec') this.sendJson({ type: 'exec_result', exitCode: this.execExitCode, signal: this.execSignal });
         this.status('session_ended', 'SSH session ended');
@@ -630,11 +602,11 @@ export class SSHSession {
   }
 
   private markReady(): void {
-    if (this.phase === 'ready' || this.phase === 'closed') return;
+    if (this.state === 'ready' || this.state === 'closed') return;
     if (this.shellTimer) clearTimeout(this.shellTimer);
     this.shellTimer = null;
     this.pendingChannelRequest = null;
-    this.phase = 'ready';
+    this.state = 'ready';
     this.markTransportReady();
     this.sendJson({
       type: 'ready',
@@ -649,7 +621,7 @@ export class SSHSession {
   }
 
   private async openSystemProbeChannel(): Promise<void> {
-    if (this.phase !== 'ready' || this.systemProbe) return;
+    if (this.state !== 'ready' || this.systemProbe) return;
     const channelID = this.nextChannelID++;
     const channel = new SSHChannel();
     const probe: PendingSystemProbeChannel = {
@@ -665,7 +637,7 @@ export class SSHSession {
     this.channels.set(channelID, channel);
     this.systemProbe = probe;
     try {
-      await this.sendEncrypted(channel.buildOpenSession(channelID));
+      await this.client.sendEncrypted(channel.buildOpenSession(channelID));
       if (this.systemProbe === probe) {
         probe.timeout = setTimeout(() => this.expireSystemProbe(probe), SYSTEM_PROBE_TIMEOUT_MS);
       }
@@ -679,7 +651,7 @@ export class SSHSession {
     if (probe.cancelled || probe.reported) return;
     if (probe.outputBytes + output.length > SYSTEM_PROBE_MAX_BUFFER_BYTES) {
       probe.cancelled = true;
-      void this.sendAuxiliaryChannelClose(probe.channel);
+      void this.client.closeAuxiliaryChannel(probe.channel);
       return;
     }
     probe.outputBytes += output.length;
@@ -700,7 +672,7 @@ export class SSHSession {
     probe.timeout = null;
     probe.cancelled = true;
     if (probe.channel.isOpen()) {
-      void this.sendAuxiliaryChannelClose(probe.channel);
+      void this.client.closeAuxiliaryChannel(probe.channel);
     } else {
       // 保留 channels 中的协议对象以接住迟到的 open 回复，但立即释放探测缓冲与状态。
       this.systemProbe = null;
@@ -734,10 +706,6 @@ export class SSHSession {
     await this.process.handleClientMessage(message);
   }
 
-  private sendProcessJson(value: ProcessServerMessage): void {
-    this.process.send(value);
-  }
-
   attachSFTPWebSocket(ws: WebSocket): void {
     this.sftp.attachWebSocket(ws);
   }
@@ -750,17 +718,9 @@ export class SSHSession {
     await this.sftp.handleClientMessage(message);
   }
 
-  private async sendAuxiliaryChannelClose(channel: SSHChannel): Promise<void> {
-    if (!channel.isOpen() || channel.hasSentClose()) return;
-    try {
-      await this.sendEncrypted(channel.buildEof());
-      await this.sendEncrypted(channel.buildClose());
-    } catch { /* The SSH session may already be closing. */ }
-  }
-
   private queueInput(data: Uint8Array): void {
     if (data.length === 0) return;
-    if (this.phase !== 'ready') throw new Error('Terminal is not ready');
+    if (this.state !== 'ready') throw new Error('Terminal is not ready');
     if (this.queuedBytes + data.length > MAX_QUEUED_INPUT) throw new Error('Terminal input queue limit exceeded');
     this.inputQueue.push(data);
     this.queuedBytes += data.length;
@@ -768,14 +728,14 @@ export class SSHSession {
   }
 
   private async flushInput(): Promise<void> {
-    if (this.flushingInput || this.phase !== 'ready') return;
+    if (this.flushingInput || this.state !== 'ready') return;
     this.flushingInput = true;
     try {
-      while (this.inputQueue.length > 0 && this.phase === 'ready') {
+      while (this.inputQueue.length > 0 && this.state === 'ready') {
         const first = this.inputQueue[0];
         const chunk = this.shellChannel.takeChannelDataChunk(first, this.queueHeadOffset);
         if (!chunk) break;
-        await this.sendChannelData(this.shellChannel, chunk);
+        await this.client.sendChannelData(this.shellChannel, chunk);
         this.queueHeadOffset += chunk.bytesConsumed;
         this.queuedBytes -= chunk.bytesConsumed;
         if (this.config.mode === 'exec' && this.config.stdin) {
@@ -791,44 +751,31 @@ export class SSHSession {
       this.flushingInput = false;
     }
     if (this.config.mode !== 'exec' || !this.config.stdin || !this.execInputEofRequested
-      || this.execInputEofSent || this.phase !== 'ready' || this.inputQueue.length > 0) return;
+      || this.execInputEofSent || this.state !== 'ready' || this.inputQueue.length > 0) return;
     this.execInputEofSent = true;
-    await this.sendEncrypted(this.shellChannel.buildEof());
+    await this.client.sendEncrypted(this.shellChannel.buildEof());
   }
 
   private async resize(cols: unknown, rows: unknown): Promise<void> {
     if (typeof cols !== 'number' || typeof rows !== 'number' || !Number.isInteger(cols) || !Number.isInteger(rows) || cols < 10 || cols > 1000 || rows < 5 || rows > 1000) throw new Error('Invalid terminal size');
-    if (this.phase === 'ready') await this.sendEncrypted(this.shellChannel.buildWindowChange(cols, rows));
+    if (this.state === 'ready') await this.client.sendEncrypted(this.shellChannel.buildWindowChange(cols, rows));
   }
 
   private async adjustLocalWindow(channel: SSHChannel): Promise<void> {
     const amount = channel.takeLocalWindowAdjustment(LOCAL_WINDOW_THRESHOLD);
-    if (amount !== null) await this.sendEncrypted(channel.buildWindowAdjust(amount));
+    if (amount !== null) await this.client.sendEncrypted(channel.buildWindowAdjust(amount));
   }
 
   private startKeepalive(): void {
     this.keepaliveTimer = setInterval(() => {
-      if (this.phase === 'closed') return;
+      if (this.state === 'closed') return;
       if (this.keepalivePending >= 3) {
         this.fail(new Error('SSH keepalive timed out'), 'keepalive_timeout');
         return;
       }
       this.keepalivePending++;
-      const payload = new Uint8Array(1 + 4 + KEEPALIVE_NAME.length + 1);
-      payload[0] = SSH_MSG_GLOBAL_REQUEST;
-      new DataView(payload.buffer).setUint32(1, KEEPALIVE_NAME.length, false);
-      payload.set(KEEPALIVE_NAME, 5);
-      payload[payload.length - 1] = 1;
-      void this.sendEncrypted(payload).catch((error) => this.fail(error, 'keepalive_failed'));
+      void this.client.sendKeepalive().catch((error) => this.fail(error, 'keepalive_failed'));
     }, 25_000);
-  }
-
-  private async sendEncrypted(payload: Uint8Array): Promise<void> {
-    await this.client.sendEncrypted(payload);
-  }
-
-  private async sendChannelData(channel: SSHChannel, chunk: ChannelDataChunk): Promise<void> {
-    await this.client.sendChannelData(channel, chunk);
   }
 
   private notifyHostKey(notice: SSHHostKeyNotice): void {
@@ -837,7 +784,7 @@ export class SSHSession {
 
   private async handleAuthenticated(): Promise<void> {
     if (this.config.mode === 'forward' || this.config.mode === 'sftp') {
-      this.phase = 'ready';
+      this.state = 'ready';
       this.markTransportReady();
       this.startKeepalive();
       this.sendJson({ type: 'ready' });
@@ -845,9 +792,9 @@ export class SSHSession {
       return;
     }
     this.status('auth_success', 'SSH authentication succeeded; opening terminal');
-    this.phase = 'pty';
+    this.state = 'pty';
     this.startKeepalive();
-    await this.sendEncrypted(this.shellChannel.buildOpenSession(0));
+    await this.client.sendEncrypted(this.shellChannel.buildOpenSession(0));
   }
 
   private status(event: string, message: string): void {
@@ -865,18 +812,18 @@ export class SSHSession {
     return Boolean(this.ws) && !this.config.mode;
   }
   private touchActivity(): void {
-    if (!this.tracksInteractiveIdle || this.phase === 'closed') return;
+    if (!this.tracksInteractiveIdle || this.state === 'closed') return;
     this.lastActivityAt = Date.now();
     this.armIdleTimer();
   }
   private armIdleTimer(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
-    if (!this.tracksInteractiveIdle || this.phase !== 'ready') return;
+    if (!this.tracksInteractiveIdle || this.state !== 'ready') return;
     const remaining = this.interactiveIdleTimeoutMs - (Date.now() - this.lastActivityAt);
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (this.phase !== 'ready' || !this.tracksInteractiveIdle) return;
+      if (this.state !== 'ready' || !this.tracksInteractiveIdle) return;
       if (Date.now() - this.lastActivityAt < this.interactiveIdleTimeoutMs) return this.armIdleTimer();
       this.status('idle_timeout', `SSH session closed after ${Math.round(this.interactiveIdleTimeoutMs / 60_000)} minutes of inactivity`);
       this.close(true);
@@ -889,7 +836,7 @@ export class SSHSession {
       ? { ...value, hop: label } : value));
   }
   private fail(error: unknown, event: string): void {
-    if (this.phase === 'closed') return;
+    if (this.state === 'closed') return;
     const failure = error instanceof Error ? error : new Error(String(error));
     const message = failure.message;
     // 握手由 readLoop 异步推进，必须在这里分类，start() 的调用方无法捕获这些失败。
