@@ -134,13 +134,14 @@ edgessh exec HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock -- 'ho
 ```sh
 edgessh ls HOST_ID /var/log
 edgessh get HOST_ID /var/log/app.log ./app.log
+edgessh get HOST_ID /var/log/app.log - | tail -n 100
 edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 ```
 
-`get/put` 只传输单个文件，文件操作结果为 JSON。`rmdir` 只删除空目录；需要递归删除目录、递归传输目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
+`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 64 MiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。`rmdir` 只删除空目录；需要递归删除目录、递归传输目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -209,7 +210,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 最多 16 MiB，64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
-| 文件大小 | 上传单文件最多 2 GiB，下载单文件最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`） |
+| 文件大小 | 上传单文件最多 2 GiB，下载单文件最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |

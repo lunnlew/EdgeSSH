@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.18.0 或更新版本同步更新（新增 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级；`--stdin`/`--stdin-file` 需要新版服务端。
+服务端须与 CLI 0.18.0 或更新版本同步更新（新增 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级；`--stdin`/`--stdin-file` 需要新版服务端，`get ... -` 标准输出由 CLI 0.19.0 起提供。
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -40,6 +40,7 @@ edgessh exec "日本服务器" --stdin-file ./input.bin -- 'sha256sum'
 edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
+edgessh get "日本服务器" /var/log/nginx/error.log - | tail -n 100
 edgessh put "日本服务器" ./config.json /opt/app/config.json --force
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
@@ -90,7 +91,7 @@ edgessh connect HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock
 
 ## 文件传输
 
-`get/put` 默认只传输单个文件，支持中断重连续传与 `--retries` 重试；目录递归传输、权限修改、递归删除等请使用网页文件管理器或现有工具。
+`get/put` 默认只传输单个文件，支持中断重连续传与 `--retries` 重试；目录递归传输、权限修改、递归删除等请使用网页文件管理器或现有工具。`get <host> <remote> -` 把远端文件的原始字节直接写入本机标准输出，不创建本地目标/临时文件，可直接接到 `jq`、`grep`、`tar` 等本地工具；该模式 stdout 只承载文件内容，因此不接受 `--json` 和 `--force`（会明确报错），也不输出 JSON 结果。下载上限仍为 64 MiB；连接中断时按已输出偏移续传，重试提示和错误只写 stderr；若下游管道提前关闭则中止且不重试，stdout 可能已有部分字节，需要重新获取。
 
 ## 主机指纹和本地状态
 
@@ -133,7 +134,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
 - `exec --stdin` / `--stdin-file` 向远端标准输入最多发送 16 MiB，64 KiB 分块、最多 512 KiB 在途；服务端按帧限 64 KiB、队列限 1 MiB 并确认写入 SSH 后回报进度。超限、本地读取失败或输入中连接断开都会中止，不重试、不自动截断。输入不是交互式认证；需要密码或 MFA 输入时仍应使用 `connect`。
-- 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
+- 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载到本地文件时成功后才原子落到目标路径，失败删除 `.part` 临时文件；`get <host> <remote> -` 直接向 stdout 流式写原始字节，不创建本地临时文件，同样受 64 MiB 上限和连接中断续传约束，但不接受 `--json`/`--force`。上传下载到本地文件默认拒绝覆盖，显式 `--force` 才允许；重定向到本地文件时的覆盖语义由本机 Shell 决定。
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
 - `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
 - `export/import` 使用本地 `scrypt` + `AES-256-GCM` 加密/解密备份，输出文件权限尽量设为 0600；口令只从 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file` 读取，不进入命令行参数、配置或网络请求；导入 dry-run 不发写入请求。备份包含所有主机与密钥链凭据，访问文件即等同访问这些秘密。

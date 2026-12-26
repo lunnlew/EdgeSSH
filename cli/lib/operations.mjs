@@ -587,6 +587,61 @@ export async function downloadResumable(openChannel, remote, local, force, optio
   } finally { session.close(); }
 }
 
+function stdoutWriteError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return new Error(`Unable to write download to stdout: ${message}`);
+}
+
+function createStdoutSink(stream) {
+  let failure = null;
+  const onError = error => { failure ||= error; };
+  stream.on('error', onError);
+  return {
+    async write(buffer, offset, length) {
+      if (failure) throw stdoutWriteError(failure);
+      const chunk = buffer.subarray(offset, offset + length);
+      try {
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = error => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (error) reject(error); else resolve();
+          };
+          const onStreamError = error => finish(error);
+          const onClose = () => finish(new Error('stdout closed before download completed'));
+          const cleanup = () => {
+            stream.off('error', onStreamError);
+            stream.off('close', onClose);
+          };
+          stream.once('error', onStreamError);
+          stream.once('close', onClose);
+          try { stream.write(chunk, finish); } catch (error) { finish(error); }
+        });
+      } catch (error) {
+        throw stdoutWriteError(error);
+      }
+      if (failure) throw stdoutWriteError(failure);
+      return { bytesWritten: length };
+    },
+    close() { stream.off('error', onError); },
+  };
+}
+
+export async function downloadToStdoutResumable(openChannel, remote, options = {}, io = {}) {
+  const sink = createStdoutSink(io.stdout ?? process.stdout);
+  const session = new TransferSession(openChannel, options);
+  const state = { loaded: 0, expected: undefined, mtime: undefined };
+  try {
+    const { size } = await session.run(channel => downloadOverChannel(channel, sink, remote, state), options.onRetry);
+    return { path: '-', size };
+  } finally {
+    session.close();
+    sink.close();
+  }
+}
+
 async function uploadOverChannel(channel, file, localSize, remote, force, uploadId, resume) {
   channel.send({
     type: 'sftp_upload_start', requestId: 'cli', path: remote, size: localSize, overwrite: force,

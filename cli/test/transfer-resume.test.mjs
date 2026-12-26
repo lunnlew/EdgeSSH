@@ -4,7 +4,8 @@ import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { downloadResumable, uploadResumable } from '../lib/operations.mjs';
+import { Writable } from 'node:stream';
+import { downloadResumable, downloadToStdoutResumable, uploadResumable } from '../lib/operations.mjs';
 
 const CHUNK = 64 * 1024;
 
@@ -198,4 +199,91 @@ test('server-side transfer errors are not retried, and retry exhaustion surfaces
     /Connection closed/,
   );
   assert.equal(opens, 2);
+});
+
+test('stdout download streams raw bytes and resumes at the already emitted offset', async () => {
+  const total = 2 * CHUNK + 12345;
+  const source = Buffer.alloc(total);
+  for (let index = 0; index < total; index++) source[index] = (index * 17 + 3) & 0xff;
+  const requests = [];
+  const opened = [];
+  const closed = [];
+  const retries = [];
+  const mtime = 1_790_100_001;
+  const chunks = [];
+  const stdout = new Writable({
+    write(chunk, _encoding, callback) { chunks.push(Buffer.from(chunk)); callback(); },
+  });
+
+  const openChannel = async attempt => {
+    opened.push(attempt);
+    const queue = [];
+    let failure = null;
+    const channel = scriptedChannel({
+      send(message) {
+        assert.equal(message.type, 'sftp_download');
+        requests.push(message);
+        if (attempt === 0) {
+          queue.push({ type: 'sftp_download_start', requestId: 'cli', filename: 'remote.bin', size: total, mtime });
+          queue.push(source.subarray(0, CHUNK));
+          failure = retryableError('WebSocket transport failed');
+        } else {
+          queue.push({ type: 'sftp_download_start', requestId: 'cli', filename: 'remote.bin', size: total, mtime });
+          queue.push(source.subarray(CHUNK, 2 * CHUNK));
+          queue.push(source.subarray(2 * CHUNK));
+          queue.push({ type: 'sftp_download_done', requestId: 'cli', filename: 'remote.bin', size: total });
+        }
+      },
+      async next() {
+        const item = queue.shift();
+        if (item) return item;
+        if (failure) throw failure;
+        throw new Error('No more scripted download messages');
+      },
+    });
+    return { channel, close() { closed.push(attempt); } };
+  };
+
+  const result = await downloadToStdoutResumable(openChannel, '/tmp/remote.bin', {
+    retries: 2,
+    onRetry: (attempt, max, error) => retries.push({ attempt, max, message: error.message }),
+  }, { stdout });
+  assert.deepEqual(result, { path: '-', size: total });
+  assert.deepEqual(Buffer.concat(chunks), source);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(closed, [0, 1]);
+  assert.equal(requests[0].offset, 0);
+  assert.equal(requests[0].expectedSize, undefined);
+  assert.equal(requests[1].offset, CHUNK);
+  assert.equal(requests[1].expectedSize, total);
+  assert.equal(requests[1].expectedMtime, mtime);
+  assert.deepEqual(retries, [{ attempt: 1, max: 2, message: 'WebSocket transport failed' }]);
+});
+
+test('stdout download write failures are not retried', async () => {
+  const source = Buffer.alloc(2 * CHUNK, 7);
+  let opens = 0, writes = 0;
+  const stdout = new Writable({
+    write(chunk, _encoding, callback) {
+      writes++;
+      if (writes === 1) callback();
+      else callback(new Error('broken pipe'));
+    },
+  });
+  await assert.rejects(downloadToStdoutResumable(async () => {
+    opens++;
+    const queue = [
+      { type: 'sftp_download_start', requestId: 'cli', filename: 'remote.bin', size: source.length, mtime: 1 },
+      source.subarray(0, CHUNK),
+      source.subarray(CHUNK),
+      { type: 'sftp_download_done', requestId: 'cli', filename: 'remote.bin', size: source.length },
+    ];
+    const channel = scriptedChannel({
+      send(message) { assert.equal(message.type, 'sftp_download'); },
+      async next() { return queue.shift(); },
+    });
+    return { channel, close() {} };
+  }, '/tmp/remote.bin', { retries: 3, onRetry() { assert.fail('stdout write failure must not retry'); } }, { stdout }),
+  /Unable to write download to stdout: broken pipe/);
+  assert.equal(opens, 1);
 });

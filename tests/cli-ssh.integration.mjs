@@ -74,15 +74,17 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
   const environment = { ...process.env, EDGESSH_CONFIG: join(directory, 'cli.json'), EDGESSH_ACCESS_TOKEN: 'test.token.value' };
   async function runCli(args, input) {
     const child = spawn(process.execPath, [join(root, 'cli/bin.mjs'), '--url', origin, ...args], { env: environment });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', value => { stdout += value; }); child.stderr.on('data', value => { stderr += value; });
+    const stdoutChunks = [], stderrChunks = [];
+    child.stdout.on('data', value => { stdoutChunks.push(value); }); child.stderr.on('data', value => { stderrChunks.push(value); });
     child.stdin.on('error', () => {});
     if (input !== undefined) child.stdin.end(input);
     const [code] = await once(child, 'close');
     // Every operation must release its TCP socket, even on error.
     for (let i = 0; tcp.size && i < 20; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    const stdoutBytes = Buffer.concat(stdoutChunks);
+    const stderr = Buffer.concat(stderrChunks).toString('utf8');
     assert.equal(tcp.size, 0, `leaked SSH socket after ${args[0]}: ${stderr}`);
-    return { code, stdout, stderr };
+    return { code, stdout: stdoutBytes.toString('utf8'), stdoutBytes, stderr };
   }
   function cli(...args) { return runCli(args); }
   try {
@@ -121,6 +123,24 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(conflict.code, 1); assert.match(conflict.stderr, /not both/);
       const wrong = await cli('ls', 'fixture', '--stdin');
       assert.equal(wrong.code, 1); assert.match(wrong.stderr, /only valid with exec/);
+    });
+    await t.test('get writes raw bytes to stdout without local files or JSON output', async () => {
+      const remote = join(directory, 'stdout-source.bin');
+      const content = Buffer.alloc(256 * 1024 + 7);
+      for (let i = 0; i < content.length; i++) content[i] = i % 256;
+      await writeFile(remote, content);
+      let result = await runCli(['get', 'fixture', remote, '-']);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stderr, '');
+      assert.deepEqual(result.stdoutBytes, content);
+      result = await cli('get', 'fixture', remote, '-', '--json');
+      assert.equal(result.code, 1); assert.match(result.stderr, /--json/);
+      result = await cli('get', 'fixture', remote, '-', '--force');
+      assert.equal(result.code, 1); assert.match(result.stderr, /--force/);
+      result = await runCli(['get', 'fixture', join(directory, 'missing.bin'), '-']);
+      assert.equal(result.code, 1);
+      assert.equal(result.stdoutBytes.length, 0);
+      assert.ok(result.stderr.length > 0);
     });
     await t.test('binary file round trip, directory operations and overwrite protection', async () => {
       const remoteDir = join(directory, 'remote folder');

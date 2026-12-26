@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, downloadResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
+import { connect, downloadResumable, downloadToStdoutResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 
@@ -17,7 +17,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
-  edgessh get <host> <remote> <local>         Download file (64 MiB max)
+  edgessh get <host> <remote> <local>         Download file (64 MiB max; '-' writes raw bytes to stdout)
   edgessh put <host> <local> <remote>         Upload file (2 GiB max)
   edgessh mkdir <host> <path>                 Create directory
   edgessh rm <host> <path>                    Remove file
@@ -78,6 +78,9 @@ try {
     if (options['dry-run'] && command !== 'import') throw new Error('--dry-run is only valid with import');
     if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw new Error('--stdin and --stdin-file are only valid with exec');
     if (options.stdin && options['stdin-file'] !== undefined) throw new Error('Use either --stdin or --stdin-file, not both');
+    const stdoutDownload = command === 'get' && args[2] === '-';
+    if (stdoutDownload && options.json) throw new Error('--json cannot be used when get writes to stdout; omit --json or use a local file');
+    if (stdoutDownload && options.force) throw new Error('--force is not valid when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw new Error('--agent-socket and --agent-key require --agent');
     if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw new Error('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw new Error('--passphrase-file is only valid with export or import');
@@ -171,9 +174,11 @@ try {
             };
             const force = options.force || false;
             const result = command === 'get'
-              ? await downloadResumable(openChannel, args[1], args[2], force, transferOptions)
+              ? (stdoutDownload
+                ? await downloadToStdoutResumable(openChannel, args[1], transferOptions)
+                : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
               : await uploadResumable(openChannel, args[1], args[2], force, transferOptions);
-            process.stdout.write(`${JSON.stringify(result)}\n`);
+            if (!stdoutDownload) process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
             const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined, agentIdentity);
             if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
