@@ -1915,9 +1915,15 @@ export class SSHSession {
       if (value.uploadId !== undefined && (typeof value.uploadId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(value.uploadId))) {
         throw new Error('Invalid upload identifier');
       }
+      const uploadPermissions = value.permissions;
+      if (uploadPermissions !== undefined
+        && (typeof uploadPermissions !== 'number' || !Number.isSafeInteger(uploadPermissions) || uploadPermissions < 0 || uploadPermissions > 0o777)) {
+        throw new Error('Invalid upload permissions');
+      }
       return this.sftpHandler.startUpload(requestId, this.path(value.path), value.size, value.overwrite, expectedMtime, {
         uploadId: value.uploadId as string | undefined,
         resume: value.resume === true,
+        permissions: uploadPermissions as number | undefined,
       });
     }
     if (type === 'sftp_upload_end') return this.sftpHandler.finishUpload(requestId);

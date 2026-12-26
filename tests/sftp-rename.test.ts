@@ -71,6 +71,7 @@ for (const failure of [false, true]) {
     const handler = new SFTPHandler({}, async () => {}, (message: unknown) => messages.push(message), () => {});
     handler.ready = true;
     handler.client = {
+      lstat: async () => ({ flags: 4, permissions: 0o100644, size: 0, mtime: 1 }),
       openFile: async (path: string) => { temporary = path; return new Uint8Array([1]); },
       closeHandle: async () => {},
       rename: async (...args: unknown[]) => { renames.push(args); if (failure) throw new Error('atomic rename failed'); },

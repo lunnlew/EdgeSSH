@@ -1,7 +1,7 @@
 // SSH protocol integration against an independent ssh2 server (Unix + ssh-keygen).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -162,6 +162,86 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('mv', 'fixture', remote, moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rm', 'fixture', moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rmdir', 'fixture', remoteDir); assert.equal(result.code, 0, result.stderr);
+    });
+    await t.test('get/put align file permissions and reject non-regular paths', async () => {
+      const umask = process.umask();
+      const source = join(directory, 'mode-source.txt');
+      await writeFile(source, 'mode-content');
+      await chmod(source, 0o751);
+      const remote = join(directory, 'mode-remote.txt');
+      let result = await cli('put', 'fixture', source, remote);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal((await stat(remote)).mode & 0o777, 0o751 & ~umask & 0o777);
+
+      const specialSource = join(directory, 'mode-special.txt');
+      await writeFile(specialSource, 'special');
+      await chmod(specialSource, 0o1777);
+      const specialRemote = join(directory, 'mode-special-remote.txt');
+      result = await cli('put', 'fixture', specialSource, specialRemote);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal((await stat(specialRemote)).mode & 0o777, 0o777 & ~umask & 0o777);
+
+      await chmod(remote, 0o705);
+      const downloaded = join(directory, 'mode-downloaded.txt');
+      result = await cli('get', 'fixture', remote, downloaded);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(await readFile(downloaded, 'utf8'), 'mode-content');
+      assert.equal((await stat(downloaded)).mode & 0o777, 0o705 & ~umask & 0o777);
+
+      const existing = join(directory, 'mode-existing.txt');
+      await writeFile(existing, 'old');
+      await chmod(existing, 0o640);
+      await chmod(remote, 0o755);
+      result = await cli('get', 'fixture', remote, existing, '--force');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(await readFile(existing, 'utf8'), 'mode-content');
+      assert.equal((await stat(existing)).mode & 0o777, 0o640);
+
+      const oldTarget = join(directory, 'mode-old-target.txt');
+      await writeFile(oldTarget, 'keep');
+      const localLink = join(directory, 'mode-download-link.txt');
+      await symlink(oldTarget, localLink);
+      result = await cli('get', 'fixture', remote, localLink, '--force');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal((await lstat(localLink)).isSymbolicLink(), false);
+      assert.equal(await readFile(localLink, 'utf8'), 'mode-content');
+      assert.equal(await readFile(oldTarget, 'utf8'), 'keep');
+      assert.equal((await stat(localLink)).mode & 0o777, 0o755 & ~umask & 0o777);
+
+      result = await cli('get', 'fixture', remote, existing);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /already exists; use --force/);
+
+      const remoteDir = join(directory, 'mode-dir');
+      await mkdir(remoteDir);
+      result = await cli('get', 'fixture', remoteDir, join(directory, 'mode-dir-out'));
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /not a regular file/);
+      result = await cli('put', 'fixture', remoteDir, join(directory, 'mode-dir-remote'));
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /Local path is a directory/);
+
+      const remoteTarget = join(directory, 'mode-remote-target.txt');
+      await writeFile(remoteTarget, 'target');
+      const remoteLink = join(directory, 'mode-remote-link.txt');
+      await symlink(remoteTarget, remoteLink);
+      result = await cli('put', 'fixture', source, remoteLink, '--force');
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /symbolic link/);
+      assert.equal(await readFile(remoteTarget, 'utf8'), 'target');
+
+      const linkedDownload = join(directory, 'mode-remote-link-download.txt');
+      result = await cli('get', 'fixture', remoteLink, linkedDownload);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(await readFile(linkedDownload, 'utf8'), 'target');
+
+      const localSourceLink = join(directory, 'mode-source-link.txt');
+      await symlink(source, localSourceLink);
+      const linkedRemote = join(directory, 'mode-source-link-remote.txt');
+      result = await cli('put', 'fixture', localSourceLink, linkedRemote);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(await readFile(linkedRemote, 'utf8'), 'mode-content');
+      assert.equal((await stat(linkedRemote)).mode & 0o777, 0o751 & ~umask & 0o777);
     });
     await t.test('CLI authenticates with a local SSH agent without sending a private key', async t => {
       const sshString = value => {

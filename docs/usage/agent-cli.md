@@ -139,9 +139,11 @@ edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
+tar czf - ./project | edgessh exec HOST_ID --stdin -- 'tar xzf - -C /tmp/my-agent-task'
+edgessh get HOST_ID /tmp/my-agent-task/config.json - | jq .
 ```
 
-`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 64 MiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。`rmdir` 只删除空目录；需要递归删除目录、递归传输目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
+`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 64 MiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。目录和归档通过与 `tar`/`jq`、`exec --stdin` 等本地工具管道协作处理，不尝试把 `get/put` 变成递归复制或同步命令。`rmdir` 只删除空目录；需要递归删除目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -151,6 +153,8 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 ```
 
 覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
+
+文件权限与元数据语义：新建目标使用源文件普通权限位（`0777`，剥离特殊位）按接收端 umask 裁剪（`put` 用远端、`get` 用本机）；`--force` 覆盖已有普通文件时保留目标原权限位。不复制 mtime、属主、ACL、xattr（落位时间为当前时间，与未启用 `-p`/`-t` 的 `scp`/`rsync` 默认一致；size/mtime 只用于续传冲突检测）。`get` 只读普通文件（远端符号链接源会跟随到目标），`--force` 替换本地目标符号链接本身而不写入原链接目标（类似 `rsync`，与 `scp`/`cp` 默认不同）；`put` 拒绝把远端符号链接、目录或特殊文件作为覆盖目标，本地目录或特殊文件在传输前明确拒绝。需要保留时间或做目录同步时，组合 `tar`/`touch` 或远端已有工具，不要预期 `get/put` 静默跳过非普通文件。
 
 ### 大文件上传
 
@@ -211,6 +215,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 最多 16 MiB，64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件最多 2 GiB，下载单文件最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
+| 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |

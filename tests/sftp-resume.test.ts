@@ -44,6 +44,10 @@ class FakeClient {
   }
 
   async lstat(path: string) {
+    if (path === '/root/app.ts' || path === '/root/app.sh') {
+      if (this.destinationError) throw this.destinationError;
+      return this.destination;
+    }
     if (path === '/root/new.txt' && this.newDestinationExists) return this.attrs;
     const partial = this.partials.get(path);
     if (partial instanceof Error) throw partial;
@@ -224,6 +228,7 @@ test('下载续传从指定偏移读取并回报绝对进度和总大小', async
   assert.equal(start.offset, 4);
   assert.equal(start.size, 10);
   assert.equal(start.mtime, 1234);
+  assert.equal(start.permissions, 0o644);
   assert.equal(client.opened[0].flags, SFTP_OPEN_FLAGS.READ);
   assert.deepEqual(Buffer.concat(binary), Buffer.from('456789'));
   const progress = messages.filter((message) => message.type === 'sftp_download_progress');
@@ -250,5 +255,66 @@ test('下载偏移越界或非法时在打开文件前拒绝', async () => {
     await handler.download('d3', '/root/file.bin', offset);
     assert.equal(messages[0].type, 'sftp_error');
     assert.equal(client.opened.length, 0);
+  }
+});
+
+test('下载拒绝目录、符号链接和特殊文件且不打开读取', async () => {
+  for (const permissions of [0o040755, 0o120777, 0o020644, 0o010644]) {
+    const { client, messages, binary, handler } = setup();
+    client.attrs = { size: 10, mtime: 1234, permissions };
+    await handler.download('d4', '/root/file.bin', 0);
+    assert.equal(messages[0].type, 'sftp_error');
+    assert.match(messages[0].message, /not a regular file/);
+    assert.equal(client.opened.length, 0);
+    assert.equal(binary.length, 0);
+  }
+});
+
+test('上传新文件使用客户端传来的普通权限位，覆盖写仍保留目标权限', async () => {
+  {
+    const { client, messages, handler } = setup();
+    await handler.startUpload('p1', '/root/new.txt', 5, false, undefined, { permissions: 0o751 });
+    assert.equal(messages[0].type, 'sftp_upload_ready');
+    assert.equal(client.opened[0].attrs?.permissions, 0o751);
+  }
+  {
+    const { client, messages, handler } = setup();
+    client.destination = { size: 5, mtime: 2000, permissions: 0o100640 };
+    await handler.startUpload('p2', '/root/app.ts', 5, true, 2000, { permissions: 0o777 });
+    assert.equal(messages[0].type, 'sftp_upload_ready');
+    assert.equal(client.opened[0].attrs?.permissions, 0o640);
+  }
+  {
+    const { client, messages, handler } = setup();
+    client.destination = { size: 5, mtime: 2000, permissions: undefined };
+    await handler.startUpload('p3', '/root/app.ts', 5, true, 2000, { permissions: 0o755 });
+    assert.equal(messages[0].type, 'sftp_upload_ready');
+    assert.equal(client.opened[0].attrs?.permissions, 0o755);
+  }
+});
+
+test('上传权限位校验为普通模式，拒绝特殊位和非法值', async () => {
+  for (const permissions of [-1, 1.5, 0o1000, 0o7777, 0o100000]) {
+    const { client, messages, handler } = setup();
+    await handler.startUpload('p4', '/root/new.txt', 5, false, undefined, { permissions });
+    assert.equal(messages[0].type, 'sftp_error');
+    assert.match(messages[0].message, /permissions/);
+    assert.equal(client.opened.length, 0);
+  }
+});
+
+test('覆盖上传拒绝符号链接、目录和特殊文件目标且不创建临时文件', async () => {
+  for (const [permissions, pattern] of [
+    [0o120777, /symbolic link/],
+    [0o040755, /not a regular file/],
+    [0o020644, /not a regular file/],
+  ] as const) {
+    const { client, messages, handler } = setup();
+    client.destination = { size: 5, mtime: 2000, permissions };
+    await handler.startUpload('p5', '/root/app.ts', 5, true, 2000, { permissions: 0o644 });
+    assert.equal(messages[0].type, 'sftp_error');
+    assert.match(messages[0].message, pattern);
+    assert.equal(client.opened.length, 0);
+    assert.equal(client.removed.length, 0);
   }
 });

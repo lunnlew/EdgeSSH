@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, open, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,6 +97,7 @@ test('resumable upload reconnects and continues from the server partial offset',
     };
   };
 
+  const sourcePermissions = (await stat(path)).mode & 0o777;
   const result = await uploadResumable(openChannel, path, '/tmp/fixture.bin', false, {
     retries: 2,
     onRetry: (attempt, max, error) => retries.push({ attempt, max, message: error.message }),
@@ -110,6 +111,8 @@ test('resumable upload reconnects and continues from the server partial offset',
   assert.equal(starts[0].resume, undefined);
   assert.equal(starts[1].resume, true);
   assert.equal(starts[1].uploadId, starts[0].uploadId);
+  assert.equal(starts[0].permissions, sourcePermissions);
+  assert.equal(starts[1].permissions, sourcePermissions);
   assert.match(starts[0].uploadId, /^[A-Za-z0-9_-]{16,64}$/);
   assert.deepEqual(retries, [{ attempt: 1, max: 2, message: 'Connection closed before completion (1006)' }]);
 });
@@ -286,4 +289,158 @@ test('stdout download write failures are not retried', async () => {
   }, '/tmp/remote.bin', { retries: 3, onRetry() { assert.fail('stdout write failure must not retry'); } }, { stdout }),
   /Unable to write download to stdout: broken pipe/);
   assert.equal(opens, 1);
+});
+
+test('upload rejects directories and non-regular local sources before connecting', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-upload-kind-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let opens = 0;
+  const openChannel = async () => {
+    opens++;
+    return { channel: scriptedChannel({ send() {}, async next() { throw new Error('should not connect'); } }), close() {} };
+  };
+  await assert.rejects(uploadResumable(openChannel, directory, '/tmp/dir', false), /is a directory/);
+  if (process.platform !== 'win32') {
+    const link = join(directory, 'dir-link');
+    await symlink(directory, link);
+    await assert.rejects(uploadResumable(openChannel, link, '/tmp/dir-link', false), /is a directory/);
+  }
+  assert.equal(opens, 0);
+});
+
+function constantDownloadChannel(source, permissions, mtime = 1) {
+  const queue = [
+    {
+      type: 'sftp_download_start', requestId: 'cli', filename: 'remote.bin',
+      ...(permissions === undefined ? {} : { permissions }), size: source.length, mtime,
+    },
+    source,
+    { type: 'sftp_download_done', requestId: 'cli', filename: 'remote.bin', size: source.length },
+  ];
+  const channel = scriptedChannel({
+    send(message) { assert.equal(message.type, 'sftp_download'); },
+    async next() {
+      const item = queue.shift();
+      if (!item) throw new Error('No more scripted download messages');
+      return item;
+    },
+  });
+  return { channel, close() {} };
+}
+
+test('download applies remote permissions to new local files and keeps existing permissions', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-download-mode-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = Buffer.from('mode-content');
+  const target = join(directory, 'new.bin');
+  await downloadResumable(async () => constantDownloadChannel(source, 0o751), '/tmp/remote.bin', target, false, { retries: 0 });
+  assert.deepEqual(await readFile(target), source);
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(target)).mode & 0o777, 0o751 & ~process.umask() & 0o777);
+  }
+
+  const existing = join(directory, 'existing.bin');
+  await writeFile(existing, 'old');
+  if (process.platform !== 'win32') await chmod(existing, 0o640);
+  await downloadResumable(async () => constantDownloadChannel(source, 0o700), '/tmp/remote.bin', existing, true, { retries: 0 });
+  assert.deepEqual(await readFile(existing), source);
+  if (process.platform !== 'win32') assert.equal((await stat(existing)).mode & 0o777, 0o640);
+});
+
+test('download replaces local destination symlinks on force like rsync, keeping the old target', async t => {
+  if (process.platform === 'win32') return;
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-download-link-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = Buffer.from('new-content');
+  const oldTarget = join(directory, 'old-target');
+  await writeFile(oldTarget, 'keep');
+  const link = join(directory, 'download-link');
+  await symlink(oldTarget, link);
+  await downloadResumable(async () => constantDownloadChannel(source, 0o700), '/tmp/remote.bin', link, true, { retries: 0 });
+  assert.equal((await lstat(link)).isSymbolicLink(), false);
+  assert.deepEqual(await readFile(link), source);
+  assert.equal(await readFile(oldTarget, 'utf8'), 'keep');
+  assert.equal((await stat(link)).mode & 0o777, 0o700 & ~process.umask() & 0o777);
+});
+
+test('download rejects non-force existing destinations and force directories before opening a channel', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-download-target-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const existing = join(directory, 'existing.bin');
+  await writeFile(existing, 'old');
+  let opens = 0;
+  const openChannel = async () => {
+    opens++;
+    return { channel: scriptedChannel({ send() {}, async next() { throw new Error('should not connect'); } }), close() {} };
+  };
+  await assert.rejects(downloadResumable(openChannel, '/tmp/remote.bin', existing, false), /already exists; use --force/);
+  await assert.rejects(downloadResumable(openChannel, '/tmp/remote.bin', directory, true), /destination is a directory/);
+  assert.equal(opens, 0);
+  assert.equal(await readFile(existing, 'utf8'), 'old');
+});
+
+test('download rejects invalid or changed remote permissions instead of retrying', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-download-perm-change-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const invalid = Buffer.from('bad');
+  let invalidRetries = 0;
+  await assert.rejects(
+    downloadResumable(
+      async () => constantDownloadChannel(invalid, 0o100644),
+      '/tmp/remote.bin',
+      join(directory, 'invalid.bin'),
+      false,
+      { retries: 2, onRetry() { invalidRetries++; } },
+    ),
+    /Invalid remote file permissions/,
+  );
+  assert.equal(invalidRetries, 0);
+  await assert.rejects(lstat(join(directory, 'invalid.bin')), { code: 'ENOENT' });
+
+  const source = Buffer.alloc(2 * CHUNK, 5);
+  const opened = [];
+  const retries = [];
+  const openChannel = async attempt => {
+    opened.push(attempt);
+    const queue = [{
+      type: 'sftp_download_start', requestId: 'cli', filename: 'remote.bin',
+      permissions: attempt === 0 ? 0o644 : 0o755, size: source.length, mtime: 1,
+    }];
+    if (attempt === 1) queue.push({ type: 'sftp_download_done', requestId: 'cli', filename: 'remote.bin', size: source.length });
+    let failure = null;
+    const channel = {
+      send(message) { assert.equal(message.type, 'sftp_download'); },
+      async until(type, onMessage) {
+        for (;;) {
+          const item = queue.shift();
+          if (!item) {
+            if (failure) throw failure;
+            throw new Error('No more scripted download messages');
+          }
+          if (item.type === 'sftp_download_start') {
+            await onMessage(item);
+            if (attempt === 0) {
+              await onMessage(source.subarray(0, CHUNK));
+              failure = retryableError('WebSocket transport failed');
+            } else {
+              await onMessage(source.subarray(CHUNK));
+              queue.unshift({ type: 'sftp_download_done', requestId: 'cli', filename: 'remote.bin', size: source.length });
+            }
+            continue;
+          }
+          if (item.type === type) return item;
+          await onMessage?.(item);
+        }
+      },
+    };
+    return { channel, close() {} };
+  };
+  const target = join(directory, 'out.bin');
+  await assert.rejects(downloadResumable(openChannel, '/tmp/remote.bin', target, false, {
+    retries: 2,
+    onRetry: (attempt, max, error) => retries.push({ attempt, max, message: error.message }),
+  }), /Remote file permissions changed during download/);
+  assert.deepEqual(opened, [0, 1]);
+  assert.deepEqual(retries, [{ attempt: 1, max: 2, message: 'WebSocket transport failed' }]);
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
 });

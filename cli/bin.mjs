@@ -46,6 +46,8 @@ Options:
   --url <origin>           Override saved site (credentials remain origin-bound)
 
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
+get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
+permissions, and timestamps are not preserved. Directories/special files and remote symlink overwrite targets are rejected.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
 export/import (never sent to the server). Backups contain decrypted host credentials and keychain
 private keys encrypted locally with scrypt + AES-256-GCM; keep the file and passphrase separate.

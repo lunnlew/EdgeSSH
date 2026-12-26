@@ -134,6 +134,32 @@ test('SFTP-only authentication opens no shell or monitoring channel', async () =
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /disabled/);
   f.session.close(true);
 });
+test('SFTP upload control validates permissions and forwards them only for new destinations', async () => {
+  const f = fixture('sftp');
+  f.session.phase = 'ready';
+  const calls: unknown[][] = [];
+  f.session.sftpHandler = {
+    startUpload: async (...args: unknown[]) => { calls.push(args); },
+    dispose() {},
+  } as any;
+  for (const permissions of [-1, 1.5, 0o1000, 0o7777, 0o100000, '644', null]) {
+    await assert.rejects(f.session.handleSFTPControl({
+      type: 'sftp_upload_start', requestId: 'u1', path: '/tmp/x', size: 1, overwrite: false, permissions,
+    }), /Invalid upload permissions/);
+  }
+  assert.equal(calls.length, 0);
+  await f.session.handleSFTPControl({
+    type: 'sftp_upload_start', requestId: 'u1', path: '/tmp/x', size: 1, overwrite: false, permissions: 0o751,
+  });
+  await f.session.handleSFTPControl({
+    type: 'sftp_upload_start', requestId: 'u2', path: '/tmp/y', size: 1, overwrite: true,
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0]!.slice(0, 4), ['u1', '/tmp/x', 1, false]);
+  assert.equal((calls[0]![5] as { permissions?: number }).permissions, 0o751);
+  assert.equal((calls[1]![5] as { permissions?: number }).permissions, undefined);
+  f.session.close(true);
+});
 test('server lifetime deadline closes an abandoned CLI connection and clears timers', async () => {
   const f = fixture('sftp', { timeoutMs: 1000 });
   await f.session.start();

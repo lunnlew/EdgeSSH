@@ -43,6 +43,8 @@ interface UploadState {
 export interface UploadResumeOptions {
   uploadId?: string;
   resume?: boolean;
+  /** Source file's ordinary permission bits (0..0o777), used only for new destinations. */
+  permissions?: number;
 }
 
 interface DownloadState {
@@ -176,6 +178,8 @@ export class SFTPHandler {
       this.activeDownload = download;
       const attrs = await this.client.stat(path);
       this.assertDownloadActive(download);
+      const kind = getSFTPFileKind(attrs);
+      if (kind !== 'file' && kind !== 'unknown') throw new Error('Remote download path is not a regular file');
       const size = this.safeSize(attrs);
       if (size !== null && size > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
       if (expectedSize !== undefined && expectedSize !== null && (size === null || size !== expectedSize)) {
@@ -193,6 +197,7 @@ export class SFTPHandler {
         type: 'sftp_download_start', requestId, filename, offset: startOffset,
         ...(size === null ? {} : { size }),
         ...(typeof attrs.mtime === 'number' ? { mtime: attrs.mtime } : {}),
+        ...(attrs.permissions === undefined ? {} : { permissions: attrs.permissions & 0o777 }),
       });
       let offset = startOffset;
       while (size === null || offset < size) {
@@ -277,10 +282,16 @@ export class SFTPHandler {
       if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_SIZE) throw new Error('Invalid upload size or file exceeds the 2 GiB upload limit');
       const uploadId = resumeOptions.uploadId;
       if (uploadId !== undefined && !UPLOAD_ID_PATTERN.test(uploadId)) throw new Error('Invalid upload identifier');
+      const requestedPermissions = resumeOptions.permissions;
+      if (requestedPermissions !== undefined && (!Number.isSafeInteger(requestedPermissions) || requestedPermissions < 0 || requestedPermissions > 0o777)) {
+        throw new Error('Invalid upload permissions');
+      }
       const resume = resumeOptions.resume === true;
       let permissions: number | undefined;
       if (overwrite) {
         permissions = await this.destinationPermissionsForUpload(path, expectedMtime, uploadId, resume);
+        // 目标没有权限信息（如被替换成无权限字段的文件）时退回到源文件的普通权限位。
+        if (permissions === undefined) permissions = requestedPermissions;
       } else {
         try {
           await this.assertDestinationAbsent(path);
@@ -290,12 +301,13 @@ export class SFTPHandler {
           }
           throw error;
         }
+        permissions = requestedPermissions;
       }
       // 所有上传先写隐藏临时文件，完成时再原子落位：覆盖写用 posix-rename，
       // 非覆盖写用 SFTP v3 RENAME（目标已存在时失败），中断后可凭同一临时文件续传。
       const uploadPath = this.uploadPath(path, uploadId);
       const existing = resume ? await this.existingUploadOffset(uploadPath, size) : null;
-      // 覆盖写：临时文件直接按原文件权限位创建，rename 后权限与创建前一致。
+      // 覆盖写沿用原文件权限位；新文件按来源普通权限位创建（由服务端 umask 约束）。
       // 续传则只以 WRITE 打开已确认大小一致的远端半文件，不重新截断。
       const handle = existing === null
         ? await this.client.openFile(
@@ -603,20 +615,27 @@ export class SFTPHandler {
   }
 
   /**
-   * 覆盖写前读取目标权限位；带 expectedMtime 时同时做并发冲突校验，
+   * 覆盖写前用 lstat 读取目标类型与权限位；带 expectedMtime 时同时做并发冲突校验，
    * 不一致直接抛 SFTPConflictError（只在控制消息里回报，不创建任何文件）。
+   * 拒绝覆盖符号链接、目录和特殊文件，避免静默替换目标类型或跟随链接写到别处。
    */
   private async destinationPermissions(path: string, expectedMtime?: number | null): Promise<number | undefined> {
     const checkMtime = expectedMtime !== undefined && expectedMtime !== null;
     let attrs: SFTPAttrs;
     try {
-      attrs = await this.client.stat(path);
+      attrs = await this.client.lstat(path);
     } catch (error) {
       if (!checkMtime) return undefined;
       if (error instanceof SFTPStatusError && error.code === SFTP_STATUS.NO_SUCH_FILE) {
         throw new SFTPConflictError('The remote file was removed since it was opened');
       }
       throw error;
+    }
+    const kind = getSFTPFileKind(attrs);
+    if (kind !== 'file' && kind !== 'unknown') {
+      throw new Error(kind === 'symlink'
+        ? 'Refusing to overwrite a remote symbolic link destination'
+        : 'Remote upload destination is not a regular file');
     }
     if (checkMtime && attrs.mtime !== expectedMtime) {
       throw new SFTPConflictError();

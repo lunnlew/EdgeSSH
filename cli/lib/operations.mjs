@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { lstat, open, rename, rm, link } from 'node:fs/promises';
+import { chmod, lstat, open, rename, rm, link, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
@@ -531,6 +531,15 @@ async function downloadOverChannel(channel, file, remote, state) {
         if (state.mtime !== undefined && state.mtime !== message.mtime) throw new Error('Remote file changed during download');
         state.mtime = message.mtime;
       }
+      if (message.permissions !== undefined) {
+        if (!Number.isSafeInteger(message.permissions) || message.permissions < 0 || message.permissions > 0o777) {
+          throw new Error('Invalid remote file permissions');
+        }
+        if (state.permissions !== undefined && state.permissions !== message.permissions) {
+          throw new Error('Remote file permissions changed during download');
+        }
+        state.permissions = message.permissions;
+      }
       if (state.expected !== undefined && state.loaded > state.expected) throw new Error('Download resume offset exceeds file size');
       return;
     }
@@ -549,32 +558,91 @@ async function downloadOverChannel(channel, file, remote, state) {
   return { size: state.loaded };
 }
 
+async function inspectLocalPath(path) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function assertLocalDownloadDestination(local, force) {
+  const existing = await inspectLocalPath(local);
+  if (!existing) return;
+  if (!force) throw new Error('Local destination already exists; use --force to overwrite');
+  if (existing.isDirectory()) throw new Error('Local destination is a directory; get only writes a single file');
+  if (!existing.isFile() && !existing.isSymbolicLink()) {
+    throw new Error('Local destination is not a regular file; get only writes a single file');
+  }
+}
+
+/**
+ * 落位前设置本地权限：覆盖已有普通文件时保留其权限（含特殊位）；
+ * 新文件（或 force 替换符号链接）使用远端普通权限位按本机 umask 裁剪；
+ * 旧服务端未返回权限时沿用临时文件的 0600 私密默认。
+ */
+async function finalizeLocalDownload(temporary, local, force, state) {
+  const existing = await inspectLocalPath(local);
+  let mode;
+  if (existing) {
+    if (!force) throw new Error('Local destination already exists; use --force to overwrite');
+    if (existing.isDirectory()) throw new Error('Local destination is a directory; get only writes a single file');
+    if (existing.isFile()) mode = existing.mode & 0o7777;
+    else if (!existing.isSymbolicLink()) {
+      throw new Error('Local destination is not a regular file; get only writes a single file');
+    }
+  }
+  if (mode === undefined && state.permissions !== undefined) {
+    const umask = typeof process.umask === 'function' ? process.umask() : 0;
+    mode = state.permissions & ~umask & 0o777;
+  }
+  if (mode !== undefined) {
+    try {
+      await chmod(temporary, mode);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Unable to apply local file permissions: ${message}`);
+    }
+  }
+  if (force) await rename(temporary, local);
+  else {
+    try {
+      await link(temporary, local);
+    } catch (error) {
+      if (error?.code === 'EEXIST') throw new Error('Local destination already exists; use --force to overwrite');
+      throw error;
+    }
+    await rm(temporary);
+  }
+}
+
 export async function download(channel, remote, local, force) {
+  await assertLocalDownloadDestination(local, force);
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
   try {
     // Keep the destination intact until the entire transfer succeeds.
     file = await open(temporary, 'wx', 0o600);
-    const state = { loaded: 0, expected: undefined, mtime: undefined };
+    const state = { loaded: 0, expected: undefined, mtime: undefined, permissions: undefined };
     const { size } = await downloadOverChannel(channel, file, remote, state);
     await file.close(); file = null;
-    if (force) await rename(temporary, local);
-    else { await link(temporary, local); await rm(temporary); }
+    await finalizeLocalDownload(temporary, local, force, state);
     return { path: local, size };
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
 
 async function downloadFileWithSession(session, remote, local, force, onRetry) {
+  await assertLocalDownloadDestination(local, force);
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
-  const state = { loaded: 0, expected: undefined, mtime: undefined };
+  const state = { loaded: 0, expected: undefined, mtime: undefined, permissions: undefined };
   try {
     // Keep the destination intact until the entire transfer succeeds.
     file = await open(temporary, 'wx', 0o600);
     const { size } = await session.run(channel => downloadOverChannel(channel, file, remote, state), onRetry);
     await file.close(); file = null;
-    if (force) await rename(temporary, local);
-    else { await link(temporary, local); await rm(temporary); }
+    await finalizeLocalDownload(temporary, local, force, state);
     return { size };
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
@@ -632,7 +700,7 @@ function createStdoutSink(stream) {
 export async function downloadToStdoutResumable(openChannel, remote, options = {}, io = {}) {
   const sink = createStdoutSink(io.stdout ?? process.stdout);
   const session = new TransferSession(openChannel, options);
-  const state = { loaded: 0, expected: undefined, mtime: undefined };
+  const state = { loaded: 0, expected: undefined, mtime: undefined, permissions: undefined };
   try {
     const { size } = await session.run(channel => downloadOverChannel(channel, sink, remote, state), options.onRetry);
     return { path: '-', size };
@@ -642,10 +710,11 @@ export async function downloadToStdoutResumable(openChannel, remote, options = {
   }
 }
 
-async function uploadOverChannel(channel, file, localSize, remote, force, uploadId, resume) {
+async function uploadOverChannel(channel, file, localSize, remote, force, uploadId, resume, permissions) {
   channel.send({
     type: 'sftp_upload_start', requestId: 'cli', path: remote, size: localSize, overwrite: force,
     uploadId, ...(resume ? { resume: true } : {}),
+    ...(permissions === undefined ? {} : { permissions }),
   });
   const ready = await channel.until('sftp_upload_ready');
   const offset = Number.isSafeInteger(ready.offset) && ready.offset >= 0 ? ready.offset : 0;
@@ -673,34 +742,44 @@ async function uploadOverChannel(channel, file, localSize, remote, force, upload
   return await channel.until('sftp_upload_complete');
 }
 
+async function assertLocalUploadFile(localPath) {
+  const info = await stat(localPath);
+  if (info.isDirectory()) throw new Error('Local path is a directory; only single-file upload is supported');
+  if (!info.isFile()) throw new Error('Local path is not a regular file; only single-file upload is supported');
+}
+
+function sourcePermissions(stats) {
+  return Number.isSafeInteger(stats.mode) ? stats.mode & 0o777 : undefined;
+}
+
 export async function upload(channel, local, remote, force) {
+  await assertLocalUploadFile(local);
   const file = await open(local, 'r');
   try {
-    const { size } = await file.stat();
+    const stats = await file.stat();
+    const { size } = stats;
     if (!Number.isSafeInteger(size) || size > UPLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
-    return await uploadOverChannel(channel, file, size, remote, force, randomUUID().replaceAll('-', ''), false);
+    return await uploadOverChannel(channel, file, size, remote, force, randomUUID().replaceAll('-', ''), false, sourcePermissions(stats));
   } finally { await file.close(); }
 }
 
 async function uploadFileWithSession(session, localPath, remotePath, force, onRetry) {
-  const info = await lstat(localPath);
-  if (info.isDirectory()) throw new Error('Local path is a directory; only single-file upload is supported');
   const file = await open(localPath, 'r');
   try {
     const stats = await file.stat();
     const size = stats.size;
     if (!Number.isSafeInteger(size) || size > UPLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
     const uploadId = randomUUID().replaceAll('-', '');
+    const permissions = sourcePermissions(stats);
     return await session.run(
-      (channel, attempt) => uploadOverChannel(channel, file, size, remotePath, force, uploadId, attempt > 0),
+      (channel, attempt) => uploadOverChannel(channel, file, size, remotePath, force, uploadId, attempt > 0, permissions),
       onRetry,
     );
   } finally { await file.close(); }
 }
 
 export async function uploadResumable(openChannel, local, remote, force, options = {}) {
-  const info = await lstat(local);
-  if (info.isDirectory()) throw new Error('Local path is a directory; only single-file upload is supported');
+  await assertLocalUploadFile(local);
   const session = new TransferSession(openChannel, options);
   try {
     return await uploadFileWithSession(session, local, remote, force, options.onRetry);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, open, rm } from 'node:fs/promises';
+import { mkdtemp, open, rm, stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -12,10 +12,11 @@ const chunkSize = 64 * 1024;
 function channel(window = 8) {
   const pending = [];
   const hash = createHash('sha256');
-  let size = 0, loaded = 0, ended = false, maximum = 0;
+  let size = 0, loaded = 0, ended = false, maximum = 0, start = null;
   return {
     get maximum() { return maximum; },
     get ended() { return ended; },
+    get start() { return start; },
     digest: () => hash.digest('hex'),
     send(message) {
       if (Buffer.isBuffer(message)) {
@@ -23,7 +24,7 @@ function channel(window = 8) {
         pending.push(message);
         maximum = Math.max(maximum, pending.length);
         assert.ok(pending.length <= window);
-      } else if (message.type === 'sftp_upload_start') size = message.size;
+      } else if (message.type === 'sftp_upload_start') { start = message; size = message.size; }
       else if (message.type === 'sftp_upload_end') {
         assert.equal(loaded, size);
         assert.equal(pending.length, 0);
@@ -66,8 +67,10 @@ test('uploads over 64 MiB stream through an eight-chunk window without buffer co
   const expected = createHash('sha256');
   for await (const bytes of createReadStream(path)) expected.update(bytes);
   const transport = channel();
+  const expectedPermissions = (await stat(path)).mode & 0o777;
   assert.equal((await upload(transport, path, '/fixture.bin', false)).size, size);
   assert.equal(transport.maximum, 8);
+  assert.equal(transport.start.permissions, expectedPermissions);
   assert.equal(transport.digest(), expected.digest('hex'));
 });
 
