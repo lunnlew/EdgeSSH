@@ -38,13 +38,9 @@ test('CLI modes require bounded lifetimes and an exec command only for exec', ()
 test('long file transfers allow up to 24 hours without extending exec or terminal lifetimes', () => {
   for (const timeoutMs of [21_600_000, 86_400_000]) {
     assert.equal(parseConnectMessage({ ...base, mode: 'sftp', timeoutMs }).timeoutMs, timeoutMs);
-    assert.equal(parseConnectMessage({ ...base, mode: 'tunnel', timeoutMs }).timeoutMs, timeoutMs);
     assert.throws(() => parseConnectMessage({ ...base, mode: 'exec', command: 'true', timeoutMs }));
-    assert.throws(() => parseConnectMessage({ ...base, mode: 'forward', timeoutMs }));
     assert.throws(() => parseConnectMessage({ ...base, timeoutMs }));
   }
-  assert.equal(parseConnectMessage({ ...base, mode: 'tunnel' }).timeoutMs, 600_000);
-  assert.throws(() => parseConnectMessage({ ...base, mode: 'tunnel', timeoutMs: 86_400_001 }));
   assert.throws(() => parseConnectMessage({ ...base, mode: 'sftp', timeoutMs: 86_400_001 }));
 });
 test('exec uses no PTY/probe, separates streams, reads exit status, and closes TCP', async () => {

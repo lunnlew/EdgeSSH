@@ -4,50 +4,16 @@ const { Server, utils } = ssh2;
 import * as fs from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
-import { connect as netConnect, createServer as netCreateServer } from 'node:net';
+import { connect as netConnect } from 'node:net';
 
 export async function sshFixture(hostKey, directory, options = {}) {
   const clients = new Set();
   const children = new Set();
-  const remoteForwards = new Set();
-  const remoteSockets = new Set();
-  const closeRemoteForwards = client => {
-    for (const entry of [...remoteForwards]) {
-      if (client && entry.client !== client) continue;
-      remoteForwards.delete(entry);
-      try { entry.server.close(); } catch { /* already closed */ }
-    }
-  };
   const server = new Server({ hostKeys: [hostKey] }, client => {
     clients.add(client);
     client.on('error', () => {});
-    client.on('close', () => { clients.delete(client); closeRemoteForwards(client); });
+    client.on('close', () => clients.delete(client));
     client.on('authentication', context => context.method === 'publickey' ? context.accept() : context.reject(['publickey']));
-    client.on('request', (accept, reject, name, data) => {
-      if (name !== 'tcpip-forward' || data?.bindAddr !== '127.0.0.1') { reject?.(); return; }
-      const listener = netCreateServer(socket => {
-        remoteSockets.add(socket);
-        socket.on('close', () => remoteSockets.delete(socket));
-        socket.on('error', () => {});
-        const originHost = socket.remoteAddress?.replace(/^::ffff:/, '') ?? '127.0.0.1';
-        client.forwardOut(data.bindAddr, listener.address().port, originHost, socket.remotePort ?? 0, (error, channel) => {
-          if (error) { socket.destroy(); return; }
-          channel.on('error', () => socket.destroy());
-          socket.on('error', () => channel.destroy());
-          channel.on('close', () => socket.end());
-          socket.on('close', () => channel.end());
-          channel.pipe(socket); socket.pipe(channel);
-        });
-      });
-      const entry = { client, server: listener };
-      listener.once('error', () => { reject?.(); });
-      listener.listen(data.bindPort, '127.0.0.1', () => {
-        listener.on('error', () => {});
-        const port = listener.address().port;
-        remoteForwards.add(entry);
-        accept?.(port);
-      });
-    });
     client.on('tcpip', (accept, reject, info) => {
       const channel = accept();
       const target = options.forwardToLoopback ? '127.0.0.1' : info.destIP;
@@ -117,15 +83,5 @@ export async function sshFixture(hostKey, directory, options = {}) {
     }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  return {
-    port: server.address().port,
-    close: async () => {
-      for (const child of children) { try { process.kill(-child.pid, 'SIGTERM'); } catch {} }
-      closeRemoteForwards();
-      for (const socket of remoteSockets) socket.destroy();
-      remoteSockets.clear();
-      for (const client of clients) client.end();
-      await new Promise(resolve => server.close(resolve));
-    },
-  };
+  return { port: server.address().port, close: async () => { for (const child of children) { try { process.kill(-child.pid, 'SIGTERM'); } catch {} } for (const client of clients) client.end(); await new Promise(resolve => server.close(resolve)); } };
 }

@@ -48,7 +48,7 @@ export interface SSHConnectionConfig {
   term: string;
   expectedFingerprint?: string;
   hostCaKey?: string;
-  mode?: 'forward' | 'tunnel' | 'exec' | 'sftp';
+  mode?: 'forward' | 'exec' | 'sftp';
   command?: string;
   timeoutMs?: number;
   jump?: JumpConnectionConfig;
@@ -170,19 +170,6 @@ function isValidHost(host: string): boolean {
   return HOST_RE.test(bare);
 }
 
-/** direct-tcpip 目标主机：允许域名、IPv4 和裸 IPv6 字面量（不带方括号与区域 ID）。 */
-export function isValidTunnelHost(host: unknown): host is string {
-  if (typeof host !== 'string' || host.length < 1 || host.length > 253 || /[\0-\x1f\x7f\s%]/.test(host)) return false;
-  if (host.includes(':')) {
-    try {
-      return new URL(`http://[${host}]`).hostname.length > 2;
-    } catch {
-      return false;
-    }
-  }
-  return isValidHost(host);
-}
-
 function parseJumpConfig(value: unknown, depth = 0): JumpConnectionConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid jump host configuration');
   if (depth >= MAX_JUMP_HOPS) throw new Error(`Too many jump hosts (max ${MAX_JUMP_HOPS})`);
@@ -220,9 +207,9 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey' && raw.authMethod !== 'agent') throw new Error('Invalid authentication method');
   const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
-  if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'tunnel', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
+  if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
-  const maxTimeoutMs = raw.mode === 'sftp' || raw.mode === 'tunnel' ? 86_400_000 : 600_000;
+  const maxTimeoutMs = raw.mode === 'sftp' ? 86_400_000 : 600_000;
   if (raw.timeoutMs !== undefined && (typeof raw.timeoutMs !== 'number' || !Number.isInteger(raw.timeoutMs) || raw.timeoutMs < 1000 || raw.timeoutMs > maxTimeoutMs)) throw new Error('Invalid session timeout');
   const size = normalizeTerminalSize(raw.cols ?? 120, raw.rows ?? 40);
   if (!size) throw new Error('Invalid terminal size');
@@ -292,7 +279,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     ...(hostCaKey !== undefined ? { hostCaKey } : {}),
     ...(raw.mode ? { mode: raw.mode as SSHConnectionConfig['mode'] } : {}),
     ...(raw.mode === 'exec' ? { command: raw.command as string } : {}),
-    ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp' || raw.mode === 'tunnel'
+    ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp'
       ? { timeoutMs: (raw.timeoutMs as number | undefined) ?? (raw.mode === 'exec' ? 60_000 : 600_000) } : {}),
     ...(jump ? { jump } : {}),
   };

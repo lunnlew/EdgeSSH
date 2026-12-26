@@ -1,10 +1,10 @@
 # EdgeSSH CLI
 
-让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」多跳 ProxyJump（最多 4 跳），并可在本机 127.0.0.1 上提供 TCP 转发与 SOCKS5 代理。需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
+让 Codex 等本地 Agent 复用 EdgeSSH 的主机、凭据和 SSH/SFTP 通道，支持直连公网、Cloudflare Mesh 以及「公网跳板机 → 内网主机」多跳 ProxyJump（最多 4 跳），需要 Node.js 22.12+；仅 Cloudflare Access 登录模式另需官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)。
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输、SFTP 元数据与通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent / 备份恢复的版本，再安装 CLI 0.16.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.16.0 新增 `--agent` 本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；需要配套服务端的 `authMethod: agent` 与 `agent_sign` 往返支持）与本地加密的 `export` / `import` 主机库备份恢复：
+服务端须与 CLI 0.17.0 或更新版本同步更新（支持大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -32,7 +32,6 @@ GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health
 edgessh hosts
 edgessh export ./hosts-backup.json
 EDGESSH_BACKUP_PASSPHRASE='…' edgessh import ./hosts-backup.json --dry-run
-edgessh status
 edgessh exec "日本服务器" --json -- 'uname -a; df -h'
 edgessh exec "日本服务器" --agent -- 'uname -a'
 edgessh exec "日本服务器" -- 'systemctl status nginx'
@@ -40,26 +39,21 @@ edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
 edgessh put "日本服务器" ./config.json /opt/app/config.json --force
-edgessh put -r "日本服务器" ./config-dir /opt/app/config-dir
-edgessh get -r "日本服务器" /opt/app/config-dir ./config-dir
-edgessh forward "日本服务器" -L 5432:10.0.0.5:5432
-edgessh forward "日本服务器" -L 15432:10.0.0.5:5432 --socks5 1080
-edgessh forward "日本服务器" -R 8080:127.0.0.1:3000
-edgessh forward "日本服务器" -R 127.0.0.1:0:127.0.0.1:3000 --json
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
-edgessh stat "日本服务器" /opt/app/config.json
-edgessh chmod "日本服务器" 640 /opt/app/config.json
-edgessh chown "日本服务器" 1000:1000 /opt/app/config.json
-edgessh symlink "日本服务器" /opt/app/config.json /opt/app/config-link.json
-edgessh readlink "日本服务器" /opt/app/config-link.json
-edgessh df "日本服务器" /opt/app
 edgessh rm "日本服务器" /tmp/new.txt
-edgessh rm -r "日本服务器" /opt/app/old-directory
 edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 
-`exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP / `forward` 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+`exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，stdin 立即 EOF，适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+
+`--json` 的执行结果示例：
+
+```json
+{"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
+```
+
+CLI 进程退出码跟随远端命令（0..255）；SSH 未提供退出码、收到退出信号或超出该范围时进程返回 255。JSON 中保留远端数值以供诊断。CLI/认证/超时/输出限制错误返回 1，错误写到 stderr；`--json` 时 stderr 为 `{"error":"..."}`。SIGINT/SIGTERM 返回 130/143。主机列表、文件列表和文件操作结果始终是 JSON。
 
 ## 加密备份与恢复（export/import）
 
@@ -73,11 +67,12 @@ edgessh import ./hosts-backup.json
 - `export <file>` 通过现有 API 读取当前工作区的全部主机（含凭据）、每跳跳板机凭据与全部密钥链私钥，在本地用口令派生密钥后加密写入备份文件；文件已存在时必须 `--force` 才覆盖。输入/输出文件上限 32 MiB、最多 200 台主机/100 个密钥链条目。备份文件 JSON envelope 含 `format:"edgessh-backup"`, `version:1`，KDF 固定 `scrypt(N=32768,r=8,p=1,salt)`，使用 `AES-256-GCM`（随机 12 字节 IV、AAD `edgessh-backup:v1`）认证加密，主文件在 POSIX 上以 0600 权限原子落位。
 - 口令必须 12..1024 字节（不含 NUL），通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file <file>` 提供（文件只去掉末尾一个换行，优先于环境变量）；**不会发送到服务端或写入备份文件**。备份包含所有明文凭据/私钥（仅本地加密），请与口令分开保存、限制文件访问；弱口令可被离线暴力破解。
 - `import <file>` 验证格式/KDF/密文认证、主机/跳板字段与 keychain 引用后，先通过现有 `/api/keychain` 重新创建密钥链（记录旧 ID → 新 ID），再通过 `/api/hosts` 创建主机并重映射 `keychainId`（包括嵌套跳板机链）。`--dry-run` 只做解密/结构/引用校验并输出数量，不写入任何主机或密钥。导入不覆盖已有主机，不修改已有主机；不是事务，中途 API/额度错误可能留下已创建的部分密钥或主机，需要人工核对。恢复时服务端仍会用 D1 的 `ENCRYPTION_KEY` 重新加密保存。
-- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总 `{ file, hosts, keychain }`（export 另含 `createdAt`，import 另含 `dryRun`）。`--agent`、SFTP/转发等选项不适用于备份命令；网页端暂无导入导出界面。
+- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总 `{ file, hosts, keychain }`（export 另含 `createdAt`，import 另含 `dryRun`）。`--agent`、SFTP 等主机选项不适用于备份命令；网页端暂无导入导出界面。
 
 ## 加密备份的安全边界
 
 备份文件**不是**端到端 SSH 会话记录，而是管理员凭据的全量副本：一旦文件与口令同时泄露，攻击者可获得全部主机与密钥链私钥。只在受控目录生成/存放备份，使用强随机口令并单独保管，传输后及时清理临时副本；不要提交到代码仓库或粘贴进对话。导入前建议先 `--dry-run` 并在测试工作区验证。CLI 只通过现有受认证 API 读写，不把口令发送到 Worker，也不绕过服务端主机/密钥校验与 200 主机/100 密钥/密钥链使用限制。
+
 ## SSH Agent 认证（--agent）
 
 ```sh
@@ -88,47 +83,12 @@ edgessh connect HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock
 
 - `--agent` 使用本机 SSH agent 完成 `publickey` 认证，私钥始终留在本机；默认读取 `$SSH_AUTH_SOCK`，Windows 回退到 `\\.\pipe\openssh-ssh-agent`，可用 `--agent-socket <path>` 指定。agent 只有一个受支持原始 key 时自动选择；多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，否则报错并列出指纹（避免误用）。
 - 支持 Ed25519、RSA（请求 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1 签名）和 ECDSA P-256/P-384/P-521 原始 key；agent 中的证书 key 与其他类型被忽略。Worker 只收到公钥 blob 和签名结果；CLI 会校验待签数据必须是当前用户名、所选公钥、`ssh-connection` 与所选算法构成的 `publickey` 认证请求才调用 agent，避免成为任意签名 oracle。
-- `--agent` 跳过读取目标主机保存的密码/私钥凭据（目标 `/api/hosts/:id/credentials` 不下发也不发送），不修改主机记录；可用于 `exec`、`connect`、文件/转发等命令。ProxyJump 主机链仍按各跳配置读取并使用已保存的 jump 凭据，只有目标主机使用 `--agent`；跳板机 hop 本身暂不支持 agent，网页端不支持 agent。需要 MFA/keyboard-interactive 时用交互式 `connect --agent`；非交互命令会明确失败。
+- `--agent` 跳过读取目标主机保存的密码/私钥凭据（目标 `/api/hosts/:id/credentials` 不下发也不发送），不修改主机记录；可用于 `exec`、`connect`、文件等命令。ProxyJump 主机链仍按各跳配置读取并使用已保存的 jump 凭据，只有目标主机使用 `--agent`；跳板机 hop 本身暂不支持 agent，网页端不支持 agent。需要 MFA/keyboard-interactive 时用交互式 `connect --agent`；非交互命令会明确失败。
 - Agent 往返仅发生在认证阶段，每次签名请求 60 秒超时、签名数据/响应大小受限；认证完成后 Worker 清除公钥引用。Agent 自身解锁/确认由本机 SSH agent 管理。
-## SFTP 元数据与链接
 
-```sh
-edgessh stat HOST_ID /tmp/file            # 默认 lstat，不跟随符号链接；符号链接会返回 target
-edgessh stat HOST_ID /tmp/file --follow   # 读取符号链接指向目标本身的属性
-edgessh chmod HOST_ID 644 /tmp/file       # 1-4 位八进制权限（0..7777）
-edgessh chown HOST_ID 1000:1000 /tmp/file # 数值 uid 或 uid:gid；省略一侧时服务端补全另一侧
-edgessh symlink HOST_ID /tmp/file /tmp/link
-edgessh readlink HOST_ID /tmp/link
-edgessh df HOST_ID /tmp                   # OpenSSH statvfs 扩展；未公告时明确失败
-```
+## 文件传输
 
-- 元数据操作通过已经在用的 SFTP 会话发送小型控制消息，不建立额外 SSH/DO 会话；结果仍为 JSON。
-- `stat` 默认返回链接本身信息（`fileType: "symlink"` 时附带 `target`），`--follow` 使用 `stat` 跟随；`chmod` 使用 SFTP `SETSTAT`，仅接受 0..07777 的权限位；`chown` 只接受数值数字 ID（0..4294967295），不解析用户名，也不执行远端 `chown` 命令。
-- `symlink` 只创建符号链接本身，不跟随、不自动创建父目录；目标与链接路径都限制 4096 字节并拒绝 NUL；OpenSSH 与非 OpenSSH 服务器的 SFTP SYMLINK 参数顺序差异已自动处理。现有递归上传、下载、删除仍跳过符号链接。
-- `df` 仅在 SFTP VERSION 公告 OpenSSH `statvfs@openssh.com` v2 扩展时发送；uint64 超出 JS 安全整数范围时以字符串返回。实际权限、属主和链接创建仍由远端 SSH 账号/文件系统决定；网页文件管理器仅提供 `chmod` 权限对话框，不提供 chown/symlink/readlink/df 图形界面。
-
-## 通用 TCP 转发与 SOCKS5
-
-```sh
-edgessh forward HOST_ID -L 5432:db.internal:5432
-edgessh forward HOST_ID -L 15432:10.0.0.5:5432 -L 16379:10.0.0.6:6379 --socks5 1080 --json
-edgessh forward HOST_ID -R 8080:127.0.0.1:3000
-edgessh forward HOST_ID -R 127.0.0.1:0:127.0.0.1:3000 --json
-```
-
-- `-L/--local <localPort>:<targetHost>:<targetPort>` 可重复指定目标（域名、IPv4 或 `[IPv6]`，端口 1..65535）；`--socks5 <port>` 启动本地 SOCKS5 代理（仅无认证 CONNECT，地址类型支持 IPv4 / 域名 / IPv6，不支持 BIND 或 UDP）。
-- `-R/--remote [bindAddress:]remotePort:localHost:localPort` 可重复指定反向转发：通过 SSH `tcpip-forward` 请求让远端 SSH 服务器监听 `bindAddress`（默认 `127.0.0.1`；IPv6 加方括号）上的 `remotePort`（可为 `0` 让服务器分配并返回实际端口），入站连接经 `forwarded-tcpip` 通道回到 CLI 固定的本地 `localHost:localPort`。远端是否允许非回环绑定/转发受服务器 `AllowTcpForwarding`、`PermitListen`、`GatewayPorts` 等策略限制；非回环绑定可能把本地服务暴露给远端网络，只在可信服务器和明确授权的目标上使用。
-- `-L`/SOCKS5 的本地监听**只绑定 `127.0.0.1`**；命令前台运行，Ctrl+C / SIGTERM 或 `--timeout`（默认 21600 秒，最多 86400 秒）停止。`--json` 启动后输出一行 `{"local":[{"address","port","targetHost","targetPort"}],"socks5":{"address","port"}|null,"remote":[{"address","port","localHost","localPort"}]}` 并保持运行，之后不再输出其他内容。
-- 每个 SSH 会话最多 24 个并发隧道通道、24 个反向转发端口注册，双向各 1 MiB 窗口流控（反向转发服务端另用 256 KiB SSH 接收窗口背压）；目标连接由远端 SSH 服务器通过 `direct-tcpip` 或 `forwarded-tcpip` 发起并受其转发策略约束，Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接、不额外对隧道目标做公网/私网 SSRF 校验（仅已认证管理员 CLI 可用，目标主机/端口格式仍校验）。
-- 转发期间（含 `-R` 远端监听期间）整个 SSH/Durable Object 会话持续活跃，会计入 Workers Free duration 配额；断线、超时或 Ctrl+C 会关闭本地监听、远端注册随 SSH 连接关闭并由服务器回收，不自动重连、不留下后台 daemon。
-
-`--json` 的执行结果示例：
-
-```json
-{"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
-```
-
-CLI 进程退出码跟随远端命令（0..255）；SSH 未提供退出码、收到退出信号或超出该范围时进程返回 255。JSON 中保留远端数值以供诊断。CLI/认证/超时/输出限制错误返回 1，错误写到 stderr；`--json` 时 stderr 为 `{"error":"..."}`。SIGINT/SIGTERM 返回 130/143。主机列表、文件列表和文件操作结果始终是 JSON。
+`get/put` 默认只传输单个文件，支持中断重连续传与 `--retries` 重试；目录递归传输、权限修改、递归删除等请使用网页文件管理器或现有工具。
 
 ## 主机指纹和本地状态
 
@@ -168,12 +128,10 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
 - 成功、错误、超时、SIGINT/SIGTERM 都会关闭本地 WebSocket，复用 Durable Object 原有的关闭清理释放 SSH TCP。SSH 命令结束也会主动关闭服务端会话。
-- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 与 `forward` 默认 6 小时（21600 秒，`get/put` 含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令、长时间 `forward` 和长期交互不会免费。
+- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
-- `get/put -r`（`--recursive`）递归传输目录：`put -r <本地目录> <远端目录>` 用 `sftp_mkdirp` 创建远端目录树并逐文件上传；`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。单次最多 10,000 项、64 层，上传合计最多 2 GiB、下载合计最多 64 MiB，跳过符号链接与特殊文件并在 JSON 结果中返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试（重试次数按当前文件计算），不是事务，中途失败不回滚已完成项；默认拒绝覆盖已存在的远端文件或本地目标，显式 `--force` 才覆盖。
-- `stat/chmod/chown/symlink/readlink/df` 复用单次 SFTP 会话完成小型元数据操作，默认超时 600 秒；不打开 PTY/Shell/监控，不新增 Durable Object 或出站 TCP；`stat` 的 `--follow` 仅在指定时跟随链接，递归上传/下载/删除仍永不跟随符号链接。SFTP 元数据请求同样计入 Worker/DO 请求配额，但不读取或传输文件内容。
 - `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
 - `export/import` 使用本地 `scrypt` + `AES-256-GCM` 加密/解密备份，输出文件权限尽量设为 0600；口令只从 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file` 读取，不进入命令行参数、配置或网络请求；导入 dry-run 不发写入请求。备份包含所有主机与密钥链凭据，访问文件即等同访问这些秘密。
 
@@ -182,7 +140,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 ```
 
-`get/put` 在同一命令内自动重连续传；本地进程被强制终止、超时放弃或断网期间页面/进程退出的，本地进度会丢失，需要重新发起。取消或强制退出后先检查远端状态，断网可能留下半文件或覆盖上传的 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后再清理，不能视为自动回滚。递归 `get/put -r` 中途失败也不会回滚已创建/已传输的文件，需要人工核对；浏览器文件夹选择不包含空目录，需要保留空目录时使用 CLI `put -r`。传输仍受远端磁盘、权限及 SSH 服务端策略约束；传输期间服务器发起会话内 rekey 时会自动完成重新密钥交换并继续。
+`get/put` 在同一命令内自动重连续传；本地进程被强制终止、超时放弃或断网期间页面/进程退出的，本地进度会丢失，需要重新发起。取消或强制退出后先检查远端状态，断网可能留下半文件或覆盖上传的 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后再清理，不能视为自动回滚。浏览器文件管理器的目录上传/下载与递归删除功能保留在网页端，浏览器文件夹选择不包含空目录。传输仍受远端磁盘、权限及 SSH 服务端策略约束；传输期间服务器发起会话内 rekey 时会自动完成重新密钥交换并继续。
 
 上传覆盖要求服务器支持 `posix-rename@openssh.com` v1（OpenSSH 支持）。不支持时会报错并清理上传临时文件，保留原目标，不会先删除原文件；非覆盖上传在落位前会再次确认目标不存在，避免覆盖其他进程刚创建的文件。
 
@@ -211,4 +169,4 @@ npx wrangler deploy --dry-run
 
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码、二进制文件往返、覆盖保护、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode: exec|sftp|tunnel`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 `agent_sign`/`agent_sign_response` 认证控制消息、SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_stat/chmod/chown/symlink/readlink/statvfs` 等）与 `tunnel` 模式的 JSON 控制帧（含 `tcp_reverse_open/opened/ready/connection/error`、`forwarded-tcpip` 入站通道）/二进制 TCP 数据帧，不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 `agent_sign`/`agent_sign_response` 认证控制消息与 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_stat/chmod/chown/symlink/readlink/statvfs` 等），不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。

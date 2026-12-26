@@ -1,7 +1,6 @@
-import { lstat, mkdir, open, readdir, rename, rm, link } from 'node:fs/promises';
+import { lstat, open, rename, rm, link } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { resolve as resolvePath, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { loadConfig, saveConfig } from './config.mjs';
 import { agentSignFlags, SUPPORTED_AGENT_KEY_TYPES } from './agent.mjs';
@@ -107,37 +106,6 @@ export async function hostByName(client, selector) {
   return matches[0];
 }
 
-export function parseModeSpec(value) {
-  if (typeof value !== 'string' || !/^[0-7]{1,4}$/.test(value)) {
-    throw new Error('Invalid mode; use 1-4 octal digits (0-7777)');
-  }
-  const mode = Number.parseInt(value, 8);
-  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) throw new Error('Invalid mode; use 1-4 octal digits (0-7777)');
-  return mode;
-}
-
-export function parseOwnershipSpec(value) {
-  if (typeof value !== 'string') throw new Error('Invalid ownership; use uid, uid:gid or :gid');
-  const parts = value.split(':');
-  if (parts.length > 2) throw new Error('Invalid ownership; use uid, uid:gid or :gid');
-  const parseId = (part, label) => {
-    if (!/^\d{1,10}$/.test(part)) throw new Error(`Invalid ${label}; expected a numeric ID`);
-    const id = Number(part);
-    if (!Number.isSafeInteger(id) || id < 0 || id > 0xffffffff) throw new Error(`Invalid ${label}; expected 0..4294967295`);
-    return id;
-  };
-  let uid;
-  let gid;
-  if (parts.length === 1) {
-    if (parts[0] === '') throw new Error('Invalid ownership; use uid, uid:gid or :gid');
-    uid = parseId(parts[0], 'uid');
-  } else {
-    if (parts[0] !== '') uid = parseId(parts[0], 'uid');
-    if (parts[1] !== '') gid = parseId(parts[1], 'gid');
-    if (uid === undefined && gid === undefined) throw new Error('Invalid ownership; use uid, uid:gid or :gid');
-  }
-  return { uid, gid };
-}
 const AGENT_SIGN_ALGORITHMS = new Set([...SUPPORTED_AGENT_KEY_TYPES, 'rsa-sha2-256', 'rsa-sha2-512']);
 AGENT_SIGN_ALGORITHMS.delete('ssh-rsa');
 
@@ -341,17 +309,6 @@ const DOWNLOAD_LIMIT = 64 * 1024 * 1024;
 const UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
 const TRANSFER_RETRY_DELAYS = [500, 1000, 2000, 4000];
-const MAX_RECURSIVE_ENTRIES = 10_000;
-const MAX_RECURSIVE_DEPTH = 64;
-const MAX_RECURSIVE_UPLOAD_SIZE = UPLOAD_LIMIT;
-const MAX_RECURSIVE_DOWNLOAD_SIZE = DOWNLOAD_LIMIT;
-let recursiveRequestSequence = 0;
-
-function nextRecursiveRequestId() {
-  recursiveRequestSequence++;
-  return `cli-r${recursiveRequestSequence}`;
-}
-
 function isRetryableTransferError(error) {
   return Boolean(error) && error.retryable === true;
 }
@@ -379,7 +336,7 @@ function closeTransferHandle(handle) {
 }
 
 /**
- * 一条可恢复的 SFTP 传输会话。正常完成一个文件后保留通道供后续文件复用；
+ * 一条可恢复的单文件 SFTP 传输会话。
  * 只有传输/连接类错误才重试，重试前关闭旧通道并由 openChannel 重新建连。
  * 服务端明确拒绝（权限、冲突、大小超限）不重试。
  */
@@ -468,67 +425,6 @@ export async function download(channel, remote, local, force) {
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
 
-function labeledRetry(options, label) {
-  if (!options.onRetry) return undefined;
-  return (attempt, retries, error) => {
-    const wrapped = new Error(`${label}: ${error.message}`);
-    wrapped.stack = error.stack;
-    options.onRetry(attempt, retries, wrapped);
-  };
-}
-
-function validateRemotePath(path, message = 'Invalid remote path') {
-  if (typeof path !== 'string' || path.length === 0 || path.includes('\0') || Buffer.byteLength(path) > 4096) {
-    throw new Error(message);
-  }
-  return path;
-}
-
-function normalizeRemoteBase(path) {
-  validateRemotePath(path);
-  const trimmed = path.replace(/\/+$/, '');
-  return trimmed || (path.startsWith('/') ? '/' : '.');
-}
-
-function validateRemoteEntryName(name) {
-  if (typeof name !== 'string' || name.length === 0 || name.length > 1024 || Buffer.byteLength(name) > 1024
-    || name === '.' || name === '..' || /[\/\\\x00-\x1f\x7f]/.test(name)
-    || (process.platform === 'win32' && name.includes(':'))) {
-    throw new Error('Invalid remote entry name');
-  }
-  return name;
-}
-
-function joinRemotePath(base, name) {
-  validateRemoteEntryName(name);
-  return base.endsWith('/') ? `${base}${name}` : `${base}/${name}`;
-}
-
-function joinRemoteRelative(base, rel) {
-  const parts = rel.split('/');
-  for (const part of parts) validateRemoteEntryName(part);
-  return base.endsWith('/') ? `${base}${rel}` : `${base}/${rel}`;
-}
-
-function parseRemoteFileSize(value) {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
-  if (typeof value === 'string' && /^\d+$/.test(value)) {
-    if (value.length > 10) throw new Error('File exceeds 64 MiB download limit');
-    const parsed = Number(value);
-    if (Number.isSafeInteger(parsed)) return parsed;
-  }
-  throw new Error('Invalid remote file size');
-}
-
-function localPathFor(rootPath, rel) {
-  const segments = rel.split('/');
-  for (const segment of segments) validateRemoteEntryName(segment);
-  const target = resolvePath(rootPath, ...segments);
-  const prefix = rootPath.endsWith(sep) ? rootPath : `${rootPath}${sep}`;
-  if (target !== rootPath && !target.startsWith(prefix)) throw new Error('Remote entry escapes the local destination');
-  return target;
-}
-
 async function downloadFileWithSession(session, remote, local, force, onRetry) {
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
@@ -594,7 +490,7 @@ export async function upload(channel, local, remote, force) {
 
 async function uploadFileWithSession(session, localPath, remotePath, force, onRetry) {
   const info = await lstat(localPath);
-  if (info.isDirectory()) throw new Error('Use --recursive to upload a directory');
+  if (info.isDirectory()) throw new Error('Local path is a directory; only single-file upload is supported');
   const file = await open(localPath, 'r');
   try {
     const stats = await file.stat();
@@ -610,171 +506,9 @@ async function uploadFileWithSession(session, localPath, remotePath, force, onRe
 
 export async function uploadResumable(openChannel, local, remote, force, options = {}) {
   const info = await lstat(local);
-  if (info.isDirectory()) throw new Error('Use --recursive to upload a directory');
+  if (info.isDirectory()) throw new Error('Local path is a directory; only single-file upload is supported');
   const session = new TransferSession(openChannel, options);
   try {
     return await uploadFileWithSession(session, local, remote, force, options.onRetry);
-  } finally { session.close(); }
-}
-
-async function listRemote(session, path, options) {
-  const requestId = nextRecursiveRequestId();
-  return session.run(async channel => {
-    channel.send({ type: 'sftp_list', requestId, path });
-    return await channel.until('sftp_list_result', undefined, message => message.requestId === requestId);
-  }, labeledRetry(options, path));
-}
-
-async function mkdirpRemote(session, path, options) {
-  const requestId = nextRecursiveRequestId();
-  return session.run(async channel => {
-    channel.send({ type: 'sftp_mkdirp', requestId, path });
-    return await channel.until('sftp_mkdirp_result', undefined, message => message.requestId === requestId);
-  }, labeledRetry(options, path));
-}
-
-async function walkLocalDirectory(localRoot) {
-  const rootPath = resolvePath(localRoot);
-  const rootInfo = await lstat(rootPath);
-  if (!rootInfo.isDirectory()) throw new Error('Recursive upload requires a local directory');
-  const files = [];
-  const directories = [];
-  let skipped = 0;
-  let entries = 0;
-  let totalSize = 0;
-  const queue = [{ abs: rootPath, rel: '', depth: 0 }];
-  while (queue.length > 0) {
-    const current = queue.shift();
-    const children = await readdir(current.abs, { withFileTypes: true });
-    children.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-    for (const child of children) {
-      const name = validateRemoteEntryName(child.name);
-      entries++;
-      if (entries > MAX_RECURSIVE_ENTRIES) {
-        throw new Error(`Directory contains more than ${MAX_RECURSIVE_ENTRIES} entries; refusing recursive upload`);
-      }
-      const rel = current.rel ? `${current.rel}/${name}` : name;
-      const abs = resolvePath(current.abs, name);
-      const info = await lstat(abs);
-      if (info.isSymbolicLink()) { skipped++; continue; }
-      if (info.isDirectory()) {
-        if (current.depth + 1 > MAX_RECURSIVE_DEPTH) throw new Error('Directory tree is too deep for recursive upload');
-        directories.push({ rel, depth: current.depth + 1 });
-        queue.push({ abs, rel, depth: current.depth + 1 });
-      } else if (info.isFile()) {
-        if (!Number.isSafeInteger(info.size) || info.size > UPLOAD_LIMIT) throw new Error(`File exceeds 2 GiB: ${rel}`);
-        totalSize += info.size;
-        if (totalSize > MAX_RECURSIVE_UPLOAD_SIZE) throw new Error('Directory upload exceeds the 2 GiB limit');
-        files.push({ rel, localPath: abs, size: info.size });
-      } else {
-        skipped++;
-      }
-    }
-  }
-  return { files, directories, skipped, size: totalSize };
-}
-
-async function walkRemoteDirectory(session, root, options) {
-  const files = [];
-  const directories = [];
-  let skipped = 0;
-  let entries = 0;
-  let totalSize = 0;
-  const queue = [{ remotePath: root, rel: '', depth: 0 }];
-  while (queue.length > 0) {
-    const current = queue.shift();
-    const listing = await listRemote(session, current.remotePath, options);
-    if (!listing || typeof listing !== 'object' || !Array.isArray(listing.entries)) {
-      throw new Error('Invalid remote directory listing');
-    }
-    if (listing.isTruncated === true) {
-      throw new Error('Remote directory listing is truncated; refusing recursive download');
-    }
-    const resolvedBase = validateRemotePath(listing.path ?? current.remotePath, 'Invalid remote directory path');
-    for (const entry of listing.entries) {
-      if (!entry || typeof entry !== 'object') throw new Error('Invalid remote directory entry');
-      const name = validateRemoteEntryName(entry.name);
-      entries++;
-      if (entries > MAX_RECURSIVE_ENTRIES) {
-        throw new Error(`Remote directory contains more than ${MAX_RECURSIVE_ENTRIES} entries; refusing recursive download`);
-      }
-      const rel = current.rel ? `${current.rel}/${name}` : name;
-      const remotePath = joinRemotePath(resolvedBase, name);
-      if (entry.type === 'directory') {
-        if (current.depth + 1 > MAX_RECURSIVE_DEPTH) throw new Error('Remote directory tree is too deep for recursive download');
-        directories.push({ rel, remotePath, depth: current.depth + 1 });
-        queue.push({ remotePath, rel, depth: current.depth + 1 });
-      } else if (entry.type === 'file') {
-        const size = parseRemoteFileSize(entry.size);
-        if (size > DOWNLOAD_LIMIT) throw new Error(`File exceeds 64 MiB download limit: ${rel}`);
-        totalSize += size;
-        if (totalSize > MAX_RECURSIVE_DOWNLOAD_SIZE) throw new Error('Directory download exceeds the 64 MiB limit');
-        files.push({ rel, remotePath, size });
-      } else if (entry.type === 'symlink' || entry.type === 'other') {
-        skipped++;
-      } else {
-        throw new Error('Invalid remote directory entry type');
-      }
-    }
-  }
-  return { files, directories, skipped, size: totalSize };
-}
-
-export async function uploadDirectoryResumable(openChannel, localRoot, remoteRoot, force, options = {}) {
-  const base = normalizeRemoteBase(remoteRoot);
-  const tree = await walkLocalDirectory(localRoot);
-  const session = new TransferSession(openChannel, options);
-  let uploadedSize = 0;
-  try {
-    await mkdirpRemote(session, base, options);
-    for (const directory of tree.directories) {
-      await mkdirpRemote(session, joinRemoteRelative(base, directory.rel), options);
-    }
-    for (const file of tree.files) {
-      const remotePath = joinRemoteRelative(base, file.rel);
-      const completed = await uploadFileWithSession(
-        session, file.localPath, remotePath, force, labeledRetry(options, file.rel),
-      );
-      const size = Number.isSafeInteger(completed?.size) ? completed.size : file.size;
-      uploadedSize += size;
-      if (uploadedSize > MAX_RECURSIVE_UPLOAD_SIZE) throw new Error('Directory upload exceeds the 2 GiB limit');
-    }
-    return {
-      path: base, files: tree.files.length, directories: tree.directories.length,
-      skipped: tree.skipped, size: uploadedSize,
-    };
-  } finally { session.close(); }
-}
-
-export async function downloadDirectoryResumable(openChannel, remoteRoot, localRoot, force, options = {}) {
-  if (typeof localRoot !== 'string' || localRoot.length === 0) throw new Error('Invalid local destination');
-  const base = normalizeRemoteBase(remoteRoot);
-  const rootPath = resolvePath(localRoot);
-  let rootInfo = null;
-  try { rootInfo = await lstat(rootPath); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
-  if (rootInfo) {
-    if (!force) throw new Error('Local destination already exists; use --force to overwrite files');
-    if (!rootInfo.isDirectory()) throw new Error('Local destination exists and is not a directory');
-  }
-  const session = new TransferSession(openChannel, options);
-  try {
-    const tree = await walkRemoteDirectory(session, base, options);
-    if (!rootInfo) await mkdir(rootPath, { recursive: true });
-    for (const directory of tree.directories) {
-      await mkdir(localPathFor(rootPath, directory.rel), { recursive: true });
-    }
-    let downloadedSize = 0;
-    for (const file of tree.files) {
-      const target = localPathFor(rootPath, file.rel);
-      const result = await downloadFileWithSession(
-        session, file.remotePath, target, force, labeledRetry(options, file.rel),
-      );
-      downloadedSize += result.size;
-      if (downloadedSize > MAX_RECURSIVE_DOWNLOAD_SIZE) throw new Error('Directory download exceeds the 64 MiB limit');
-    }
-    return {
-      path: localRoot, files: tree.files.length, directories: tree.directories.length,
-      skipped: tree.skipped, size: downloadedSize,
-    };
   } finally { session.close(); }
 }

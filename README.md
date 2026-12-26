@@ -66,13 +66,9 @@ edgessh export ./hosts-backup.json
 edgessh exec "主机名" --json -- 'uname -a'
 edgessh exec "主机名" --agent -- 'uname -a'
 edgessh get "主机名" /var/log/app.log ./app.log
-edgessh put -r "主机名" ./config-dir /opt/app/config-dir
-edgessh forward "主机名" -L 5432:db.internal:5432
-edgessh forward "主机名" --socks5 1080
-edgessh forward "主机名" -R 8080:127.0.0.1:3000
 ```
 
-支持交互终端、目录查看、上传下载、递归目录传输、创建目录、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、单文件上传下载、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）。目录递归传输、权限修改与递归删除由网页文件管理器提供。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -592,7 +588,7 @@ Random Encryption Key
 | --- | --- |
 | SSH | SSH 2.0 / Shell / PTY / Resize / Keepalive |
 | SFTP | SFTP v3 |
-| SFTP 元数据 | ✅ 网页 chmod；CLI `stat` / `chmod` / `chown` / `symlink` / `readlink` / `df`（数值 uid/gid；`df` 使用 OpenSSH `statvfs` 扩展，服务器未公告时明确失败） |
+| SFTP 元数据 | ✅ 网页文件管理器 `chmod` 权限修改；SFTP 协议层支持 `stat` / `chmod` / `chown` / `symlink` / `readlink` / `statvfs` 元数据请求（`statvfs` 使用 OpenSSH 扩展，服务器未公告时明确失败） |
 | Password | ✅ |
 | keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |
@@ -602,14 +598,13 @@ Random Encryption Key
 | OpenSSH Host Certificates | ✅ 配置 CA 公钥后验证 Ed25519 / ECDSA / RSA SHA-2 证书；校验签名、有效期、主机名与 critical options |
 | File Manager | ✅ |
 | 断点续传与自动重试 | ✅ 网页与 CLI 上传/下载中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`） |
-| 目录递归传输 | ✅ 网页上传目录、下载目录为 ZIP；CLI `get/put -r`；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
+| 目录递归传输（网页） | ✅ 网页文件管理器上传目录、下载目录为 ZIP；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
 | 加密备份/恢复（CLI） | ✅ `edgessh export/import <file>`；本地 scrypt + AES-256-GCM 加密全部主机凭据/跳板凭据/密钥链私钥，口令来自环境变量或 `--passphrase-file`；`import --dry-run` 只校验不写入；非事务、最多 200 主机/100 密钥链/32 MiB |
-| Recursive Delete | ✅ 单次最多 10,000 项 / 64 层，不跟随符号链接（网页确认与 CLI `rm -r`） |
+| Recursive Delete | ✅ 网页文件管理器确认后递归删除，单次最多 10,000 项 / 64 层，不跟随符号链接 |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |
 | Code Snippets | ✅ |
 | HTTP Port Forward | ✅ |
-| 通用 TCP / SOCKS5 / 反向转发（CLI） | ✅ `edgessh forward -L` / `--socks5` 仅绑定本机 127.0.0.1；`-R` 请求 SSH 服务器监听并经 `forwarded-tcpip` 回到 CLI 固定本地目标；每会话最多 24 个并发通道与 24 个反向端口注册 |
 | Multiple Admins | ❌ |
 | SCP | ❌ |
 | ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |
@@ -626,7 +621,7 @@ OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中
 
 SFTP 单文件上传上限为 **2 GiB**（网页与 CLI 均按 64 KiB 分块、最多 512 KiB 在途），下载上限仍为 **64 MiB**。网页与 CLI 的传输中断后会自动重连并从已确认偏移继续：上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`），重连后按远端半文件已落盘大小续传；下载校验文件大小与 mtime 后从已收字节续读，远端文件变化时停止并提示重新发起。CLI `get/put` 默认自动重试 3 次（`--retries 0..10`）；页面刷新或 CLI 进程退出后需要重新发起，被放弃的覆盖上传可能留下 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后可手动清理。
 
-目录递归传输：网页文件管理器可「上传目录」按相对路径在远端创建目录并逐文件上传，或将选中的目录「下载」为 `<目录名>.zip`（不压缩的 ZIP，保留空目录条目，跳过符号链接与特殊文件；浏览器文件夹选择不会包含空目录，需要保留空目录请使用 CLI `put -r`）。CLI 使用 `edgessh put -r` / `edgessh get -r`，默认拒绝覆盖已存在的远端文件或已存在的本地目标，显式 `--force` 才覆盖，输出包含 `files` / `directories` / `skipped` / `size` 的 JSON 汇总。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试，单次最多 10,000 项、64 层，上传合计上限 **2 GiB**、下载合计上限 **64 MiB**（下载 ZIP 在浏览器内存中组装）；中途失败不回滚，已完成的项会保留，远端目录/文件创建和覆盖保护规则与单文件传输一致。
+目录递归传输（网页文件管理器）：可「上传目录」按相对路径在远端创建目录并逐文件上传，或将选中的目录「下载」为 `<目录名>.zip`（不压缩的 ZIP，保留空目录条目，跳过符号链接与特殊文件；浏览器文件夹选择不会包含空目录，因此无法通过文件夹选择创建空目录）。单次最多 10,000 项、64 层，上传合计上限 **2 GiB**、下载合计上限 **64 MiB**（下载 ZIP 在浏览器内存中组装）；递归上传默认拒绝覆盖已存在的远端文件，显式确认后才覆盖；中途失败不回滚，已完成的项会保留，远端目录/文件创建和覆盖保护规则与单文件传输一致。
 
 ---
 

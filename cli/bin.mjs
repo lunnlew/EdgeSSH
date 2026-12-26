@@ -2,8 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, downloadDirectoryResumable, downloadResumable, execute, hostByName, parseModeSpec, parseOwnershipSpec, sftp, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
-import { parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
+import { connect, downloadResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 
@@ -17,28 +16,19 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh import <file> [--dry-run]          Restore hosts/keychain from encrypted backup
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
-  edgessh forward <host> -L <port>:<host>:<port>  Local TCP forwarding on 127.0.0.1 (repeatable)
-  edgessh forward <host> -R [bind:]port:<localHost>:<localPort>  Remote forwarding via SSH server (repeatable)
-  edgessh forward <host> --socks5 <port>     Local SOCKS5 proxy on 127.0.0.1
   edgessh ls <host> [path]                    List remote directory
-  edgessh get <host> <remote> <local>         Download file (64 MiB max) or directory with -r
-  edgessh put <host> <local> <remote>         Upload file (2 GiB max) or directory with -r
+  edgessh get <host> <remote> <local>         Download file (64 MiB max)
+  edgessh put <host> <local> <remote>         Upload file (2 GiB max)
   edgessh mkdir <host> <path>                 Create directory
-  edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
+  edgessh rm <host> <path>                    Remove file
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
-  edgessh stat <host> <path>                 Show file metadata (--follow dereferences symlinks)
-  edgessh chmod <host> <mode> <path>         Change permissions (octal, e.g. 644 / 755)
-  edgessh chown <host> <uid[:gid]> <path>    Change numeric owner/group IDs
-  edgessh symlink <host> <target> <path>     Create a symbolic link at path
-  edgessh readlink <host> <path>             Read symbolic link target
-  edgessh df <host> [path]                   Show filesystem stats (OpenSSH statvfs extension)
 
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
-  --timeout <seconds>      Lifetime including connection (exec:60, get/put/forward:21600, others:600)
-                          get/put/forward allow 1..86400; other commands allow 1..600
+  --timeout <seconds>      Lifetime including connection (exec:60, get/put:21600, others:600)
+                          get/put allow 1..86400; other commands allow 1..600
   --max-output <bytes>     Exec output limit, default 1048576, max 16777216
   --fingerprint <SHA256:…> Verify a known target host fingerprint
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
@@ -46,11 +36,6 @@ Options:
   --force                  Allow get/put to replace an existing file; export: overwrite backup file
   --dry-run                import: validate backup without creating hosts/keys
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
-  --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively
-  --follow                 stat: follow symbolic links instead of inspecting the link itself
-  --local, -L <port>:<host>:<port>  forward: local TCP forward on 127.0.0.1 (repeatable)
-  --remote, -R <[bind:]port:<localHost>:<localPort>>  forward: remote forward via SSH server (repeatable; bind defaults to 127.0.0.1; port 0 lets server choose)
-  --socks5 <port>          forward: local SOCKS5 proxy on 127.0.0.1
   --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
   --passphrase-file <file> export/import: read backup passphrase from file (or EDGESSH_BACKUP_PASSPHRASE env; 12+ bytes)
   --agent                  Authenticate with the local SSH agent (private key stays local)
@@ -58,11 +43,6 @@ Options:
   --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
   --url <origin>           Override saved site (credentials remain origin-bound)
 
-Recursive get/put skips symlinks and special files; max 10,000 entries, 64 levels,
-2 GiB upload total and 64 MiB download total. Forward local listeners bind only 127.0.0.1;
--R listens on the SSH server at bind address (default 127.0.0.1, subject to its forwarding policy)
-and connects back to the fixed local target. Supports one SOCKS5 port and repeated -L/-R
-options per connection; Ctrl+C or --timeout stops it.
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
 export/import (never sent to the server). Backups contain decrypted host credentials and keychain
@@ -74,7 +54,7 @@ logout forgets CLI settings; cloudflared's shared token cache is separate.
 `;
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
-let client, timer, forwardConfig = null, sftpConfig = null, agentIdentity = null;
+let client, timer, agentIdentity = null;
 let json = false;
 try {
   const parsed = parseArgs({ allowPositionals: true, options: {
@@ -84,11 +64,6 @@ try {
     agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
     'passphrase-file': { type: 'string' },
     'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
-    recursive: { type: 'boolean', short: 'r' },
-    follow: { type: 'boolean' },
-    local: { type: 'string', short: 'L', multiple: true },
-    remote: { type: 'string', short: 'R', multiple: true },
-    socks5: { type: 'string' },
     retries: { type: 'string' },
   } });
   const options = parsed.values;
@@ -96,17 +71,14 @@ try {
   const [command, ...args] = parsed.positionals;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
-    if (options.recursive && !['rm', 'get', 'put'].includes(command)) throw new Error('--recursive is only valid with rm, get or put');
     if (options['dry-run'] && command !== 'import') throw new Error('--dry-run is only valid with import');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw new Error('--agent-socket and --agent-key require --agent');
     if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw new Error('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw new Error('--passphrase-file is only valid with export or import');
-    if (options.follow && command !== 'stat') throw new Error('--follow is only valid with stat');
-    if ((options.local !== undefined || options.remote !== undefined || options.socks5 !== undefined) && command !== 'forward') throw new Error('-L/--local, -R/--remote and --socks5 are only valid with forward');
     const fileTransfer = command === 'get' || command === 'put';
-    const longLived = fileTransfer || command === 'forward';
+    const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));
     options['max-output'] = Number(options['max-output'] ?? 1024 * 1024);
@@ -114,45 +86,6 @@ try {
     if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw new Error(`--timeout must be 1..${maxTimeout} seconds`);
     if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > 16 * 1024 * 1024) throw new Error('--max-output must be 1..16777216 bytes');
     if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw new Error('--retries must be 0..10');
-    if (command === 'forward') {
-      const localSpecs = options.local === undefined ? [] : (Array.isArray(options.local) ? options.local : [options.local]);
-      const remoteSpecs = options.remote === undefined ? [] : (Array.isArray(options.remote) ? options.remote : [options.remote]);
-      const local = localSpecs.map(parseLocalForwardSpec);
-      const remote = remoteSpecs.map(parseRemoteForwardSpec);
-      const socksPort = options.socks5 === undefined ? undefined : parseSocks5Port(options.socks5);
-      if (local.length === 0 && remote.length === 0 && socksPort === undefined) throw new Error('forward requires at least one -L/--local, -R/--remote or --socks5');
-      const ports = new Set();
-      for (const entry of local) {
-        if (ports.has(entry.localPort)) throw new Error(`Duplicate local forward port ${entry.localPort}`);
-        ports.add(entry.localPort);
-      }
-      if (socksPort !== undefined && ports.has(socksPort)) throw new Error('SOCKS5 port conflicts with a local forward port');
-      const remotePorts = new Set();
-      for (const entry of remote) {
-        if (entry.remotePort === 0) continue;
-        if (remotePorts.has(entry.remotePort)) throw new Error(`Duplicate remote forward port ${entry.remotePort}`);
-        remotePorts.add(entry.remotePort);
-      }
-      forwardConfig = { local, socksPort, remote };
-    }
-    if (command === 'chmod') {
-      sftpConfig = { type: 'sftp_chmod', path: args[2], mode: parseModeSpec(args[1]) };
-    } else if (command === 'chown') {
-      const { uid, gid } = parseOwnershipSpec(args[1]);
-      sftpConfig = {
-        type: 'sftp_chown', path: args[2],
-        ...(uid === undefined ? {} : { uid }), ...(gid === undefined ? {} : { gid }),
-      };
-    } else if (command === 'symlink') {
-      if (!args[1]) throw new Error('Symlink target cannot be empty');
-      sftpConfig = { type: 'sftp_symlink', target: args[1], path: args[2] };
-    } else if (command === 'readlink') {
-      sftpConfig = { type: 'sftp_readlink', path: args[1] };
-    } else if (command === 'stat') {
-      sftpConfig = { type: 'sftp_stat', path: args[1], followSymlink: options.follow === true };
-    } else if (command === 'df') {
-      sftpConfig = { type: 'sftp_statvfs', path: args[1] || '.' };
-    }
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw new Error(`Invalid ${key}`);
     }
@@ -203,12 +136,7 @@ try {
           if (options.agent) {
             agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] });
           }
-          if (command === 'forward') {
-            const main = await connect(client, host, options, 'tunnel', undefined, agentIdentity);
-            await runForwardCommand(main, { local: forwardConfig.local, socksPort: forwardConfig.socksPort, remote: forwardConfig.remote, hostName: host.name }, {
-              signal: controller.signal, json, stdout: process.stdout, stderr: process.stderr,
-            });
-          } else if (command === 'get' || command === 'put') {
+          if (command === 'get' || command === 'put') {
             const openChannel = async () => {
               const main = await connect(client, host, options, 'sftp', undefined, agentIdentity);
               try {
@@ -237,15 +165,10 @@ try {
                 if (!json) process.stderr.write(`edgessh: transfer interrupted (${error.message}); reconnecting ${attempt}/${retries}\n`);
               },
             };
-            const recursive = options.recursive === true;
             const force = options.force || false;
             const result = command === 'get'
-              ? (recursive
-                ? await downloadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
-                : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
-              : (recursive
-                ? await uploadDirectoryResumable(openChannel, args[1], args[2], force, transferOptions)
-                : await uploadResumable(openChannel, args[1], args[2], force, transferOptions));
+              ? await downloadResumable(openChannel, args[1], args[2], force, transferOptions)
+              : await uploadResumable(openChannel, args[1], args[2], force, transferOptions);
             process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
             const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined, agentIdentity);
@@ -253,17 +176,10 @@ try {
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
               const channel = await sftp(client, main);
-              if (sftpConfig) {
-                channel.send({ ...sftpConfig, requestId: 'cli' });
-                const result = await channel.until(`${sftpConfig.type}_result`);
-                process.stdout.write(`${JSON.stringify(result)}\n`);
-              } else {
-                const recursive = command === 'rm' && options.recursive;
-                const action = recursive ? 'rmtree' : { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
-                channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
-                const result = await channel.until(`sftp_${action}_result`);
-                process.stdout.write(`${JSON.stringify(result)}\n`);
-              }
+              const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
+              channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
+              const result = await channel.until(`sftp_${action}_result`);
+              process.stdout.write(`${JSON.stringify(result)}\n`);
             }
           }
         }
