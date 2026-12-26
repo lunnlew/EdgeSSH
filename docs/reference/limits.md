@@ -18,7 +18,7 @@
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
-| SFTP 元数据与链接 | 网页 `chmod`；SFTP 协议层支持 `stat` / `chmod` / `chown` / `symlink` / `readlink` / `statvfs` 控制消息；数值 uid/gid 与 000–7777 权限位；`statvfs` 依赖 OpenSSH 扩展 |
+| SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机 |
 | 加密备份/恢复 | CLI `export/import <file>`：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥；口令 12..1024 字节，来自 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`；`import --dry-run` 校验不写入；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
@@ -52,6 +52,6 @@
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用 ProxyJump 或 Cloudflare Access TCP。
 - SSH Agent 认证（CLI 专用）：`edgessh --agent` 连接本机 agent（`--agent-socket` 可指定路径，默认读取 `SSH_AUTH_SOCK` 或 Windows OpenSSH 管道 `\\.\pipe\openssh-ssh-agent`）；agent 中只有 1 个受支持原始 key 时自动选择，多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，避免误用。支持 ssh-ed25519、RSA（请求 rsa-sha2-256/512，拒绝旧 ssh-rsa SHA-1 签名）和 ecdsa-sha2-nistp256/384/521；忽略 agent 中的证书 key 与其他类型。签名往返仅在认证阶段进行（每次最多 60 秒，单次请求 base64 数据上限 32 KiB、签名上限 32 KiB），Worker 只持有公钥 blob；私钥永不发送到 Worker/D1/网络。CLI 会校验 server 请求的 key/算法及待签数据必须是当前主机用户的 `publickey` 认证请求且公钥匹配，避免把 agent 变成任意数据签名 oracle。`--agent` 跳过读取主机保存的密码/私钥凭据，不写入主机记录；ProxyJump 目标主机可用（跳板机链仍使用各自已保存凭据，跳板机 hop 暂不支持 agent），也不支持网页终端；认证后仍可出现 keyboard-interactive MFA（`connect` 可交互完成，非交互命令会明确失败）。本机 agent 自身权限与解锁提示由本机 SSH agent 管理，EdgeSSH 不读取或导出私钥。
 - CLI 加密备份/恢复：`edgessh export <file>` 收集当前工作区全部主机元数据、主机凭据、逐跳跳板机凭据与全部密钥链私钥（通过现有 `/api/hosts`、`/api/hosts/:id/credentials`、`/api/hosts/:id/jump-credentials`、`/api/keychain`、`/api/keychain/:id/private-key` API），在本地以 `scrypt(N=32768,r=8,p=1,salt)` 派生 32 字节密钥并用 `AES-256-GCM`（12 字节随机 IV、AAD `edgessh-backup:v1`）加密，输出格式 `format:"edgessh-backup", version:1`；文件上限 32 MiB，POSIX 上以 0600 原子落位，已存在文件需 `--force`。`import <file>` 解密并校验格式/KDF/密文认证/字段/密钥链引用后，重建密钥链并 remap `keychainId`（含嵌套跳板链），再创建主机；`--dry-run` 不调用写入 API。口令要求 12..1024 字节且不能含 NUL，通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`（优先）提供，绝不发送给服务端、不进入 argv；导入不是事务，API/额度错误可能留下部分新密钥或主机（不覆盖已有主机）；服务端重建时用 D1 密钥重新加密。`export/import` 不建立 SSH/DO 会话，只产生受认证 API 请求并计入 Workers 请求配额；网页端无导入导出界面。
-- SFTP 元数据操作：SFTP 控制消息 `sftp_chmod` 的权限位只接受 0..07777（网页要求 3–4 位八进制数）；`sftp_chown` 只接受数值 uid/gid（0..4294967295），不解析用户名；`sftp_stat` 默认 `lstat` 不跟随符号链接；`sftp_symlink` 仅创建链接本身（不跟随、不自动创建父目录），目标字符串与链接路径同普通远端路径一样限制 4096 字节并拒绝 NUL；`sftp_readlink` 返回目标字符串；网页递归上传/下载/删除始终跳过符号链接；是否跟随符号链接由远端 SFTP 服务器的 SETSTAT 语义决定（通常作用于链接目标），网页权限对话框只对文件/目录条目启用。`sftp_statvfs` 仅在 SFTP VERSION 公告 `statvfs@openssh.com` = `2` 时发送 EXTENDED 请求，否则明确失败；字段是服务器返回的 uint64（可能以字符串返回超大值）。所有元数据操作复用当前 SFTP 会话、只产生很小的控制消息，但每次枚举或操作仍计入 DO 请求与相应会话超时；同时遵循远端文件系统与 SSH 账号权限，不绕过文件的属主/权限检查。
+- SFTP 权限修改：网页文件管理器通过 SFTP 控制消息 `sftp_chmod` 修改单个文件或目录权限，权限位只接受整数 0..07777（网页要求 3–4 位八进制数）；网页递归上传/下载/删除始终跳过符号链接；网页权限对话框只对文件/目录条目启用，是否生效取决于远端 SFTP 服务器语义、SSH 账号权限与文件系统，不绕过文件的权限检查；操作复用当前 SFTP 会话，但仍计入 DO 请求与相应会话超时。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

@@ -588,7 +588,7 @@ Random Encryption Key
 | --- | --- |
 | SSH | SSH 2.0 / Shell / PTY / Resize / Keepalive |
 | SFTP | SFTP v3 |
-| SFTP 元数据 | ✅ 网页文件管理器 `chmod` 权限修改；SFTP 协议层支持 `stat` / `chmod` / `chown` / `symlink` / `readlink` / `statvfs` 元数据请求（`statvfs` 使用 OpenSSH 扩展，服务器未公告时明确失败） |
+| SFTP 权限 | ✅ 网页文件管理器 `chmod` 权限修改（3–4 位八进制权限，000–7777） |
 | Password | ✅ |
 | keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |

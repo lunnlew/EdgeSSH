@@ -138,7 +138,7 @@ edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.save
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 ```
 
-`get/put` 只传输单个文件，文件操作结果为 JSON。`rmdir` 只删除空目录；需要递归删除目录、递归传输目录或修改权限/元数据时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
+`get/put` 只传输单个文件，文件操作结果为 JSON。`rmdir` 只删除空目录；需要递归删除目录、递归传输目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
