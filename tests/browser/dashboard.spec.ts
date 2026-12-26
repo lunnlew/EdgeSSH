@@ -569,3 +569,23 @@ Host app
   await expect(page.locator('#cloud-host-form textarea[name="privateKey"]')).toBeFocused();
   expect(writes).toEqual([]);
 });
+
+test('主机可复制/打开独立标签页链接，并自动连接且清理 URL 参数', async ({ page }) => {
+  await dashboardFixture(page, { session: true });
+  const link = page.getByRole('link', { name: `在新标签页打开 ${host.name}` });
+  await expect(link).toHaveAttribute('target', '_blank');
+  await expect(link).toHaveAttribute('rel', 'noopener');
+  const href = await link.getAttribute('href');
+  expect(href).toBe('http://127.0.0.1:5173/?hostId=alpha');
+  expect(href).not.toContain('password');
+  await page.goto(href!);
+  await expect(page.locator('body')).toHaveAttribute('data-view', 'workspace');
+  await expect(page).toHaveURL(/\/$/);
+  const recents = await page.evaluate(() => JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]'));
+  expect(recents).toEqual([expect.objectContaining({ id: 'alpha', at: expect.any(Number) })]);
+
+  await page.goto('http://127.0.0.1:5173/?hostId=missing-host');
+  await expect(page.locator('#host-list')).toContainText(host.name);
+  await expect(page.locator('#home-notice')).toHaveText('链接中的主机不存在或已删除。');
+  await expect(page).toHaveURL(/\/$/);
+});

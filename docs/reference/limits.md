@@ -21,7 +21,7 @@
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；`exec` 支持一次性的 `--stdin` / `--stdin-file` 标准输入（上限 16 MiB） |
-| 加密备份/恢复 | CLI `export/import <file>`：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥；口令 12..1024 字节，来自 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`；`import --dry-run` 校验不写入；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链 |
+| 加密备份/恢复 | CLI `export/import <file>` 与网页端「备份 / 恢复」：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥，格式互通；口令 12–1024 字节；CLI 支持 `--dry-run`，网页端支持「仅校验」；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链、4 跳 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
 | 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
 
@@ -41,6 +41,8 @@
 - 地球位置不表示在线状态，也不显示伪造的延迟或在线数。
 - 首页的收藏与最近连接仅保存在当前浏览器 `localStorage`（主机 ID 及最近连接时间，不含凭据），不写入 D1、不发送 Worker 请求、不跨设备同步；清除站点数据后会重置。命令面板仅在当前页面已加载的主机和操作内搜索，不产生额外网络请求。
 - 终端搜索在当前浏览器已有的终端缓冲区和滚动历史中匹配（高亮最多 1,000 个），不发送输入、不产生网络请求；上下跳转仅移动本地选区。终端字号（10–24 px）偏好同样只保存在当前浏览器 `localStorage`。
+- 主机行在新标签页打开仅通过地址中的 `?hostId=<主机 ID>` 定位主机，链接不含凭据或令牌；新标签页仍需完成管理员验证才会自动进入连接准备流程并清理地址栏参数。主机不存在或已删除时只显示提示，不会建立 SSH/DO 会话或产生额外探测。
+- 网页端「备份 / 恢复」在浏览器本地以与 CLI 相同的 envelope v1 加解密（scrypt + AES-256-GCM，AAD `edgessh-backup:v1`）：导出顺序调用现有 `/api/keychain`、`/api/keychain/:id/private-key`、`/api/hosts`、`/api/hosts/:id/credentials`、`/api/hosts/:id/jump-credentials` API 读取全部密钥链私钥、主机凭据与逐跳跳板机凭据（最多 200 台主机、100 个密钥链密钥、4 跳），由浏览器下载 `edgessh-backup-*.json`。备份口令只用于本地加解密，不发送给服务端、不写入存储，导入或导出尝试结束后清空口令输入框；备份文件包含明文敏感凭据，需与口令分开保管。恢复读取不超过 32 MiB 的文件，先在本地解密并校验字段白名单、密钥链引用与跳板链深度；「仅校验」不调用写入 API；实际恢复顺序 POST 创建新密钥链并 remap `keychainId`（含嵌套跳板），再顺序 POST 创建主机，不覆盖已有记录，不是事务，失败可能留下部分新密钥或主机。不建立 SSH/DO 会话、不新增 D1 表、Cron 或 DO alarm，写入请求按现有 D1 配额计数。
 - SSH 配置导入仅在浏览器本地解析（单次最多 256 KiB、预览最多 200 个具体 Host 别名），只读取 `Host`/`HostName`/`User`/`Port`/`ProxyJump`/`IdentityFile` 元数据，不读取本机私钥、不上传配置文件、不发起 Worker 请求、不写入 D1；`Include`/`Match`/`ProxyCommand` 及其他指令不导入。点击「填入表单」只预填新增主机表单，仍需用户补充凭据并显式保存，保存时每个主机产生一次现有 D1 写入。
 - 同一城市的多个点位可能接近，主机列表始终是完整入口。
 - Worker 处理明文 SSH 凭据，因此不是端到端加密。
@@ -62,7 +64,7 @@
 - 网页目录递归传输：网页「上传目录」按 `webkitRelativePath` 保留层级，在当前目录下创建以所选目录名为根的远端目录树；浏览器目录选择不包含空目录。网页「下载」目录会在浏览器内组装不压缩的 ZIP（`<目录名>.zip`，压缩包内以所选目录名为根），保留空目录条目并跳过符号链接与特殊文件。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试，单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB（网页 ZIP 会占用相应的浏览器内存）。上传/下载默认拒绝覆盖已存在的远端文件，网页确认后才覆盖；递归传输不是镜像或同步工具，不会删除目标中多余的旧文件，也不是事务，中途失败不会回滚已完成的文件或目录，需人工检查并清理部分结果。
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用 ProxyJump 或 Cloudflare Access TCP。
 - SSH Agent 认证（CLI 专用）：`edgessh --agent` 连接本机 agent（`--agent-socket` 可指定路径，默认读取 `SSH_AUTH_SOCK` 或 Windows OpenSSH 管道 `\\.\pipe\openssh-ssh-agent`）；agent 中只有 1 个受支持原始 key 时自动选择，多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，避免误用。支持 ssh-ed25519、RSA（请求 rsa-sha2-256/512，拒绝旧 ssh-rsa SHA-1 签名）和 ecdsa-sha2-nistp256/384/521；忽略 agent 中的证书 key 与其他类型。签名往返仅在认证阶段进行（每次最多 60 秒，单次请求 base64 数据上限 32 KiB、签名上限 32 KiB），Worker 只持有公钥 blob；私钥永不发送到 Worker/D1/网络。CLI 会校验 server 请求的 key/算法及待签数据必须是当前主机用户的 `publickey` 认证请求且公钥匹配，避免把 agent 变成任意数据签名 oracle。`--agent` 跳过读取主机保存的密码/私钥凭据，不写入主机记录；ProxyJump 目标主机可用（跳板机链仍使用各自已保存凭据，跳板机 hop 暂不支持 agent），也不支持网页终端；认证后仍可出现 keyboard-interactive MFA（`connect` 可交互完成，非交互命令会明确失败）。本机 agent 自身权限与解锁提示由本机 SSH agent 管理，EdgeSSH 不读取或导出私钥。
-- CLI 加密备份/恢复：`edgessh export <file>` 收集当前工作区全部主机元数据、主机凭据、逐跳跳板机凭据与全部密钥链私钥（通过现有 `/api/hosts`、`/api/hosts/:id/credentials`、`/api/hosts/:id/jump-credentials`、`/api/keychain`、`/api/keychain/:id/private-key` API），在本地以 `scrypt(N=32768,r=8,p=1,salt)` 派生 32 字节密钥并用 `AES-256-GCM`（12 字节随机 IV、AAD `edgessh-backup:v1`）加密，输出格式 `format:"edgessh-backup", version:1`；文件上限 32 MiB，POSIX 上以 0600 原子落位，已存在文件需 `--force`。`import <file>` 解密并校验格式/KDF/密文认证/字段/密钥链引用后，重建密钥链并 remap `keychainId`（含嵌套跳板链），再创建主机；`--dry-run` 不调用写入 API。口令要求 12..1024 字节且不能含 NUL，通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`（优先）提供，绝不发送给服务端、不进入 argv；导入不是事务，API/额度错误可能留下部分新密钥或主机（不覆盖已有主机）；服务端重建时用 D1 密钥重新加密。`export/import` 不建立 SSH/DO 会话，只产生受认证 API 请求并计入 Workers 请求配额；网页端无导入导出界面。
+- CLI 加密备份/恢复：`edgessh export <file>` 收集当前工作区全部主机元数据、主机凭据、逐跳跳板机凭据与全部密钥链私钥（通过现有 `/api/hosts`、`/api/hosts/:id/credentials`、`/api/hosts/:id/jump-credentials`、`/api/keychain`、`/api/keychain/:id/private-key` API），在本地以 `scrypt(N=32768,r=8,p=1,salt)` 派生 32 字节密钥并用 `AES-256-GCM`（12 字节随机 IV、AAD `edgessh-backup:v1`）加密，输出格式 `format:"edgessh-backup", version:1`；文件上限 32 MiB，POSIX 上以 0600 原子落位，已存在文件需 `--force`。`import <file>` 解密并校验格式/KDF/密文认证/字段/密钥链引用后，重建密钥链并 remap `keychainId`（含嵌套跳板链），再创建主机；`--dry-run` 不调用写入 API。口令要求 12..1024 字节且不能含 NUL，通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`（优先）提供，绝不发送给服务端、不进入 argv；导入不是事务，API/额度错误可能留下部分新密钥或主机（不覆盖已有主机）；服务端重建时用 D1 密钥重新加密。`export/import` 不建立 SSH/DO 会话，只产生受认证 API 请求并计入 Workers 请求配额；网页端「备份 / 恢复」复用同一格式与加密参数，但在浏览器内完成加解密，行为见上方网页端备份边界。
 - SFTP 权限修改：网页文件管理器通过 SFTP 控制消息 `sftp_chmod` 修改单个文件或目录权限，权限位只接受整数 0..07777（网页要求 3–4 位八进制数）；网页递归上传/下载/删除始终跳过符号链接；网页权限对话框只对文件/目录条目启用，是否生效取决于远端 SFTP 服务器语义、SSH 账号权限与文件系统，不绕过文件的权限检查；操作复用当前 SFTP 会话，但仍计入 DO 请求与相应会话超时。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

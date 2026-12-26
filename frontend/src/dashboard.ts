@@ -106,6 +106,7 @@ const icons = {
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-2 2-2-2-2 2"/>',
   bot: '<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M8 13h.01M16 13h.01M9 19v2m6-2v2"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M10 6H5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/>',
 };
 function icon(name: keyof typeof icons): string { return `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name]}</svg>`; }
 
@@ -125,6 +126,8 @@ export class Dashboard {
   private returnFocus?: HTMLElement;
   private closePaletteMenu?: () => void;
   private readonly dialog: HTMLDialogElement;
+  private readonly backupDialog: HTMLDialogElement;
+  private backupBusy = false;
   private readonly form: HTMLFormElement;
   private readonly forwarding = new ForwardPage();
   private readonly agentCli = new AgentCliPage();
@@ -183,7 +186,7 @@ export class Dashboard {
               <div class="home-section-heading"><div><p class="home-eyebrow">YOUR INFRASTRUCTURE</p><h1 id="hosts-heading">我的主机</h1><p>安全保存，随处连接。</p></div><button class="home-button" data-add>＋ 添加主机</button></div>
               <div class="host-filters" id="host-filters" aria-label="按分组筛选"></div>
               <div id="host-list" class="host-list" aria-live="polite"><p class="home-empty">正在从云端加载主机…</p></div>
-              <div class="host-list-footer"><span id="host-total">0 台主机</span><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div>
+              <div class="host-list-footer"><span id="host-total">0 台主机</span><div class="host-list-footer-actions"><button class="home-text-button" id="open-backup">备份 / 恢复</button><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div></div>
             </section>
             <section class="globe-pane" aria-labelledby="globe-heading">
               <div class="globe-heading"><p class="home-eyebrow">A SMALLER WORLD</p><h2 id="globe-heading">散布全球，<br><span>就在手边。</span></h2><p>点击国旗，即刻连接。</p></div>
@@ -328,6 +331,30 @@ export class Dashboard {
           <p id="host-form-error" class="host-form-error" role="alert" hidden></p>
           <div class="dialog-actions"><button class="home-button close-dialog" type="button">取消</button><button class="home-button" id="test-cloud-host" type="button">测试连接</button><button class="home-button primary" id="save-cloud-host" type="submit">加密保存</button></div>
         </form>
+      </dialog>
+      <dialog id="backup-dialog" class="host-dialog backup-dialog" aria-labelledby="backup-dialog-title">
+        <div class="dialog-heading"><div><p class="home-eyebrow">ENCRYPTED BACKUP</p><h2 id="backup-dialog-title">备份与恢复</h2></div><button type="button" class="home-button" id="close-backup-dialog" aria-label="关闭">×</button></div>
+        <p class="dialog-intro">使用口令在浏览器本地加密全部主机与密钥链凭据，与 CLI <code>edgessh export/import</code> 格式兼容。文件包含敏感凭据，请与口令分开保管。</p>
+        <section class="backup-section" aria-labelledby="backup-export-title">
+          <h3 id="backup-export-title">导出加密备份</h3>
+          <div class="host-form-grid">
+            <label>备份口令<input id="backup-export-passphrase" type="password" autocomplete="new-password" maxlength="1024" placeholder="至少 12 字节（UTF-8）"></label>
+            <label>确认口令<input id="backup-export-confirm" type="password" autocomplete="new-password" maxlength="1024" placeholder="再次输入"></label>
+          </div>
+          <div class="dialog-actions"><button type="button" class="home-button primary" id="backup-export-button">导出并下载</button></div>
+          <p id="backup-export-status" class="backup-status" role="status" hidden></p>
+        </section>
+        <section class="backup-section" aria-labelledby="backup-import-title">
+          <h3 id="backup-import-title">从备份恢复</h3>
+          <div class="host-form-grid">
+            <label class="wide">备份文件<input id="backup-import-file" type="file" accept=".json,application/json"></label>
+            <label class="wide">备份口令<input id="backup-import-passphrase" type="password" autocomplete="off" maxlength="1024"></label>
+          </div>
+          <label class="backup-check"><input id="backup-import-dry-run" type="checkbox"> 仅校验文件与口令，不写入主机或密钥链</label>
+          <div class="dialog-actions"><button type="button" class="home-button" id="backup-import-button">校验 / 恢复</button></div>
+          <p id="backup-import-status" class="backup-status" role="status" hidden></p>
+        </section>
+        <p class="credential-help backup-disclosure">导出会顺序调用现有 API 读取每台主机和密钥链凭据；恢复会创建新的密钥链密钥与主机（不覆盖已有记录），不是事务，中途失败可能留下已创建的部分数据。所有加解密均在浏览器内完成，不增加后台任务或新数据表。</p>
       </dialog>`;
     this.palette = new CommandPalette(this.root);
     this.setupPalette();
@@ -352,7 +379,14 @@ export class Dashboard {
       row?.querySelector<HTMLInputElement>('[data-hop-field="host"]')?.focus();
     });
     this.dialog = this.get<HTMLDialogElement>('#host-editor-dialog');
+    this.backupDialog = this.get<HTMLDialogElement>('#backup-dialog');
     this.form = this.get<HTMLFormElement>('#cloud-host-form');
+    this.get('#open-backup').addEventListener('click', () => this.openBackupDialog());
+    this.get('#close-backup-dialog').addEventListener('click', () => this.closeBackupDialog());
+    this.backupDialog.addEventListener('cancel', (event) => { if (this.backupBusy) event.preventDefault(); });
+    this.backupDialog.addEventListener('close', () => this.resetBackupDialog());
+    this.get('#backup-export-button').addEventListener('click', () => void this.exportBackup());
+    this.get('#backup-import-button').addEventListener('click', () => void this.importBackup());
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
       event.preventDefault();
@@ -592,6 +626,19 @@ export class Dashboard {
       this.globe.setHosts(this.hosts);
       this.updateGlobeRotation();
     } catch { this.get('#host-globe').textContent = '地图暂不可用，请从主机列表连接。'; }
+    this.consumeDeepLink();
+  }
+
+  /** 支持通过 `?hostId=` 在新浏览器标签页打开并连接已保存的主机；链接不含凭据。 */
+  private consumeDeepLink(): void {
+    const url = new URL(location.href);
+    const hostId = url.searchParams.get('hostId');
+    if (!hostId || !this.authenticated) return;
+    url.searchParams.delete('hostId');
+    history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    const host = this.hosts.find((item) => item.id === hostId);
+    if (!host) { this.notice('链接中的主机不存在或已删除。'); return; }
+    void this.connectHost(host);
   }
 
   setHosts(hosts: CloudHost[]): void {
@@ -638,6 +685,7 @@ export class Dashboard {
   }
 
   openWorkspace(): void {
+    if (this.backupDialog.open && !this.backupBusy) this.backupDialog.close();
     this.palette.close();
     this.closePaletteMenu?.();
     this.agentCli.hide();
@@ -819,7 +867,15 @@ export class Dashboard {
     const name = document.createElement('strong'); name.textContent = host.name;
     const status = this.createHostStatusElement(host.id);
     this.applyHostStatus(status, this.hostStatusEntry(host));
-    nameLine.append(favorite, name, status);
+    const newTab = document.createElement('a'); newTab.className = 'host-new-tab';
+    const tabUrl = new URL(window.location.pathname, window.location.origin);
+    tabUrl.searchParams.set('hostId', host.id);
+    newTab.href = tabUrl.toString();
+    newTab.target = '_blank'; newTab.rel = 'noopener';
+    newTab.title = '在新标签页打开（独立 SSH 会话）';
+    newTab.setAttribute('aria-label', `在新标签页打开 ${host.name}`);
+    newTab.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons.external}</svg>`;
+    nameLine.append(favorite, name, status, newTab);
     const hops = jumpChainHops(host.jump);
     if (hops.length) {
       const badge = document.createElement('span'); badge.className = 'host-jump-badge';
@@ -1059,6 +1115,7 @@ export class Dashboard {
       { id: 'view-forward', group: '快捷操作', label: '打开端口转发', description: '配置并预览远程 HTTP 服务', icon: icon('forward'), keywords: 'forward proxy 转发', run: () => this.showForwarding() },
       { id: 'view-agent-cli', group: '快捷操作', label: '打开 Agent CLI', description: '查看本机命令行接入方式', icon: icon('bot'), keywords: 'agent cli 命令行', run: () => this.showAgentCli() },
       { id: 'action-add-host', group: '快捷操作', label: '新建主机', description: '添加一台加密保存的 SSH 主机', icon: icon('plus'), keywords: 'add host new 添加', run: () => this.openEditor() },
+      { id: 'action-backup', group: '快捷操作', label: '备份与恢复', description: '在浏览器本地加密导出或恢复主机与密钥链凭据', icon: icon('shield'), keywords: 'backup export import restore 备份 恢复', run: () => this.openBackupDialog() },
       { id: 'action-quick-connect', group: '快捷操作', label: '快速连接', description: '打开完整 SSH 工作台并重新填写目标', icon: icon('terminal'), keywords: 'quick connect ssh 临时', run: () => this.get<HTMLButtonElement>('#quick-connect').click() },
       { id: 'action-refresh-hosts', group: '快捷操作', label: '刷新主机列表', description: '重新加载主机并检测全部端口状态', icon: icon('refresh'), keywords: 'refresh status 刷新 在线', run: () => void this.refresh(true) },
     ];
@@ -1129,6 +1186,124 @@ export class Dashboard {
     this.get('#host-form-error').hidden = true;
     this.updateCredentialFields(); this.updateMeshFields(); this.updateJumpFields();
     this.dialog.showModal(); this.field('name').focus();
+  }
+
+  private openBackupDialog(): void {
+    if (!this.authenticated || this.backupBusy || this.backupDialog.open) return;
+    this.resetBackupDialog();
+    this.backupDialog.showModal();
+    this.get<HTMLInputElement>('#backup-export-passphrase').focus();
+  }
+
+  private closeBackupDialog(): void {
+    if (this.backupBusy) return;
+    this.backupDialog.close();
+  }
+
+  private resetBackupDialog(): void {
+    for (const id of ['backup-export-passphrase', 'backup-export-confirm', 'backup-import-passphrase']) {
+      const input = this.get<HTMLInputElement>(`#${id}`);
+      input.value = '';
+    }
+    const file = this.get<HTMLInputElement>('#backup-import-file');
+    file.value = '';
+    this.get<HTMLInputElement>('#backup-import-dry-run').checked = false;
+    this.setBackupStatus('backup-export-status', '');
+    this.setBackupStatus('backup-import-status', '');
+  }
+
+  private setBackupStatus(id: 'backup-export-status' | 'backup-import-status', message: string, tone?: 'success' | 'error'): void {
+    const node = this.get(`#${id}`);
+    node.textContent = message;
+    node.classList.toggle('is-success', tone === 'success');
+    node.classList.toggle('is-error', tone === 'error');
+    node.hidden = !message;
+  }
+
+  private setBackupControlsDisabled(disabled: boolean): void {
+    this.backupBusy = disabled;
+    this.get<HTMLButtonElement>('#backup-export-button').disabled = disabled;
+    this.get<HTMLButtonElement>('#backup-import-button').disabled = disabled;
+    this.get<HTMLButtonElement>('#close-backup-dialog').disabled = disabled;
+    this.get<HTMLInputElement>('#backup-export-passphrase').disabled = disabled;
+    this.get<HTMLInputElement>('#backup-export-confirm').disabled = disabled;
+    this.get<HTMLInputElement>('#backup-import-passphrase').disabled = disabled;
+    this.get<HTMLInputElement>('#backup-import-file').disabled = disabled;
+    this.get<HTMLInputElement>('#backup-import-dry-run').disabled = disabled;
+  }
+
+  private async exportBackup(): Promise<void> {
+    if (this.backupBusy) return;
+    const passphrase = this.get<HTMLInputElement>('#backup-export-passphrase').value;
+    const confirmation = this.get<HTMLInputElement>('#backup-export-confirm').value;
+    if (passphrase !== confirmation) {
+      this.setBackupStatus('backup-export-status', '两次输入的口令不一致。', 'error');
+      return;
+    }
+    this.setBackupControlsDisabled(true);
+    this.setBackupStatus('backup-export-status', '正在准备导出…');
+    try {
+      const { createBrowserBackup } = await import('./backup-client');
+      const result = await createBrowserBackup(passphrase, (message) => this.setBackupStatus('backup-export-status', message));
+      const blob = new Blob([result.text], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `edgessh-backup-${result.createdAt.replace(/[:.]/g, '-')}.json`;
+      anchor.rel = 'noopener';
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.setBackupStatus('backup-export-status', `已导出 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥；加密文件已下载。`, 'success');
+    } catch (error) {
+      this.setBackupStatus('backup-export-status', error instanceof Error ? error.message : '导出失败。', 'error');
+    } finally {
+      this.get<HTMLInputElement>('#backup-export-passphrase').value = '';
+      this.get<HTMLInputElement>('#backup-export-confirm').value = '';
+      this.setBackupControlsDisabled(false);
+    }
+  }
+
+  private async importBackup(): Promise<void> {
+    if (this.backupBusy) return;
+    const fileInput = this.get<HTMLInputElement>('#backup-import-file');
+    const file = fileInput.files?.[0];
+    if (!file) {
+      this.setBackupStatus('backup-import-status', '请选择要恢复的备份文件。', 'error');
+      return;
+    }
+    if (file.size > 32 * 1024 * 1024) {
+      this.setBackupStatus('backup-import-status', '备份文件超过 32 MiB 上限。', 'error');
+      return;
+    }
+    const passphrase = this.get<HTMLInputElement>('#backup-import-passphrase').value;
+    const dryRun = this.get<HTMLInputElement>('#backup-import-dry-run').checked;
+    this.setBackupControlsDisabled(true);
+    this.setBackupStatus('backup-import-status', '正在读取备份文件…');
+    try {
+      let text: string;
+      try { text = await file.text(); }
+      catch { throw new Error('读取备份文件失败。'); }
+      const { restoreBrowserBackup } = await import('./backup-client');
+      const result = await restoreBrowserBackup(text, passphrase, {
+        dryRun, onProgress: (message) => this.setBackupStatus('backup-import-status', message),
+      });
+      if (result.dryRun) {
+        this.setBackupStatus('backup-import-status',
+          `校验通过：备份包含 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥（未写入）。`, 'success');
+      } else {
+        await this.refresh();
+        fileInput.value = '';
+        this.setBackupStatus('backup-import-status',
+          `已恢复 ${result.restoredHosts} 台主机、${result.restoredKeychain} 个密钥链密钥。`, 'success');
+      }
+    } catch (error) {
+      this.setBackupStatus('backup-import-status', error instanceof Error ? error.message : '恢复失败。', 'error');
+    } finally {
+      this.get<HTMLInputElement>('#backup-import-passphrase').value = '';
+      this.setBackupControlsDisabled(false);
+    }
   }
 
   private resetSshImport(visible: boolean): void {

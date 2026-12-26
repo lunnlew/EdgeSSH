@@ -221,6 +221,10 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 #dashboard .host-favorite[aria-pressed='true'] { color: var(--home-accent); }
 #dashboard .host-favorite[aria-pressed='true'] svg { fill: currentColor; }
 @media (pointer: coarse) { #dashboard .host-favorite { width: 32px; height: 32px; } }
+#dashboard .host-new-tab { display: grid; place-items: center; flex: none; width: 24px; height: 24px; margin: -4px 0; border-radius: 6px; color: var(--home-muted); text-decoration: none; }
+#dashboard .host-new-tab svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#dashboard .host-new-tab:hover, #dashboard .host-new-tab:focus-visible { color: var(--home-accent-hover); background: var(--home-accent-soft); }
+@media (pointer: coarse) { #dashboard .host-new-tab { width: 32px; height: 32px; } }
 .host-status { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--home-muted); font-size: 10px; line-height: 1.4; white-space: nowrap; }
 .host-status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .host-status.checking { color: var(--home-muted); }
@@ -393,6 +397,18 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 .host-form-error { color: var(--home-danger); font-size: 12px; }
 .host-form-error.is-success { color: var(--home-success, #15803d); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
+.host-list-footer-actions { display: flex; align-items: center; gap: 12px; }
+.backup-dialog { width: min(620px, calc(100vw - 32px)); }
+.backup-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
+.backup-section h3 { margin: 0 0 12px; font-family: var(--home-display); font-size: 14px; line-height: 1.4; }
+.backup-section .dialog-actions { margin-top: 12px; }
+.backup-section input[type="file"] { padding: 7px 9px; font-size: 12px; }
+.backup-check { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--home-muted); font-size: 12px; cursor: pointer; }
+#dashboard .backup-check input { width: 16px; min-width: 16px; min-height: 16px; height: 16px; padding: 0; }
+.backup-status { margin: 10px 0 0; color: var(--home-muted); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.backup-status.is-success { color: var(--home-success, #15803d); }
+.backup-status.is-error { color: var(--home-danger); }
+.backup-disclosure { margin: 14px 0 0; color: var(--home-muted); font-size: 11px; line-height: 1.7; }
 @media (min-width: 1600px) { .home-content { padding-top: 44px; } .home-main-grid { min-height: 570px; } }
 @media (max-width: 1250px) {
   .home-header { gap: 18px; padding-inline: 20px; }
