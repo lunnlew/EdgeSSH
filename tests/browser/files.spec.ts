@@ -209,6 +209,158 @@ test('复用新建文件夹、重命名和删除协议', async ({ page }) => {
   ]));
 });
 
+test('新建文件夹支持多级路径并拒绝上跳段', async ({ page }) => {
+  const fixture = await fileFixture(page);
+  await connectFiles(page);
+  page.once('dialog', (dialog) => dialog.accept('nested/a/b'));
+  await page.locator('#file-mkdir').click();
+  await expect(page.locator('.files-list').getByRole('treeitem', { name: 'nested', exact: true })).toBeVisible();
+  expect(fixture.directories.has('/root/nested/a/b')).toBe(true);
+  expect(fixture.calls).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'sftp_mkdirp', path: '/root/nested/a/b' }),
+  ]));
+  page.once('dialog', (dialog) => dialog.accept('/root/absolute/c'));
+  await page.locator('#file-mkdir').click();
+  await expect(page.locator('.files-list').getByRole('treeitem', { name: 'absolute', exact: true })).toBeVisible();
+  expect(fixture.directories.has('/root/absolute/c')).toBe(true);
+  expect(fixture.calls).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'sftp_mkdirp', path: '/root/absolute/c' }),
+  ]));
+  const before = fixture.calls.length;
+  page.once('dialog', (dialog) => dialog.accept('nested/../../escape'));
+  await page.locator('#file-mkdir').click();
+  await expect(page.locator('#file-manager-error')).toBeVisible();
+  await expect(page.locator('#file-manager-error')).toContainText('文件夹路径无效');
+  expect(fixture.calls.slice(before).some((call) => call.type === 'sftp_mkdir' || call.type === 'sftp_mkdirp')).toBe(false);
+  expect(fixture.directories.has('/root/escape')).toBe(false);
+  await page.locator('#file-home').click();
+  await expect(page.locator('#file-manager-error')).toBeHidden();
+});
+
+test('当前目录筛选保留可见选择、键盘与空结果', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const fixture = await fileFixture(page);
+  const base = fixture.directories.get('/root')![2];
+  fixture.directories.get('/root')!.push(
+    ...['alpha.log', 'beta.txt', 'Alpha-2.log'].map((name) => ({ ...base, name })),
+  );
+  await connectFiles(page);
+  const list = page.locator('.files-list');
+  const filter = page.locator('#file-filter');
+  await expect(filter).toBeEnabled();
+  await expect(filter).toHaveAttribute('placeholder', '筛选当前目录…');
+  await expect(filter).toHaveAttribute('aria-label', '按名称筛选当前目录');
+
+  await list.getByRole('treeitem', { name: 'README.md', exact: true }).click();
+  await filter.fill('readme');
+  await expect(list.getByRole('treeitem')).toHaveCount(1);
+  await expect(list.getByRole('treeitem', { name: 'README.md', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#file-manager-status')).toHaveText('匹配 1 / 7 个项目');
+  await expect(page.locator('#file-download')).toBeEnabled();
+
+  await filter.fill('alpha');
+  await expect(list.getByRole('treeitem')).toHaveCount(2);
+  await expect(list.getByRole('treeitem', { name: 'README.md', exact: true })).toHaveCount(0);
+  await expect(page.locator('#file-download')).toBeDisabled();
+  await expect(page.locator('#file-manager-status')).toHaveText('匹配 2 / 7 个项目');
+  const tree = list.getByRole('tree');
+  await tree.focus();
+  await tree.press('Home');
+  const first = list.getByRole('treeitem', { name: 'Alpha-2.log', exact: true });
+  const second = list.getByRole('treeitem', { name: 'alpha.log', exact: true });
+  await expect(first).toHaveAttribute('aria-selected', 'true');
+  await tree.press('ArrowDown');
+  await expect(second).toHaveAttribute('aria-selected', 'true');
+  await expect(first).toHaveAttribute('aria-selected', 'false');
+
+  await page.locator('#file-refresh').click();
+  await expect(filter).toHaveValue('alpha');
+  await expect(list.getByRole('treeitem')).toHaveCount(2);
+
+  await filter.fill('does-not-exist');
+  await expect(list.getByRole('treeitem')).toHaveCount(0);
+  await expect(page.locator('#file-manager-empty')).toBeVisible();
+  await expect(page.locator('#file-manager-empty')).toHaveText('没有匹配的项目');
+  await expect(page.locator('#file-manager-status')).toHaveText('匹配 0 / 7 个项目');
+  await expect(page.locator('#file-download')).toBeDisabled();
+
+  await filter.press('Escape');
+  await expect(filter).toHaveValue('');
+  await expect(page.locator('#file-manager-empty')).toBeHidden();
+  await expect(list.getByRole('treeitem')).toHaveCount(7);
+  await filter.fill('deploy');
+  await expect(list.getByRole('treeitem')).toHaveCount(1);
+  await list.getByRole('treeitem', { name: 'deploy', exact: true }).dblclick();
+  await expect(page.locator('#file-manager-path')).toHaveValue('/root/deploy');
+  await expect(filter).toHaveValue('');
+  await expect(list.getByRole('treeitem', { name: 'app.conf', exact: true })).toBeVisible();
+  await expect(page.locator('#file-manager-empty')).toBeHidden();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test('英文界面筛选占位、状态与空结果同步本地化', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('workers-webssh.language', 'en'));
+  await fileFixture(page);
+  await connectFiles(page);
+  const filter = page.locator('#file-filter');
+  await expect(filter).toHaveAttribute('placeholder', 'Filter current folder…');
+  await expect(filter).toHaveAttribute('aria-label', 'Filter current folder by name');
+  await filter.fill('missing');
+  await expect(page.locator('#file-manager-empty')).toHaveText('No matching items');
+  await expect(page.locator('#file-manager-status')).toHaveText('0 of 4 items match');
+});
+
+test('工作台表格筛选支持可见行键盘导航与选择', async ({ page }) => {
+  const fixture = await fileFixture(page);
+  const base = fixture.directories.get('/root')![2];
+  fixture.directories.get('/root')!.push(
+    ...['alpha.log', 'beta.txt', 'Alpha-2.log'].map((name) => ({ ...base, name })),
+  );
+  await connectFiles(page);
+  await page.locator('#files-terminal').click();
+  await expect(page.locator('#terminal-card')).toBeVisible();
+  await page.locator('#file-manager-tab').click();
+  await expect(page.locator('#app #file-manager-panel')).toBeVisible();
+  const table = page.locator('#file-table-body');
+  await expect(table).toContainText('README.md');
+  const filter = page.locator('#file-filter');
+  await expect(filter).toBeEnabled();
+  await filter.fill('alpha');
+  const rows = table.locator('tr');
+  await expect(rows).toHaveCount(2);
+  await expect(page.locator('#file-manager-status')).toHaveText('匹配 2 / 7 个项目');
+  await rows.filter({ hasText: 'Alpha-2.log' }).click();
+  await expect(rows.filter({ hasText: 'Alpha-2.log' })).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowDown');
+  const second = rows.filter({ hasText: 'alpha.log' });
+  await expect(second).toHaveAttribute('aria-selected', 'true');
+  await expect(second).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(rows.filter({ hasText: 'Alpha-2.log' })).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('End');
+  await expect(second).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowDown');
+  await expect(second).toHaveAttribute('aria-selected', 'true');
+
+  await filter.fill('alpha.log');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#file-download')).toBeEnabled();
+  await filter.fill('beta');
+  await expect(rows).toHaveCount(1);
+  await expect(page.locator('#file-download')).toBeDisabled();
+  await expect(page.locator('#file-rename')).toBeDisabled();
+  await filter.fill('   ');
+  await expect(rows).toHaveCount(7);
+  await expect(page.locator('#file-manager-status')).toHaveText('7 个项目');
+  await filter.fill('zzz');
+  await expect(rows).toHaveCount(0);
+  await expect(page.locator('#file-manager-empty')).toBeVisible();
+  await expect(page.locator('#file-manager-empty')).toHaveText('没有匹配的项目');
+});
+
 test('上传与下载校验实际字节', async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);

@@ -162,6 +162,30 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 
 文件权限与元数据语义：新建目标使用源文件普通权限位（`0777`，剥离特殊位）按接收端 umask 裁剪（`put` 用远端、`get` 用本机）；`--force` 覆盖已有普通文件时保留目标原权限位。不复制 mtime、属主、ACL、xattr（落位时间为当前时间，与未启用 `-p`/`-t` 的 `scp`/`rsync` 默认一致；size/mtime 只用于续传冲突检测）。`get` 只读普通文件（远端符号链接源会跟随到目标），`--force` 替换本地目标符号链接本身而不写入原链接目标（类似 `rsync`，与 `scp`/`cp` 默认不同）；`put` 拒绝把远端符号链接、目录或特殊文件作为覆盖目标，本地目录或特殊文件在传输前明确拒绝。需要保留时间或做目录同步时，组合 `tar`/`touch` 或远端已有工具，不要预期 `get/put` 静默跳过非普通文件。
 
+### 与现有工具协作
+
+EdgeSSH 不重做 `ssh` / `scp` / `rsync` 等通用工具，只提供它们需要的连接、字节流、退出码和边界；目录、归档、权限与时间戳交给现有工具：
+
+```sh
+# 远端已有命令照常执行（多级目录、权限、归档脚本）
+edgessh exec HOST_ID -- 'mkdir -p /tmp/task/a/b && chmod 700 /tmp/task/a/b'
+# 本地 tar 打包 -> stdin 上传 -> 远端 tar 解包；EdgeSSH 不解析目录或元数据
+tar czf - -C ./project . | edgessh exec HOST_ID --stdin -- 'tar xzf - -C /tmp/task'
+# 远端 tar 打包经 stdout 下载，保留原始字节；处理二进制不要加 --json
+edgessh exec HOST_ID -- 'tar czf - -C /tmp/task .' > task.tgz
+# 单文件可接本地工具管道
+edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
+```
+
+与常见工具相比，EdgeSSH 的**有意差异**：
+
+| 对比项 | EdgeSSH 行为 |
+| --- | --- |
+| `ssh HOST cmd` | CLI `exec` 不申请 PTY、默认 stdin 立即 EOF（类似 `ssh -n`）；需要输入时显式用 `--stdin`/`--stdin-file`；一次执行一个命令字符串并保留远端 0..255 退出码。交互式 Shell 或多步状态请用 `edgessh connect` 或网页终端。 |
+| `scp` 文件传输 | `get`/`put` 只传单个普通文件，不提供递归目录、`-p` 保留 mtime/属主/ACL/xattr 或覆盖后删除旧目录语义；默认拒绝覆盖，确认后才加 `--force`；权限只按源普通位与接收端 umask 处理。目录和归档用 `tar` 等工具经 stdin/stdout 传输。 |
+| `rsync` 同步 | 不实现增量同步、校验和、`--delete`、硬链接/符号链接或 ACL/xattr 镜像。网页递归上传/下载是一次性传输，不删除目标中多余文件；需要同步策略时在目标机器运行已有工具或自行组合脚本。 |
+| `mkdir -p` / `chmod` / `touch` | CLI 只保留单路径 `ls`/`mkdir`/`mv`/`rm`/`rmdir` 的便捷 SFTP 控制；递归目录、权限位和时间戳由远端现有命令或网页文件管理器处理。网页新建文件夹支持多级路径，但不负责保留或批量设置元数据。 |
+
 ### 大文件上传
 
 CLI **0.17.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。传输中断自动重试与续传需要配套服务端，先更新服务端，再升级 CLI：

@@ -41,7 +41,7 @@ hero:
     <div>
       <span>SFTP FILES</span>
       <h3>SFTP 文件管理</h3>
-      <p>浏览远程目录，上传、下载、重命名文件与新建文件夹。文件管理和终端共用 SSH 连接，切换操作无需重新登录服务器。</p>
+      <p>浏览与筛选远程目录，上传、下载、重命名文件与新建多级文件夹。文件管理和终端共用 SSH 连接，切换操作无需重新登录服务器。</p>
       <a class="home-link" href="/usage/files-and-processes">了解文件管理</a>
     </div>
     <div>

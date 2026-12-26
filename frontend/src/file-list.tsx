@@ -81,6 +81,7 @@ function FileList({ snapshot, actions }: { snapshot: FileListSnapshot; actions: 
 export class ArboristFileList implements FileListView {
   private readonly root: Root;
   private revision = 0;
+  private resetKey: string | undefined;
 
   constructor(private readonly host: HTMLElement, private readonly actions: FileListActions) {
     this.root = createRoot(host);
@@ -92,8 +93,12 @@ export class ArboristFileList implements FileListView {
       return { ...item, columns: item.columns.map((text, index) => index === 1 && item.entry.type === 'file'
         ? label[snapshot.chinese ? 'zh' : 'en'] : text) };
     });
-    // 新目录 / 刷新后清空旧的键盘焦点和滚动位置，避免同名文件继承上一个目录的选中状态。
-    this.root.render(<FileList key={++this.revision} snapshot={{ ...snapshot, items }} actions={this.actions} />);
+    // 新目录 / 刷新时换 key 清空旧的键盘焦点和滚动位置；筛选、选择与语言切换原地更新。
+    if (this.resetKey !== snapshot.resetKey) {
+      this.resetKey = snapshot.resetKey;
+      this.revision++;
+    }
+    this.root.render(<FileList key={this.revision} snapshot={{ ...snapshot, items }} actions={this.actions} />);
   }
 
   destroy(): void {

@@ -13,6 +13,8 @@ export interface FileListSnapshot {
   items: FileListItem[];
   selectedId?: string;
   chinese: boolean;
+  /** 目录切换或刷新时变化；筛选与语言切换保持同值以避免重挂载列表。 */
+  resetKey?: string;
 }
 
 export interface FileListView {

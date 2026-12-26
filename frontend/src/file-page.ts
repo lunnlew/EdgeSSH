@@ -51,8 +51,8 @@ export class FilePage {
         <div class="files-browser-heading"><strong>${folderIcon}远程目录</strong><span>SFTP · 加密传输</span></div>
         <div class="files-panel-slot"></div>
       </section>
-      <footer class="files-footer"><span>双击目录进入 · 选中文件后操作 · 路径栏按 Enter 跳转</span>
-        <span>单文件 ≤ 64 MiB · 仅支持删除空目录</span></footer>`;
+      <footer class="files-footer"><span>双击目录进入 · 输入名称筛选当前目录 · 新建文件夹支持 a/b/c 多级路径</span>
+        <span>单文件 ≤ 64 MiB · 递归操作需确认</span></footer>`;
     this.select = this.get<HTMLSelectElement>('#files-host');
     this.connectButton = this.get<HTMLButtonElement>('#files-connect');
     this.select.addEventListener('change', () => this.renderConnection());

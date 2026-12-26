@@ -14,6 +14,7 @@ export const SFTP_UPLOAD_CHUNK_SIZE = 64 * 1024;
 export interface FileManagerElements {
   panel: HTMLElement;
   path: HTMLInputElement;
+  filter: HTMLInputElement;
   back: HTMLButtonElement;
   up: HTMLButtonElement;
   home: HTMLButtonElement;
@@ -208,6 +209,7 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
   return {
     panel: requiredElement(root, 'file-manager-panel'),
     path: requiredElement(root, 'file-manager-path'),
+    filter: requiredElement(root, 'file-filter'),
     back: requiredElement(root, 'file-back'),
     up: requiredElement(root, 'file-up'),
     home: requiredElement(root, 'file-home'),
@@ -250,6 +252,32 @@ function validateName(input: string): string {
 
 function joinPath(parent: string, name: string): string {
   return normalizePath(`${parent.endsWith('/') ? parent : `${parent}/`}${validateName(name)}`);
+}
+
+interface NewDirectoryPath {
+  path: string;
+  recursive: boolean;
+}
+
+/** 单级相对名称沿用 mkdir；多级、带 ./ 或绝对路径用 mkdirp 兼容已有目录。 */
+function parseNewDirectoryPath(cwd: string, input: string): NewDirectoryPath {
+  if (typeof input !== 'string' || input.length === 0) throw new Error('Invalid folder path');
+  const rawSegments = input.split('/');
+  const absolute = input.startsWith('/');
+  const segments: string[] = [];
+  let recursive = absolute || rawSegments.length > 1;
+  for (const raw of rawSegments) {
+    if (raw === '') continue;
+    if (raw === '.') {
+      recursive = true;
+      continue;
+    }
+    validateName(raw);
+    segments.push(raw);
+  }
+  if (segments.length === 0) throw new Error('Invalid folder path');
+  const base = absolute ? '/' : (cwd.endsWith('/') ? cwd : `${cwd}/`);
+  return { path: normalizePath(`${base}${segments.join('/')}`), recursive };
 }
 
 function splitWebkitRelativePath(path: string): string[] {
@@ -335,6 +363,13 @@ export class FileManager {
   private historyIndex = 0;
   private entries: SFTPEntry[] = [];
   private selectedIndex = -1;
+  /** 当前目录的名称筛选条件（已去除首尾空白）；只过滤本地列表，不发起额外 SFTP 请求。 */
+  private filterQuery = '';
+  /** 当前筛选中可见条目在 entries 中的原始下标，顺序与展示一致。 */
+  private visibleIndices: number[] = [];
+  private listTruncated = false;
+  /** 新目录或刷新时递增，供虚拟列表重置滚动与焦点；筛选和语言切换不重置。 */
+  private listResetRevision = 0;
   private listView: FileListView | null = null;
   private pending = new Map<string, PendingRequest>();
   private activeListRequest: string | null = null;
@@ -595,6 +630,8 @@ export class FileManager {
 
   setLanguage(): void {
     this.updateStatusText(this.statusCopy);
+    this.updateFilteredEntries();
+    this.updateEmptyState();
     this.renderEntries();
     this.updateProgressLanguage();
     this.editor?.setLanguage();
@@ -619,7 +656,9 @@ export class FileManager {
   }
 
   selectEntry(index: number): void {
-    this.selectedIndex = this.entries[index] ? index : -1;
+    const selectable = Number.isInteger(index) && this.entries[index] !== undefined
+      && (!this.filterQuery || this.visibleIndices.includes(index));
+    this.selectedIndex = selectable ? index : -1;
     this.updateControls();
   }
 
@@ -1147,6 +1186,16 @@ export class FileManager {
       event.preventDefault();
       this.navigate(this.elements.path.value);
     }, { signal });
+    this.elements.filter.addEventListener('input', () => {
+      this.applyFilter(this.elements.filter.value);
+    }, { signal });
+    this.elements.filter.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || this.elements.filter.value === '') return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.elements.filter.value = '';
+      this.applyFilter('');
+    }, { signal });
     this.elements.back.addEventListener('click', () => this.back(), { signal });
     this.elements.up.addEventListener('click', () => this.up(), { signal });
     this.elements.home.addEventListener('click', () => this.home(), { signal });
@@ -1195,12 +1244,13 @@ export class FileManager {
       }
       if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
-      const current = Number(target.dataset.index);
+      const current = Number(target.dataset.position);
+      const last = this.visibleIndices.length - 1;
       const next = event.key === 'Home'
         ? 0
         : event.key === 'End'
-          ? this.entries.length - 1
-          : Math.max(0, Math.min(this.entries.length - 1, current + (event.key === 'ArrowUp' ? -1 : 1)));
+          ? last
+          : Math.max(0, Math.min(last, (Number.isInteger(current) ? current : 0) + (event.key === 'ArrowUp' ? -1 : 1)));
       const nextRow = this.elements.tableBody.rows.item(next);
       if (nextRow) this.selectRow(nextRow, true);
     }, { signal });
@@ -1302,7 +1352,7 @@ export class FileManager {
       return;
     }
     if (type === 'sftp_mkdirp_result') {
-      this.handleFolderMkdirpResult(message);
+      if (!this.handleFolderMkdirpResult(message)) this.handleMutationResult(message);
       return;
     }
     if (type.endsWith('_result')) this.handleMutationResult(message);
@@ -1631,14 +1681,15 @@ export class FileManager {
     this.advanceFolderUpload();
   }
 
-  private handleFolderMkdirpResult(message: JsonRecord): void {
+  private handleFolderMkdirpResult(message: JsonRecord): boolean {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
     const folder = this.folderUpload;
-    if (!folder || folder.pendingMkdirp !== requestId) return;
+    if (!folder || folder.pendingMkdirp !== requestId) return false;
     if (requestId) this.pending.delete(requestId);
     folder.pendingMkdirp = null;
     folder.directoryIndex++;
     this.advanceFolderUpload();
+    return true;
   }
 
   private downloadFolder(entry: SFTPEntry): void {
@@ -1949,6 +2000,7 @@ export class FileManager {
       this.showError(this.localize({ zh: '文件服务返回了无效目录列表。', en: 'The file service returned an invalid directory listing.' }));
       return;
     }
+    const directoryChanged = path !== this.cwd || pending.historyMode !== 'none';
     const entries = message.entries.map((entry) => this.parseEntry(entry)).filter((entry): entry is SFTPEntry => entry !== null);
     entries.sort((left, right) => {
       if (left.type === 'directory' && right.type !== 'directory') return -1;
@@ -1966,19 +2018,19 @@ export class FileManager {
       this.historyIndex = pending.historyIndex;
     }
     this.entries = entries;
+    if (directoryChanged) this.clearFilterInput();
     this.selectedIndex = -1;
+    this.listTruncated = message.isTruncated === true;
+    this.listResetRevision++;
+    this.updateFilteredEntries();
     this.elements.path.value = path;
     this.elements.loading.hidden = true;
     this.elements.error.hidden = true;
-    this.elements.empty.hidden = entries.length !== 0;
+    this.updateEmptyState();
     this.renderEntries();
-    const truncated = message.isTruncated === true;
     const notice = this.listNotice;
     this.listNotice = null;
-    this.setStatus(notice ?? {
-      zh: `${entries.length} 个项目${truncated ? '（列表已截断）' : ''}`,
-      en: `${entries.length} item${entries.length === 1 ? '' : 's'}${truncated ? ' (list truncated)' : ''}`,
-    });
+    this.setStatus(notice ?? this.listCountStatus());
     this.updateControls();
   }
 
@@ -2008,29 +2060,102 @@ export class FileManager {
     };
   }
 
+  private clearFilterInput(): void {
+    this.filterQuery = '';
+    this.elements.filter.value = '';
+  }
+
+  private updateFilteredEntries(): void {
+    const query = this.filterQuery.toLocaleLowerCase();
+    const visible: number[] = [];
+    this.entries.forEach((entry, index) => {
+      if (!query || entry.name.toLocaleLowerCase().includes(query)) visible.push(index);
+    });
+    this.visibleIndices = visible;
+    if (this.selectedIndex >= 0 && !this.visibleIndices.includes(this.selectedIndex)) this.selectedIndex = -1;
+  }
+
+  private applyFilter(value: string): void {
+    this.filterQuery = value.trim();
+    this.updateFilteredEntries();
+    this.updateEmptyState();
+    this.renderEntries();
+    if (this.ready && this.elements.loading.hidden && this.elements.error.hidden) {
+      this.updateStatusText(this.listCountStatus());
+    }
+    this.updateControls();
+  }
+
+  private listCountStatus(): LocalizedText {
+    const total = this.entries.length;
+    const visible = this.visibleIndices.length;
+    const truncated = this.listTruncated;
+    if (this.filterQuery) {
+      return {
+        zh: `匹配 ${visible} / ${total} 个项目${truncated ? '（列表已截断）' : ''}`,
+        en: `${visible} of ${total} item${total === 1 ? '' : 's'} match${truncated ? ' (list truncated)' : ''}`,
+      };
+    }
+    return {
+      zh: `${total} 个项目${truncated ? '（列表已截断）' : ''}`,
+      en: `${total} item${total === 1 ? '' : 's'}${truncated ? ' (list truncated)' : ''}`,
+    };
+  }
+
+  private updateEmptyState(): void {
+    if (!this.ready || !this.elements.loading.hidden || !this.elements.error.hidden) {
+      this.elements.empty.hidden = true;
+      return;
+    }
+    if (this.entries.length === 0) {
+      this.setEmptyCopy({ zh: '此目录为空', en: 'This folder is empty' });
+      this.elements.empty.hidden = false;
+      return;
+    }
+    if (this.filterQuery && this.visibleIndices.length === 0) {
+      this.setEmptyCopy({ zh: '没有匹配的项目', en: 'No matching items' });
+      this.elements.empty.hidden = false;
+      return;
+    }
+    this.elements.empty.hidden = true;
+  }
+
+  private setEmptyCopy(copy: LocalizedText): void {
+    this.elements.empty.dataset.i18nZh = copy.zh;
+    this.elements.empty.dataset.i18nEn = copy.en;
+    this.elements.empty.textContent = this.localize(copy);
+  }
+
   private renderEntries(): void {
     this.elements.tableBody.replaceChildren();
     if (this.listView) {
       this.listView.render({
         chinese: this.isChinese(),
         selectedId: this.selectedEntry()?.name,
-        items: this.entries.map((entry, index) => ({
-          id: entry.name, name: entry.name, index, entry,
-          columns: [
-            entry.type === 'directory' ? '' : this.formatSize(entry.size),
-            this.localize(this.typeLabel(entry.type)), this.formatDate(entry.mtime),
-            String(entry.permissions), entry.owner ?? String(entry.uid ?? ''),
-            entry.group ?? String(entry.gid ?? ''),
-          ],
-        })),
+        resetKey: String(this.listResetRevision),
+        items: this.visibleIndices.map((index) => {
+          const entry = this.entries[index];
+          return {
+            id: entry.name, name: entry.name, index, entry,
+            columns: [
+              entry.type === 'directory' ? '' : this.formatSize(entry.size),
+              this.localize(this.typeLabel(entry.type)), this.formatDate(entry.mtime),
+              String(entry.permissions), entry.owner ?? String(entry.uid ?? ''),
+              entry.group ?? String(entry.gid ?? ''),
+            ],
+          };
+        }),
       });
       return;
     }
     const fragment = document.createDocumentFragment();
-    this.entries.forEach((entry, index) => {
+    const roving = this.rovingIndex();
+    this.visibleIndices.forEach((index, position) => {
+      const entry = this.entries[index];
       const row = document.createElement('tr');
       row.dataset.index = String(index);
-      row.tabIndex = index === this.rovingIndex() ? 0 : -1;
+      row.dataset.position = String(position);
+      row.tabIndex = index === roving ? 0 : -1;
       row.setAttribute('aria-selected', String(index === this.selectedIndex));
 
       const nameCell = document.createElement('td');
@@ -2093,8 +2218,9 @@ export class FileManager {
   }
 
   private rovingIndex(): number {
-    if (this.entries.length === 0) return -1;
-    return this.selectedIndex >= 0 && this.selectedIndex < this.entries.length ? this.selectedIndex : 0;
+    if (this.visibleIndices.length === 0) return -1;
+    if (this.selectedIndex >= 0 && this.visibleIndices.includes(this.selectedIndex)) return this.selectedIndex;
+    return this.visibleIndices[0];
   }
 
   private activateEntry(entry: SFTPEntry | null): void {
@@ -2110,15 +2236,23 @@ export class FileManager {
 
   private async createDirectory(): Promise<void> {
     if (!this.ready || this.hasTransfer()) return;
-    const input = await this.promptAction(this.localize({ zh: '新文件夹名称', en: 'New folder name' }), '');
+    const input = await this.promptAction(this.localize({
+      zh: '新文件夹路径（单级名称，或 a/b/c 多级路径；以 / 开头为绝对路径）',
+      en: 'New folder path (a name, nested a/b/c, or absolute /path)',
+    }), '');
     if (input === null) return;
-    let path: string;
-    try { path = joinPath(this.cwd, input); } catch {
-      this.showError(this.localize({ zh: '文件夹名称无效。', en: 'The folder name is invalid.' }));
+    let target: NewDirectoryPath;
+    try {
+      target = parseNewDirectoryPath(this.cwd, input);
+    } catch {
+      this.showError(this.localize({
+        zh: '文件夹路径无效（不能为空、包含 .. 段或控制字符）。',
+        en: 'The folder path is invalid (empty, contains a ".." segment, or has control characters).',
+      }));
       return;
     }
-    const requestId = this.createRequest('mkdir', path);
-    this.send({ type: 'sftp_mkdir', requestId, path });
+    const requestId = this.createRequest(target.recursive ? 'mkdirp' : 'mkdir', target.path);
+    this.send({ type: target.recursive ? 'sftp_mkdirp' : 'sftp_mkdir', requestId, path: target.path });
     this.setStatus({ zh: '正在新建文件夹…', en: 'Creating folder…' });
   }
 
@@ -2185,7 +2319,7 @@ export class FileManager {
   private handleMutationResult(message: JsonRecord): void {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
     const pending = this.pending.get(requestId);
-    if (!pending || pending.generation !== this.generation || !['mkdir', 'rename', 'delete', 'rmdir', 'rmtree', 'chmod'].includes(pending.operation)) return;
+    if (!pending || pending.generation !== this.generation || !['mkdir', 'mkdirp', 'rename', 'delete', 'rmdir', 'rmtree', 'chmod'].includes(pending.operation)) return;
     this.pending.delete(requestId);
     this.setStatus({ zh: '操作完成', en: 'Operation completed' });
     this.refresh();
@@ -2760,6 +2894,7 @@ export class FileManager {
     const selected = this.selectedEntry();
     const idle = this.ready && !this.hasTransfer() && !this.uploadConfirmationPending && this.editorRequest === null;
     this.elements.path.disabled = !this.ready;
+    this.elements.filter.disabled = !this.ready;
     this.elements.back.disabled = !this.ready || this.historyIndex <= 0;
     this.elements.up.disabled = !this.ready || this.cwd === '/';
     // 列目录失败时 cwd 仍是上次成功路径，允许用主目录按钮恢复，而不把错误页锁在原处。
@@ -2791,6 +2926,10 @@ export class FileManager {
   private renderDisconnected(channelLost = false, detail?: LocalizedText): void {
     this.entries = [];
     this.selectedIndex = -1;
+    this.clearFilterInput();
+    this.visibleIndices = [];
+    this.listTruncated = false;
+    this.listResetRevision++;
     this.renderEntries();
     this.elements.loading.hidden = true;
     this.elements.empty.hidden = true;

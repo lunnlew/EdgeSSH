@@ -52,6 +52,8 @@ body[data-view='files'] #host-key-dialog .primary-button { color: var(--home-sur
 .files-page .file-toolbar { flex-wrap: wrap; gap: 12px; padding: 14px 18px; }
 .files-page .file-path-field { flex-basis: 100%; }
 .files-page .file-path-field input { height: 40px; font-size: 13px; padding-inline: 12px; }
+.files-page .file-filter-field { flex: 0 1 260px; }
+.files-page .file-filter-field input { height: 38px; font-size: 13px; padding-inline: 12px; }
 .files-page .file-actions { flex: 1; flex-wrap: wrap; gap: 6px; overflow: visible; }
 #dashboard .files-page .file-action { min-width: 38px; height: 38px; border: 1px solid var(--home-line); background: var(--home-surface); font-size: 14px; }
 #dashboard .files-page .file-view-controls .file-action { min-width: 44px; height: 44px; }
@@ -77,6 +79,7 @@ body[data-view='files'] #host-key-dialog .primary-button { color: var(--home-sur
 .files-page .file-progress { max-width: 100%; }
 .files-page .file-manager:fullscreen .file-toolbar { gap: 8px; padding: 8px 12px; }
 .files-page .file-manager:fullscreen .file-path-field { flex-basis: 260px; }
+.files-page .file-manager:fullscreen .file-filter-field { flex: 0 1 190px; }
 #dashboard .files-page .file-progress-cancel { height: 30px; color: var(--home-ink); background: var(--home-bg); }
 .files-footer { display: flex; justify-content: space-between; gap: 12px; color: var(--home-muted); font-size: 12px; }
 body[data-view='files'] #dashboard .home-search, body[data-view='files'] #dashboard .header-add { display: none; }
@@ -105,6 +108,8 @@ body[data-view='files'] .home-account { margin-left: auto; }
   .files-browser-heading > span { font-size: 10px; }
   .files-page .file-toolbar { padding: 12px; }
   .files-page .file-path-field input { font-size: 16px; height: 44px; }
+  .files-page .file-filter-field { flex-basis: 100%; }
+  .files-page .file-filter-field input { font-size: 16px; height: 44px; }
   #dashboard .files-page .file-action { min-width: 44px; height: 44px; }
   #dashboard .files-page .file-action-wide { padding-inline: 10px; }
   .files-page .file-action-separator { display: none; }
