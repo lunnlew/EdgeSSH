@@ -68,15 +68,7 @@ export class Channel {
   async until(type, onMessage, accept) {
     for (;;) {
       const message = await this.next();
-      if (message.type === 'error' || message.type === 'sftp_error') {
-        const error = new Error(message.message || 'EdgeSSH operation failed');
-        if (message.type === 'sftp_error') {
-          for (const field of ['code', 'reason', 'conflict', 'operation', 'requestId']) {
-            if (message[field] !== undefined) error[field] = message[field];
-          }
-        }
-        throw error;
-      }
+      if (message.type === 'error' || message.type === 'sftp_error') throw new Error(message.message || 'EdgeSSH operation failed');
       if (message.type === type && (!accept || accept(message))) return message;
       await onMessage?.(message);
     }

@@ -10,7 +10,7 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输/增量同步、通用 TCP / SOCKS5 隧道、SFTP 元数据操作、反向端口转发（`forwarded-tcpip`）和 SSH Agent 认证支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、目录递归传输、通用 TCP / SOCKS5 隧道、SFTP 元数据操作和反向端口转发（`forwarded-tcpip`）和 SSH Agent 认证支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -99,23 +99,9 @@ edgessh exec HOST_ID --json --timeout 120 --max-output 2097152 -- 'tail -n 200 /
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。
 - SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
-### 远程查找（find）
-
-CLI **0.10.0+** 支持只读递归查找远端文件（复用既有 SFTP 列表，不需要额外服务端协议）：
-
-```sh
-edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
-edgessh find HOST_ID /opt/app --name 'config*'
-```
-
-- 只读遍历目录，不读取文件内容、不修改远端、不跟随符号链接；符号链接/特殊项匹配时仍出现在 `entries` 中（`type` 为 `symlink`/`other`），但不递归进入；`skipped` 统计未跟随项。
-- `--name <glob>` 按 basename 做大小写敏感匹配，仅支持 `*`/`?` 与字面特殊字符，模式 ≤128 字节；`--type any|file|directory|symlink|other`；`--max-depth` 1..64（默认 64，1 只列起点目录直接子项）。
-- 最多扫描 10,000 项/64 层；超过上限或目录列表被服务器截断（>2000 项）时停止并返回部分结果，`truncated: true`。结果 JSON：`{ path, entries: [{ path, name, type, size, mtime, permissions, permissionsRaw }], scanned, skipped, truncated, filters }`。
-- 复用单条 SSH/SFTP 会话与现有重试；默认超时 21600 秒（最多 86400 秒）；只产生小型只读 SFTP/JSON 请求，计入 Worker/DO 请求配额（大目录建议用 `--max-depth`/`--type`/`--name` 缩小范围）。
-
 ### 主机库加密备份（export/import）
 
-CLI **0.13.0+** 支持通过现有受认证 API 做本地加密的全量主机/凭据/密钥链备份与恢复：
+CLI **0.16.0+** 支持通过现有受认证 API 做本地加密的全量主机/凭据/密钥链备份与恢复：
 
 ```sh
 export EDGESSH_BACKUP_PASSPHRASE='a-long-unique-passphrase'
@@ -130,7 +116,7 @@ edgessh import ./hosts-backup.json
 
 ### SSH Agent 认证（--agent）
 
-CLI **0.9.0+** 和配套服务端支持用本机 SSH agent 完成公钥认证，私钥不发送给 EdgeSSH：
+CLI **0.16.0+** 和配套服务端支持用本机 SSH agent 完成公钥认证，私钥不发送给 EdgeSSH：
 
 ```sh
 edgessh exec HOST_ID --agent --json -- 'uname -a'
@@ -140,20 +126,17 @@ edgessh exec HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock -- 'ho
 
 - `--agent` 默认连接 `$SSH_AUTH_SOCK`（Windows 使用 `\\.\pipe\openssh-ssh-agent`）；可用 `--agent-socket <path>` 指定其他 agent 路径。agent 中只有 1 个受支持原始 key 时自动使用，多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 选定，避免误用。
 - 支持 Ed25519、RSA（`rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1 签名）和 ECDSA P-256/P-384/P-521 原始 key；agent 中的证书 key 与其他类型会被忽略。Worker 只发送待签名的 `publickey` 认证数据，CLI 会核对其中的用户名、服务、算法和公钥必须与当前连接/所选 key 一致后，才调用本机 agent 签名。
-- 使用 `--agent` 时该次连接**不读取/不发送**目标主机保存的密码或私钥凭据；也不写入主机记录。`--agent` 可用于 exec/connect/文件/同步/转发等主机命令；CLI **0.12.0+** 支持 ProxyJump 目标主机使用 agent，此时跳板机链仍按各跳配置读取并使用已保存的跳板机凭据（跳板机 hop 本身不支持 agent）。网页终端不支持 agent；需要交互 MFA 时使用 `edgessh connect --agent`（非交互命令会明确失败）。Web 端仍只支持密码或保存的私钥；agent 解锁/确认由本机 SSH agent 处理。
+- 使用 `--agent` 时该次连接**不读取/不发送**目标主机保存的密码或私钥凭据；也不写入主机记录。`--agent` 可用于 exec/connect/文件/转发等主机命令；CLI **0.16.0+** 支持 ProxyJump 目标主机使用 agent，此时跳板机链仍按各跳配置读取并使用已保存的跳板机凭据（跳板机 hop 本身不支持 agent）。网页终端不支持 agent；需要交互 MFA 时使用 `edgessh connect --agent`（非交互命令会明确失败）。Web 端仍只支持密码或保存的私钥；agent 解锁/确认由本机 SSH agent 处理。
 
 ### 文件管理
 
 ```sh
 edgessh ls HOST_ID /var/log
-edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
 edgessh get HOST_ID /var/log/app.log ./app.log
 edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh put -r HOST_ID ./config-dir /tmp/my-agent-task/config-dir
 edgessh get -r HOST_ID /tmp/my-agent-task/config-dir ./config-dir
-edgessh sync HOST_ID push ./config-dir /tmp/my-agent-task/config-dir --dry-run
-edgessh sync HOST_ID pull /tmp/my-agent-task/config-dir ./config-dir --force --delete
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
 edgessh stat HOST_ID /tmp/my-agent-task/config.json
 edgessh chmod HOST_ID 640 /tmp/my-agent-task/config.json
@@ -176,20 +159,6 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 
 覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。递归上传默认拒绝覆盖已存在的远端文件，递归下载默认拒绝已存在的本地目标目录；两者都只显式 `--force` 才覆盖，`--force` 对递归操作同样生效。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
 
-### 目录增量同步（sync）
-
-CLI **0.8.0+** 和配套服务端支持在递归传输基础上做单向镜像同步（需要服务端 `sftp_settime` 控制消息）：
-
-```sh
-edgessh sync HOST_ID push ./site /var/www/site --dry-run
-edgessh sync HOST_ID push ./site /var/www/site --force
-edgessh sync HOST_ID pull /var/www/site ./site --delete
-```
-
-- `push <localDir> <remoteDir>` 本地→远端，`pull <remoteDir> <localDir>` 远端→本地；先完整扫描两侧，按文件大小 + **秒级 mtime** 判断：未变化跳过，缺失新增，变化文件默认中止并报告 `conflicts`，显式 `--force` 才覆盖；`--delete` 才删除目标侧多余文件/目录；`--dry-run` 只输出计划、不写不删。
-- 文件/目录类型不一致或涉及符号链接/特殊项的冲突始终中止；实际运行有任意冲突时不写入或删除任何内容。请求体依次完成上传/下载后用 `sftp_settime` 或本地 `utimes` 同步 mtime，下次即可跳过；秒级精度内同大小同秒修改可能漏检，重要发布建议 `--force` 或额外校验。push 覆盖变化文件同样要求服务器支持 `posix-rename@openssh.com`（OpenSSH），否则安全拒绝。
-- 递归跳过符号链接与特殊文件，单次最多 10,000 项、64 层；push 本地源目录总计 ≤2 GiB，pull 远端源目录总计 ≤64 MiB；结果 JSON 含 `direction, dryRun, path, source, destination, files, directories, skipped, added, updated, unchanged, deleted, size, conflictCount, conflicts`。复用单条 SSH/SFTP 会话，当前文件中断时续传/重试（`--retries 0..10`），默认超时 21600 秒（最多 86400 秒）；不是事务，失败或 `--delete` 不回滚已完成项；网页端不提供增量同步界面。
-
 ### SFTP 元数据与符号链接
 
 CLI **0.6.0+** 和配套服务端支持在现有 SFTP 会话上进行只读元数据查询与受控修改：
@@ -198,15 +167,12 @@ CLI **0.6.0+** 和配套服务端支持在现有 SFTP 会话上进行只读元�
 edgessh stat HOST_ID /tmp/file             # 默认 lstat；符号链接附带 target
 edgessh stat HOST_ID /tmp/file --follow    # 跟随符号链接读取目标属性
 edgessh chmod HOST_ID 644 /tmp/file        # 3-4 位八进制（000–7777）
-edgessh chmod HOST_ID 750 /tmp/tree --recursive  # 服务端递归应用到目录树
 edgessh chown HOST_ID 1000:1000 /tmp/file  # 数值 uid 或 uid:gid
-edgessh chown HOST_ID 1000:1000 /tmp/tree --recursive
 edgessh symlink HOST_ID /tmp/file /tmp/link
 edgessh readlink HOST_ID /tmp/link
 edgessh df HOST_ID /tmp                    # 依赖 OpenSSH statvfs 扩展
 ```
 
-- `chmod --recursive` / `chown --recursive`（CLI **0.11.0+**）由服务端在单条 SFTP 请求内遍历目标目录：不跟随符号链接，符号链接/特殊项跳过并计入 `skipped`；符号链接根直接拒绝；最多 10,000 项/64 层，超限不修改；按文件→子目录由深到浅→根目录顺序应用，结果 JSON 增加 `recursive:true, files, directories, skipped`（`directories` 含根目录）。chown 递归省略一侧时逐项 lstat 补全另一侧；不是事务，执行阶段错误可能留下部分修改项；目录模式需保留执行位（如 750/755/700），网页仍只支持单路径权限修改。
 - `stat` 默认使用 `lstat`，不跟随符号链接；`--follow` 才会读取目标属性。`chmod` 只接受 0..7777 的八进制权限位；`chown` 只接受数值 uid/gid（0..4294967295），不解析用户名，也不执行远端命令。省略 uid 或 gid 时会从远端当前属性补全另一侧后一起发送。
 - `symlink` 只创建链接本身、不跟随、不自动创建父目录；目标与链接路径限制 4096 字节并拒绝 NUL；兼容 OpenSSH 反向的 SYMLINK 参数顺序。`readlink` 返回目标字符串。
 - `df` 仅在 SFTP VERSION 公告 OpenSSH `statvfs@openssh.com` v2 扩展时发送 EXTENDED 请求，服务器未公告时明确失败；uint64 超出 JS 安全整数范围时以字符串返回。
@@ -284,11 +250,11 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 项目 | 行为 |
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/sync/find/forward 默认 21600 秒（get/put/sync 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/forward 默认 21600 秒（get/put 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r`、`sync push/pull` 与只读 `find` 复用同一 SSH/SFTP 会话；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r` 复用同一 SSH/SFTP 会话逐文件传输；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
 | 端口转发 | `forward -L` / `--socks5` 仅绑定 `127.0.0.1`；`-R` 由 SSH 服务器在远端监听并桥接到固定本地目标（默认绑定 `127.0.0.1`，受服务器策略限制）；转发及 `-R` 监听期间持续占用 DO duration，不自动重连、无后台 daemon、无单独解绑命令 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |

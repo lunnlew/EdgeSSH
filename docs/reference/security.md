@@ -86,16 +86,9 @@ CLI 通用 TCP / SOCKS5 转发使用主 WebSocket 的 `tunnel` 模式：仅已�
 
 CLI 反向转发（`-R`）同样复用主 WebSocket 的 `tunnel` 模式：CLI 发送 `tcp_reverse_open`（校验反向 ID、默认 `127.0.0.1` 的绑定地址、`0..65535` 端口）后，Worker 才向 SSH 服务器发送带回复标志的 `tcpip-forward` 全局请求；服务器成功绑定后记录 `boundPort`，最多 24 个注册。收到的 `forwarded-tcpip` 入站通道按已注册的服务器端口匹配，只有匹配成功且并发通道未达上限才接受并回复 `CHANNEL_OPEN_CONFIRMATION`（接收窗口 256 KiB），否则拒绝；随后 Worker 只把该通道接到 CLI 预先为该注册配置的固定本地目标，客户端连接失败或关闭会发送 `tcp_close` 并关闭对应 SSH 通道。Worker 不会把 `-R` 当作开放代理，也不在本地额外监听端口；远端监听的绑定地址和对外可达性由 SSH 服务器策略（`GatewayPorts` / `PermitListen` / `AllowTcpForwarding`）决定，默认仅请求回环地址。非回环绑定可能把 CLI 本机服务暴露给服务器所在网络，属于管理员显式选择的风险，应仅在可信服务器上使用并限制远端访问范围。
 
-CLI `chmod -r` / `chown -r` 的递归遍历在服务端完成：使用 SFTP `lstat`/目录列表，不跟随符号链接，遇到符号链接/特殊项只跳过并计入 `skipped`；目标根若是符号链接或特殊项直接拒绝，避免递归操作越出目标树或改到链接目标。单次最多 10,000 项、64 层，先完整收集再应用 SETSTAT，超限会在修改前失败；应用顺序为文件 → 子目录由深到浅 → 根目录，尽量减少修改目录权限后无法进入子项的问题。权限位仍限 0..07777、属主仍仅数值 uid/gid；chown 省略一侧时逐项用 `lstat` 补全另一侧而不是跟随链接；递归修改不是事务，执行阶段远端错误可能留下部分已修改项，需要人工核对。网页文件管理器的权限对话框仍只对单一路径调用 `chmod`。
-
 SFTP 元数据操作同样走受控的远端 SFTP 通道：`sftp_chmod` 仅接受整数权限位 0..07777，`sftp_chown` 仅接受两个 32 位数值 uid/gid 并由服务端补全省略项（不解析用户名、不执行 `chown` 命令），`sftp_symlink` 的链接路径与目标都限制 4096 字节并拒绝 NUL，`sftp_stat` 默认 `lstat` 不跟随符号链接，`sftp_statvfs` 只有在 SFTP VERSION 公告 OpenSSH `statvfs` 扩展时才会发送 EXTENDED 请求。网页权限对话框只允许 3–4 位八进制权限位修改文件/目录（不提供符号链接 chmod），CLI `chmod`/`chown` 通过 SFTP SETSTAT 修改属性，是否跟随符号链接由服务器语义决定；实际能否改权限/属主/创建链接仍由远端 SSH 账号和文件系统决定；递归上传、下载和删除不跟随符号链接，避免通过元数据或链接写入目标目录之外。所有 SFTP 响应仍经过 JSON 编码与路径校验，不把远端返回值直接插入 HTML。
 
-CLI `sync push/pull` 在写入前先完整遍历双方目录树并计算计划：递归条目名沿用受控校验，远端/本地目标路径都必须留在指定根目录内（`localPathFor` 检查解析后的绝对路径前缀）；符号链接与特殊文件一律跳过，不跟随；文件与目录类型不一致、特殊项冲突或未使用 `--force` 的变化文件会中止整个同步，**存在冲突时不会写入或删除任何内容**；`--delete` 才删除目标侧多余项，删除本地/远端空目录前会检查是否包含冲突或特殊项；`--dry-run` 不执行写入。push 覆盖仍要求服务器支持 `posix-rename@openssh.com`（OpenSSH），非覆盖上传/下载继续使用临时文件或原子落位避免覆盖刚出现的文件；完成上传/下载后通过 SFTP `SETSTAT` 或本地 `utimes` 同步 mtime，不传输或执行任意命令。同步不是双向合并/事务，失败或删除阶段不会回滚已完成项，需由使用者核对。
-
-CLI 只读查找 `find` 复用同一 SFTP 列表通道：只校验并返回服务器列出的条目元数据，不读取文件内容、不修改远端；条目名称、路径、类型（file/directory/symlink/other）、大小、mtime 与权限均按既有校验解析，`--name` 模式长度上限 128 字节并转义为字面正则，不执行任意代码/正则；符号链接与特殊项只报告、不递归进入，避免目录穿越或环路；单次最多扫描 10,000 项/64 层，遇到服务器截断列表会停止并标记 `truncated: true`，不静默给出完整结果。
-
 CLI 加密备份（`export/import`）在本地处理敏感数据：导出时从受认证的既有 API 获取主机/跳板凭据与密钥链私钥，立即在 CLI 本机以强口令派生密钥（`scrypt N=32768,r=8,p=1`、16 字节盐）并用 `AES-256-GCM`（随机 12 字节 IV、认证 tag、AAD `edgessh-backup:v1`）加密，只有密文写入备份文件（POSIX 0600、临时文件原子 rename）；口令仅来自 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`，不进入 argv、配置、日志、备份文件或网络请求。导入时严格校验 envelope 版本/KDF 参数/密文认证/字段白名单/大小限制/密钥链引用，防止原型污染式字段或缺失 keychain 引用；只通过既有 `/api/keychain` 与 `/api/hosts` 写入，服务端重新校验并用 D1 密钥重新加密；`--dry-run` 不写任何资源。备份文件等同全部主机与密钥链秘密的离线副本，必须使用强口令、与口令分开保管并限制文件权限；弱口令可被离线暴力破解，导入非事务、失败可能部分创建。不会导出 CLI 登录令牌/cookie 或 Durable Object 数据，也不改变单管理员信任边界。
-
 CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签名结果带到 Worker，私钥始终留在用户本机 SSH agent 中，不写入 CLI 配置、D1 或 Worker 内存；Worker 仅发送待签名的 SSH 认证请求数据，CLI 会校验该数据必须是针对当前用户名、所选公钥、`ssh-connection` 和所选算法构造的 `publickey` 认证请求，且只能使用已选择的本机 key 签名（RSA 仅允许 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1）。CLI 不读取目标主机存储的密码/私钥凭据，也不把这些凭据发送给 Worker；ProxyJump 目标主机可用 agent，跳板机各 hop 仍使用其已保存的独立凭据（agent 不用于跳板机 hop），目标凭据与跳板机凭据仍是不同信任边界。agent 签名请求限时 60 秒、数据/签名大小有上限。信任边界仍是用户自己的 EdgeSSH Worker 能够请求该 key 为当前主机的 SSH 用户公钥认证请求签名，因此只应对可信站点使用 `--agent`；本机 agent 的解锁、key 权限与用户确认由用户的 SSH agent 管理。
 
 ## 会话边界

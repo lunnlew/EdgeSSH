@@ -42,11 +42,6 @@ test('setstat sends SETSTAT path and attributes and surfaces status failures', a
     assert.deepEqual(sent[1], frame(9, uint32(2), text('/tmp/file'), uint32(0x02), uint32(1000), uint32(1001)));
     client.feed(status(2, 3, 'Permission denied'));
     await assert.rejects(ownership, (error: unknown) => error instanceof SFTPStatusError && error.code === 3);
-
-    const times = client.setstat('/tmp/file', { atime: 111, mtime: 222 });
-    assert.deepEqual(sent[2], frame(9, uint32(3), text('/tmp/file'), uint32(0x08), uint32(111), uint32(222)));
-    client.feed(status(3));
-    await times;
   } finally { client.dispose(); }
 });
 
