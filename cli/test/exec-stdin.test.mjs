@@ -118,7 +118,7 @@ test('execute streams --stdin-file and reports local read errors', async () => {
     assert.equal(code, 0);
     assert.equal(Buffer.concat(channel.sent.filter(Buffer.isBuffer)).equals(input), true);
     const missing = new FakeChannel();
-    await assert.rejects(execute(missing, { ...baseOptions, 'stdin-file': join(directory, 'missing') }, { stdin: Readable.from([]), stdout: sink(), stderr: sink() }), /ENOENT/);
+    await assert.rejects(execute(missing, { ...baseOptions, 'stdin-file': join(directory, 'missing') }, { stdin: Readable.from([]), stdout: sink(), stderr: sink() }), error => error.code === 'ENOENT' && error.kind === 'usage');
     assert.equal(missing.closed, true);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
@@ -128,7 +128,7 @@ test('execute rejects stdin beyond the 16 MiB limit', async () => {
   const channel = new FakeChannel();
   await assert.rejects(execute(channel, { ...baseOptions, stdin: true }, {
     stdin: Readable.from([input]), stdout: sink(), stderr: sink(),
-  }), /Standard input exceeds 16 MiB limit/);
+  }), error => error.kind === 'usage' && /Standard input exceeds 16 MiB limit/.test(error.message));
   assert.equal(channel.inputBytes, 16 * 1024 * 1024);
   assert.equal(channel.closed, true);
 });

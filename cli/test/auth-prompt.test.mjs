@@ -71,11 +71,11 @@ test('non-interactive CLI modes and non-TTY streams fail before reading input', 
   const channel = fakeChannel();
   await assert.rejects(
     answerAuthPrompt(channel, challenge, 'exec', host, undefined, { stdin, stderr }),
-    /Interactive SSH authentication is required by internal; use "edgessh connect" in a terminal or the web terminal/,
+    error => error.kind === 'auth' && /Interactive SSH authentication is required by internal; use "edgessh connect" in a terminal or the web terminal/.test(error.message),
   );
   await assert.rejects(
     answerAuthPrompt(channel, challenge, undefined, host, undefined, { stdin: { isTTY: false }, stderr: fakeStderr(false) }),
-    /Interactive SSH authentication is required by internal/,
+    error => error.kind === 'auth' && /Interactive SSH authentication is required by internal/.test(error.message),
   );
   assert.equal(channel.sent.length, 0);
   assert.equal(stdin.listenerCount('data'), 0);

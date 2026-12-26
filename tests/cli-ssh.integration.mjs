@@ -93,7 +93,10 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(JSON.parse(result.stdout).hosts.length, 1); assert.ok(!result.stdout.includes('PRIVATE KEY'));
     });
     await t.test('unknown host fails; explicit first trust then persists', async () => {
-      const first = await cli('exec', 'fixture', '--json', '--', 'true'); assert.equal(first.code, 1); assert.match(first.stderr, /Unknown host key/);
+      const first = await cli('exec', 'fixture', '--json', '--', 'true');
+      assert.equal(first.code, 3); assert.equal(first.stdout, '');
+      const firstError = JSON.parse(first.stderr);
+      assert.equal(firstError.kind, 'auth'); assert.match(firstError.error, /Unknown host key/);
       const result = await cli('exec', 'fixture', '--json', '--accept-new', '--', 'printf hello; printf problem >&2; exit 7');
       assert.equal(result.code, 7, result.stderr);
       assert.deepEqual(JSON.parse(result.stdout), { stdout: 'hello', stderr: 'problem', exitCode: 7, signal: null });
@@ -120,9 +123,9 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(result.code, 0, result.stderr);
       assert.equal(JSON.parse(result.stdout).stdout, 'AAAA');
       const conflict = await cli('exec', 'fixture', '--stdin', '--stdin-file', source, '--', 'true');
-      assert.equal(conflict.code, 1); assert.match(conflict.stderr, /not both/);
+      assert.equal(conflict.code, 2); assert.match(conflict.stderr, /^edgessh: \[usage\] /); assert.match(conflict.stderr, /not both/);
       const wrong = await cli('ls', 'fixture', '--stdin');
-      assert.equal(wrong.code, 1); assert.match(wrong.stderr, /only valid with exec/);
+      assert.equal(wrong.code, 2); assert.match(wrong.stderr, /^edgessh: \[usage\] /); assert.match(wrong.stderr, /only valid with exec/);
     });
     await t.test('get writes raw bytes to stdout without local files or JSON output', async () => {
       const remote = join(directory, 'stdout-source.bin');
@@ -134,13 +137,19 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(result.stderr, '');
       assert.deepEqual(result.stdoutBytes, content);
       result = await cli('get', 'fixture', remote, '-', '--json');
-      assert.equal(result.code, 1); assert.match(result.stderr, /--json/);
+      assert.equal(result.code, 2); assert.equal(result.stdout, '');
+      const stdoutJsonError = JSON.parse(result.stderr);
+      assert.equal(stdoutJsonError.kind, 'usage'); assert.match(stdoutJsonError.error, /--json/);
       result = await cli('get', 'fixture', remote, '-', '--force');
-      assert.equal(result.code, 1); assert.match(result.stderr, /--force/);
+      assert.equal(result.code, 2); assert.match(result.stderr, /^edgessh: \[usage\] /); assert.match(result.stderr, /--force/);
       result = await runCli(['get', 'fixture', join(directory, 'missing.bin'), '-']);
-      assert.equal(result.code, 1);
+      assert.equal(result.code, 5);
       assert.equal(result.stdoutBytes.length, 0);
-      assert.ok(result.stderr.length > 0);
+      assert.match(result.stderr, /^edgessh: \[transfer\] /);
+      result = await cli('get', 'fixture', join(directory, 'missing.bin'), join(directory, 'missing-out.bin'), '--json');
+      assert.equal(result.code, 5); assert.equal(result.stdout, '');
+      const missingError = JSON.parse(result.stderr);
+      assert.equal(missingError.kind, 'transfer'); assert.ok(missingError.error.length > 0);
     });
     await t.test('binary file round trip, directory operations and overwrite protection', async () => {
       const remoteDir = join(directory, 'remote folder');
@@ -152,11 +161,11 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('put', 'fixture', source, remote); assert.equal(result.code, 0, result.stderr);
       result = await cli('ls', 'fixture', remoteDir); assert.equal(result.code, 0, result.stderr); assert.ok(result.stdout.includes('file.bin'));
       result = await cli('get', 'fixture', remote, destination); assert.equal(result.code, 0, result.stderr); assert.deepEqual(await readFile(destination), content);
-      result = await cli('get', 'fixture', remote, destination); assert.equal(result.code, 1); assert.deepEqual(await readFile(destination), content);
-      result = await cli('put', 'fixture', source, remote); assert.equal(result.code, 1);
+      result = await cli('get', 'fixture', remote, destination); assert.equal(result.code, 5); assert.match(result.stderr, /^edgessh: \[transfer\] /); assert.deepEqual(await readFile(destination), content);
+      result = await cli('put', 'fixture', source, remote); assert.equal(result.code, 5); assert.match(result.stderr, /^edgessh: \[transfer\] /);
       await writeFile(source, 'replacement');
       // ssh2 测试服务不公告原子覆盖扩展，拒绝后必须保留原文件。
-      result = await cli('put', 'fixture', source, remote, '--force'); assert.equal(result.code, 1); assert.match(result.stderr, /atomic overwrite/);
+      result = await cli('put', 'fixture', source, remote, '--force'); assert.equal(result.code, 5); assert.match(result.stderr, /^edgessh: \[transfer\] /); assert.match(result.stderr, /atomic overwrite/);
       result = await cli('get', 'fixture', remote, destination, '--force'); assert.equal(result.code, 0, result.stderr); assert.deepEqual(await readFile(destination), content);
       const moved = join(remoteDir, 'moved');
       result = await cli('mv', 'fixture', remote, moved); assert.equal(result.code, 0, result.stderr);
@@ -209,16 +218,19 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal((await stat(localLink)).mode & 0o777, 0o755 & ~umask & 0o777);
 
       result = await cli('get', 'fixture', remote, existing);
-      assert.equal(result.code, 1);
+      assert.equal(result.code, 5);
+      assert.match(result.stderr, /^edgessh: \[transfer\] /);
       assert.match(result.stderr, /already exists; use --force/);
 
       const remoteDir = join(directory, 'mode-dir');
       await mkdir(remoteDir);
       result = await cli('get', 'fixture', remoteDir, join(directory, 'mode-dir-out'));
-      assert.equal(result.code, 1);
+      assert.equal(result.code, 5);
+      assert.match(result.stderr, /^edgessh: \[transfer\] /);
       assert.match(result.stderr, /not a regular file/);
       result = await cli('put', 'fixture', remoteDir, join(directory, 'mode-dir-remote'));
-      assert.equal(result.code, 1);
+      assert.equal(result.code, 5);
+      assert.match(result.stderr, /^edgessh: \[transfer\] /);
       assert.match(result.stderr, /Local path is a directory/);
 
       const remoteTarget = join(directory, 'mode-remote-target.txt');
@@ -226,7 +238,8 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       const remoteLink = join(directory, 'mode-remote-link.txt');
       await symlink(remoteTarget, remoteLink);
       result = await cli('put', 'fixture', source, remoteLink, '--force');
-      assert.equal(result.code, 1);
+      assert.equal(result.code, 5);
+      assert.match(result.stderr, /^edgessh: \[transfer\] /);
       assert.match(result.stderr, /symbolic link/);
       assert.equal(await readFile(remoteTarget, 'utf8'), 'target');
 
@@ -303,8 +316,9 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
         const config = await readFile(environment.EDGESSH_CONFIG, 'utf8');
         assert.ok(!config.includes('PRIVATE KEY'));
         result = await cli('exec', 'fixture', '--agent', '--agent-socket', agentPath, '--json', '--', 'true');
-        assert.equal(result.code, 1);
-        assert.match(result.stderr, /multiple identities/);
+        assert.equal(result.code, 3); assert.equal(result.stdout, '');
+        const agentError = JSON.parse(result.stderr);
+        assert.equal(agentError.kind, 'auth'); assert.match(agentError.error, /multiple identities/);
       } finally {
         for (const socket of agentSockets) socket.destroy();
         await new Promise(resolve => agentServer.close(resolve));
@@ -312,13 +326,21 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       }
     });
     await t.test('timeout and output cap fail and release the SSH socket', async () => {
-      const timeout = await cli('exec', 'fixture', '--json', '--timeout', '1', '--', 'sleep 10'); assert.equal(timeout.code, 1); assert.match(timeout.stderr, /timed out/);
+      const timeout = await cli('exec', 'fixture', '--json', '--timeout', '1', '--', 'sleep 10');
+      assert.equal(timeout.code, 4); assert.equal(timeout.stdout, '');
+      const timeoutError = JSON.parse(timeout.stderr);
+      assert.equal(timeoutError.kind, 'remote'); assert.match(timeoutError.error, /timed out/);
       const stdinTimeout = await Promise.race([
         runCli(['exec', 'fixture', '--json', '--timeout', '1', '--stdin', '--', 'sleep 10']),
         new Promise((_, reject) => setTimeout(() => reject(new Error('CLI did not stop reading stdin after timeout')), 5000).unref()),
       ]);
-      assert.equal(stdinTimeout.code, 1); assert.match(stdinTimeout.stderr, /timed out/);
-      const output = await cli('exec', 'fixture', '--json', '--max-output', '10', '--', 'printf 12345678901'); assert.equal(output.code, 1); assert.match(output.stderr, /output limit/);
+      assert.equal(stdinTimeout.code, 4); assert.equal(stdinTimeout.stdout, '');
+      const stdinTimeoutError = JSON.parse(stdinTimeout.stderr);
+      assert.equal(stdinTimeoutError.kind, 'remote'); assert.match(stdinTimeoutError.error, /timed out/);
+      const output = await cli('exec', 'fixture', '--json', '--max-output', '10', '--', 'printf 12345678901');
+      assert.equal(output.code, 4); assert.equal(output.stdout, '');
+      const outputError = JSON.parse(output.stderr);
+      assert.equal(outputError.kind, 'remote'); assert.match(outputError.error, /output limit/);
     });
     await t.test('SIGTERM releases the active SSH socket', async () => {
       const child = spawn(process.execPath, [join(root, 'cli/bin.mjs'), '--url', origin, 'exec', 'fixture', '--json', '--', 'sleep 10'], { env: environment });
@@ -334,7 +356,10 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       const config = JSON.parse(await readFile(environment.EDGESSH_CONFIG, 'utf8'));
       config.knownHosts[`${origin}|127.0.0.1:${sshPort}`] = `SHA256:${'A'.repeat(43)}`;
       await writeFile(environment.EDGESSH_CONFIG, JSON.stringify(config));
-      const result = await cli('exec', 'fixture', '--json', '--accept-new', '--', 'true'); assert.equal(result.code, 1); assert.match(result.stderr, /Host key changed/);
+      const result = await cli('exec', 'fixture', '--json', '--accept-new', '--', 'true');
+      assert.equal(result.code, 3); assert.equal(result.stdout, '');
+      const changedError = JSON.parse(result.stderr);
+      assert.equal(changedError.kind, 'auth'); assert.match(changedError.error, /Host key changed/);
     });
   } finally {
     for (const socket of wss.clients) socket.terminate();

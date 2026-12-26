@@ -1,5 +1,6 @@
 import { createConnection } from 'node:net';
 import { createHash } from 'node:crypto';
+import { cliError, withErrorKind } from './errors.mjs';
 
 export const SUPPORTED_AGENT_KEY_TYPES = new Set([
   'ssh-ed25519',
@@ -203,7 +204,7 @@ export function defaultAgentPath() {
 
 export async function openAgentIdentity(options = {}) {
   const socketPath = options.agentSocket !== undefined ? options.agentSocket : defaultAgentPath();
-  if (!socketPath) throw new Error('SSH_AUTH_SOCK is not set; pass --agent-socket <path>');
+  if (!socketPath) throw cliError('auth', 'SSH_AUTH_SOCK is not set; pass --agent-socket <path>');
   const client = new AgentClient(socketPath);
   try {
     await client.connect();
@@ -230,7 +231,7 @@ export async function openAgentIdentity(options = {}) {
     };
   } catch (error) {
     client.close();
-    throw error;
+    throw withErrorKind(error, 'auth');
   }
 }
 

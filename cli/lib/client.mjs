@@ -1,12 +1,31 @@
 import WebSocket from 'ws';
 import http from 'node:http';
 import https from 'node:https';
+import { cliError, withErrorKind } from './errors.mjs';
 
 /** 网络/WebSocket 传输中断可重新连接后继续；协议错误与认证失败不重试。 */
 function retryableError(message) {
-  const error = new Error(message);
-  error.retryable = true;
-  return error;
+  return cliError('remote', message, { retryable: true });
+}
+
+/** 将服务端 error/sftp_error 帧转为带分类和原始细节的 Error。 */
+export function messageError(message) {
+  const text = typeof message.message === 'string' && message.message ? message.message : 'EdgeSSH operation failed';
+  if (message.type === 'sftp_error') {
+    return cliError('remote', text, {
+      sftp: true,
+      ...(typeof message.operation === 'string' ? { operation: message.operation } : {}),
+      ...(message.code === undefined ? {} : { code: message.code }),
+      ...(message.reason === undefined ? {} : { reason: message.reason }),
+      ...(message.conflict === true ? { conflict: true } : {}),
+    });
+  }
+  // 后端仅在不可重试（认证/密钥交换缺陷）时发送 retryable:false；缺省表示可重连重试。
+  const retryable = message.retryable !== false;
+  return cliError(retryable ? 'remote' : 'auth', text, {
+    ...(typeof message.event === 'string' ? { event: message.event } : {}),
+    retryable,
+  });
 }
 
 export class Channel {
@@ -19,18 +38,18 @@ export class Channel {
     ws.on('message', (data, binary) => {
       let value;
       try { value = binary ? Buffer.from(data) : JSON.parse(data.toString()); }
-      catch { this.fail(new Error('Invalid EdgeSSH WebSocket message')); this.close(); return; }
+      catch { this.fail(cliError('remote', 'Invalid EdgeSSH WebSocket message')); this.close(); return; }
       if (this.waiter) { const waiter = this.waiter; this.waiter = null; waiter.resolve(value); }
       else {
         this.bytes += data.length;
-        if (this.bytes > 32 * 1024 * 1024) { this.fail(new Error('WebSocket receive buffer exceeded')); this.close(); }
+        if (this.bytes > 32 * 1024 * 1024) { this.fail(cliError('remote', 'WebSocket receive buffer exceeded')); this.close(); }
         else { this.queue.push({ value, size: data.length }); if (this.bytes > 4 * 1024 * 1024) ws.pause(); }
       }
     });
     ws.on('error', () => this.fail(retryableError('WebSocket transport failed')));
     ws.on('unexpected-response', (_request, response) => {
       response.resume();
-      this.fail(new Error(`WebSocket authentication/upgrade failed (HTTP ${response.statusCode}); run edgessh login if expired`));
+      this.fail(cliError('auth', `WebSocket authentication/upgrade failed (HTTP ${response.statusCode}); run edgessh login if expired`));
       ws.terminate();
     });
     ws.on('close', code => { clearInterval(this.heartbeat); signal?.removeEventListener('abort', this.abort); this.fail(retryableError(`Connection closed before completion (${code})`)); });
@@ -68,7 +87,7 @@ export class Channel {
   async until(type, onMessage, accept) {
     for (;;) {
       const message = await this.next();
-      if (message.type === 'error' || message.type === 'sftp_error') throw new Error(message.message || 'EdgeSSH operation failed');
+      if (message.type === 'error' || message.type === 'sftp_error') throw messageError(message);
       if (message.type === type && (!accept || accept(message))) return message;
       await onMessage?.(message);
     }
@@ -84,33 +103,48 @@ export class Client {
     this.channels = [];
   }
   async request(path, body) {
-    const response = await fetch(`${this.origin}${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(15_000)]),
-    });
+    let response;
+    try {
+      response = await fetch(`${this.origin}${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(15_000)]),
+      });
+    } catch (error) {
+      // 超时/中断由调用方的信号处理决定最终退出码；网络失败仍归为 remote。
+      throw withErrorKind(error, 'remote');
+    }
     if (response.status >= 300 && response.status < 400 || response.status === 401 || response.status === 403) {
       await response.body?.cancel();
-      throw new Error('Login is required or expired; run edgessh login --url <site>');
+      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
     }
-    if (!response.headers.get('content-type')?.includes('application/json')) { await response.body?.cancel(); throw new Error('Expected an EdgeSSH JSON response; check the site URL and login mode'); }
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    if (!response.headers.get('content-type')?.includes('application/json')) { await response.body?.cancel(); throw cliError('remote', 'Expected an EdgeSSH JSON response; check the site URL and login mode'); }
+    let result;
+    try { result = await response.json(); }
+    catch (error) { throw withErrorKind(error, 'remote'); }
+    if (!response.ok) throw cliError('remote', result.error || `HTTP ${response.status}`);
     return result;
   }
   async open(path) {
-    const url = new URL(path, this.origin);
-    if (url.origin !== this.origin || !['/api/ssh', '/api/sftp'].includes(url.pathname)) throw new Error('Invalid WebSocket attachment URL');
+    let url;
+    try { url = new URL(path, this.origin); }
+    catch (error) { throw withErrorKind(error, 'remote'); }
+    if (url.origin !== this.origin || !['/api/ssh', '/api/sftp'].includes(url.pathname)) throw cliError('remote', 'Invalid WebSocket attachment URL');
     // ws 自带 createConnection；显式使用全局 Agent，才能沿用 Node 配置的环境代理。
     const agent = url.protocol === 'https:' ? https.globalAgent : http.globalAgent;
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(url, { agent, headers: this.headers, followRedirects: false, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
+    let ws;
+    try {
+      ws = new WebSocket(url, { agent, headers: this.headers, followRedirects: false, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
+    } catch (error) {
+      throw withErrorKind(error, 'remote');
+    }
     const channel = new Channel(ws, this.signal);
     this.channels.push(channel);
     await new Promise((resolve, reject) => {
       const opened = () => { cleanup(); resolve(); };
-      const error = () => { cleanup(); reject(channel.failure || new Error('WebSocket connection failed')); };
+      const error = () => { cleanup(); reject(channel.failure || cliError('remote', 'WebSocket connection failed')); };
       const cleanup = () => { ws.off('open', opened); ws.off('error', error); ws.off('close', error); };
       ws.once('open', opened); ws.once('error', error); ws.once('close', error);
     });

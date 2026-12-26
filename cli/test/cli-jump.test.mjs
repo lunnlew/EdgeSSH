@@ -203,7 +203,7 @@ test('non-interactive CLI operations reject keyboard-interactive prompts with ac
     const host = (await client.request('/api/hosts')).hosts[0];
     await assert.rejects(
       connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname'),
-      /Interactive SSH authentication is required by internal; use "edgessh connect" in a terminal or the web terminal/,
+      error => error.kind === 'auth' && /Interactive SSH authentication is required by internal; use "edgessh connect" in a terminal or the web terminal/.test(error.message),
     );
     client.close();
   }, { authPrompt: true });
@@ -215,7 +215,7 @@ test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
     const host = (await client.request('/api/hosts')).hosts[0];
     await assert.rejects(
       connect(client, host, { timeout: 10, 'jump-fingerprint': `SHA256:${'C'.repeat(43)}`, 'accept-new': true }, 'exec', 'hostname'),
-      /Host key changed for 跳板机/,
+      error => error.kind === 'auth' && /Host key changed for 跳板机/.test(error.message),
     );
     client.close();
   });

@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.18.0 或更新版本同步更新（新增 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级；`--stdin`/`--stdin-file` 需要新版服务端，`get ... -` 标准输出由 CLI 0.19.0 起提供，单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）。
+服务端须与 CLI 0.18.0 或更新版本同步更新（新增 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级；`--stdin`/`--stdin-file` 需要新版服务端，`get ... -` 标准输出由 CLI 0.19.0 起提供，单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供（旧服务端缺少 `retryable:false` 标记时，部分 SSH 认证/密钥交换错误可能归为 `remote`）。
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -56,7 +56,18 @@ edgessh rmdir "日本服务器" /opt/app/new-directory
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
 ```
 
-CLI 进程退出码跟随远端命令（0..255）；SSH 未提供退出码、收到退出信号或超出该范围时进程返回 255。JSON 中保留远端数值以供诊断。CLI/认证/超时/输出限制错误返回 1，错误写到 stderr；`--json` 时 stderr 为 `{"error":"..."}`。SIGINT/SIGTERM 返回 130/143。主机列表、文件列表和文件操作结果始终是 JSON。
+CLI 进程退出码与错误输出约定：
+
+- `exec` 进程退出码跟随远端命令（0..255）；SSH 未提供退出码、收到远端信号或超出该范围时进程返回 255（JSON 中保留远端数值以供诊断）。远端命令非零退出仍是命令结果：不写 `edgessh:` 错误行，`--json` 时 stdout 仍输出完整结果对象。`connect` 正常结束返回 0。
+- CLI 自身失败按类别返回固定退出码，错误只写 stderr：
+  - `2`（`usage`）：命令/参数/互斥选项或本地前置条件错误，包括本地配置/备份文件、`--stdin-file` 读取失败、stdin 超过 16 MiB 等。
+  - `3`（`auth`）：登录或令牌失效/过期、主机指纹未知或变化、SSH 认证失败、非交互命令遇到 MFA/keyboard-interactive、SSH Agent 选择或签名失败。
+  - `4`（`remote`）：EdgeSSH HTTP/WebSocket 服务异常、远端 SSH 会话/命令执行超时或输出上限、`ls`/`mkdir`/`mv`/`rm`/`rmdir` 等远端操作失败。
+  - `5`（`transfer`）：`get`/`put` 的文件检查、覆盖冲突、权限应用、SFTP 传输错误或续传重试耗尽；传输命令中的服务端 API 错误仍为 `4`，认证错误仍为 `3`。
+  - `exec` 的远端退出码范围是 0..255，可能与 CLI 类别码 2/3/4/5 重合；可用 stderr 是否出现 `edgessh: [kind]` / `--json` 时 stderr 是否有错误对象，以及 `--json` 时 stdout 是否输出完整结果对象来区分（本地失败时 stdout 为空，远端非零退出仍有结果对象）。
+- `--json` 时 CLI 自身错误在 stderr 输出单行 `{"error":"...","kind":"usage|auth|remote|transfer"}`；不带 `--json` 时为 `edgessh: [kind] ...`。`get ... -` 的 stdout 只写文件字节，CLI 错误仍只写 stderr。
+- stdout 只承载命令结果或远程命令输出；进度、登录浏览器 URL、传输重试提示和错误只写 stderr（`--json` 时省略传输重试提示）。`exec` 不用 `--json` 时远端 stdout/stderr 分别透传；`exec --json` 仅在远端命令结束并取得退出状态后一次性写结果对象，本地失败时不写结果对象，非 `--json` 时错误前可能已有部分远端 stdout，需以退出码判断。
+- 除 `login` 的浏览器流程与交互式 `connect` 外，非交互命令不会等待终端输入；SSH 认证提示会直接以 `auth` 错误失败并提示改用 `connect` 或网页终端。SIGINT/SIGTERM 返回 130/143，并关闭本地连接。主机列表、文件列表和文件操作成功结果始终是 JSON。
 
 ## 加密备份与恢复（export/import）
 
@@ -188,6 +199,6 @@ npm run build:web
 npx wrangler deploy --dry-run
 ```
 
-`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
+`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
 生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 `stdin`、二进制输入帧、`exec_eof`/`exec_input_ack`、`agent_sign`/`agent_sign_response` 认证控制消息与 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等），不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。

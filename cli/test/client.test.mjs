@@ -8,7 +8,7 @@ import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { Client } from '../lib/client.mjs';
+import { Client, messageError } from '../lib/client.mjs';
 import { siteOrigin } from '../lib/config.mjs';
 
 async function server(handler, run) {
@@ -20,7 +20,7 @@ async function server(handler, run) {
 test('only HTTPS origins and loopback development URLs are accepted', () => {
   assert.equal(siteOrigin('https://ssh.example.com'), 'https://ssh.example.com');
   assert.equal(siteOrigin('http://localhost:8787'), 'http://localhost:8787');
-  for (const value of ['http://example.com', 'https://user:secret@example.com', 'https://example.com/path', 'https://example.com/?token=secret']) assert.throws(() => siteOrigin(value));
+  for (const value of ['http://example.com', 'https://user:secret@example.com', 'https://example.com/path', 'https://example.com/?token=secret']) assert.throws(() => siteOrigin(value), error => error.kind === 'usage');
 });
 test('Access HTTP redirects are refused and credentials never follow them', async () => {
   let redirected = false;
@@ -32,6 +32,34 @@ test('Access HTTP redirects are refused and credentials never follow them', asyn
     await assert.rejects(client.request('/api/hosts'), /login/);
   });
   assert.equal(redirected, false);
+});
+test('HTTP and server error frames preserve auth/remote/transfer classification details', async () => {
+  const auth = messageError({ type: 'error', event: 'read_error', message: 'SSH authentication failed', retryable: false });
+  assert.equal(auth.kind, 'auth');
+  assert.equal(auth.retryable, false);
+  assert.equal(auth.event, 'read_error');
+  const remote = messageError({ type: 'error', event: 'session_timeout', message: 'CLI session timed out' });
+  assert.equal(remote.kind, 'remote');
+  assert.equal(remote.retryable, true);
+  assert.equal(remote.event, 'session_timeout');
+  const sftp = messageError({ type: 'sftp_error', operation: 'upload', message: 'Permission denied', code: 3, reason: 'denied', conflict: true });
+  assert.equal(sftp.kind, 'remote');
+  assert.equal(sftp.sftp, true);
+  assert.equal(sftp.operation, 'upload');
+  assert.equal(sftp.code, 3);
+  assert.equal(sftp.reason, 'denied');
+  assert.equal(sftp.conflict, true);
+
+  await server((request, response) => {
+    if (request.url === '/login') { response.writeHead(401); response.end(); }
+    else if (request.url === '/failed') { response.writeHead(500, { 'content-type': 'application/json' }); response.end('{"error":"backend exploded"}'); }
+    else { response.writeHead(200, { 'content-type': 'text/plain' }); response.end('not json'); }
+  }, async origin => {
+    const client = new Client(origin, 'test.token.signature', new AbortController().signal);
+    await assert.rejects(client.request('/login'), error => error.kind === 'auth' && /Login is required/.test(error.message));
+    await assert.rejects(client.request('/failed'), error => error.kind === 'remote' && error.message === 'backend exploded');
+    await assert.rejects(client.request('/text'), error => error.kind === 'remote' && /JSON response/.test(error.message));
+  });
 });
 test('Access credentials and Origin are attached to JSON requests', async () => {
   await server((request, response) => {
@@ -45,6 +73,17 @@ test('Access credentials and Origin are attached to JSON requests', async () => 
     assert.deepEqual(await client.request('/api/session', {}), { ticket: 'fixture' });
     await assert.rejects(client.open('https://evil.example.com/api/sftp'), /Invalid WebSocket/);
   });
+});
+test('WebSocket authentication/upgrade failure is classified as auth', async () => {
+  const listener = createServer((_request, response) => { response.writeHead(403); response.end(); });
+  listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  const client = new Client(`http://127.0.0.1:${listener.address().port}`, 'test.token.signature', new AbortController().signal);
+  try {
+    await assert.rejects(client.open('/api/ssh'), error => error.kind === 'auth' && /HTTP 403/.test(error.message));
+  } finally {
+    client.close();
+    await new Promise(resolve => listener.close(resolve));
+  }
 });
 for (const [protocol, agent] of [['http', http.globalAgent], ['https', https.globalAgent]]) {
   test(`${protocol} WebSocket uses the configured global Agent`, async () => {

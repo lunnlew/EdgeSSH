@@ -95,10 +95,16 @@ edgessh exec HOST_ID --json --stdin-file ./input.tar -- 'tar -tzf -'
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
 ```
 
-- CLI 进程退出码跟随远端命令（0..255）；缺失 SSH 退出码或收到远端信号时返回 255。
-- CLI、认证、超时和输出上限错误返回 1；`--json` 时 stderr 为 `{"error":"..."}`。
-- `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。
-- SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
+CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`）示例：
+
+```json
+{"error":"Login is required or expired; run edgessh login --url <site>","kind":"auth"}
+```
+
+- CLI 进程退出码跟随远端命令（0..255）；缺失 SSH 退出码或收到远端信号时返回 255。远程命令非零退出仍输出完整结果对象，不写 `edgessh:` 错误行。
+- CLI 自身失败按类别返回固定退出码并只写 stderr：`2`（`usage`，参数/本地输入错误，含本地 stdin 文件读取失败、stdin 超过 16 MiB）、`3`（`auth`，登录/令牌失效、主机指纹未知或变化、SSH 认证失败、非交互 MFA、agent 选择/签名失败）、`4`（`remote`，服务/远端会话/`exec` 超时或输出上限/远端文件操作失败）、`5`（`transfer`，`get`/`put` 的文件检查、覆盖冲突、权限、SFTP 传输或重试耗尽）。`--json` 时 stderr 为 `{"error":"...","kind":"usage|auth|remote|transfer"}`。
+- `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
+- 除 `login` 与交互式 `connect` 外，非交互命令不会提示读取终端输入；SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
 ### 主机库加密备份（export/import）
 

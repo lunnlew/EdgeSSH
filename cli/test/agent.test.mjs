@@ -125,7 +125,7 @@ test('openAgentIdentity validates identity selection and socket errors', async (
   const firstBlob = keyBlob();
   const secondBlob = Buffer.concat([sshString(ED25519), Buffer.alloc(32, 2)]);
   const multiple = await createFakeAgent(t, { identities: [{ blob: firstBlob, comment: 'first' }, { blob: secondBlob, comment: 'second' }] });
-  await assert.rejects(openAgentIdentity({ agentSocket: multiple.path }), /multiple identities.*--agent-key/);
+  await assert.rejects(openAgentIdentity({ agentSocket: multiple.path }), error => error.kind === 'auth' && /multiple identities.*--agent-key/.test(error.message));
   const first = await openAgentIdentity({ agentSocket: multiple.path, agentKey: agentKeyFingerprint(firstBlob) });
   assert.equal(first.publicKey, firstBlob.toString('base64'));
   assert.equal(first.comment, 'first');
@@ -144,5 +144,5 @@ test('openAgentIdentity validates identity selection and socket errors', async (
     ? `\\\\.\\pipe\\edgessh-missing-${process.pid}-${sequence}`
     : join(tmpdir(), `edgessh-missing-${process.pid}-${sequence}`);
   await assert.rejects(openAgentIdentity({ agentSocket: missingPath }), /connect|ENOENT|timed out/);
-  await assert.rejects(openAgentIdentity({ agentSocket: '' }), /Invalid SSH agent socket path|SSH_AUTH_SOCK/);
+  await assert.rejects(openAgentIdentity({ agentSocket: '' }), error => error.kind === 'auth' && /Invalid SSH agent socket path|SSH_AUTH_SOCK/.test(error.message));
 });

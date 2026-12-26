@@ -106,7 +106,15 @@ https://ssh.example.com/api/auth/me
 - 准备一个二进制测试文件，使用 `edgessh exec HOST_ID --json --stdin-file ./input.bin -- 'sha256sum'`，确认远端哈希与本地一致；`--stdin` 与 `--stdin-file` 同时使用或用于非 `exec` 命令时应报错。
 - 远端命令提前退出（如 `head -c 4`）时不应卡住读取本地输入；超过 16 MiB 的输入应明确失败而不是截断后成功。
 
-## 11. 清理测试数据
+## 11. CLI 错误分类与输出
+
+- 运行无效选项（如 `edgessh exec HOST_ID --stdin --stdin-file x -- true`），确认退出码为 `2`、stderr 以 `edgessh: [usage]` 开头；加 `--json` 时 stderr 为 `{"error":"...","kind":"usage"}`。
+- 使用未知/变化的主机指纹或触发登录失效，确认退出码为 `3`、类别为 `auth`；在无 TTY 环境对需要 MFA 的主机执行 `exec` 应直接失败，不等待输入。
+- 使用不存在的远端文件执行 `get` 或本地覆盖冲突执行 `put`，确认退出码为 `5`、类别为 `transfer` 且 stdout 保持为空；`get ... -` 只写文件字节，不混入 JSON 错误。
+- 运行超时或触发 `--max-output` 的 `exec --json`，确认退出码为 `4`、类别为 `remote` 且 stdout 为空；正常远端退出码（例如 `exit 7`）仍为 `7` 并输出结果对象。
+- 确认错误、传输重试提示和登录浏览器 URL 只出现在 stderr；需要交互认证时使用 `connect`。
+
+## 12. 清理测试数据
 
 删除本次创建的临时主机记录和目标服务器上的测试文件。不要清空整个 D1，也不要删除 `d1_migrations` 表。
 

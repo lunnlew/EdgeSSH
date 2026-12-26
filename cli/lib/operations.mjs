@@ -5,6 +5,8 @@ import { once } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 import { loadConfig, saveConfig } from './config.mjs';
 import { agentSignFlags, SUPPORTED_AGENT_KEY_TYPES } from './agent.mjs';
+import { messageError } from './client.mjs';
+import { cliError, hasErrorKind, usageError, withErrorKind } from './errors.mjs';
 
 function safePromptText(value) {
   return String(value)
@@ -80,6 +82,14 @@ function readPromptLine(label, echo, stdin, stderr) {
 }
 
 export async function answerAuthPrompt(channel, message, mode, host, jump, io = {}) {
+  try {
+    return await answerAuthPromptImpl(channel, message, mode, host, jump, io);
+  } catch (error) {
+    throw withErrorKind(error, 'auth');
+  }
+}
+
+async function answerAuthPromptImpl(channel, message, mode, host, jump, io = {}) {
   const stdin = io.stdin ?? process.stdin;
   const stderr = io.stderr ?? process.stderr;
   const challenge = validateAuthPrompt(message);
@@ -103,7 +113,7 @@ export async function hostByName(client, selector) {
   const { hosts } = await client.request('/api/hosts');
   const exact = hosts.find(host => host.id === selector);
   const matches = exact ? [exact] : hosts.filter(host => host.name === selector);
-  if (matches.length !== 1) throw new Error(matches.length ? 'Host name is ambiguous; use its ID' : `Host not found: ${selector}`);
+  if (matches.length !== 1) throw usageError(matches.length ? 'Host name is ambiguous; use its ID' : `Host not found: ${selector}`);
   return matches[0];
 }
 
@@ -229,7 +239,7 @@ export async function connect(client, host, options, mode, command, agentIdentit
     const knownKey = isJump ? jumpEntry?.knownKey : key;
     const verifiedByCertificate = message.verifiedBy === 'certificate';
     if (expected && message.fingerprint !== expected || message.expectedFingerprint && message.expectedFingerprint !== message.fingerprint) {
-      throw new Error(`Host key changed for ${label}: ${message.fingerprint}`);
+      throw cliError('auth', `Host key changed for ${label}: ${message.fingerprint}`);
     }
     if (!expected && !options['accept-new'] && !verifiedByCertificate) {
       const guidance = isJump
@@ -237,7 +247,7 @@ export async function connect(client, host, options, mode, command, agentIdentit
           ? 'Verify it and pass --jump-fingerprint <SHA256:...>, or explicitly use --accept-new'
           : 'Verify it and save its fingerprint in the host configuration, or explicitly use --accept-new')
         : 'Verify it and pass --fingerprint <SHA256:...>, or explicitly use --accept-new';
-      throw new Error(`Unknown host key for ${label}: ${message.fingerprint}. ${guidance}`);
+      throw cliError('auth', `Unknown host key for ${label}: ${message.fingerprint}. ${guidance}`);
     }
     if (!message.trusted) channel.send({ type: 'host_key_decision', accept: true, fingerprint: message.fingerprint });
     // CA-verified first connections are not pinned automatically: renewing a host
@@ -250,7 +260,11 @@ export async function connect(client, host, options, mode, command, agentIdentit
     await saveConfig(current);
   };
   await channel.until('ready', async message => {
-    if (message.type === 'agent_sign') { await answerAgentSign(channel, message, agentIdentity, host.username); return; }
+    if (message.type === 'agent_sign') {
+      try { await answerAgentSign(channel, message, agentIdentity, host.username); }
+      catch (error) { throw withErrorKind(error, 'auth'); }
+      return;
+    }
     if (message.type === 'auth_prompt') { await answerAuthPrompt(channel, message, mode, host, host.jump); return; }
     await trust(message);
   });
@@ -349,7 +363,7 @@ async function sendExecInput(channel, options, flow, signal, stdin) {
       while (offset < data.length) {
         if (signal.aborted) return;
         const remaining = EXEC_STDIN_LIMIT - total;
-        if (remaining <= 0) throw new Error('Standard input exceeds 16 MiB limit');
+        if (remaining <= 0) throw usageError('Standard input exceeds 16 MiB limit');
         const end = Math.min(data.length, offset + Math.min(EXEC_STDIN_CHUNK, remaining));
         const chunk = data.subarray(offset, end);
         await flow.waitForWindow(signal);
@@ -362,6 +376,9 @@ async function sendExecInput(channel, options, flow, signal, stdin) {
     }
     if (signal.aborted) return;
     channel.send({ type: 'exec_eof' });
+  } catch (error) {
+    if (!signal.aborted && !hasErrorKind(error)) throw withErrorKind(error, 'usage');
+    throw error;
   } finally {
     if (owned) stream.destroy();
     else { stream.pause(); stream.unref?.(); }
@@ -394,7 +411,7 @@ export async function execute(channel, options, io = {}) {
       if (message.type !== 'exec_output') return;
       const bytes = Buffer.from(message.data, 'base64');
       size += bytes.length;
-      if (size > options['max-output']) throw new Error('Command output limit exceeded; narrow the command or increase --max-output');
+      if (size > options['max-output']) throw cliError('remote', 'Command output limit exceeded; narrow the command or increase --max-output');
       if (options.json) (message.stream === 'stderr' ? stderrChunks : stdoutChunks).push(bytes);
       else {
         const target = message.stream === 'stderr' ? stderr : stdout;
@@ -412,7 +429,7 @@ export async function execute(channel, options, io = {}) {
   return Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? exitCode : 255;
 }
 export async function terminal(channel) {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('connect requires a terminal; agents should use exec');
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw usageError('connect requires a terminal; agents should use exec');
   const raw = process.stdin.isRaw;
   process.stderr.write('Connected. Press Ctrl+] to disconnect.\n');
   let finished = false;
@@ -428,7 +445,7 @@ export async function terminal(channel) {
     for (;;) {
       const message = await channel.next();
       if (Buffer.isBuffer(message)) { if (!process.stdout.write(message)) await once(process.stdout, 'drain'); }
-      else if (message.type === 'error') throw new Error(message.message);
+      else if (message.type === 'error' || message.type === 'sftp_error') throw messageError(message);
       else if (message.type === 'status' && message.event === 'session_ended') return 0;
     }
   } catch (error) { if (!finished) throw error; return 0; }

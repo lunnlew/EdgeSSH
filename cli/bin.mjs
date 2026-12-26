@@ -5,6 +5,7 @@ import { Client } from './lib/client.mjs';
 import { connect, downloadResumable, downloadToStdoutResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
+import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
@@ -55,55 +56,60 @@ Import is non-transactional and creates new hosts/keys; use --dry-run to validat
 --agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
 ProxyJump hops keep using their saved credentials while the target host can use --agent. Pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
+CLI errors: exit 2 usage, 3 auth, 4 remote, 5 transfer (stderr has [kind]); --json adds {"error","kind"}. exec preserves remote 0..255.
 `;
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
-let client, timer, agentIdentity = null;
+let client, timer, agentIdentity = null, command;
 let json = false;
 try {
-  const parsed = parseArgs({ allowPositionals: true, options: {
-    url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-    timeout: { type: 'string' }, 'max-output': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, fingerprint: { type: 'string' },
-    'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
-    agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
-    'passphrase-file': { type: 'string' },
-    'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
-    retries: { type: 'string' },
-  } });
+  let parsed;
+  try {
+    parsed = parseArgs({ allowPositionals: true, options: {
+      url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      timeout: { type: 'string' }, 'max-output': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, fingerprint: { type: 'string' },
+      'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
+      agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
+      'passphrase-file': { type: 'string' },
+      'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
+      retries: { type: 'string' },
+    } });
+  } catch (error) { throw withErrorKind(error, 'usage'); }
   const options = parsed.values;
   json = options.json || false;
-  const [command, ...args] = parsed.positionals;
+  const [parsedCommand, ...args] = parsed.positionals;
+  command = parsedCommand;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
     const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
-    if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
-    if (options['dry-run'] && command !== 'import') throw new Error('--dry-run is only valid with import');
-    if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw new Error('--stdin and --stdin-file are only valid with exec');
-    if (options.stdin && options['stdin-file'] !== undefined) throw new Error('Use either --stdin or --stdin-file, not both');
+    if (!arity || args.length < arity[0] || args.length > arity[1]) throw usageError('Invalid command or arguments. Run edgessh --help');
+    if (options['dry-run'] && command !== 'import') throw usageError('--dry-run is only valid with import');
+    if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw usageError('--stdin and --stdin-file are only valid with exec');
+    if (options.stdin && options['stdin-file'] !== undefined) throw usageError('Use either --stdin or --stdin-file, not both');
     const stdoutDownload = command === 'get' && args[2] === '-';
-    if (stdoutDownload && options.json) throw new Error('--json cannot be used when get writes to stdout; omit --json or use a local file');
-    if (stdoutDownload && options.force) throw new Error('--force is not valid when get writes to stdout');
-    if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw new Error('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw new Error('--agent is only valid for host connection commands');
-    if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw new Error('--passphrase-file is only valid with export or import');
+    if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
+    if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
+    if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw usageError('--agent is only valid for host connection commands');
+    if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
     const fileTransfer = command === 'get' || command === 'put';
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));
     options['max-output'] = Number(options['max-output'] ?? 1024 * 1024);
     options.retries = Number(options.retries ?? 3);
-    if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw new Error(`--timeout must be 1..${maxTimeout} seconds`);
-    if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > 16 * 1024 * 1024) throw new Error('--max-output must be 1..16777216 bytes');
-    if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw new Error('--retries must be 0..10');
+    if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw usageError(`--timeout must be 1..${maxTimeout} seconds`);
+    if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > 16 * 1024 * 1024) throw usageError('--max-output must be 1..16777216 bytes');
+    if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw usageError('--retries must be 0..10');
     for (const key of ['fingerprint', 'jump-fingerprint']) {
-      if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw new Error(`Invalid ${key}`);
+      if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
     const config = await loadConfig();
     if (command === 'logout') {
       await saveConfig({ knownHosts: {} });
       process.stdout.write(`${JSON.stringify({ ok: true, message: 'CLI settings removed. cloudflared shared token cache is unchanged.' })}\n`);
     } else {
-      const origin = siteOrigin(options.url || config.origin || (() => { throw new Error('Run edgessh login --url https://ssh.example.com first'); })());
+      const origin = siteOrigin(options.url || config.origin || (() => { throw cliError('auth', 'Run edgessh login --url https://ssh.example.com first'); })());
       timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), options.timeout * 1000);
       const { authProvider } = await health(origin, controller.signal);
       if (command === 'login') {
@@ -113,11 +119,11 @@ try {
         client = new Client(origin, token, controller.signal, authProvider === 'github' ? 'bearer' : 'access');
         const identity = await client.request('/api/auth/me');
         if (authProvider === 'github') {
-          if (identity.provider !== 'github') throw new Error('Expected GitHub login mode');
+          if (identity.provider !== 'github') throw cliError('auth', 'Expected GitHub login mode');
           if (command === 'login') await saveConfig({ ...config, origin });
           await saveToken(origin, token);
         } else {
-          if (identity.provider !== 'cloudflare') throw new Error('This CLI version requires AUTH_PROVIDER=cloudflare');
+          if (identity.provider !== 'cloudflare') throw cliError('auth', 'This CLI version requires AUTH_PROVIDER=cloudflare');
           if (command === 'login') await saveConfig({ ...config, origin });
         }
         process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
@@ -141,9 +147,10 @@ try {
           process.stdout.write(`${JSON.stringify(summary)}\n`);
         } else {
           const host = await hostByName(client, args[0]);
-          if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw new Error('connect requires an interactive terminal; agents should use exec');
+          if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw usageError('connect requires an interactive terminal; agents should use exec');
           if (options.agent) {
-            agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] });
+            try { agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] }); }
+            catch (error) { throw withErrorKind(error, 'auth'); }
           }
           if (command === 'get' || command === 'put') {
             const openChannel = async () => {
@@ -198,8 +205,9 @@ try {
     }
   }
 } catch (error) {
+  const kind = commandErrorKind(error, command);
   const message = error instanceof Error ? error.message : String(error);
-  if (json) process.stderr.write(`${JSON.stringify({ error: message })}\n`);
-  else process.stderr.write(`edgessh: ${message}\n`);
-  process.exitCode ||= 1;
+  if (json) process.stderr.write(`${JSON.stringify({ error: message, kind })}\n`);
+  else process.stderr.write(`edgessh: [${kind}] ${message}\n`);
+  process.exitCode ||= exitCodeForKind(kind);
 } finally { clearTimeout(timer); try { agentIdentity?.client.close(); } catch { /* best-effort close */ } client?.close(); }
