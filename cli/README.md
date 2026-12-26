@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.13.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`，CLI 0.12.0 支持 ProxyJump 目标使用 `--agent`，CLI 0.13.0 新增本地加密的 `export` / `import` 主机库备份恢复：
+服务端须先更新到支持大文件上传、传输续传、目录递归传输/增量同步、SFTP 元数据与递归权限修改、通用 TCP 隧道/反向转发（`tunnel` 模式）与 CLI SSH Agent 认证的版本，再安装 CLI 0.13.0 或更新版本。旧 CLI 0.1.0 仍限制 64 MiB；CLI 0.2.0 支持 2 GiB 但只有单次传输，CLI 0.3.0 支持中断重试与续传，CLI 0.4.0 支持目录递归 `get/put -r`，CLI 0.5.0 新增 `forward -L / --socks5`，CLI 0.6.0 新增 `stat/chmod/chown/symlink/readlink/df`，CLI 0.7.0 新增 `forward -R` 反向端口转发，CLI 0.8.0 新增目录增量 `sync push/pull`，CLI 0.9.0 新增 `--agent` 本机 SSH agent 公钥认证，CLI 0.10.0 新增只读远程查找 `find`，CLI 0.11.0 新增递归 `chmod -r` / `chown -r`，CLI 0.12.0 支持 ProxyJump 目标使用 `--agent`，CLI 0.13.0 新增本地加密的 `export` / `import` 主机库备份恢复，CLI 0.14.0 新增递归建目录 `mkdir -p`：
 
 ```sh
 npm install --global @aozorae/edgessh
@@ -51,6 +51,7 @@ edgessh forward "日本服务器" -L 15432:10.0.0.5:5432 --socks5 1080
 edgessh forward "日本服务器" -R 8080:127.0.0.1:3000
 edgessh forward "日本服务器" -R 127.0.0.1:0:127.0.0.1:3000 --json
 edgessh mkdir "日本服务器" /opt/app/new-directory
+edgessh mkdir -p "日本服务器" /opt/app/releases/2026-12
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh stat "日本服务器" /opt/app/config.json
 edgessh chmod "日本服务器" 640 /opt/app/config.json
@@ -208,6 +209,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载成功后才原子落到目标路径，失败删除 `.part` 临时文件。上传下载默认拒绝覆盖，显式 `--force` 才允许。
 - `get/put/sync/find` 在连接中断后会自动重建 SSH/SFTP 会话并重试：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime，`find` 重试当前目录读取；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
+- `mkdir -p`（`--parents`，CLI 0.14.0+）复用服务端既有的 `sftp_mkdirp` 控制消息逐级创建缺失父目录：已存在的目录跳过，任一级组件是普通文件或符号链接时明确报错，路径含 `..` 段直接拒绝；`--parents` 只能用于 `mkdir`。每级目录最多一次 `mkdir` 与冲突时的 `lstat`，请求计入 Worker/DO 配额；旧服务端若未更新到支持 `sftp_mkdirp` 的版本会明确报错，普通 `mkdir` 不受影响。
 - `get/put -r`（`--recursive`）递归传输目录：`put -r <本地目录> <远端目录>` 用 `sftp_mkdirp` 创建远端目录树并逐文件上传；`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。单次最多 10,000 项、64 层，上传合计最多 2 GiB、下载合计最多 64 MiB，跳过符号链接与特殊文件并在 JSON 结果中返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试（重试次数按当前文件计算），不是事务，中途失败不回滚已完成项；默认拒绝覆盖已存在的远端文件或本地目标，显式 `--force` 才覆盖。
 - `stat/chmod/chown/symlink/readlink/df` 复用单次 SFTP 会话完成小型元数据操作，默认超时 600 秒；不打开 PTY/Shell/监控，不新增 Durable Object 或出站 TCP；`stat` 的 `--follow` 仅在指定时跟随链接，递归遍历仍永不跟随符号链接。SFTP 元数据请求同样计入 Worker/DO 请求配额，但不读取或传输文件内容。
 - `sync push/pull` 先读取目标树做计划（`sftp_list`/`sftp_stat` 等小请求），只为新增/变化文件发起上传或下载；`--dry-run` 不写入；`--force` 覆盖变化文件；`--delete` 删除多余项且需显式确认。push 的本地树按 2 GiB、pull 的远端树按 64 MiB 限制；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；同步不是批量双向合并/差异合并工具，不保存历史基线，也不做内容哈希校验，按大小 + 秒级 mtime 判断。

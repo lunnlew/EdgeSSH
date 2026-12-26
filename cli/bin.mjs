@@ -26,7 +26,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh put <host> <local> <remote>         Upload file (2 GiB max) or directory with -r
   edgessh sync <host> push <localDir> <remoteDir>  Mirror local dir to remote (changed files need --force)
   edgessh sync <host> pull <remoteDir> <localDir>  Mirror remote dir to local (changed files need --force)
-  edgessh mkdir <host> <path>                 Create directory
+  edgessh mkdir <host> <path> [-p]            Create directory (-p: create parents)
   edgessh rm <host> <path> [-r]              Remove file (-r: remove directory recursively)
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
@@ -51,6 +51,7 @@ Options:
   --dry-run                sync: report the plan without writing or deleting; import: validate backup without creating hosts/keys
   --retries <n>            get/put/sync: retry interrupted transfers up to n times (default 3, 0..10)
   --recursive, -r          rm: delete directory recursively; get/put: transfer directory recursively; chmod/chown: apply to tree
+  --parents, -p            mkdir: create missing parent directories; existing directory is OK
   --name <glob>            find: match entry basename (case-sensitive; * and ? wildcards)
   --type <kind>            find: any | file | directory | symlink | other (default any)
   --max-depth <n>          find: maximum directory depth 1..64 (default 64)
@@ -98,6 +99,7 @@ try {
     delete: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     name: { type: 'string' }, type: { type: 'string' }, 'max-depth': { type: 'string' },
     recursive: { type: 'boolean', short: 'r' },
+    parents: { type: 'boolean', short: 'p' },
     follow: { type: 'boolean' },
     local: { type: 'string', short: 'L', multiple: true },
     remote: { type: 'string', short: 'R', multiple: true },
@@ -112,6 +114,7 @@ try {
     const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], find: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options.recursive && !['rm', 'get', 'put', 'chmod', 'chown'].includes(command)) throw new Error('--recursive is only valid with rm, get, put, chmod or chown');
+    if (options.parents && command !== 'mkdir') throw new Error('--parents is only valid with mkdir');
     if (options.delete && command !== 'sync') throw new Error('--delete is only valid with sync');
     if (options['dry-run'] && !['sync', 'import'].includes(command)) throw new Error('--dry-run is only valid with sync or import');
     if ((options.name !== undefined || options.type !== undefined || options['max-depth'] !== undefined) && command !== 'find') throw new Error('--name, --type and --max-depth are only valid with find');
@@ -151,6 +154,7 @@ try {
       }
       forwardConfig = { local, socksPort, remote };
     }
+    if (command === 'mkdir' && options.parents) sftpConfig = { type: 'sftp_mkdirp', path: args[1] };
     if (command === 'find') {
       const maxDepthRaw = options['max-depth'];
       let maxDepth = 64;

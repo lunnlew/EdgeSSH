@@ -117,6 +117,24 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('rm', 'fixture', moved); assert.equal(result.code, 0, result.stderr);
       result = await cli('rmdir', 'fixture', remoteDir); assert.equal(result.code, 0, result.stderr);
     });
+    await t.test('mkdir -p creates nested directories, accepts existing paths and rejects file/symlink components', async () => {
+      const base = join(directory, 'mkdirp', 'a', 'b', 'c');
+      let result = await cli('mkdir', 'fixture', base, '--parents'); assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { type: 'sftp_mkdirp_result', requestId: 'cli', path: base, success: true });
+      assert.equal((await fsLstat(base)).isDirectory(), true);
+      result = await cli('mkdir', '-p', 'fixture', base); assert.equal(result.code, 0, result.stderr);
+      result = await cli('mkdir', 'fixture', base); assert.equal(result.code, 1);
+      const file = join(directory, 'mkdirp-file'); await writeFile(file, 'x');
+      result = await cli('mkdir', '-p', 'fixture', `${file}/child`); assert.equal(result.code, 1);
+      assert.equal(existsSync(join(file, 'child')), false);
+      const link = join(directory, 'mkdirp-link'); await symlink(directory, link);
+      result = await cli('mkdir', '-p', 'fixture', `${link}/new-child`); assert.equal(result.code, 1);
+      assert.equal(existsSync(join(directory, 'new-child')), false);
+      result = await cli('mkdir', '-p', 'fixture', `${directory}/mkdirp/../mkdirp-escape`); assert.equal(result.code, 1);
+      assert.equal(existsSync(join(directory, 'mkdirp-escape')), false);
+      result = await cli('ls', '-p', 'fixture', directory); assert.equal(result.code, 1);
+      assert.match(result.stderr, /--parents is only valid with mkdir/);
+    });
     await t.test('recursive put/get transfers directory trees, skips symlinks and enforces overwrite rules', async () => {
       const sourceDir = join(directory, 'tree-src');
       const recursiveBinary = Buffer.alloc(150_000);
