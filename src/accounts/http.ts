@@ -2,7 +2,8 @@ import { jsonError, secureResponse } from '../http-security.ts';
 
 export class APIError extends Error {
   readonly status: number;
-  constructor(message: string, status = 400) { super(message); this.status = status; }
+  readonly code?: string;
+  constructor(message: string, status = 400, code?: string) { super(message); this.status = status; this.code = code; }
 }
 
 export function json(value: unknown, status = 200, headers?: HeadersInit): Response {
@@ -35,5 +36,5 @@ export async function readJSON(request: Request, maxBytes = 160 * 1024): Promise
 }
 
 export function apiFailure(error: unknown): Response {
-  return error instanceof APIError ? jsonError(error.message, error.status) : jsonError('服务暂时不可用，请稍后重试。', 500);
+  return error instanceof APIError ? jsonError(error.message, error.status, error.code) : jsonError('服务暂时不可用，请稍后重试。', 500);
 }

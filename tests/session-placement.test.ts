@@ -46,6 +46,7 @@ test('主机位置映射到 Cloudflare Durable Object 区域', () => {
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../migrations/0001_accounts.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0006_security_audit.sql', import.meta.url), 'utf8'));
   const prepare = (sql: string) => {
     let params: any[] = [];
     const query = sqlite.prepare(sql);

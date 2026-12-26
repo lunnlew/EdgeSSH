@@ -1,0 +1,210 @@
+import { jwtVerify, SignJWT } from 'jose';
+import type { Env } from '../types.ts';
+import { APIError, json, readJSON } from './http.ts';
+import { decryptHost, encryptHost, encryptionKeyBytes } from './crypto.ts';
+import { recordAudit } from './audit.ts';
+import { base32Decode, generateTotpSecret, totpUri, verifyTotpCode } from './totp.ts';
+
+const encoder = new TextEncoder();
+const STEP_UP_SECONDS = 300;
+const MAX_OTP_FAILURES = 5;
+const OTP_LOCK_MS = 5 * 60_000;
+const OTP_ISSUER = 'EdgeSSH';
+const OTP_LABEL = 'admin';
+
+interface SecurityPayload {
+  otpSecret?: string;
+  otpEnabledAt?: number;
+  lastUsedStep?: number;
+  otpEpoch?: string;
+  failedAttempts?: number;
+  lockedUntil?: number;
+}
+
+async function signingKey(secret: string): Promise<Uint8Array> {
+  const material = await crypto.subtle.importKey('raw', encryptionKeyBytes(secret), 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({
+    name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('edgessh:v1'),
+    info: encoder.encode('step-up-token'),
+  }, material, 256));
+}
+
+function stepUpAudience(accountId: string): string {
+  return `edgessh:step-up:${accountId}`;
+}
+
+async function signStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY'>, accountId: string, epoch: string, now = Date.now()): Promise<string> {
+  const issuedAt = Math.floor(now / 1000);
+  return new SignJWT({ purpose: 'step-up', epoch })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuer('edgessh')
+    .setAudience(stepUpAudience(accountId))
+    .setSubject(accountId)
+    .setIssuedAt(issuedAt)
+    .setExpirationTime(issuedAt + STEP_UP_SECONDS)
+    .sign(await signingKey(env.ENCRYPTION_KEY));
+}
+
+async function verifyStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY'>, accountId: string, token: string, epoch: string | undefined): Promise<boolean> {
+  if (!epoch) return false;
+  try {
+    const { payload } = await jwtVerify(token, await signingKey(env.ENCRYPTION_KEY), {
+      issuer: 'edgessh', audience: stepUpAudience(accountId), algorithms: ['HS256'],
+      requiredClaims: ['exp', 'iat', 'sub'],
+    });
+    return payload.sub === accountId && payload.purpose === 'step-up' && payload.epoch === epoch;
+  } catch {
+    return false;
+  }
+}
+
+async function readSecurityPayload(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string): Promise<SecurityPayload | null> {
+  const row = await env.DB.prepare('SELECT encrypted_payload FROM workspace_security WHERE account_id = ?')
+    .bind(accountId).first<{ encrypted_payload: string }>();
+  if (!row) return null;
+  try {
+    return await decryptHost<SecurityPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, `security:${accountId}`);
+  } catch {
+    throw new APIError('二次验证设置读取失败，请重新配置。', 500);
+  }
+}
+
+async function writeSecurityPayload(
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, payload: SecurityPayload, now = Date.now(),
+): Promise<void> {
+  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, `security:${accountId}`);
+  await env.DB.prepare(
+    `INSERT INTO workspace_security(account_id, encrypted_payload, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(account_id) DO UPDATE SET encrypted_payload = excluded.encrypted_payload, updated_at = excluded.updated_at`,
+  ).bind(accountId, encrypted, now).run();
+}
+
+async function deleteSecurityPayload(env: Pick<Env, 'DB'>, accountId: string): Promise<void> {
+  await env.DB.prepare('DELETE FROM workspace_security WHERE account_id = ?').bind(accountId).run();
+}
+
+export async function otpStatus(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string): Promise<{
+  enabled: boolean; enabledAt?: number;
+}> {
+  const payload = await readSecurityPayload(env, accountId);
+  return payload?.otpSecret
+    ? { enabled: true, ...(payload.otpEnabledAt ? { enabledAt: payload.otpEnabledAt } : {}) }
+    : { enabled: false };
+}
+
+export function createOtpSetup(): { secret: string; uri: string } {
+  const secret = generateTotpSecret();
+  return { secret, uri: totpUri(secret, OTP_LABEL, OTP_ISSUER) };
+}
+
+async function verifyOtpOrRecordFailure(
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, payload: SecurityPayload, code: string, now: number,
+): Promise<number> {
+  if (payload.lockedUntil !== undefined && payload.lockedUntil > now) {
+    throw new APIError('验证码尝试次数过多，请 5 分钟后再试。', 429);
+  }
+  const secret = payload.otpSecret;
+  if (!secret) throw new APIError('尚未启用二次验证。', 409);
+  const matched = await verifyTotpCode(secret, code, now);
+  if (!matched) {
+    const attempts = (payload.failedAttempts ?? 0) + 1;
+    if (attempts >= MAX_OTP_FAILURES) {
+      payload.failedAttempts = 0;
+      payload.lockedUntil = now + OTP_LOCK_MS;
+      await writeSecurityPayload(env, accountId, payload, now);
+      throw new APIError('验证码尝试次数过多，请 5 分钟后再试。', 429);
+    }
+    payload.failedAttempts = attempts;
+    await writeSecurityPayload(env, accountId, payload, now);
+    throw new APIError('二次验证码无效。', 400);
+  }
+  return matched.step;
+}
+
+export async function enableOtp(
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, secret: string, code: string, now = Date.now(),
+): Promise<{ enabled: true; enabledAt: number }> {
+  if (typeof secret !== 'string') throw new APIError('二次验证密钥无效。', 400);
+  const normalized = secret.trim().replace(/[\s-]/g, '').toUpperCase();
+  if (normalized.length < 16 || normalized.length > 128) throw new APIError('二次验证密钥无效。', 400);
+  try { base32Decode(normalized); } catch { throw new APIError('二次验证密钥无效。', 400); }
+  if ((await readSecurityPayload(env, accountId))?.otpSecret) {
+    throw new APIError('二次验证已启用，请先关闭后再重新设置。', 409);
+  }
+  const matched = await verifyTotpCode(normalized, code, now);
+  if (!matched) throw new APIError('二次验证码无效，请检查身份验证器时间与密钥。', 400);
+  const enabledAt = now;
+  const payload: SecurityPayload = {
+    otpSecret: normalized,
+    otpEnabledAt: enabledAt, lastUsedStep: matched.step, otpEpoch: crypto.randomUUID(), failedAttempts: 0, lockedUntil: 0,
+  };
+  await writeSecurityPayload(env, accountId, payload, now);
+  await recordAudit(env, accountId, 'security.otp.enable', 'security', 'otp');
+  return { enabled: true, enabledAt };
+}
+
+export async function disableOtp(
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, code: string, now = Date.now(),
+): Promise<{ enabled: false }> {
+  const payload = await readSecurityPayload(env, accountId);
+  if (!payload?.otpSecret) throw new APIError('二次验证未启用。', 409);
+  await verifyOtpOrRecordFailure(env, accountId, payload, code, now);
+  await deleteSecurityPayload(env, accountId);
+  await recordAudit(env, accountId, 'security.otp.disable', 'security', 'otp');
+  return { enabled: false };
+}
+
+export async function issueStepUpToken(
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, code: string, now = Date.now(),
+): Promise<{ token: string; expiresIn: number }> {
+  const payload = await readSecurityPayload(env, accountId);
+  if (!payload?.otpSecret || !payload.otpEpoch) throw new APIError('尚未启用二次验证。', 409);
+  const step = await verifyOtpOrRecordFailure(env, accountId, payload, code, now);
+  payload.lastUsedStep = step;
+  payload.failedAttempts = 0;
+  payload.lockedUntil = 0;
+  await writeSecurityPayload(env, accountId, payload, now);
+  return { token: await signStepUpToken(env, accountId, payload.otpEpoch, now), expiresIn: STEP_UP_SECONDS };
+}
+
+/** 未启用 TOTP 时不拦截；启用后敏感操作必须携带有效的短期二次验证令牌。 */
+export async function requireStepUp(request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string): Promise<void> {
+  const payload = await readSecurityPayload(env, accountId);
+  if (!payload?.otpSecret) return;
+  const token = request.headers.get('X-Step-Up-Token');
+  if (!token || !(await verifyStepUpToken(env, accountId, token, payload.otpEpoch))) {
+    throw new APIError('此操作需要二次验证码。', 403, 'step_up_required');
+  }
+}
+
+export async function securityRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
+  if (pathname === '/api/security/otp') {
+    if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
+    return json(await otpStatus(env, accountId));
+  }
+  if (pathname === '/api/security/otp/setup') {
+    if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
+    const body = await readJSON(request, 1024);
+    if (Object.keys(body).length) throw new APIError('生成二次验证密钥的请求必须为空对象。', 400);
+    return json(createOtpSetup());
+  }
+  if (pathname === '/api/security/otp/enable') {
+    if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
+    const body = await readJSON(request, 2048);
+    if (typeof body.secret !== 'string' || typeof body.code !== 'string') throw new APIError('请提供密钥与验证码。', 400);
+    return json(await enableOtp(env, accountId, body.secret, body.code.trim()));
+  }
+  if (pathname === '/api/security/otp/disable') {
+    if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
+    const body = await readJSON(request, 1024);
+    if (typeof body.code !== 'string') throw new APIError('请输入当前验证码。', 400);
+    return json(await disableOtp(env, accountId, body.code.trim()));
+  }
+  if (pathname === '/api/security/step-up') {
+    if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
+    const body = await readJSON(request, 1024);
+    if (typeof body.code !== 'string') throw new APIError('请输入验证码。', 400);
+    return json(await issueStepUpToken(env, accountId, body.code.trim()));
+  }
+  throw new APIError('接口不存在。', 404);
+}

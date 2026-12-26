@@ -20,7 +20,7 @@ export function corsResponse(response: Response): Response {
   if (response.webSocket) return response;
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', 'Content-Type');
+  headers.set('Access-Control-Allow-Headers', 'Content-Type, X-Step-Up-Token');
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -35,8 +35,12 @@ export function corsPreflightResponse(): Response {
   }));
 }
 
-export function jsonError(error: string, status: number): Response {
-  return secureResponse(Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } }));
+export function jsonError(error: string, status: number, code?: string): Response {
+  return secureResponse(Response.json({
+    error,
+    ...(code ? { code } : {}),
+    ...(code === 'step_up_required' ? { stepUp: 'otp' } : {}),
+  }, { status, headers: { 'Cache-Control': 'no-store' } }));
 }
 
 export function isProductionHttp(request: Request): boolean {

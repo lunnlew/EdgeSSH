@@ -1,4 +1,5 @@
 import { demoApiResult } from './demo-hosts';
+import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
 import type { CloudHost, CloudHostJump, HostStatusResult, HostSystemInfo } from '../../src/shared/host-contracts';
 
@@ -42,22 +43,48 @@ export class APIError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
+async function performRequest(path: string, method: string, body: unknown, withStepUp: boolean): Promise<Response> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const stepUpToken = withStepUp ? cachedStepUpToken() : null;
+  if (stepUpToken) headers[STEP_UP_HEADER] = stepUpToken;
+  return fetch(path, {
+    method, credentials: 'same-origin',
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function readAPIResponse(response: Response): Promise<Record<string, unknown>> {
+  if (!response.headers.get('Content-Type')?.includes('application/json')) {
+    if (response.status === 401) {
+      clearStepUpToken();
+      window.dispatchEvent(new Event('auth-required'));
+      throw new APIError('登录已过期，请重新登录。', 401);
+    }
+    throw new APIError('请求失败，请重试。', response.status);
+  }
+  return await response.json() as Record<string, unknown>;
+}
+
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   if (import.meta.env.DEV && new URLSearchParams(location.search).has('demo')) {
     const result = demoApiResult(path, method);
     if (result !== undefined) return result as T;
   }
-  const response = await fetch(path, {
-    method, credentials: 'same-origin', headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!response.headers.get('Content-Type')?.includes('application/json')) {
-    window.dispatchEvent(new Event('auth-required'));
-    throw new APIError('登录已过期，请重新登录。', 401);
+  let response = await performRequest(path, method, body, true);
+  let data = await readAPIResponse(response);
+  if (response.status === 403 && (data.code === 'step_up_required' || data.stepUp === 'otp')) {
+    const token = await requestStepUpToken();
+    if (!token) throw new APIError('已取消二次验证，请在需要时重试。', 403);
+    response = await performRequest(path, method, body, true);
+    data = await readAPIResponse(response);
   }
-  const data = await response.json();
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event('auth-required'));
+    if (response.status === 401) {
+      clearStepUpToken();
+      window.dispatchEvent(new Event('auth-required'));
+    }
     throw new APIError(typeof data.error === 'string' ? data.error : '请求失败，请重试。', response.status);
   }
   return data as T;
@@ -139,3 +166,13 @@ export const meshConfig = (): Promise<{ enabled: boolean }> => api('/api/mesh/co
 export const createMeshNode = (name: string): Promise<MeshNodeCreated> => api('/api/mesh/nodes', 'POST', { name });
 export const getMeshNodeStatus = (id: string): Promise<MeshNodeStatus> => api(`/api/mesh/nodes/${id}`);
 export const deleteMeshNode = (id: string): Promise<{ ok: boolean }> => api(`/api/mesh/nodes/${id}`, 'DELETE');
+
+export interface SecurityOtpStatus { enabled: boolean; enabledAt?: number }
+export interface SecurityOtpSetup { secret: string; uri: string }
+export const securityOtpStatus = (): Promise<SecurityOtpStatus> => api('/api/security/otp');
+export const startSecurityOtpSetup = (): Promise<SecurityOtpSetup> => api('/api/security/otp/setup', 'POST', {});
+export const enableSecurityOtp = (secret: string, code: string): Promise<SecurityOtpStatus> => api('/api/security/otp/enable', 'POST', { secret, code });
+export const disableSecurityOtp = (code: string): Promise<SecurityOtpStatus> => api('/api/security/otp/disable', 'POST', { code });
+
+export interface AuditEntry { id: string; action: string; targetType: string; targetId: string | null; createdAt: number }
+export const listAudit = (): Promise<{ entries: AuditEntry[]; limit: number }> => api('/api/audit');

@@ -81,7 +81,7 @@ edgessh import ./hosts-backup.json
 - `export <file>` 通过现有 API 读取当前工作区的全部主机（含凭据）、每跳跳板机凭据与全部密钥链私钥，在本地用口令派生密钥后加密写入备份文件；文件已存在时必须 `--force` 才覆盖。输入/输出文件上限 32 MiB、最多 200 台主机/100 个密钥链条目。备份文件 JSON envelope 含 `format:"edgessh-backup"`, `version:1`，KDF 固定 `scrypt(N=32768,r=8,p=1,salt)`，使用 `AES-256-GCM`（随机 12 字节 IV、AAD `edgessh-backup:v1`）认证加密，主文件在 POSIX 上以 0600 权限原子落位。
 - 口令必须 12..1024 字节（不含 NUL），通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file <file>` 提供（文件只去掉末尾一个换行，优先于环境变量）；**不会发送到服务端或写入备份文件**。备份包含所有明文凭据/私钥（仅本地加密），请与口令分开保存、限制文件访问；弱口令可被离线暴力破解。
 - `import <file>` 验证格式/KDF/密文认证、主机/跳板字段与 keychain 引用后，先通过现有 `/api/keychain` 重新创建密钥链（记录旧 ID → 新 ID），再通过 `/api/hosts` 创建主机并重映射 `keychainId`（包括嵌套跳板机链）。`--dry-run` 只做解密/结构/引用校验并输出数量，不写入任何主机或密钥。导入不覆盖已有主机，不修改已有主机；不是事务，中途 API/额度错误可能留下已创建的部分密钥或主机，需要人工核对。恢复时服务端仍会用 D1 的 `ENCRYPTION_KEY` 重新加密保存。
-- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总 `{ file, hosts, keychain }`（export 另含 `createdAt`，import 另含 `dryRun`）。`--agent`、SFTP 等主机选项不适用于备份命令；网页端暂无导入导出界面。
+- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总 `{ file, hosts, keychain }`（export 另含 `createdAt`，import 另含 `dryRun`）。`--agent`、SFTP 等主机选项不适用于备份命令；网页端首页「备份 / 恢复」提供同格式的本地加密导出、恢复与「仅校验」界面。
 
 ## 加密备份的安全边界
 
@@ -150,7 +150,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 
 `edgessh logout` 清除 CLI 站点、令牌和指纹配置，**不删除 cloudflared 的共享令牌缓存，也不撤销已签发的 Access 令牌**。GitHub 模式下要立即撤销 CLI 令牌，在网页执行退出登录（提升 `authRevision`，同时作废浏览器与 CLI 令牌）。
 
-自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式）注入有效 JWT；它们只在进程内使用。CLI 和网页进入同一个管理员工作区，拥有相同的远端权限。
+自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式）注入有效 JWT；它们只在进程内使用。CLI 和网页进入同一个管理员工作区，拥有相同的远端权限。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
 
 ## 资源消耗与连接释放
 

@@ -1,0 +1,23 @@
+#step-up-dialog, .security-dialog { width: min(540px, calc(100vw - 32px)); }
+.security-dialog { width: min(680px, calc(100vw - 32px)); }
+.security-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
+.security-section h3 { margin: 0 0 10px; font-family: var(--home-display); font-size: 14px; line-height: 1.4; }
+.security-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.security-section-head h3 { margin: 0; }
+.security-status { margin: 0 0 10px; color: var(--home-muted); font-size: 12px; line-height: 1.6; }
+.security-status.is-enabled { color: var(--home-success, #15803d); }
+.security-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.security-dialog .dialog-actions { margin-top: 12px; }
+.security-dialog .host-form-grid { grid-template-columns: 1fr; }
+.security-secret { display: block; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--home-line); border-radius: 6px; background: var(--home-bg); font-family: var(--home-mono); font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.audit-list { display: grid; gap: 8px; max-height: 280px; overflow-y: auto; padding-right: 4px; }
+.audit-entry { display: grid; gap: 3px; padding: 9px 11px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-bg); font-size: 12px; }
+.audit-entry-main { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.audit-entry-main strong { color: var(--home-ink); font-weight: 600; }
+.audit-entry time { flex: none; color: var(--home-muted); font-family: var(--home-mono); font-size: 10px; }
+.audit-entry-target { color: var(--home-muted); font-size: 11px; overflow-wrap: anywhere; }
+.audit-empty { margin: 0; padding: 12px; border: 1px dashed var(--home-line); border-radius: 8px; color: var(--home-muted); font-size: 12px; }
+@media (max-width: 640px) {
+  .security-dialog, #step-up-dialog { padding: 20px; }
+  .security-dialog .host-form-grid :is(input, select, textarea), #step-up-dialog .host-form-grid :is(input, select, textarea) { font-size: 16px; }
+}

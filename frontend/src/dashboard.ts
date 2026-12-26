@@ -13,6 +13,8 @@ import { testConnection } from './connection-test';
 import { HostPreferences } from './host-preferences';
 import { CommandPalette, type CommandPaletteItem } from './command-palette';
 import { MAX_SSH_CONFIG_BYTES, parseSshConfig, type SshConfigHost } from './ssh-config';
+import { SecurityDialog } from './security-dialog';
+import { HostStatusAlertTracker, loadStatusAlertsEnabled, saveStatusAlertsEnabled, statusAlertNotification } from './status-alerts';
 import './dashboard.css';
 
 interface DashboardActions {
@@ -127,6 +129,9 @@ export class Dashboard {
   private closePaletteMenu?: () => void;
   private readonly dialog: HTMLDialogElement;
   private readonly backupDialog: HTMLDialogElement;
+  private readonly securityDialog: SecurityDialog;
+  private readonly statusAlerts = new HostStatusAlertTracker();
+  private statusAlertsEnabled = false;
   private backupBusy = false;
   private readonly form: HTMLFormElement;
   private readonly forwarding = new ForwardPage();
@@ -186,7 +191,7 @@ export class Dashboard {
               <div class="home-section-heading"><div><p class="home-eyebrow">YOUR INFRASTRUCTURE</p><h1 id="hosts-heading">我的主机</h1><p>安全保存，随处连接。</p></div><button class="home-button" data-add>＋ 添加主机</button></div>
               <div class="host-filters" id="host-filters" aria-label="按分组筛选"></div>
               <div id="host-list" class="host-list" aria-live="polite"><p class="home-empty">正在从云端加载主机…</p></div>
-              <div class="host-list-footer"><span id="host-total">0 台主机</span><div class="host-list-footer-actions"><button class="home-text-button" id="open-backup">备份 / 恢复</button><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div></div>
+              <div class="host-list-footer"><span id="host-total">0 台主机</span><div class="host-list-footer-actions"><button class="home-text-button" id="open-security">安全 / 审计</button><button class="home-text-button" id="open-backup">备份 / 恢复</button><button class="home-text-button" id="status-alerts-toggle" aria-pressed="false">离线提醒：关</button><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div></div>
             </section>
             <section class="globe-pane" aria-labelledby="globe-heading">
               <div class="globe-heading"><p class="home-eyebrow">A SMALLER WORLD</p><h2 id="globe-heading">散布全球，<br><span>就在手边。</span></h2><p>点击国旗，即刻连接。</p></div>
@@ -387,6 +392,19 @@ export class Dashboard {
     this.backupDialog.addEventListener('close', () => this.resetBackupDialog());
     this.get('#backup-export-button').addEventListener('click', () => void this.exportBackup());
     this.get('#backup-import-button').addEventListener('click', () => void this.importBackup());
+    this.securityDialog = new SecurityDialog((targetType, targetId) => {
+      if (!targetId) return null;
+      if (targetType === 'host') return this.hosts.find((host) => host.id === targetId)?.name ?? null;
+      if (targetType === 'keychain') return this.actions.keychain.keys.find((key) => key.id === targetId)?.name ?? null;
+      return null;
+    });
+    this.root.append(this.securityDialog.root);
+    this.get('#open-security').addEventListener('click', () => this.openSecurityDialog());
+    this.get('#status-alerts-toggle').addEventListener('click', () => void this.toggleStatusAlerts());
+    const storedAlerts = loadStatusAlertsEnabled();
+    this.statusAlertsEnabled = storedAlerts && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    if (storedAlerts && !this.statusAlertsEnabled) saveStatusAlertsEnabled(false);
+    this.updateStatusAlertsButton();
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
       event.preventDefault();
@@ -647,6 +665,7 @@ export class Dashboard {
     this.forwarding.setHosts(hosts);
     const hostIds = new Set(hosts.map((host) => host.id));
     for (const id of this.hostStatuses.keys()) if (!hostIds.has(id)) this.hostStatuses.delete(id);
+    this.statusAlerts.prune(hostIds);
     if (this.group && !hosts.some((host) => host.group === this.group)) this.group = '';
     this.renderFilters(); this.renderList();
     this.globe?.setHosts(hosts);
@@ -686,6 +705,7 @@ export class Dashboard {
 
   openWorkspace(): void {
     if (this.backupDialog.open && !this.backupBusy) this.backupDialog.close();
+    if (this.securityDialog.open) this.securityDialog.close();
     this.palette.close();
     this.closePaletteMenu?.();
     this.agentCli.hide();
@@ -788,6 +808,8 @@ export class Dashboard {
     this.actions.snippets.clear();
     this.actions.keychain.clear();
     this.hostStatuses.clear();
+    this.statusAlerts.reset();
+    if (this.securityDialog.open) this.securityDialog.close();
     this.statusQueue.length = 0;
     this.statusQueued.clear();
     this.authenticated = false;
@@ -1044,6 +1066,7 @@ export class Dashboard {
             latencyMs: result.latencyMs, scope: result.scope, detail: result.detail,
           });
           this.updateHostStatusElement(host.id);
+          this.observeHostStatusAlert(current, request.signature, result.status, result.scope, result.detail);
         })
         .catch((error) => {
           if (!this.authenticated) return;
@@ -1054,6 +1077,7 @@ export class Dashboard {
             detail: error instanceof Error ? error.message : '在线状态检测暂不可用。',
           });
           this.updateHostStatusElement(host.id);
+          this.observeHostStatusAlert(current, request.signature, 'unknown');
         })
         .finally(() => {
           this.statusQueued.delete(key);
@@ -1115,7 +1139,9 @@ export class Dashboard {
       { id: 'view-forward', group: '快捷操作', label: '打开端口转发', description: '配置并预览远程 HTTP 服务', icon: icon('forward'), keywords: 'forward proxy 转发', run: () => this.showForwarding() },
       { id: 'view-agent-cli', group: '快捷操作', label: '打开 Agent CLI', description: '查看本机命令行接入方式', icon: icon('bot'), keywords: 'agent cli 命令行', run: () => this.showAgentCli() },
       { id: 'action-add-host', group: '快捷操作', label: '新建主机', description: '添加一台加密保存的 SSH 主机', icon: icon('plus'), keywords: 'add host new 添加', run: () => this.openEditor() },
+      { id: 'action-security', group: '快捷操作', label: '安全与审计', description: '设置 TOTP 二次验证并查看敏感操作审计记录', icon: icon('shield'), keywords: 'security audit otp totp 2fa 安全 审计 二次验证', run: () => this.openSecurityDialog() },
       { id: 'action-backup', group: '快捷操作', label: '备份与恢复', description: '在浏览器本地加密导出或恢复主机与密钥链凭据', icon: icon('shield'), keywords: 'backup export import restore 备份 恢复', run: () => this.openBackupDialog() },
+      { id: 'action-status-alerts', group: '快捷操作', label: '切换离线提醒', description: '使用浏览器本地通知提示连续离线的已关注主机', icon: icon('shield'), keywords: 'alert notify offline status 离线 提醒 通知', run: () => void this.toggleStatusAlerts() },
       { id: 'action-quick-connect', group: '快捷操作', label: '快速连接', description: '打开完整 SSH 工作台并重新填写目标', icon: icon('terminal'), keywords: 'quick connect ssh 临时', run: () => this.get<HTMLButtonElement>('#quick-connect').click() },
       { id: 'action-refresh-hosts', group: '快捷操作', label: '刷新主机列表', description: '重新加载主机并检测全部端口状态', icon: icon('refresh'), keywords: 'refresh status 刷新 在线', run: () => void this.refresh(true) },
     ];
@@ -1188,8 +1214,68 @@ export class Dashboard {
     this.dialog.showModal(); this.field('name').focus();
   }
 
+  private openSecurityDialog(): void {
+    if (!this.authenticated || this.securityDialog.open || this.dialog.open || this.backupDialog.open) return;
+    this.palette.close();
+    this.securityDialog.openDialog();
+  }
+
+  private observeHostStatusAlert(host: CloudHost, signature: string, state: 'online' | 'offline' | 'unknown', scope?: HostStatusScope, detail?: string): void {
+    if (!this.statusAlertsEnabled) return;
+    const event = this.statusAlerts.observe({
+      hostId: host.id, hostName: host.name, state, signature,
+      ...(scope ? { scope } : {}), ...(detail ? { detail } : {}),
+    });
+    if (!event) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    try {
+      const payload = statusAlertNotification(event);
+      const notification = new Notification(payload.title, { body: payload.body, tag: payload.tag });
+      notification.onclick = () => { window.focus(); notification.close(); };
+    } catch { /* 浏览器限制通知时忽略，不影响状态显示。 */ }
+  }
+
+  private updateStatusAlertsButton(): void {
+    const button = this.get<HTMLButtonElement>('#status-alerts-toggle');
+    button.setAttribute('aria-pressed', String(this.statusAlertsEnabled));
+    button.textContent = this.statusAlertsEnabled ? '离线提醒：开' : '离线提醒：关';
+    button.title = '浏览器本地通知：连续两次探测离线才提醒，复用首页现有按需检测，不增加后台任务';
+  }
+
+  private async toggleStatusAlerts(): Promise<void> {
+    if (!this.authenticated) return;
+    if (this.statusAlertsEnabled) {
+      this.statusAlertsEnabled = false;
+      this.statusAlerts.reset();
+      saveStatusAlertsEnabled(false);
+      this.updateStatusAlertsButton();
+      this.notice('已关闭离线提醒。');
+      return;
+    }
+    if (typeof Notification === 'undefined') {
+      this.notice('当前浏览器不支持系统通知，无法启用离线提醒。');
+      return;
+    }
+    let permission: NotificationPermission = Notification.permission;
+    if (permission === 'default') {
+      try { permission = await Notification.requestPermission(); }
+      catch { permission = 'denied'; }
+    }
+    if (!this.authenticated) return;
+    if (permission !== 'granted') {
+      this.notice(permission === 'denied' ? '浏览器已拒绝通知权限，请在站点设置中允许通知后重试。' : '未授予通知权限，离线提醒未启用。');
+      this.updateStatusAlertsButton();
+      return;
+    }
+    this.statusAlerts.reset();
+    this.statusAlertsEnabled = true;
+    saveStatusAlertsEnabled(true);
+    this.updateStatusAlertsButton();
+    this.notice('已开启离线提醒：连续两次探测离线后通过浏览器通知提示，恢复时也会提示。');
+  }
+
   private openBackupDialog(): void {
-    if (!this.authenticated || this.backupBusy || this.backupDialog.open) return;
+    if (!this.authenticated || this.backupBusy || this.backupDialog.open || this.securityDialog.open) return;
     this.resetBackupDialog();
     this.backupDialog.showModal();
     this.get<HTMLInputElement>('#backup-export-passphrase').focus();

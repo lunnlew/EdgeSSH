@@ -4,6 +4,7 @@ import { githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenR
 import { json } from './http.ts';
 import { currentAccount } from './auth.ts';
 import { revokeWorkspaceSessions, workspaceState } from './workspace.ts';
+import { recordAudit } from './audit.ts';
 
 export async function authRoute(request: Request, env: Env): Promise<Response | null> {
   const path = new URL(request.url).pathname;
@@ -14,6 +15,7 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
     await currentAccount(request, env);
     const workspace = await workspaceState(env);
     await revokeWorkspaceSessions(env, workspace);
+    await recordAudit(env, workspace.accountId, 'auth.logout', 'auth', provider);
     return clearGithubCookies(json({ redirect: provider === 'cloudflare' ? '/cdn-cgi/access/logout' : '/' }));
   }
   if (request.method !== 'GET') return json({ error: 'Method not allowed' }, 405);

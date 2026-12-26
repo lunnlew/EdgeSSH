@@ -397,7 +397,8 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 .host-form-error { color: var(--home-danger); font-size: 12px; }
 .host-form-error.is-success { color: var(--home-success, #15803d); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
-.host-list-footer-actions { display: flex; align-items: center; gap: 12px; }
+.host-list-footer-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 12px; }
+.host-list-footer { gap: 8px; flex-wrap: wrap; }
 .backup-dialog { width: min(620px, calc(100vw - 32px)); }
 .backup-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
 .backup-section h3 { margin: 0 0 12px; font-family: var(--home-display); font-size: 14px; line-height: 1.4; }

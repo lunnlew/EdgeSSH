@@ -9,6 +9,8 @@ import { snippetsRoute } from './accounts/snippets';
 import { keychainRoute } from './accounts/keychain';
 import { forwardRulesRoute } from './accounts/forward-rules';
 import { meshRoute } from './accounts/mesh';
+import { securityRoute } from './accounts/security';
+import { auditRoute } from './accounts/audit';
 import { apiFailure, json } from './accounts/http';
 import { locateHost } from './accounts/location';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
@@ -132,6 +134,8 @@ export default {
       // 转发返回目标网站自己的 CSP，不套主应用 CSP；此路径仍必须先通过管理员认证。
       if (isForwardRequest) return await trustedForwardRoute(request, env, account!.id);
       if (url.pathname === '/api/auth/me' && request.method === 'GET') return json({ account, provider: authProvider(env) });
+      if (url.pathname.startsWith('/api/security/')) return corsResponse(await securityRoute(request, env, account!.id, url.pathname));
+      if (url.pathname === '/api/audit') return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
       if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname);
       if (url.pathname.startsWith('/api/snippets')) return await snippetsRoute(request, env, account!.id, url.pathname);
       if (url.pathname.startsWith('/api/keychain')) return await keychainRoute(request, env, account!.id, url.pathname);

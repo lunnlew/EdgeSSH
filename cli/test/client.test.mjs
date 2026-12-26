@@ -143,3 +143,80 @@ test('login invokes cloudflared, saves only origin, and never prints the token',
     });
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test('sensitive CLI requests verify TOTP via EDGESSH_STEP_UP_CODE and reuse the short-lived token', async () => {
+  let stepUpCalls = 0; let secretCalls = 0; let sawHeader = false;
+  const previous = process.env.EDGESSH_STEP_UP_CODE;
+  process.env.EDGESSH_STEP_UP_CODE = '123456';
+  try {
+    await server((request, response) => {
+      if (request.url === '/api/security/step-up') {
+        stepUpCalls++;
+        assert.equal(request.method, 'POST');
+        assert.equal(request.headers.cookie, 'CF_Authorization=test.token.signature');
+        assert.equal(request.headers['x-step-up-token'], undefined);
+        let raw = ''; request.on('data', chunk => { raw += chunk; });
+        request.on('end', () => {
+          assert.deepEqual(JSON.parse(raw), { code: '123456' });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{"token":"stepup-token","expiresIn":300}');
+        });
+        return;
+      }
+      if (request.url === '/api/keychain/k1/private-key') {
+        secretCalls++;
+        response.setHeader('content-type', 'application/json');
+        if (request.headers['x-step-up-token'] !== 'stepup-token') {
+          response.writeHead(403); response.end('{"error":"此操作需要二次验证码。","code":"step_up_required","stepUp":"otp"}');
+        } else {
+          sawHeader = true;
+          response.writeHead(200); response.end('{"privateKey":"fixture"}');
+        }
+        return;
+      }
+      response.writeHead(404); response.end();
+    }, async origin => {
+      const client = new Client(origin, 'test.token.signature', new AbortController().signal);
+      assert.deepEqual(await client.request('/api/keychain/k1/private-key', {}), { privateKey: 'fixture' });
+      assert.deepEqual(await client.request('/api/keychain/k1/private-key', {}), { privateKey: 'fixture' });
+      assert.equal(stepUpCalls, 1);
+      assert.equal(secretCalls, 3);
+      assert.equal(sawHeader, true);
+    });
+  } finally {
+    if (previous === undefined) delete process.env.EDGESSH_STEP_UP_CODE; else process.env.EDGESSH_STEP_UP_CODE = previous;
+  }
+});
+test('CLI step-up reports missing, invalid, and locked verification codes without retrying sensitive request', async () => {
+  const previous = process.env.EDGESSH_STEP_UP_CODE;
+  try {
+    let stepUpCalls = 0; let secretCalls = 0;
+    await server((request, response) => {
+      if (request.url === '/api/security/step-up') {
+        stepUpCalls++;
+        response.writeHead(400, { 'content-type': 'application/json' }); response.end('{"error":"二次验证码无效。"}');
+        return;
+      }
+      if (request.url === '/api/keychain/k1/private-key') {
+        secretCalls++;
+        response.writeHead(403, { 'content-type': 'application/json' });
+        response.end('{"error":"此操作需要二次验证码。","code":"step_up_required","stepUp":"otp"}');
+        return;
+      }
+      response.writeHead(404); response.end();
+    }, async origin => {
+      delete process.env.EDGESSH_STEP_UP_CODE;
+      const client = new Client(origin, 'test.token.signature', new AbortController().signal);
+      await assert.rejects(client.request('/api/keychain/k1/private-key', {}), error => error.kind === 'auth' && /EDGESSH_STEP_UP_CODE/.test(error.message));
+      assert.equal(stepUpCalls, 0); assert.equal(secretCalls, 1);
+      process.env.EDGESSH_STEP_UP_CODE = '000000';
+      await assert.rejects(client.request('/api/keychain/k1/private-key', {}), error => error.kind === 'auth' && error.message === '二次验证码无效。');
+      assert.equal(stepUpCalls, 1); assert.equal(secretCalls, 2);
+      process.env.EDGESSH_STEP_UP_CODE = 'not-a-code';
+      await assert.rejects(client.request('/api/keychain/k1/private-key', {}), error => error.kind === 'auth' && /EDGESSH_STEP_UP_CODE/.test(error.message));
+      assert.equal(stepUpCalls, 1); assert.equal(secretCalls, 3);
+    });
+  } finally {
+    if (previous === undefined) delete process.env.EDGESSH_STEP_UP_CODE; else process.env.EDGESSH_STEP_UP_CODE = previous;
+  }
+});

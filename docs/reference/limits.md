@@ -22,6 +22,8 @@
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；`exec` 支持一次性的 `--stdin` / `--stdin-file` 标准输入（上限 16 MiB） |
 | 加密备份/恢复 | CLI `export/import <file>` 与网页端「备份 / 恢复」：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥，格式互通；口令 12–1024 字节；CLI 支持 `--dry-run`，网页端支持「仅校验」；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链、4 跳 |
+| 安全与审计 | 可选 TOTP（RFC 6238，HMAC-SHA1，6 位/30 秒，±1 时间窗）二次验证；5 分钟内 `X-Step-Up-Token` 有效；连续 5 次错误锁定 5 分钟；审计日志每账号最多 200 条、仅操作/目标/时间，无凭据/命令/IP |
+| 离线提醒 | 浏览器 `Notification` opt-in；连续 2 次探测离线提醒一次、恢复提醒一次；仅当前页面可见且现有按需探测运行时生效；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
 | 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
 
@@ -39,6 +41,8 @@
 ## 行为边界
 
 - 地球位置不表示在线状态，也不显示伪造的延迟或在线数。
+- 二次验证与审计：TOTP 密钥以 AES-256-GCM（AAD `edgessh:v1:<accountId>:security:<accountId>`）存入 D1 `workspace_security`，不记录在日志或审计中；`workspace_security` 同时保存失败计数与锁定截止时间（每次错误验证码更新一次 D1 行）。`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT（由 `ENCRYPTION_KEY` 经 HKDF 派生签名密钥），网页只存页面内存、CLI 只存当前进程内存，不写入本地存储或 CLI 配置。敏感操作成功后向 D1 `audit_log` 写入一条记录并清理该账号超出 200 条的旧记录；写入失败只记录服务端错误、不阻止主操作；不记录凭据、私钥、命令、IP 或 User-Agent。打开安全面板按需读取状态与审计，不新增 Cron/DO alarm。
+- 离线提醒：偏好保存于浏览器 `localStorage`（`workers-webssh.statusAlerts`），通知内容只为已加载的主机名、离线/恢复状态与探测明细；不写入 D1、不发送到 Worker，也不新增 Cron、DO alarm、Web Push 订阅或后台连接。浏览器关闭、站点数据清除或权限被撤销后不会继续提醒；同一浏览器多标签页各自维护连续计数。
 - 首页的收藏与最近连接仅保存在当前浏览器 `localStorage`（主机 ID 及最近连接时间，不含凭据），不写入 D1、不发送 Worker 请求、不跨设备同步；清除站点数据后会重置。命令面板仅在当前页面已加载的主机和操作内搜索，不产生额外网络请求。
 - 终端搜索在当前浏览器已有的终端缓冲区和滚动历史中匹配（高亮最多 1,000 个），不发送输入、不产生网络请求；上下跳转仅移动本地选区。终端字号（10–24 px）偏好同样只保存在当前浏览器 `localStorage`。
 - 主机行在新标签页打开仅通过地址中的 `?hostId=<主机 ID>` 定位主机，链接不含凭据或令牌；新标签页仍需完成管理员验证才会自动进入连接准备流程并清理地址栏参数。主机不存在或已删除时只显示提示，不会建立 SSH/DO 会话或产生额外探测。
@@ -65,6 +69,7 @@
 - 免费套餐的沙箱（如 instabox free）可能禁止运行 VPN / 隧道客户端，在此类主机上不要安装 `warp-svc` 等 Mesh 节点程序；改用 ProxyJump 或 Cloudflare Access TCP。
 - SSH Agent 认证（CLI 专用）：`edgessh --agent` 连接本机 agent（`--agent-socket` 可指定路径，默认读取 `SSH_AUTH_SOCK` 或 Windows OpenSSH 管道 `\\.\pipe\openssh-ssh-agent`）；agent 中只有 1 个受支持原始 key 时自动选择，多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，避免误用。支持 ssh-ed25519、RSA（请求 rsa-sha2-256/512，拒绝旧 ssh-rsa SHA-1 签名）和 ecdsa-sha2-nistp256/384/521；忽略 agent 中的证书 key 与其他类型。签名往返仅在认证阶段进行（每次最多 60 秒，单次请求 base64 数据上限 32 KiB、签名上限 32 KiB），Worker 只持有公钥 blob；私钥永不发送到 Worker/D1/网络。CLI 会校验 server 请求的 key/算法及待签数据必须是当前主机用户的 `publickey` 认证请求且公钥匹配，避免把 agent 变成任意数据签名 oracle。`--agent` 跳过读取主机保存的密码/私钥凭据，不写入主机记录；ProxyJump 目标主机可用（跳板机链仍使用各自已保存凭据，跳板机 hop 暂不支持 agent），也不支持网页终端；认证后仍可出现 keyboard-interactive MFA（`connect` 可交互完成，非交互命令会明确失败）。本机 agent 自身权限与解锁提示由本机 SSH agent 管理，EdgeSSH 不读取或导出私钥。
 - CLI 加密备份/恢复：`edgessh export <file>` 收集当前工作区全部主机元数据、主机凭据、逐跳跳板机凭据与全部密钥链私钥（通过现有 `/api/hosts`、`/api/hosts/:id/credentials`、`/api/hosts/:id/jump-credentials`、`/api/keychain`、`/api/keychain/:id/private-key` API），在本地以 `scrypt(N=32768,r=8,p=1,salt)` 派生 32 字节密钥并用 `AES-256-GCM`（12 字节随机 IV、AAD `edgessh-backup:v1`）加密，输出格式 `format:"edgessh-backup", version:1`；文件上限 32 MiB，POSIX 上以 0600 原子落位，已存在文件需 `--force`。`import <file>` 解密并校验格式/KDF/密文认证/字段/密钥链引用后，重建密钥链并 remap `keychainId`（含嵌套跳板链），再创建主机；`--dry-run` 不调用写入 API。口令要求 12..1024 字节且不能含 NUL，通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`（优先）提供，绝不发送给服务端、不进入 argv；导入不是事务，API/额度错误可能留下部分新密钥或主机（不覆盖已有主机）；服务端重建时用 D1 密钥重新加密。`export/import` 不建立 SSH/DO 会话，只产生受认证 API 请求并计入 Workers 请求配额；网页端「备份 / 恢复」复用同一格式与加密参数，但在浏览器内完成加解密，行为见上方网页端备份边界。
+- CLI 二次验证：启用 TOTP 后，涉及读取主机/跳板机凭据或导出私钥的 CLI 请求收到 `403 step_up_required` 时，CLI 读取环境变量 `EDGESSH_STEP_UP_CODE`（当前 6 位验证码，不进入 argv/配置/日志）调用 `POST /api/security/step-up`，将得到的 5 分钟令牌仅缓存在当前 CLI 进程内存并重试一次。缺少或非 6 位数字时以 `auth`（退出码 3）失败；验证码错误或被锁定直接返回服务端错误，不重试敏感请求。
 - SFTP 权限修改：网页文件管理器通过 SFTP 控制消息 `sftp_chmod` 修改单个文件或目录权限，权限位只接受整数 0..07777（网页要求 3–4 位八进制数）；网页递归上传/下载/删除始终跳过符号链接；网页权限对话框只对文件/目录条目启用，是否生效取决于远端 SFTP 服务器语义、SSH 账号权限与文件系统，不绕过文件的权限检查；操作复用当前 SFTP 会话，但仍计入 DO 请求与相应会话超时。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

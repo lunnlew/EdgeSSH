@@ -25,7 +25,7 @@ const { keychainRoute, readKeychainKey, generatePrivateKey, hostsRoute, parseCon
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0005_keychain.sql']) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql']) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   const prepare = (sql: string) => {
     let params: any[] = [];
     const query = sqlite.prepare(sql);

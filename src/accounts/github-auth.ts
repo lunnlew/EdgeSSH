@@ -5,6 +5,7 @@ import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { workspaceState } from './workspace.ts';
 import { encryptionKeyBytes } from './crypto.ts';
+import { recordAudit } from './audit.ts';
 
 const sessionCookie = '__Host-edgessh-session';
 const flowCookie = '__Host-edgessh-oauth';
@@ -123,6 +124,7 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
       sub: String(user.id), username: user.login, revision: workspace.authRevision,
     }, sessionSeconds);
     // GitHub access_token 只在本次验证中使用，不写数据库、Cookie 或日志。
+    await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github');
     response = redirect('/', [setCookie(sessionCookie, session, sessionSeconds)]);
   } catch (error) {
     response = apiFailure(error);
@@ -168,6 +170,7 @@ export async function cliTokenResponse(request: Request, env: Env): Promise<Resp
   const token = await sign(settings, 'cli-session', {
     sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision,
   }, sessionSeconds);
+  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
   return json({ token, username: identity.username, expiresIn: sessionSeconds });
 }
 
@@ -190,6 +193,7 @@ export async function cliAuthPage(request: Request, env: Env): Promise<Response>
   const token = await sign(settings, 'cli-session', {
     sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision,
   }, sessionSeconds);
+  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
   const target = new URL(redirect);
   target.searchParams.set('state', state);
   target.searchParams.set('token', token);

@@ -7,6 +7,8 @@ import { locateHost } from './location';
 import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo, SessionPlacement } from '../shared/host-contracts';
 import { readKeychainKey } from './keychain';
 import { isSessionPlacement } from './session-placement';
+import { requireStepUp } from './security';
+import { recordAudit } from './audit';
 
 export interface JumpPayload {
   host: string;
@@ -291,21 +293,27 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     if (!row) throw new APIError('主机不存在。', 404);
     previousRow = row;
     if (request.method === 'DELETE' && !action) {
+      await requireStepUp(request, env, accountId);
       await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
+      await recordAudit(env, accountId, 'host.delete', 'host', id);
       return json({ ok: true });
     }
     previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
     if (action === 'credentials' && request.method === 'POST') {
+      await requireStepUp(request, env, accountId);
+      await recordAudit(env, accountId, 'host.credentials.read', 'host', id);
       return json({ password: previous.password, privateKey: previous.privateKey, certificate: previous.certificate,
         keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
     if (action === 'jump-credentials' && request.method === 'POST') {
+      await requireStepUp(request, env, accountId);
       const hopParam = new URL(request.url).searchParams.get('hop');
       let jump = previous.jump;
       if (hopParam !== null) {
         if (!/^\d{1,2}$/.test(hopParam)) throw new APIError('跳板机序号无效。');
         for (let index = 0; index < Number(hopParam) && jump; index++) jump = jump.jump;
       }
+      await recordAudit(env, accountId, 'host.jump_credentials.read', 'host', id);
       return json(jump
         ? { password: jump.password, privateKey: jump.privateKey, certificate: jump.certificate,
           keychainId: jump.keychainId, keyPassphrase: jump.keyPassphrase }
@@ -347,12 +355,14 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?')
       .bind(encrypted, now, id, accountId).run();
     if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
+    await recordAudit(env, accountId, 'host.update', 'host', hostId);
   } else {
     // 在同一 SQL 语句里检查配额，避免并发新增绕过限制，也限制列表解密的 CPU 开销。
     const result = await env.DB.prepare(`INSERT INTO hosts(id, account_id, encrypted_payload, updated_at)
       SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM hosts WHERE account_id = ?) < 200`)
       .bind(hostId, accountId, encrypted, now, accountId).run();
     if (!result.meta.changes) throw new APIError('第一版每个账户最多保存 200 台主机。', 409);
+    await recordAudit(env, accountId, 'host.create', 'host', hostId);
   }
   return json({ host: metadata(hostId, payload, now) }, id ? 200 : 201);
 }

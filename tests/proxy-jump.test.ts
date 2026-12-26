@@ -98,6 +98,7 @@ test('parseConnectMessage accepts bounded multi-hop jump chains with private inn
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../migrations/0001_accounts.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0006_security_audit.sql', import.meta.url), 'utf8'));
   const prepare = (sql: string) => {
     let params: any[] = [];
     const query = sqlite.prepare(sql);

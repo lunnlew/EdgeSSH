@@ -2,6 +2,7 @@ import type { Env } from '../types';
 import { jsonError, secureResponse } from '../http-security';
 import { hostSessionPlacementHint } from '../accounts/session-placement';
 import type { SessionPlacementRegion } from '../shared/host-contracts';
+import { recordAudit } from '../accounts/audit';
 
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
@@ -42,5 +43,6 @@ export async function issueSessionTicket(request: Request, env: Env, accountId: 
   }));
   if (!response.ok) return jsonError('Unable to create a session ticket', 503);
   const ticket = await response.json<{ ticket: string; expiresAt: number }>();
+  await recordAudit(env, accountId, 'session.create', hostId ? 'host' : 'session', hostId);
   return secureResponse(Response.json({ ...ticket, sessionId: id.toString() }, { headers: { 'Cache-Control': 'no-store' } }));
 }

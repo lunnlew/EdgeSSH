@@ -100,14 +100,15 @@ export class Client {
     this.headers = mode === 'bearer'
       ? { Origin: origin, Authorization: `Bearer ${token}` }
       : { Origin: origin, Cookie: `CF_Authorization=${token}`, 'cf-access-token': token };
+    this.stepUpToken = null;
     this.channels = [];
   }
-  async request(path, body) {
-    let response;
+  async send(path, body, stepUpToken = null) {
+    const headers = { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
+    if (stepUpToken) headers['X-Step-Up-Token'] = stepUpToken;
     try {
-      response = await fetch(`${this.origin}${path}`, {
-        method: body === undefined ? 'GET' : 'POST',
-        headers: { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      return await fetch(`${this.origin}${path}`, {
+        method: body === undefined ? 'GET' : 'POST', headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(15_000)]),
       });
@@ -115,14 +116,59 @@ export class Client {
       // 超时/中断由调用方的信号处理决定最终退出码；网络失败仍归为 remote。
       throw withErrorKind(error, 'remote');
     }
-    if (response.status >= 300 && response.status < 400 || response.status === 401 || response.status === 403) {
+  }
+  async readJSON(response) {
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      await response.body?.cancel();
+      throw cliError('remote', 'Expected an EdgeSSH JSON response; check the site URL and login mode');
+    }
+    try { return await response.json(); }
+    catch (error) { throw withErrorKind(error, 'remote'); }
+  }
+  async verifyStepUp() {
+    const code = typeof process.env.EDGESSH_STEP_UP_CODE === 'string' ? process.env.EDGESSH_STEP_UP_CODE.trim() : '';
+    if (!/^\d{6}$/.test(code)) {
+      throw cliError('auth', 'Step-up verification required; set EDGESSH_STEP_UP_CODE to the current 6-digit authenticator code');
+    }
+    const response = await this.send('/api/security/step-up', { code });
+    if (response.status >= 300 && response.status < 400 || response.status === 401) {
       await response.body?.cancel();
       throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
     }
-    if (!response.headers.get('content-type')?.includes('application/json')) { await response.body?.cancel(); throw cliError('remote', 'Expected an EdgeSSH JSON response; check the site URL and login mode'); }
-    let result;
-    try { result = await response.json(); }
-    catch (error) { throw withErrorKind(error, 'remote'); }
+    if (response.status === 403 && !response.headers.get('content-type')?.includes('application/json')) {
+      await response.body?.cancel();
+      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+    }
+    const result = await this.readJSON(response);
+    if (!response.ok) throw cliError('auth', typeof result.error === 'string' && result.error ? result.error : 'Step-up verification failed');
+    if (typeof result.token !== 'string' || !result.token) throw cliError('remote', 'Invalid step-up verification response');
+    this.stepUpToken = result.token;
+    return result.token;
+  }
+  async request(path, body) {
+    const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
+    const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
+    let response = await this.send(path, body, body === undefined ? null : this.stepUpToken);
+    if (isAuthStatus(response) || isNonJSONAuth(response)) {
+      await response.body?.cancel();
+      this.stepUpToken = null;
+      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+    }
+    let result = await this.readJSON(response);
+    if (response.status === 403 && (result.code === 'step_up_required' || result.stepUp === 'otp')) {
+      const token = await this.verifyStepUp();
+      response = await this.send(path, body, token);
+      if (isAuthStatus(response) || isNonJSONAuth(response)) {
+        await response.body?.cancel();
+        this.stepUpToken = null;
+        throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+      }
+      result = await this.readJSON(response);
+    }
+    if (response.status >= 300 && response.status < 400 || response.status === 401 || response.status === 403) {
+      this.stepUpToken = null;
+      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+    }
     if (!response.ok) throw cliError('remote', result.error || `HTTP ${response.status}`);
     return result;
   }
