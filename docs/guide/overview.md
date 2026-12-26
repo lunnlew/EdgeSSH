@@ -30,7 +30,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
 | SSH 认证 | 密码、keyboard-interactive MFA、OpenSSH/PEM/PKCS#8 私钥、用户证书与主机 CA 证书；CLI `--agent` 可使用本机 SSH agent 公钥认证 |
 | 地球视图 | 根据公网 IP 显示主机位置；位置不代表在线状态 |
 | 浏览器终端 | 交互式 Shell、窗口尺寸同步、全屏、会话日志与多种终端编码 |
-| SFTP | 浏览目录、上传/下载（连接中断后自动续传与重试）、递归上传/下载目录（网页上传目录/下载为 ZIP、CLI `-r`）、CLI 增量镜像同步 `sync push/pull`、CLI 只读递归查找 `find`、CLI 只读文本查看 `cat`（≤2 MiB UTF-8）、新建目录（CLI 支持 `mkdir -p` 递归创建父目录）、重命名、删除空目录与递归删除、网页与 CLI 修改权限、CLI 递归 `chmod -r`/`chown -r` 与元数据/属主/符号链接/文件系统统计操作 |
+| SFTP | 浏览目录、上传/下载（连接中断后自动续传与重试）、递归上传/下载目录（网页上传目录/下载为 ZIP、CLI `-r`）、CLI 增量镜像同步 `sync push/pull`、CLI 只读递归查找 `find`、新建目录（CLI 支持 `mkdir -p` 递归创建父目录）、重命名、删除空目录与递归删除、网页与 CLI 修改权限、CLI 递归 `chmod -r`/`chown -r` 与元数据/属主/符号链接/文件系统统计操作 |
 | 进程面板 | 查看 CPU、负载、内存、Swap 与进程列表 |
 | 端口转发 | 网页提供 HTTP 端口转发的 Trusted / Isolated 预览；CLI `forward -L / --socks5` 在本机 127.0.0.1 提供通用 TCP 转发与 SOCKS5 代理，`-R` 通过 SSH 服务器提供反向端口转发 |
 | 系统识别 | 通过 SSH 探测操作系统、版本与架构 |

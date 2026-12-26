@@ -337,56 +337,6 @@ export async function sftp(client, main) {
   await channel.until('sftp_ready');
   return channel;
 }
-const MAX_TEXT_READ_SIZE = 2 * 1024 * 1024;
-const TEXT_READ_REQUEST_ID = 'cli';
-
-/** 读取远端 UTF-8 文本：复用在线编辑器的 sftp_read_text 通道，上限 2 MiB，不落本地临时文件。 */
-export async function readTextRemote(channel, path) {
-  const chunks = [];
-  let total = 0;
-  let started = false;
-  channel.send({ type: 'sftp_read_text', requestId: TEXT_READ_REQUEST_ID, path });
-  for (;;) {
-    const message = await channel.next();
-    if (Buffer.isBuffer(message)) {
-      if (!started) throw new Error('Unexpected file data before text read started');
-      total += message.length;
-      if (total > MAX_TEXT_READ_SIZE) throw new Error('File exceeds the 2 MiB text read limit; use get to download it');
-      chunks.push(message);
-      continue;
-    }
-    if (message.type === 'error' || message.type === 'sftp_error') {
-      const error = new Error(message.message || 'EdgeSSH operation failed');
-      if (message.type === 'sftp_error') {
-        for (const field of ['code', 'reason', 'conflict', 'operation', 'requestId']) {
-          if (message[field] !== undefined) error[field] = message[field];
-        }
-      }
-      throw error;
-    }
-    if (message.type === 'sftp_read_text_start') {
-      if (message.requestId !== undefined && message.requestId !== TEXT_READ_REQUEST_ID) continue;
-      started = true;
-      continue;
-    }
-    if (message.type === 'sftp_read_text_result') {
-      if (message.requestId !== undefined && message.requestId !== TEXT_READ_REQUEST_ID) continue;
-      const bytes = Buffer.concat(chunks, total);
-      const reported = message.size;
-      if (typeof reported === 'number' && reported !== total) {
-        throw new Error(`Remote text size changed while reading (${total} of ${reported} bytes)`);
-      }
-      let content;
-      try {
-        content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      } catch {
-        throw new Error('File is not valid UTF-8 text; use get to download it');
-      }
-      return { path: message.path ?? path, content, size: total, mtime: message.mtime ?? null, bytes };
-    }
-    throw new Error('Unexpected response while reading remote text file');
-  }
-}
 const DOWNLOAD_LIMIT = 64 * 1024 * 1024;
 const UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
