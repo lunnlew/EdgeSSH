@@ -62,7 +62,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/host-status.ts`：主机端口探测
 
-`GET /api/hosts/:id/status` 仅针对账号隔离且已保存的主机执行 TCP 探测，不读取或发送凭据，不写入 D1。`hostProbeTarget()` 将普通主机映射为 `target`、Mesh IPv4 映射为 `mesh`、ProxyJump 映射为第一跳公网入口 `gateway`；`probeHostTarget()` 复用 `assertPublicTarget()` 防 SSRF/DNS 重绑定，普通目标只连接已校验 IP，Mesh 仅经 `env.MESH` 拨号，4 秒预算内连接后立即关闭，不进行 SSH 握手或 banner 校验。结果为共享契约 `HostStatusResult`：`online`/`offline`/`unknown` 与 `target`/`gateway`/`mesh` 分开表达，避免把第一跳入口可达误标成内网目标在线。前端仅在总览可见行发起探测、限制并发并按约 60 秒 TTL 复用，手动刷新列表会强制重测。
+`GET /api/hosts/:id/status` 仅针对账号隔离且已保存的主机执行 TCP 探测，不读取或发送凭据，不写入 D1。`hostProbeTarget()` 将普通主机映射为 `target`、Mesh IPv4 映射为 `mesh`、ProxyJump 映射为第一跳公网入口 `gateway`；`probeHostTarget()` 复用 `assertPublicTarget()` 防 SSRF/DNS 重绑定，普通目标只连接已校验 IP，Mesh 仅经 `env.MESH` 拨号，4 秒预算内连接后立即关闭，不进行 SSH 握手或 banner 校验。结果为共享契约 `HostStatusResult`：`online`/`offline`/`unknown` 与 `target`/`gateway`/`mesh` 分开表达，避免把第一跳入口可达误标成内网目标在线。前端限制并发（4）：总览可见行按约 60 秒 TTL 优先探测，其他主机为地球圆点按更长 TTL 在后台低优先级补全；主机状态同步到列表文案与地球标记的 `status-*` 类名，手动刷新列表会强制重测全部主机。`globe.ts` 只接收视觉状态并着色，不自行发请求或解释 `gateway`/`mesh` 语义。
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 

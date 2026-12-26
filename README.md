@@ -151,7 +151,7 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 - 保存、编辑服务器信息
 - 搜索与整理主机
 - 记录系统类型与服务器所在地
-- 在主机列表查看可见主机的 TCP 端口在线状态（不验证 SSH 登录）
+- 在主机列表和地球视图查看 TCP 端口在线状态（不验证 SSH 登录）
 - 从 Dashboard 直接跳进 SSH
 - 用密码、上传的 SSH 私钥（可附加 OpenSSH 用户证书）或密钥链中的已有密钥认证
 - 在高级设置中配置主机 CA 公钥，自动验证 OpenSSH 主机证书
@@ -324,7 +324,7 @@ EdgeSSH 会根据服务器的公网 IP,估算出大致地理位置,并画在 Das
 
 地球组件用的是轻量的 Canvas 球面投影,没有引入 Three.js 这类较重的 3D Runtime。
 
-> 地理位置仅用于可视化展示,不代表服务器的实时在线状态;在线状态由主机列表的 TCP 端口探测独立显示。
+> 地理位置仅用于可视化展示,不代表服务器的实时在线状态;在线状态由主机列表与地球圆点的 TCP 端口探测独立显示。
 
 ---
 
@@ -606,7 +606,7 @@ Random Encryption Key
 | Recursive Delete | ✅ 网页文件管理器确认后递归删除，单次最多 10,000 项 / 64 层，不跟随符号链接 |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |
-| 在线状态 | ✅ 列表可见主机短时 TCP 端口探测；无凭据、无 SSH 握手；ProxyJump 仅第一跳入口，Mesh 经 VPC 绑定 |
+| 在线状态 | ✅ 列表与地球圆点同步显示 TCP 端口探测状态；无凭据、无 SSH 握手；ProxyJump 仅第一跳入口，Mesh 经 VPC 绑定 |
 | Code Snippets | ✅ |
 | HTTP Port Forward | ✅ |
 | Multiple Admins | ❌ |

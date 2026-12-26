@@ -1,8 +1,11 @@
 import { isLand } from 'mappo';
-import type { CloudHost } from '../../src/shared/host-contracts';
+import type { CloudHost, HostReachabilityState } from '../../src/shared/host-contracts';
 import { countryFlagEmoji } from './flags';
 
 type Point = [number, number, number];
+export type GlobeHostStatus = 'checking' | HostReachabilityState;
+interface GlobeMarker { point: Point; button: HTMLButtonElement; hostId: string; label: string }
+const STATUS_CLASSES = ['status-checking', 'status-online', 'status-offline', 'status-unknown'] as const;
 const AUTO_ROTATION_SPEED = 0.000099;
 
 function sphere(lat: number, lon: number): Point {
@@ -14,7 +17,7 @@ export class HostGlobe {
   private readonly canvas = document.createElement('canvas');
   private readonly context: CanvasRenderingContext2D;
   private readonly points: Point[] = [];
-  private markers: { point: Point; button: HTMLButtonElement }[] = [];
+  private markers: GlobeMarker[] = [];
   private readonly motion = matchMedia('(prefers-reduced-motion: reduce)');
   private angle = -1.5;
   private frame = 0;
@@ -29,7 +32,11 @@ export class HostGlobe {
   private grid = '';
   private paper = '';
 
-  constructor(private readonly root: HTMLElement, private readonly connect: (host: CloudHost) => void) {
+  constructor(
+    private readonly root: HTMLElement,
+    private readonly connect: (host: CloudHost) => void,
+    private readonly statusFor: (hostId: string) => GlobeHostStatus | undefined = () => undefined,
+  ) {
     this.context = this.canvas.getContext('2d')!;
     this.canvas.setAttribute('aria-hidden', 'true');
     root.append(this.canvas);
@@ -77,7 +84,7 @@ export class HostGlobe {
       const location = host.location!;
       const button = document.createElement('button');
       button.type = 'button'; button.className = 'globe-marker';
-      button.setAttribute('aria-label', `连接 ${host.name}，${location.city || location.country}`);
+      button.dataset.hostId = host.id;
       const pin = document.createElement('span'); pin.className = 'globe-pin';
       const copy = document.createElement('span'); copy.className = 'globe-label';
       const name = document.createElement('strong'); name.textContent = `${countryFlagEmoji(location.countryCode)} ${host.name}`;
@@ -85,7 +92,13 @@ export class HostGlobe {
       copy.append(name, city); button.append(pin, copy);
       button.addEventListener('click', () => this.connect(host));
       this.root.append(button);
-      return { point: sphere(location.latitude, location.longitude), button };
+      const marker: GlobeMarker = {
+        point: sphere(location.latitude, location.longitude),
+        button, hostId: host.id,
+        label: `连接 ${host.name}，${location.city || location.country}`,
+      };
+      this.applyMarkerStatus(marker, this.statusFor(host.id));
+      return marker;
     });
     this.draw();
   }
@@ -94,6 +107,23 @@ export class HostGlobe {
     this.active = active;
     this.forced = forced;
     this.schedule();
+  }
+
+  setStatus(hostId: string, status?: GlobeHostStatus): void {
+    for (const marker of this.markers) {
+      if (marker.hostId === hostId) this.applyMarkerStatus(marker, status);
+    }
+  }
+
+  private applyMarkerStatus(marker: GlobeMarker, status?: GlobeHostStatus): void {
+    marker.button.classList.remove(...STATUS_CLASSES);
+    if (status) marker.button.classList.add(`status-${status}`);
+    const text = status === 'online' ? '端口可达'
+      : status === 'offline' ? '端口不可达'
+        : status === 'unknown' ? '状态未知'
+          : status === 'checking' ? '检测中' : '';
+    marker.button.setAttribute('aria-label', text ? `${marker.label}，${text}` : marker.label);
+    marker.button.title = text ? `在线状态：${text}` : '';
   }
 
   private schedule(): void {

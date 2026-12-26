@@ -105,28 +105,35 @@ test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机',
   await expect(page.getByRole('dialog', { name: '添加主机' })).toBeVisible();
 });
 
-test('主机列表显示 TCP 端口状态，手动刷新会重新检测', async ({ page }) => {
+test('主机列表与地球圆点同步显示 TCP 端口状态，手动刷新会重新检测', async ({ page }) => {
   let statusCalls = 0;
   await dashboardFixture(page, {
     status: (hostId) => {
       statusCalls += 1;
+      const online = statusCalls === 1;
       return {
-        status: 'online', scope: 'target', host: host.host, port: host.port,
-        checkedAt: Date.now(), latencyMs: 18,
+        status: online ? 'online' : 'offline', scope: 'target', host: host.host, port: host.port,
+        checkedAt: Date.now(), ...(online ? { latencyMs: 18 } : { detail: '连接超时' }),
       };
     },
   });
 
   const status = page.locator('.host-row .host-status').first();
+  const marker = page.locator('.globe-marker[data-host-id="alpha"]');
   await expect(status).toHaveClass(/\bonline\b/);
   await expect(status).toContainText('在线');
   await expect(status).toHaveAttribute('title', /目标主机 TCP 端口可连接 · 18 ms/);
   await expect(status).toHaveAttribute('aria-label', '在线状态：在线');
+  await expect(marker).toHaveClass(/\bstatus-online\b/);
+  await expect(marker).toHaveAttribute('aria-label', /端口可达/);
   expect(statusCalls).toBe(1);
 
   await page.locator('#refresh-hosts').click();
   await expect.poll(() => statusCalls).toBeGreaterThan(1);
-  await expect(page.locator('.host-row .host-status').first()).toContainText('在线');
+  await expect(page.locator('.host-row .host-status').first()).toHaveClass(/\boffline\b/);
+  await expect(page.locator('.host-row .host-status').first()).toContainText('离线');
+  await expect(page.locator('.globe-marker[data-host-id="alpha"]')).toHaveClass(/\bstatus-offline\b/);
+  await expect(page.locator('.globe-marker[data-host-id="alpha"]')).toHaveAttribute('aria-label', /端口不可达/);
 });
 
 test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => {

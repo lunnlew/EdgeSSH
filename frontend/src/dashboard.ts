@@ -25,6 +25,7 @@ interface DashboardActions {
 const paletteKey = 'workers-webssh.dashboardPalette';
 const MAX_JUMP_HOPS = 4;
 const HOST_STATUS_TTL_MS = 60_000;
+const HOST_STATUS_BACKGROUND_TTL_MS = 5 * 60_000;
 const HOST_STATUS_POLL_MS = 30_000;
 const HOST_STATUS_CONCURRENCY = 4;
 type HostStatusViewState = 'checking' | HostReachabilityState;
@@ -39,6 +40,7 @@ interface HostStatusEntry {
 interface HostStatusRequest {
   hostId: string;
   signature: string;
+  priority: boolean;
 }
 function hostStatusSignature(host: CloudHost): string {
   return host.jump
@@ -176,7 +178,7 @@ export class Dashboard {
               <div class="globe-heading"><p class="home-eyebrow">A SMALLER WORLD</p><h2 id="globe-heading">散布全球，<br><span>就在手边。</span></h2><p>点击国旗，即刻连接。</p></div>
               <div class="host-globe" id="host-globe" aria-label="主机地理分布，可拖动旋转；也可使用主机列表连接"></div>
               <div class="globe-meta"><span id="region-count">0 个地区</span><button id="pause-globe" class="home-text-button" aria-pressed="false">暂停旋转</button></div>
-              <p class="globe-caption">城市级近似定位 · 在线状态见主机列表</p>
+              <p class="globe-caption">城市级近似定位 · 圆点颜色对应端口探测状态</p>
             </section>
           </div>
           <section class="home-bottom" aria-label="存储与连接信息">
@@ -344,13 +346,13 @@ export class Dashboard {
       if (this.statusScrollFrame) return;
       this.statusScrollFrame = requestAnimationFrame(() => {
         this.statusScrollFrame = 0;
-        this.refreshVisibleHostStatuses();
+        this.refreshHostStatuses();
       });
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) this.refreshVisibleHostStatuses();
+      if (!document.hidden) this.refreshHostStatuses();
     });
-    window.setInterval(() => this.refreshVisibleHostStatuses(), HOST_STATUS_POLL_MS);
+    window.setInterval(() => this.refreshHostStatuses(), HOST_STATUS_POLL_MS);
     this.get('#refresh-hosts').addEventListener('click', () => void this.refresh(true));
     this.get('#rail-overview').addEventListener('click', async () => {
       if (!this.actions.files.confirmLeave()) return;
@@ -544,7 +546,14 @@ export class Dashboard {
     }
     try {
       const { HostGlobe } = await import('./globe');
-      this.globe = new HostGlobe(this.get('#host-globe'), (host) => void this.connectHost(host));
+      this.globe = new HostGlobe(
+        this.get('#host-globe'),
+        (host) => void this.connectHost(host),
+        (hostId) => {
+          const host = this.hosts.find((item) => item.id === hostId);
+          return host ? this.hostStatusEntry(host)?.state : undefined;
+        },
+      );
       this.globe.setHosts(this.hosts);
       this.updateGlobeRotation();
     } catch { this.get('#host-globe').textContent = '地图暂不可用，请从主机列表连接。'; }
@@ -569,7 +578,7 @@ export class Dashboard {
     try {
       this.setHosts(await this.actions.refresh());
       this.get('#home-notice').hidden = true;
-      if (forceStatus) this.refreshVisibleHostStatuses(true);
+      if (forceStatus) this.refreshHostStatuses(true);
     }
     catch (error) { this.notice(error instanceof Error ? error.message : '主机加载失败，请重试。'); }
     finally { button.disabled = false; }
@@ -588,7 +597,7 @@ export class Dashboard {
     document.body.dataset.view = 'dashboard';
     this.globe?.refreshColors();
     this.updateGlobeRotation();
-    this.refreshVisibleHostStatuses();
+    this.refreshHostStatuses();
   }
 
   openWorkspace(): void {
@@ -788,7 +797,7 @@ export class Dashboard {
         row.append(symbol, copy, location, connect, edit, remove); list.append(row);
       }
     }
-    this.refreshVisibleHostStatuses();
+    this.refreshHostStatuses();
   }
 
   private createHostStatusElement(hostId: string): HTMLElement {
@@ -818,6 +827,7 @@ export class Dashboard {
   private updateHostStatusElement(hostId: string): void {
     const host = this.hosts.find((item) => item.id === hostId);
     const entry = host ? this.hostStatusEntry(host) : undefined;
+    this.globe?.setStatus(hostId, entry?.state);
     for (const element of this.root.querySelectorAll<HTMLElement>('.host-status[data-host-status]')) {
       if (element.dataset.hostStatus === hostId) this.applyHostStatus(element, entry);
     }
@@ -828,37 +838,69 @@ export class Dashboard {
     return entry?.signature === hostStatusSignature(host) ? entry : undefined;
   }
 
-  private refreshVisibleHostStatuses(force = false): void {
+  private refreshHostStatuses(force = false): void {
     if (!this.authenticated || !this.isHome || document.hidden) return;
     const list = this.get('#host-list');
     const bounds = list.getBoundingClientRect();
-    if (bounds.width === 0 || bounds.height === 0) return;
-    const margin = 80;
-    for (const row of list.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
-      const rect = row.getBoundingClientRect();
-      if (rect.bottom < bounds.top - margin || rect.top > bounds.bottom + margin) continue;
-      const host = this.hosts.find((item) => item.id === row.dataset.hostId);
-      if (host) this.requestHostStatus(host, force);
+    const visible = new Set<string>();
+    if (bounds.width > 0 && bounds.height > 0) {
+      const margin = 80;
+      for (const row of list.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom < bounds.top - margin || rect.top > bounds.bottom + margin) continue;
+        const host = this.hosts.find((item) => item.id === row.dataset.hostId);
+        if (!host) continue;
+        visible.add(host.id);
+        this.requestHostStatus(host, force, HOST_STATUS_TTL_MS, true);
+      }
+    }
+    // 地球标记展示全部主机；非当前可见行以更低优先级和更长 TTL 在后台补全。
+    for (const host of this.hosts) {
+      if (!visible.has(host.id)) this.requestHostStatus(host, force, HOST_STATUS_BACKGROUND_TTL_MS, false);
     }
   }
 
-  private requestHostStatus(host: CloudHost, force = false): void {
+  private requestHostStatus(host: CloudHost, force = false, ttl = HOST_STATUS_TTL_MS, priority = false): void {
     if (!this.authenticated) return;
     const signature = hostStatusSignature(host);
     const entry = this.hostStatuses.get(host.id);
-    if (!force && entry?.signature === signature) {
-      if (entry.state === 'checking') return;
-      if (entry.checkedAt !== undefined && Date.now() - entry.checkedAt < HOST_STATUS_TTL_MS) return;
-    }
     const key = `${host.id}:${signature}`;
-    if (this.statusQueued.has(key)) return;
+    if (!force && entry?.signature === signature) {
+      if (entry.state === 'checking') {
+        if (priority) this.prioritizeStatusRequest(key);
+        return;
+      }
+      if (entry.checkedAt !== undefined && Date.now() - entry.checkedAt < ttl) return;
+    }
+    if (this.statusQueued.has(key)) {
+      if (priority) this.prioritizeStatusRequest(key);
+      return;
+    }
     this.statusQueued.add(key);
-    this.statusQueue.push({ hostId: host.id, signature });
+    this.queueStatusRequest({ hostId: host.id, signature, priority }, priority);
     if (!entry || entry.signature !== signature) {
       this.hostStatuses.set(host.id, { signature, state: 'checking' });
       this.updateHostStatusElement(host.id);
     }
     this.pumpHostStatusQueue();
+  }
+
+  private queueStatusRequest(request: HostStatusRequest, priority: boolean): void {
+    if (!priority) {
+      this.statusQueue.push(request);
+      return;
+    }
+    const firstBackground = this.statusQueue.findIndex((item) => !item.priority);
+    if (firstBackground === -1) this.statusQueue.push(request);
+    else this.statusQueue.splice(firstBackground, 0, request);
+  }
+
+  private prioritizeStatusRequest(key: string): void {
+    const index = this.statusQueue.findIndex((item) => `${item.hostId}:${item.signature}` === key);
+    if (index === -1) return;
+    const [request] = this.statusQueue.splice(index, 1);
+    request.priority = true;
+    this.queueStatusRequest(request, true);
   }
 
   private pumpHostStatusQueue(): void {
