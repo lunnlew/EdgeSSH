@@ -134,6 +134,8 @@ const MAX_VERSION_BYTES = 8192;
 const MAX_QUEUED_INPUT = 1024 * 1024;
 const MAX_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
 const MAX_QUEUED_SFTP_UPLOAD = 1024 * 1024;
+// 只读 SFTP 请求（目录列表、下载、文本读取）可并发；写入/变更仍走串行链。
+const MAX_CONCURRENT_SFTP_READS = 8;
 const MAX_DEFERRED_OUTBOUND_BYTES = 8 * 1024 * 1024;
 const SFTP_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
 const PROCESS_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
@@ -224,6 +226,8 @@ export class SSHSession {
   private sftpWebSocket: WebSocket | null = null;
   private sftpAttachUrl = '';
   private sftpTaskChain: Promise<void> = Promise.resolve();
+  private sftpConcurrentReads = 0;
+  private sftpReadWaiters: Array<() => void> = [];
   private sftpQueuedUploadBytes = 0;
   private pendingSFTPChannelOpen: PendingSFTPChannelOpen | null = null;
   private processChannel: SSHChannel | null = null;
@@ -1846,13 +1850,17 @@ export class SSHSession {
       }
       const chunk = new Uint8Array(message);
       this.sftpQueuedUploadBytes += chunk.byteLength;
-      await this.queueSFTPTask('upload', undefined, async () => {
+      // 上传块不再串行排队：SFTPHandler 立即发出 WRITE 并自行按块顺序确认，
+      // 这样窗口内的多块写入才能真正共享同一网络 RTT。
+      void (async () => {
         try {
           if (!this.sftpHandler) throw new Error('SFTP is not initialized');
           await this.sftpHandler.uploadChunk(chunk);
         } finally {
           this.sftpQueuedUploadBytes = Math.max(0, this.sftpQueuedUploadBytes - chunk.byteLength);
         }
+      })().catch((error) => {
+        this.sendSFTPError('upload', error instanceof Error ? error.message : String(error));
       });
       return;
     }
@@ -1881,7 +1889,14 @@ export class SSHSession {
       return;
     }
     const operation = typeof value.type === 'string' ? value.type.replace(/^sftp_/, '') : 'protocol';
-    await this.queueSFTPTask(operation, this.requestId(value.requestId, false), () => this.handleSFTPControl(value));
+    const requestId = this.requestId(value.requestId, false);
+    if (operation === 'list' || operation === 'download' || operation === 'read_text') {
+      // 只读请求直接调度，避免目录树预取 / 面板加载与传输互相阻塞；
+      // 数量由有界并发槽控制，错误仍在会话内转换为 sftp_error。
+      this.runConcurrentSFTPTask(operation, requestId, () => this.handleSFTPControl(value));
+      return;
+    }
+    await this.queueSFTPTask(operation, requestId, () => this.handleSFTPControl(value));
   }
 
   private async handleSFTPControl(value: Record<string, unknown>): Promise<void> {
@@ -2002,6 +2017,32 @@ export class SSHSession {
     });
     this.sftpTaskChain = handled;
     await handled;
+  }
+
+  private runConcurrentSFTPTask(
+    operation: string,
+    requestId: string | undefined,
+    task: () => Promise<void>,
+  ): void {
+    void (async () => {
+      await new Promise<void>((resolve) => {
+        if (this.sftpConcurrentReads < MAX_CONCURRENT_SFTP_READS) {
+          this.sftpConcurrentReads++;
+          resolve();
+        } else {
+          this.sftpReadWaiters.push(resolve);
+        }
+      });
+      try {
+        await task();
+      } catch (error) {
+        this.sendSFTPError(operation, error instanceof Error ? error.message : String(error), requestId);
+      } finally {
+        const next = this.sftpReadWaiters.shift();
+        if (next) next();
+        else this.sftpConcurrentReads = Math.max(0, this.sftpConcurrentReads - 1);
+      }
+    })();
   }
 
   private expirePendingSFTPChannelOpen(expected: PendingSFTPChannelOpen): void {

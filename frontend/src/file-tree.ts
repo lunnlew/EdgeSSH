@@ -233,7 +233,19 @@ export class FileTree {
       void this.expandNode(this.root, true);
     }
     const token = this.setCwdToken;
+    this.prefetchAncestors(cwd);
     void this.expandToPath(cwd, token);
+  }
+
+  /**
+   * 预取 cwd 路径上所有祖先目录，让 expandToPath 的逐级展开不必等待串行 RTT。
+   * FileManager 会合并同目录在途请求并做短时缓存；失败交给 expandToPath 的 silent 逻辑处理。
+   */
+  private prefetchAncestors(cwd: string): void {
+    if (!this.ready) return;
+    for (const segment of splitPathSegments(cwd)) {
+      void this.fetchEntries(segment).catch(() => undefined);
+    }
   }
 
   /** Re-render i18n text after a language switch. */

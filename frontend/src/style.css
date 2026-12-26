@@ -2490,6 +2490,16 @@ button:disabled {
   cursor: default;
 }
 
+.file-table tbody tr.file-table-spacer {
+  cursor: default;
+  pointer-events: none;
+}
+
+.file-table tbody tr.file-table-spacer td {
+  padding: 0;
+  border: 0;
+}
+
 .file-table tbody tr:hover {
   background: var(--surface-2);
 }

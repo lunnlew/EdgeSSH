@@ -487,3 +487,68 @@ test('会话授权失败后可重试，文件操作保持禁用', async ({ page 
   await expect(page.locator('#file-upload')).toBeDisabled();
   await expect(page.locator('#files-host')).toBeEnabled();
 });
+
+test('面板导航与目录树共享目录请求，祖先预取不重复也不串行', async ({ page }) => {
+  const fixture = await fileFixture(page);
+  await connectFiles(page);
+  await expect(page.locator('#file-manager-path')).toHaveValue('/root');
+  await expect(page.locator('.files-list')).toContainText('README.md');
+  const listed = () => fixture.calls.filter((call) => call.type === 'sftp_list').map((call) => call.path);
+  // 初始连接：目录树与面板共享 /\ 与 /root，各只请求一次。
+  expect(listed()).toEqual(['/', '/root']);
+
+  const deepBefore = listed().length;
+  await page.locator('#file-manager-path').fill('/root/deploy/releases');
+  await page.locator('#file-manager-path').press('Enter');
+  await expect(page.locator('.files-list')).toContainText('v1.log');
+  expect(listed().slice(deepBefore)).toEqual(['/root/deploy/releases', '/root/deploy']);
+
+  // 独立文件页在移动端隐藏左侧目录树，仅在桌面视口验证树点击与面板共享同一请求。
+  if ((page.viewportSize()?.width ?? 0) > 760) {
+    const clickBefore = listed().length;
+    await page.locator('#file-tree [role="treeitem"]').filter({ hasText: 'backups' }).click();
+    await expect(page.locator('#file-manager-path')).toHaveValue('/root/backups');
+    await expect(page.locator('#file-manager-empty')).toBeVisible();
+    expect(listed().slice(clickBefore)).toEqual(['/root/backups']);
+  }
+});
+
+test('工作台原生表格大目录只渲染视口附近的行并支持首尾键盘导航', async ({ page }) => {
+  const fixture = await fileFixture(page);
+  const base = fixture.directories.get('/root')![2];
+  fixture.directories.set('/root', Array.from({ length: 2000 }, (_, index) => ({
+    ...base, name: `server-${String(index).padStart(4, '0')}.log`,
+  })));
+  await connectFiles(page);
+  await page.locator('#files-terminal').click();
+  await page.locator('#file-manager-tab').click();
+  const table = page.locator('#file-table-body');
+  await expect(table).toContainText('server-0000.log');
+  const renderedRows = table.locator('tr[data-index]');
+  expect(await renderedRows.count()).toBeLessThan(120);
+  await expect(renderedRows.filter({ hasText: 'server-1999.log' })).toHaveCount(0);
+
+  await page.locator('#file-table-wrap').evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  const last = renderedRows.filter({ hasText: 'server-1999.log' });
+  await expect(last).toBeVisible();
+  await last.click();
+  await expect(last).toHaveAttribute('aria-selected', 'true');
+
+  await page.keyboard.press('Home');
+  const first = renderedRows.filter({ hasText: 'server-0000.log' });
+  await expect(first).toBeVisible();
+  await expect(first).toHaveAttribute('aria-selected', 'true');
+  await expect(first).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(last).toBeVisible();
+  await expect(last).toHaveAttribute('aria-selected', 'true');
+  await expect(last).toBeFocused();
+  expect(await renderedRows.count()).toBeLessThan(120);
+
+  await page.locator('#file-filter').fill('server-1999');
+  await expect(renderedRows).toHaveCount(1);
+  await expect(renderedRows).toContainText('server-1999.log');
+  await expect(page.locator('#file-manager-status')).toHaveText('匹配 1 / 2000 个项目');
+});

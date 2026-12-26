@@ -22,6 +22,10 @@ const MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
 // 最多 512 KiB 在途，留出 session 的 1 MiB 上传队列余量。
 const UPLOAD_WINDOW_CHUNKS = 8;
+// 下载端同样保持有界预读窗口，按顺序向客户端发送，协议语义不变。
+const DOWNLOAD_WINDOW_CHUNKS = 8;
+const RMTREE_CONCURRENCY = 16;
+const MAX_KNOWN_DIRECTORIES = 4096;
 const UPLOAD_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
 type SendChannelData = (channel: SSHChannel, chunk: ChannelDataChunk) => Promise<void>;
@@ -33,7 +37,14 @@ interface UploadState {
   destinationPath: string;
   uploadPath: string;
   size: number;
+  /** 已分配给写入请求的累计字节数（下一块的写入偏移）。 */
   received: number;
+  /** 已按顺序确认完成、可以回报给客户端的累计字节数。 */
+  acked: number;
+  /** 串行化写入结果确认与进度消息，保证进度严格按块顺序到达。 */
+  ackChain: Promise<void>;
+  cancelled: boolean;
+  failed: Error | null;
   handle: Uint8Array;
   handleClosed: boolean;
   overwrite: boolean;
@@ -72,6 +83,8 @@ export class SFTPHandler {
   private disposed = false;
   private activeDownload: DownloadState | null = null;
   private upload: UploadState | null = null;
+  /** 近期已确认存在的目录，避免批量建目录 / 上传目录时重复 mkdir+lstat。 */
+  private readonly knownDirectories = new Set<string>();
 
   constructor(channel: SSHChannel, sendChannelData: SendChannelData, sendJSON: SendJSON, sendBinary: SendBinary) {
     this.channel = channel;
@@ -125,6 +138,7 @@ export class SFTPHandler {
       this.validatePath(path);
       const resolvedPath = await this.client.realpath(path || '.');
       const handle = await this.client.openDir(resolvedPath);
+      this.rememberKnownDirectory(resolvedPath);
       const entries: Record<string, unknown>[] = [];
       let responseBytes = 0;
       let isTruncated = false;
@@ -200,13 +214,8 @@ export class SFTPHandler {
         ...(attrs.permissions === undefined ? {} : { permissions: attrs.permissions & 0o777 }),
       });
       let offset = startOffset;
-      while (size === null || offset < size) {
+      for await (const chunk of this.readFileChunks(handle, startOffset, size, () => this.assertDownloadActive(download))) {
         this.assertDownloadActive(download);
-        const length = size === null ? TRANSFER_CHUNK_SIZE : Math.min(TRANSFER_CHUNK_SIZE, size - offset);
-        if (length === 0) break;
-        const chunk = await this.client.readFile(handle, offset, length);
-        this.assertDownloadActive(download);
-        if (chunk === null || chunk.length === 0) break;
         if (offset + chunk.length > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
         this.sendBinary(chunk);
         offset += chunk.length;
@@ -229,6 +238,82 @@ export class SFTPHandler {
     if (this.activeDownload?.requestId === requestId) this.activeDownload.cancelled = true;
   }
 
+  /**
+   * 按顺序产出文件块；已知大小时预读固定窗口，短读时退回顺序读取，
+   * 既隐藏逐块 RTT，又不会跳过数据。未知大小时保持原有顺序语义。
+   */
+  private async *readFileChunks(
+    handle: Uint8Array,
+    startOffset: number,
+    size: number | null,
+    assertActive: () => void,
+  ): AsyncGenerator<Uint8Array, void, void> {
+    let offset = startOffset;
+    if (size === null) {
+      for (;;) {
+        assertActive();
+        const chunk = await this.client.readFile(handle, offset, TRANSFER_CHUNK_SIZE);
+        assertActive();
+        if (chunk === null || chunk.length === 0) return;
+        yield chunk;
+        offset += chunk.length;
+      }
+    }
+    type ReadResult = { offset: number; requested: number; chunk: Uint8Array | null; error?: Error };
+    const startRead = (readOffset: number): Promise<ReadResult> => {
+      const requested = Math.min(TRANSFER_CHUNK_SIZE, size - readOffset);
+      return this.client.readFile(handle, readOffset, requested).then(
+        (chunk) => ({ offset: readOffset, requested, chunk }),
+        (error: unknown) => ({
+          offset: readOffset,
+          requested,
+          chunk: null,
+          error: error instanceof Error ? error : new Error(String(error)),
+        }),
+      );
+    };
+    let nextOffset = startOffset;
+    const window: Array<Promise<ReadResult>> = [];
+    const fill = (): void => {
+      while (window.length < DOWNLOAD_WINDOW_CHUNKS && nextOffset < size) {
+        const readOffset = nextOffset;
+        nextOffset += Math.min(TRANSFER_CHUNK_SIZE, size - readOffset);
+        window.push(startRead(readOffset));
+      }
+    };
+    fill();
+    let sequential = false;
+    for (;;) {
+      assertActive();
+      if (!sequential && window.length > 0) {
+        const result = await window.shift()!;
+        assertActive();
+        if (result.error) throw result.error;
+        const chunk = result.chunk;
+        if (chunk === null || chunk.length === 0) return;
+        if (offset !== result.offset) throw new Error('SFTP read offset mismatch');
+        yield chunk;
+        offset += chunk.length;
+        if (chunk.length < result.requested) {
+          // 短读说明服务器或文件边界与预取偏移不一致：丢弃在途预读，改为顺序续读。
+          sequential = true;
+          window.length = 0;
+          continue;
+        }
+        fill();
+        if (window.length === 0 && offset >= size) return;
+        continue;
+      }
+      if (offset >= size) return;
+      const requested = Math.min(TRANSFER_CHUNK_SIZE, size - offset);
+      const chunk = await this.client.readFile(handle, offset, requested);
+      assertActive();
+      if (chunk === null || chunk.length === 0) return;
+      yield chunk;
+      offset += chunk.length;
+    }
+  }
+
   /** Stream editor text over the existing binary SFTP socket, with bounded validation. */
   async readText(requestId: string, path: string): Promise<void> {
     let handle: Uint8Array | null = null;
@@ -246,12 +331,8 @@ export class SFTPHandler {
       this.sendJSON({ type: 'sftp_read_text_start', requestId, path });
       const decoder = new TextFileDecoder();
       let offset = 0;
-      while (size === null || offset < size) {
+      for await (const chunk of this.readFileChunks(handle, 0, size, () => this.assertDownloadActive(download))) {
         this.assertDownloadActive(download);
-        const length = size === null ? TRANSFER_CHUNK_SIZE : Math.min(TRANSFER_CHUNK_SIZE, size - offset);
-        const chunk = await this.client.readFile(handle, offset, length);
-        this.assertDownloadActive(download);
-        if (chunk === null || chunk.length === 0) break;
         decoder.push(chunk);
         this.sendBinary(chunk);
         offset += chunk.length;
@@ -323,6 +404,10 @@ export class SFTPHandler {
         uploadPath,
         size,
         received: offset,
+        acked: offset,
+        ackChain: Promise.resolve(),
+        cancelled: false,
+        failed: null,
         handle,
         handleClosed: false,
         overwrite,
@@ -340,27 +425,54 @@ export class SFTPHandler {
   async uploadChunk(data: Uint8Array): Promise<void> {
     const upload = this.upload;
     if (!upload) throw new Error('No upload is in progress');
+    if (upload.cancelled || upload.failed) return;
     if (data.length === 0 || data.length > TRANSFER_CHUNK_SIZE || upload.received + data.length > upload.size) {
       const requestId = upload.requestId;
-      await this.abortUpload(upload, true);
-      this.reportError('upload', new Error('Invalid upload chunk'), requestId);
-      return;
-    }
-    try {
-      await this.client.writeFile(upload.handle, upload.received, data);
-      upload.received += data.length;
-      this.sendJSON({ type: 'sftp_upload_progress', requestId: upload.requestId, loaded: upload.received, total: upload.size });
-    } catch (error) {
-      const requestId = upload.requestId;
+      const error = new Error('Invalid upload chunk');
+      upload.failed = error;
       await this.abortUpload(upload, true);
       this.reportError('upload', error, requestId);
+      return;
     }
+    const offset = upload.received;
+    const loaded = offset + data.length;
+    // 先分配偏移并立即发出 SFTP WRITE，让多个块共享同一 RTT；
+    // 进度确认仍沿 ackChain 严格按块顺序发送，兼容 CLI / 浏览器的逐块 ACK 协议。
+    upload.received = loaded;
+    let write: Promise<true | Error>;
+    try {
+      write = this.client.writeFile(upload.handle, offset, data).then(
+        () => true,
+        (error: unknown) => error instanceof Error ? error : new Error(String(error)),
+      );
+    } catch (error) {
+      write = Promise.resolve(error instanceof Error ? error : new Error(String(error)));
+    }
+    const step = upload.ackChain.then(async () => {
+      if (upload.cancelled || upload.failed || this.upload !== upload) return;
+      const outcome = await write;
+      if (outcome !== true) {
+        if (upload.cancelled || upload.failed || this.upload !== upload) return;
+        upload.failed = outcome;
+        await this.abortUpload(upload, true);
+        this.reportError('upload', outcome, upload.requestId);
+        return;
+      }
+      if (upload.cancelled || upload.failed || this.upload !== upload) return;
+      upload.acked = loaded;
+      this.sendJSON({ type: 'sftp_upload_progress', requestId: upload.requestId, loaded, total: upload.size });
+    });
+    upload.ackChain = step.catch(() => undefined);
+    await step;
   }
 
   async finishUpload(requestId: string): Promise<void> {
     const upload = this.upload;
     try {
       if (!upload || upload.requestId !== requestId) throw new Error('No matching upload is in progress');
+      await upload.ackChain;
+      if (upload.failed) throw upload.failed;
+      if (upload.cancelled) throw new Error('Upload was cancelled');
       if (upload.received !== upload.size) throw new Error('Upload ended before the declared size was received');
       await this.client.closeHandle(upload.handle);
       upload.handleClosed = true;
@@ -385,7 +497,7 @@ export class SFTPHandler {
         ...(mtime === undefined ? {} : { mtime }),
       });
     } catch (error) {
-      if (upload) await this.abortUpload(upload, true);
+      if (upload && this.upload === upload) await this.abortUpload(upload, true);
       this.reportError('upload', error, requestId);
     }
   }
@@ -393,6 +505,7 @@ export class SFTPHandler {
   async cancelUpload(requestId: string): Promise<void> {
     const upload = this.upload;
     if (!upload || upload.requestId !== requestId) return;
+    upload.cancelled = true;
     await this.abortUpload(upload, true);
     this.sendJSON({ type: 'sftp_upload_cancelled', requestId });
   }
@@ -402,8 +515,12 @@ export class SFTPHandler {
     try {
       this.assertReady();
       this.validatePath(path);
-      if (directory) await this.client.rmdir(path);
-      else await this.client.removeFile(path);
+      if (directory) {
+        await this.client.rmdir(path);
+        this.forgetKnownDirectories(path);
+      } else {
+        await this.client.removeFile(path);
+      }
       this.sendJSON({ type: `sftp_${operation}_result`, requestId, path, success: true });
     } catch (error) {
       this.reportError(operation, error, requestId);
@@ -429,7 +546,7 @@ export class SFTPHandler {
       if (/^\/+$/.test(await this.client.realpath(target))) throw new Error('Refusing to delete the remote root directory');
       const encoder = new TextEncoder();
       const files: string[] = [];
-      const directories: string[] = [];
+      const directories: Array<{ path: string; depth: number; order: number }> = [];
       let count = 0;
       const walk = async (directory: string, depth: number): Promise<void> => {
         if (depth > MAX_RMTREE_DEPTH) throw new Error('Directory tree is too deep to delete recursively');
@@ -455,7 +572,7 @@ export class SFTPHandler {
               let kind = getSFTPFileKind(entry.attrs);
               if (kind === 'unknown') kind = getSFTPFileKind(await this.client.lstat(child));
               if (kind === 'directory') {
-                directories.push(child);
+                directories.push({ path: child, depth: depth + 1, order: directories.length });
                 await walk(child, depth + 1);
               } else {
                 files.push(child);
@@ -467,9 +584,26 @@ export class SFTPHandler {
         }
       };
       await walk(target, 0);
-      for (const file of files) await this.client.removeFile(file);
-      for (const directory of directories.reverse()) await this.client.rmdir(directory);
+      // 同级条目可并发删除，但目录按深度从深到浅分波执行，保证子目录先于父目录移除。
+      await this.runBoundedTasks(files, RMTREE_CONCURRENCY, async (file) => {
+        await this.client.removeFile(file);
+      });
+      const orderedDirectories = [...directories].sort((left, right) => (
+        right.depth - left.depth || right.order - left.order
+      ));
+      for (let index = 0; index < orderedDirectories.length;) {
+        const depth = orderedDirectories[index].depth;
+        const level: string[] = [];
+        while (index < orderedDirectories.length && orderedDirectories[index].depth === depth) {
+          level.push(orderedDirectories[index].path);
+          index++;
+        }
+        await this.runBoundedTasks(level, RMTREE_CONCURRENCY, async (directory) => {
+          await this.client.rmdir(directory);
+        });
+      }
       await this.client.rmdir(target);
+      this.forgetKnownDirectories(target);
       this.sendJSON({ type: 'sftp_rmtree_result', requestId, path: target, success: true, deleted: count });
     } catch (error) {
       this.reportError('rmtree', error, requestId);
@@ -481,6 +615,7 @@ export class SFTPHandler {
       this.assertReady();
       this.validatePath(path);
       await this.client.mkdir(path, { permissions: 0o755 });
+      this.rememberKnownDirectory(path);
       this.sendJSON({ type: 'sftp_mkdir_result', requestId, path, success: true });
     } catch (error) {
       this.reportError('mkdir', error, requestId);
@@ -495,25 +630,42 @@ export class SFTPHandler {
       const absolute = path.startsWith('/');
       const segments = path.split('/').filter((segment) => segment !== '' && segment !== '.');
       if (segments.includes('..')) throw new Error('Invalid remote path for recursive directory creation');
-      let current = '';
-      for (const segment of segments) {
-        current = current === ''
-          ? (absolute ? `/${segment}` : segment)
-          : `${current}/${segment}`;
-        this.validatePath(current);
+      // 复用本连接内已确认存在的目录：上传目录时后续每个子目录只需 1 次 mkdir。
+      // 若命中缓存但实际已被外部删除，清空缓存后从头按原始流程重试一次。
+      for (let attempt = 0; ; attempt++) {
+        let skippedKnown = false;
         try {
-          await this.client.mkdir(current, { permissions: 0o755 });
+          let current = '';
+          for (const segment of segments) {
+            current = current === ''
+              ? (absolute ? `/${segment}` : segment)
+              : `${current}/${segment}`;
+            this.validatePath(current);
+            if (this.knownDirectories.has(current)) {
+              skippedKnown = true;
+              continue;
+            }
+            try {
+              await this.client.mkdir(current, { permissions: 0o755 });
+              this.rememberKnownDirectory(current);
+            } catch (error) {
+              if (!(error instanceof SFTPStatusError)) throw error;
+              let attrs: SFTPAttrs;
+              try {
+                attrs = await this.client.lstat(current);
+              } catch {
+                throw error;
+              }
+              if (getSFTPFileKind(attrs) !== 'directory') {
+                throw new SFTPConflictError('A remote path component exists and is not a directory');
+              }
+              this.rememberKnownDirectory(current);
+            }
+          }
+          break;
         } catch (error) {
-          if (!(error instanceof SFTPStatusError)) throw error;
-          let attrs: SFTPAttrs;
-          try {
-            attrs = await this.client.lstat(current);
-          } catch {
-            throw error;
-          }
-          if (getSFTPFileKind(attrs) !== 'directory') {
-            throw new SFTPConflictError('A remote path component exists and is not a directory');
-          }
+          if (!skippedKnown || attempt > 0) throw error;
+          this.knownDirectories.clear();
         }
       }
       this.sendJSON({ type: 'sftp_mkdirp_result', requestId, path, success: true });
@@ -528,6 +680,7 @@ export class SFTPHandler {
       this.validatePath(oldPath);
       this.validatePath(newPath);
       await this.client.rename(oldPath, newPath);
+      this.forgetKnownDirectories(oldPath);
       this.sendJSON({ type: 'sftp_rename_result', requestId, oldPath, newPath, success: true });
     } catch (error) {
       this.reportError('rename', error, requestId);
@@ -553,10 +706,57 @@ export class SFTPHandler {
     this.disposed = true;
     this.ready = false;
     // 连接中断时保留远端半文件与临时文件，供重连后按偏移续传；显式取消/错误才清理。
+    if (this.upload) this.upload.cancelled = true;
     this.upload = null;
     this.activeDownload = null;
+    this.knownDirectories.clear();
     this.sendQueue.length = 0;
     this.client.dispose();
+  }
+
+  private rememberKnownDirectory(path: string): void {
+    if (!path || path === '.') return;
+    if (this.knownDirectories.has(path)) this.knownDirectories.delete(path);
+    else if (this.knownDirectories.size >= MAX_KNOWN_DIRECTORIES) {
+      const oldest = this.knownDirectories.values().next().value;
+      if (oldest !== undefined) this.knownDirectories.delete(oldest);
+    }
+    this.knownDirectories.add(path);
+  }
+
+  private forgetKnownDirectories(path: string): void {
+    const prefix = path === '/' ? '/' : `${path.replace(/\/+$/, '')}/`;
+    const trimmed = path.replace(/\/+$/, '') || '/';
+    for (const known of this.knownDirectories) {
+      if (known === trimmed || known === path || known.startsWith(prefix)) this.knownDirectories.delete(known);
+    }
+  }
+
+  private async runBoundedTasks<T>(
+    items: readonly T[],
+    limit: number,
+    task: (item: T) => Promise<void>,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    let cursor = 0;
+    let failure: unknown;
+    let failed = false;
+    const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+      while (!failed) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        try {
+          await task(items[index]);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            failure = error;
+          }
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (failed) throw failure;
   }
 
   private enqueue(data: Uint8Array): void {

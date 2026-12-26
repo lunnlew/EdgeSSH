@@ -104,3 +104,14 @@ test('递归建目录在权限或底层错误时保留原始错误', async () =>
   assert.equal(messages.at(-1)!.type, 'sftp_error');
   assert.equal(messages.at(-1)!.code, 3);
 });
+
+test('递归建目录复用本连接已确认的目录，只创建缺失段', async () => {
+  const { client, messages, handler } = setup();
+  client.existing.set('/root', 0o040755);
+  await handler.mkdirp('m8', '/root/a/b');
+  assert.deepEqual(client.mkdirs.map((item) => item.path), ['/root', '/root/a', '/root/a/b']);
+  client.mkdirs.length = 0;
+  await handler.mkdirp('m9', '/root/a/c/d');
+  assert.deepEqual(client.mkdirs.map((item) => item.path), ['/root/a/c', '/root/a/c/d']);
+  assert.equal(messages.at(-1)!.type, 'sftp_mkdirp_result');
+});

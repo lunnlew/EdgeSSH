@@ -11,6 +11,13 @@ export const MAX_SFTP_FILE_SIZE = 64 * 1024 * 1024;
 export const MAX_SFTP_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 export const SFTP_UPLOAD_CHUNK_SIZE = 64 * 1024;
 
+// 工作台原生表格超过阈值后只渲染视口附近的行（独立文件页使用 React Arborist）。
+const NATIVE_TABLE_ROW_HEIGHT = 24;
+const NATIVE_TABLE_VIRTUALIZE_THRESHOLD = 80;
+const NATIVE_TABLE_OVERSCAN = 8;
+// 筛选输入防抖：避免大目录下每次按键都重建整张表。
+const FILTER_DEBOUNCE_MS = 100;
+
 export interface FileManagerElements {
   panel: HTMLElement;
   path: HTMLInputElement;
@@ -29,6 +36,7 @@ export interface FileManagerElements {
   delete: HTMLButtonElement;
   uploadInput: HTMLInputElement;
   uploadFolderInput: HTMLInputElement;
+  tableWrap: HTMLElement;
   tableBody: HTMLTableSectionElement;
   loading: HTMLElement;
   empty: HTMLElement;
@@ -69,6 +77,16 @@ interface LocalizedText {
   zh: string;
   en: string;
 }
+
+interface DirectoryListing {
+  path: string;
+  entries: SFTPEntry[];
+  isTruncated: boolean;
+}
+
+/** 短时复用的目录结果：面板列表与目录树共享同一次 sftp_list。 */
+const DIRECTORY_CACHE_TTL_MS = 10_000;
+const DIRECTORY_CACHE_LIMIT = 64;
 
 interface PendingRequest {
   generation: number;
@@ -224,6 +242,7 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     delete: requiredElement(root, 'file-delete'),
     uploadInput: requiredElement(root, 'file-upload-input'),
     uploadFolderInput: requiredElement(root, 'file-upload-folder-input'),
+    tableWrap: requiredElement(root, 'file-table-wrap'),
     tableBody: requiredElement(root, 'file-table-body'),
     loading: requiredElement(root, 'file-manager-loading'),
     empty: requiredElement(root, 'file-manager-empty'),
@@ -371,8 +390,17 @@ export class FileManager {
   /** 新目录或刷新时递增，供虚拟列表重置滚动与焦点；筛选和语言切换不重置。 */
   private listResetRevision = 0;
   private listView: FileListView | null = null;
+  private filterTimer: ReturnType<typeof setTimeout> | null = null;
+  private tableScrollFrame: number | null = null;
+  private nativeSliceStart = 0;
+  private nativeSliceEnd = 0;
+  private nativeSliceTotal = 0;
   private pending = new Map<string, PendingRequest>();
   private activeListRequest: string | null = null;
+  /** 按目录缓存最近列表，供面板导航、目录树展开与祖先预取共享。 */
+  private readonly directoryCache = new Map<string, { listing: DirectoryListing; fetchedAt: number }>();
+  private readonly directoryFetches = new Map<string, Promise<DirectoryListing>>();
+  private directoryCacheRevision = 0;
   private uploadState: UploadState | null = null;
   private downloadState: DownloadState | null = null;
   private folderUpload: FolderUploadState | null = null;
@@ -495,6 +523,7 @@ export class FileManager {
       this.reloadRequest = null;
       this.textRead = null;
       this.activeListRequest = null;
+      this.clearDirectoryCache();
       this.rejectTreeLists(new Error('SFTP connection closed'));
       if (event.code !== 1000 && event.code !== 1005 && this.wantConnection) {
         // Unexpected drop. Auto-reconnect unless the user intentionally tore the session down.
@@ -537,6 +566,12 @@ export class FileManager {
     this.uploadConfirmationPending = false;
     this.pending.clear();
     this.activeListRequest = null;
+    this.cancelFilterTimer();
+    if (this.tableScrollFrame !== null) {
+      window.cancelAnimationFrame(this.tableScrollFrame);
+      this.tableScrollFrame = null;
+    }
+    this.clearDirectoryCache();
     this.rejectTreeLists(new Error('SFTP session reset'));
     if (preserveTransfer) {
       // 新会话/新 SFTP 通道沿用同一传输状态，由 sftp_ready 后的续传流程重新协商偏移。
@@ -625,7 +660,9 @@ export class FileManager {
   }
 
   refresh(): void {
-    if (this.ready) this.requestList(this.cwd, 'none');
+    if (!this.ready) return;
+    this.clearDirectoryCache();
+    this.requestList(this.cwd, 'none');
   }
 
   setLanguage(): void {
@@ -683,10 +720,68 @@ export class FileManager {
     } catch {
       return Promise.reject(new Error(this.localize({ zh: '路径无效。', en: 'Invalid path.' })));
     }
-    const requestId = `tree-${this.generation}-${++this.requestSequence}`;
-    return new Promise((resolve, reject) => {
-      this.treeLists.set(requestId, { resolve, reject, generation: this.generation });
-      this.send({ type: 'sftp_list', requestId, path: normalized });
+    return this.fetchDirectoryListing(normalized).then((listing) => ({
+      path: listing.path,
+      entries: this.sortedEntries(listing.entries),
+      isTruncated: listing.isTruncated,
+    }));
+  }
+
+  /** 同一目录的并发请求（面板、目录树、祖先预取）共享一次在途 sftp_list。 */
+  private fetchDirectoryListing(path: string): Promise<DirectoryListing> {
+    const cached = this.directoryCache.get(path);
+    if (cached) {
+      if (Date.now() - cached.fetchedAt <= DIRECTORY_CACHE_TTL_MS) {
+        this.directoryCache.delete(path);
+        this.directoryCache.set(path, cached);
+        return Promise.resolve(cached.listing);
+      }
+      this.directoryCache.delete(path);
+    }
+    const inflight = this.directoryFetches.get(path);
+    if (inflight) return inflight;
+    const generation = this.generation;
+    const revision = this.directoryCacheRevision;
+    const requestId = `tree-${generation}-${++this.requestSequence}`;
+    const response = new Promise<DirectoryListing>((resolve, reject) => {
+      this.treeLists.set(requestId, { resolve, reject, generation });
+      this.send({ type: 'sftp_list', requestId, path });
+    });
+    const resolved = response.then((listing) => {
+      if (generation === this.generation && revision === this.directoryCacheRevision) {
+        this.storeDirectoryListing(path, listing);
+      }
+      return listing;
+    });
+    let tracked: Promise<DirectoryListing>;
+    tracked = resolved.finally(() => {
+      if (this.directoryFetches.get(path) === tracked) this.directoryFetches.delete(path);
+    });
+    this.directoryFetches.set(path, tracked);
+    return tracked;
+  }
+
+  private storeDirectoryListing(path: string, listing: DirectoryListing): void {
+    if (this.directoryCache.has(path)) this.directoryCache.delete(path);
+    this.directoryCache.set(path, { listing, fetchedAt: Date.now() });
+    while (this.directoryCache.size > DIRECTORY_CACHE_LIMIT) {
+      const oldest = this.directoryCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.directoryCache.delete(oldest);
+    }
+  }
+
+  private clearDirectoryCache(): void {
+    this.directoryCacheRevision++;
+    this.directoryCache.clear();
+    this.directoryFetches.clear();
+  }
+
+  private sortedEntries(entries: SFTPEntry[]): SFTPEntry[] {
+    return [...entries].sort((left, right) => {
+      if (left.type === 'directory' && right.type !== 'directory') return -1;
+      if (left.type !== 'directory' && right.type === 'directory') return 1;
+      return left.name.localeCompare(right.name, this.isChinese() ? 'zh-CN' : 'en', { numeric: true, sensitivity: 'base' });
     });
   }
 
@@ -1187,15 +1282,29 @@ export class FileManager {
       this.navigate(this.elements.path.value);
     }, { signal });
     this.elements.filter.addEventListener('input', () => {
-      this.applyFilter(this.elements.filter.value);
+      this.scheduleFilterApply();
     }, { signal });
     this.elements.filter.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || this.elements.filter.value === '') return;
       event.preventDefault();
       event.stopPropagation();
       this.elements.filter.value = '';
+      this.cancelFilterTimer();
       this.applyFilter('');
     }, { signal });
+    this.elements.tableWrap.addEventListener('scroll', () => {
+      if (this.listView || this.visibleIndices.length <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
+      if (this.tableScrollFrame !== null) return;
+      this.tableScrollFrame = window.requestAnimationFrame(() => {
+        this.tableScrollFrame = null;
+        const total = this.visibleIndices.length;
+        if (total <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
+        const bounds = this.nativeVirtualSlice(total);
+        if (bounds.start === this.nativeSliceStart && bounds.end === this.nativeSliceEnd
+          && total === this.nativeSliceTotal) return;
+        this.renderEntries();
+      });
+    }, { signal, passive: true });
     this.elements.back.addEventListener('click', () => this.back(), { signal });
     this.elements.up.addEventListener('click', () => this.up(), { signal });
     this.elements.home.addEventListener('click', () => this.home(), { signal });
@@ -1246,13 +1355,13 @@ export class FileManager {
       event.preventDefault();
       const current = Number(target.dataset.position);
       const last = this.visibleIndices.length - 1;
+      if (last < 0) return;
       const next = event.key === 'Home'
         ? 0
         : event.key === 'End'
           ? last
           : Math.max(0, Math.min(last, (Number.isInteger(current) ? current : 0) + (event.key === 'ArrowUp' ? -1 : 1)));
-      const nextRow = this.elements.tableBody.rows.item(next);
-      if (nextRow) this.selectRow(nextRow, true);
+      this.selectVisiblePosition(next);
     }, { signal });
   }
 
@@ -1970,43 +2079,35 @@ export class FileManager {
       this.updateControls();
     }
     const requestId = this.createRequest('list', normalized, { historyMode, historyIndex, restorePath });
+    const pending = this.pending.get(requestId)!;
     this.activeListRequest = requestId;
     this.elements.loading.hidden = false;
     this.elements.empty.hidden = true;
     this.elements.error.hidden = true;
     this.setStatus({ zh: `正在读取 ${normalized}`, en: `Loading ${normalized}` });
-    this.send({ type: 'sftp_list', requestId, path: normalized });
+    void this.fetchDirectoryListing(normalized).then(
+      (listing) => this.applyDirectoryListing(requestId, pending, listing),
+      (error) => {
+        if (this.pending.get(requestId) !== pending) return;
+        this.handleServerError({
+          type: 'sftp_error',
+          requestId,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
     return requestId;
   }
 
-  private handleListResult(message: JsonRecord): void {
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    // === Tree-view fetch: route to tree channel, never enter right-side rendering ===
-    if (requestId.startsWith('tree-')) {
-      this.resolveTreeList(message, requestId);
-      return;
-    }
-    const pending = this.pending.get(requestId);
-    if (!pending || pending.generation !== this.generation || pending.operation !== 'list') return;
+  private applyDirectoryListing(requestId: string, pending: PendingRequest, listing: DirectoryListing): void {
+    if (this.pending.get(requestId) !== pending) return;
+    if (pending.generation !== this.generation || pending.operation !== 'list') return;
     this.pending.delete(requestId);
     if (requestId !== this.activeListRequest) return;
     this.activeListRequest = null;
-    let path: string;
-    try { path = normalizePath(typeof message.path === 'string' ? message.path : pending.path); } catch {
-      this.showError(this.localize({ zh: '文件服务返回了无效路径。', en: 'The file service returned an invalid path.' }));
-      return;
-    }
-    if (!Array.isArray(message.entries)) {
-      this.showError(this.localize({ zh: '文件服务返回了无效目录列表。', en: 'The file service returned an invalid directory listing.' }));
-      return;
-    }
+    const path = listing.path;
     const directoryChanged = path !== this.cwd || pending.historyMode !== 'none';
-    const entries = message.entries.map((entry) => this.parseEntry(entry)).filter((entry): entry is SFTPEntry => entry !== null);
-    entries.sort((left, right) => {
-      if (left.type === 'directory' && right.type !== 'directory') return -1;
-      if (left.type !== 'directory' && right.type === 'directory') return 1;
-      return left.name.localeCompare(right.name, this.isChinese() ? 'zh-CN' : 'en', { numeric: true, sensitivity: 'base' });
-    });
+    const entries = this.sortedEntries(listing.entries);
     this.cwd = path;
     this.emitCwdChange(path);
     this.rememberDirectory(path);
@@ -2018,9 +2119,12 @@ export class FileManager {
       this.historyIndex = pending.historyIndex;
     }
     this.entries = entries;
-    if (directoryChanged) this.clearFilterInput();
+    if (directoryChanged) {
+      this.clearFilterInput();
+      this.elements.tableWrap.scrollTop = 0;
+    }
     this.selectedIndex = -1;
-    this.listTruncated = message.isTruncated === true;
+    this.listTruncated = listing.isTruncated;
     this.listResetRevision++;
     this.updateFilteredEntries();
     this.elements.path.value = path;
@@ -2032,6 +2136,14 @@ export class FileManager {
     this.listNotice = null;
     this.setStatus(notice ?? this.listCountStatus());
     this.updateControls();
+  }
+
+  private handleListResult(message: JsonRecord): void {
+    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+    // 面板列表请求也经由共享 tree- 通道返回，由 fetchDirectoryListing 的 Promise 驱动渲染。
+    if (requestId.startsWith('tree-')) {
+      this.resolveTreeList(message, requestId);
+    }
   }
 
   private parseEntry(value: unknown): SFTPEntry | null {
@@ -2061,8 +2173,23 @@ export class FileManager {
   }
 
   private clearFilterInput(): void {
+    this.cancelFilterTimer();
     this.filterQuery = '';
     this.elements.filter.value = '';
+  }
+
+  private cancelFilterTimer(): void {
+    if (this.filterTimer === null) return;
+    clearTimeout(this.filterTimer);
+    this.filterTimer = null;
+  }
+
+  private scheduleFilterApply(): void {
+    this.cancelFilterTimer();
+    this.filterTimer = setTimeout(() => {
+      this.filterTimer = null;
+      this.applyFilter(this.elements.filter.value);
+    }, FILTER_DEBOUNCE_MS);
   }
 
   private updateFilteredEntries(): void {
@@ -2078,6 +2205,7 @@ export class FileManager {
   private applyFilter(value: string): void {
     this.filterQuery = value.trim();
     this.updateFilteredEntries();
+    this.elements.tableWrap.scrollTop = 0;
     this.updateEmptyState();
     this.renderEntries();
     if (this.ready && this.elements.loading.hidden && this.elements.error.hidden) {
@@ -2126,9 +2254,26 @@ export class FileManager {
     this.elements.empty.textContent = this.localize(copy);
   }
 
+  private nativeVirtualSlice(total: number): { start: number; end: number } {
+    if (total <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return { start: 0, end: total };
+    const wrap = this.elements.tableWrap;
+    const scrollTop = Math.max(0, wrap.scrollTop);
+    const viewportHeight = wrap.clientHeight || window.innerHeight || 600;
+    const overscan = NATIVE_TABLE_OVERSCAN;
+    let start = Math.max(0, Math.floor(scrollTop / NATIVE_TABLE_ROW_HEIGHT) - overscan);
+    let end = Math.min(total, Math.ceil((scrollTop + viewportHeight) / NATIVE_TABLE_ROW_HEIGHT) + overscan);
+    if (start >= total) start = Math.max(0, total - 1);
+    if (end <= start) end = Math.min(total, start + 1);
+    return { start, end };
+  }
+
   private renderEntries(): void {
-    this.elements.tableBody.replaceChildren();
+    const total = this.visibleIndices.length;
     if (this.listView) {
+      this.elements.tableBody.replaceChildren();
+      this.nativeSliceStart = 0;
+      this.nativeSliceEnd = 0;
+      this.nativeSliceTotal = total;
       this.listView.render({
         chinese: this.isChinese(),
         selectedId: this.selectedEntry()?.name,
@@ -2148,9 +2293,34 @@ export class FileManager {
       });
       return;
     }
+    // 必须在清空 tbody 之前读取 scrollTop/切片：清空会让滚动容器瞬时坍缩并把 scrollTop 归零。
+    const previousScrollTop = this.elements.tableWrap.scrollTop;
+    const { start, end } = this.nativeVirtualSlice(total);
+    this.nativeSliceStart = start;
+    this.nativeSliceEnd = end;
+    this.nativeSliceTotal = total;
+    this.elements.tableBody.replaceChildren();
     const fragment = document.createDocumentFragment();
-    const roving = this.rovingIndex();
-    this.visibleIndices.forEach((index, position) => {
+    const appendSpacer = (rows: number): void => {
+      if (rows <= 0) return;
+      const height = rows * NATIVE_TABLE_ROW_HEIGHT;
+      const spacer = document.createElement('tr');
+      spacer.className = 'file-table-spacer';
+      spacer.setAttribute('aria-hidden', 'true');
+      spacer.style.height = `${height}px`;
+      const cell = document.createElement('td');
+      cell.colSpan = 7;
+      cell.style.height = `${height}px`;
+      spacer.append(cell);
+      fragment.append(spacer);
+    };
+    appendSpacer(start);
+    let roving = this.rovingIndex();
+    if (total > 0 && (roving < 0 || !this.visibleIndices.slice(start, end).includes(roving))) {
+      roving = this.visibleIndices[start];
+    }
+    for (let position = start; position < end; position++) {
+      const index = this.visibleIndices[position];
       const entry = this.entries[index];
       const row = document.createElement('tr');
       row.dataset.index = String(index);
@@ -2179,8 +2349,43 @@ export class FileManager {
         this.cell(entry.group ?? String(entry.gid ?? '')),
       );
       fragment.append(row);
-    });
+    }
+    appendSpacer(total - end);
     this.elements.tableBody.append(fragment);
+    if (this.elements.tableWrap.scrollTop !== previousScrollTop) {
+      this.elements.tableWrap.scrollTop = previousScrollTop;
+    }
+  }
+
+  /** 移动原生表格选择到可见位置（并保证目标行已渲染、可聚焦）。 */
+  private selectVisiblePosition(position: number): void {
+    const total = this.visibleIndices.length;
+    if (position < 0 || position >= total) return;
+    this.selectedIndex = this.visibleIndices[position];
+    this.ensureNativePositionVisible(position);
+    this.renderEntries();
+    const row = this.nativeRowAtPosition(position);
+    if (row) this.selectRow(row, true);
+    else this.updateControls();
+  }
+
+  private ensureNativePositionVisible(position: number): void {
+    if (this.visibleIndices.length <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
+    const wrap = this.elements.tableWrap;
+    const headerHeight = (this.elements.tableBody.parentElement as HTMLTableElement | null)?.tHead?.getBoundingClientRect().height ?? 25;
+    const viewport = Math.max(NATIVE_TABLE_ROW_HEIGHT, wrap.clientHeight - (headerHeight || 25));
+    const top = position * NATIVE_TABLE_ROW_HEIGHT;
+    const bottom = top + NATIVE_TABLE_ROW_HEIGHT;
+    if (top < wrap.scrollTop) wrap.scrollTop = top;
+    else if (bottom > wrap.scrollTop + viewport) wrap.scrollTop = bottom - viewport;
+  }
+
+  private nativeRowAtPosition(position: number): HTMLTableRowElement | null {
+    const rows = this.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-position]');
+    for (const row of rows) {
+      if (row.dataset.position === String(position)) return row;
+    }
+    return null;
   }
 
   private cell(text: string): HTMLTableCellElement {
@@ -2207,7 +2412,7 @@ export class FileManager {
     const index = Number(target.dataset.index);
     if (!Number.isInteger(index) || !this.entries[index]) return null;
     this.selectedIndex = index;
-    for (const row of this.elements.tableBody.rows) {
+    for (const row of this.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-index]')) {
       const selected = row === target;
       row.setAttribute('aria-selected', String(selected));
       row.tabIndex = selected ? 0 : -1;
