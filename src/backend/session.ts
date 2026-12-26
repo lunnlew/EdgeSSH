@@ -132,6 +132,7 @@ interface PendingSystemProbeChannel {
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const MAX_VERSION_BYTES = 8192;
 const MAX_QUEUED_INPUT = 1024 * 1024;
+const MAX_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
 const MAX_QUEUED_SFTP_UPLOAD = 1024 * 1024;
 const MAX_DEFERRED_OUTBOUND_BYTES = 8 * 1024 * 1024;
 const SFTP_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
@@ -264,6 +265,10 @@ export class SSHSession {
   private execExitCode: number | null = null;
   private execSignal: string | null = null;
   private execOutputBytes = 0;
+  private execInputBytes = 0;
+  private execInputFlushedBytes = 0;
+  private execInputEofRequested = false;
+  private execInputEofSent = false;
   private readTask: Promise<void> | null = null;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
@@ -324,6 +329,15 @@ export class SSHSession {
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
     if (this.phase === 'closed') return;
     if (message instanceof ArrayBuffer) {
+      if (this.config.mode === 'exec' && this.config.stdin) {
+        if (this.phase !== 'ready') throw new Error('Exec session is not ready');
+        if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec input is already closed');
+        if (message.byteLength > 64 * 1024) throw new Error('Binary exec input exceeds 64 KiB');
+        if (this.execInputBytes + message.byteLength > MAX_EXEC_STDIN_BYTES) throw new Error('Exec input exceeds 16 MiB');
+        this.execInputBytes += message.byteLength;
+        this.queueInput(new Uint8Array(message));
+        return;
+      }
       if (this.config.mode) throw new Error('Terminal input is disabled for this session');
       if (message.byteLength > 64 * 1024) throw new Error('Binary terminal input exceeds 64 KiB');
       this.queueInput(new Uint8Array(message));
@@ -373,6 +387,14 @@ export class SSHSession {
     }
     if (value.type === 'ping') {
       this.sendJson({ type: 'pong' });
+      return;
+    }
+    if (value.type === 'exec_eof') {
+      if (this.config.mode !== 'exec' || !this.config.stdin) throw new Error('Exec stdin is disabled for this session');
+      if (this.phase !== 'ready') throw new Error('Exec session is not ready');
+      if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec EOF was already sent');
+      this.execInputEofRequested = true;
+      void this.flushInput();
       return;
     }
     if (this.config.mode) throw new Error('Terminal input is disabled for this session');
@@ -426,6 +448,10 @@ export class SSHSession {
     this.shellTimer = null;
     this.inputQueue = [];
     this.queuedBytes = 0;
+    this.execInputBytes = 0;
+    this.execInputFlushedBytes = 0;
+    this.execInputEofRequested = false;
+    this.execInputEofSent = false;
     this.sftpHandler?.dispose();
     this.sftpHandler = null;
     this.sftpChannel = null;
@@ -1234,8 +1260,8 @@ export class SSHSession {
         if (pending === 'exec') {
           this.phase = 'ready';
           this.sendJson({ type: 'ready' });
-          // Noninteractive commands receive EOF immediately, like ssh -n.
-          await this.sendEncrypted(channel.buildEof());
+          // Commands without stdin receive EOF immediately, like ssh -n.
+          if (!this.config.stdin) await this.sendEncrypted(channel.buildEof());
         } else if (pending === 'pty') {
           this.phase = 'shell';
           this.pendingChannelRequest = 'shell';
@@ -2056,10 +2082,14 @@ export class SSHSession {
       while (this.inputQueue.length > 0 && this.phase === 'ready') {
         const first = this.inputQueue[0];
         const chunk = this.shellChannel.takeChannelDataChunk(first, this.queueHeadOffset);
-        if (!chunk) return;
+        if (!chunk) break;
         await this.sendChannelData(this.shellChannel, chunk);
         this.queueHeadOffset += chunk.bytesConsumed;
         this.queuedBytes -= chunk.bytesConsumed;
+        if (this.config.mode === 'exec' && this.config.stdin) {
+          this.execInputFlushedBytes += chunk.bytesConsumed;
+          this.sendJson({ type: 'exec_input_ack', bytes: this.execInputFlushedBytes });
+        }
         if (this.queueHeadOffset === first.length) {
           this.inputQueue.shift();
           this.queueHeadOffset = 0;
@@ -2068,6 +2098,10 @@ export class SSHSession {
     } finally {
       this.flushingInput = false;
     }
+    if (this.config.mode !== 'exec' || !this.config.stdin || !this.execInputEofRequested
+      || this.execInputEofSent || this.phase !== 'ready' || this.inputQueue.length > 0) return;
+    this.execInputEofSent = true;
+    await this.sendEncrypted(this.shellChannel.buildEof());
   }
 
   private async resize(cols: unknown, rows: unknown): Promise<void> {

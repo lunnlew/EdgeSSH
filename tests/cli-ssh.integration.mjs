@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createNetServer, createConnection } from 'node:net';
 import { Readable, Writable } from 'node:stream';
@@ -71,16 +72,19 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
   const environment = { ...process.env, EDGESSH_CONFIG: join(directory, 'cli.json'), EDGESSH_ACCESS_TOKEN: 'test.token.value' };
-  async function cli(...args) {
+  async function runCli(args, input) {
     const child = spawn(process.execPath, [join(root, 'cli/bin.mjs'), '--url', origin, ...args], { env: environment });
     let stdout = '', stderr = '';
     child.stdout.on('data', value => { stdout += value; }); child.stderr.on('data', value => { stderr += value; });
+    child.stdin.on('error', () => {});
+    if (input !== undefined) child.stdin.end(input);
     const [code] = await once(child, 'close');
     // Every operation must release its TCP socket, even on error.
     for (let i = 0; tcp.size && i < 20; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(tcp.size, 0, `leaked SSH socket after ${args[0]}: ${stderr}`);
     return { code, stdout, stderr };
   }
+  function cli(...args) { return runCli(args); }
   try {
     await t.test('list omits credentials and opens no SSH socket', async () => {
       const result = await cli('hosts'); assert.equal(result.code, 0, result.stderr);
@@ -94,6 +98,29 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       const config = await readFile(environment.EDGESSH_CONFIG, 'utf8'); assert.ok(!config.includes('PRIVATE KEY')); assert.ok(!config.includes('test.token.value'));
       const next = await cli('exec', 'fixture', '--json', '--', "printf '中文'"); assert.equal(next.code, 0, next.stderr);
       assert.equal(JSON.parse(next.stdout).stdout, '中文');
+    });
+    await t.test('exec streams binary stdin from a pipe or file and handles early remote exit', async () => {
+      const data = Buffer.alloc(700 * 1024 + 17);
+      for (let i = 0; i < data.length; i++) data[i] = i % 256;
+      const expected = createHash('sha256').update(data).digest('hex');
+      let result = await runCli(['exec', 'fixture', '--json', '--stdin', '--', 'sha256sum'], data);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stdout.trim().split(/\s+/)[0], expected);
+      const source = join(directory, 'stdin.bin');
+      await writeFile(source, data);
+      result = await runCli(['exec', 'fixture', '--json', '--stdin-file', source, '--', 'sha256sum']);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stdout.trim().split(/\s+/)[0], expected);
+      result = await runCli(['exec', 'fixture', '--json', '--stdin', '--', 'wc -c'], Buffer.alloc(0));
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stdout.trim(), '0');
+      result = await runCli(['exec', 'fixture', '--json', '--stdin', '--', 'head -c 4'], Buffer.alloc(200 * 1024, 0x41));
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stdout, 'AAAA');
+      const conflict = await cli('exec', 'fixture', '--stdin', '--stdin-file', source, '--', 'true');
+      assert.equal(conflict.code, 1); assert.match(conflict.stderr, /not both/);
+      const wrong = await cli('ls', 'fixture', '--stdin');
+      assert.equal(wrong.code, 1); assert.match(wrong.stderr, /only valid with exec/);
     });
     await t.test('binary file round trip, directory operations and overwrite protection', async () => {
       const remoteDir = join(directory, 'remote folder');
@@ -186,6 +213,11 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
     });
     await t.test('timeout and output cap fail and release the SSH socket', async () => {
       const timeout = await cli('exec', 'fixture', '--json', '--timeout', '1', '--', 'sleep 10'); assert.equal(timeout.code, 1); assert.match(timeout.stderr, /timed out/);
+      const stdinTimeout = await Promise.race([
+        runCli(['exec', 'fixture', '--json', '--timeout', '1', '--stdin', '--', 'sleep 10']),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('CLI did not stop reading stdin after timeout')), 5000).unref()),
+      ]);
+      assert.equal(stdinTimeout.code, 1); assert.match(stdinTimeout.stderr, /timed out/);
       const output = await cli('exec', 'fixture', '--json', '--max-output', '10', '--', 'printf 12345678901'); assert.equal(output.code, 1); assert.match(output.stderr, /output limit/);
     });
     await t.test('SIGTERM releases the active SSH socket', async () => {

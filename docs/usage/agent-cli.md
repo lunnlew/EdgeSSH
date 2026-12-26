@@ -83,11 +83,13 @@ CLI 复用网页保存的 `host.jump` 与 Mesh 配置，无需额外参数：
 ```sh
 edgessh exec HOST_ID --json -- 'uname -a; df -h'
 edgessh exec HOST_ID --json --timeout 120 --max-output 2097152 -- 'tail -n 200 /var/log/app.log'
+printf 'hello\n' | edgessh exec HOST_ID --json --stdin -- 'cat'
+edgessh exec HOST_ID --json --stdin-file ./input.tar -- 'tar -tzf -'
 ```
 
 `--` 后是**一个完整命令参数**，按远端用户默认 Shell 解释，不在本地执行。每次 `exec` 都是新的 SSH 连接，不保留上次的 `cd`、变量或 Shell 状态。依赖同一上下文的步骤放进同一个命令，例如 `cd /opt/app && ./check.sh`。
 
-`exec` 不申请 PTY，stdin 立即 EOF，适合 Agent 非交互调用。命令必须为单行，UTF-8 编码后最多 4096 字节，不接受 NUL、回车或换行；多行或较长的脚本先通过 `put` 上传，再执行脚本文件。不适用于需要输入密码、确认或持续从 stdin 读取内容的程序。服务器要求 keyboard-interactive / MFA 交互验证时，`exec` / SFTP 会明确失败，不会等待输入；请让用户在真实终端运行交互式 `edgessh connect HOST_ID`（`Ctrl+]` 退出）或在网页终端完成验证。
+`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要输入数据时显式使用 `--stdin`（读取本机标准输入，可接管道）或 `--stdin-file <file>`。数据按 64 KiB 分块二进制透传，最多 16 MiB，最多 512 KiB 在途；本地 EOF 后发送远端 EOF。`--stdin` 和 `--stdin-file` 互斥且只用于 `exec`；远端命令提前退出会停止读取本地输入。它仍不是交互式终端，不适用于输入密码、确认或 TTY 交互程序；`--json` 的 stdout/stderr 是 UTF-8 文本字段，处理二进制输出时不要用 `--json`。命令必须为单行，UTF-8 编码后最多 4096 字节，不接受 NUL、回车或换行；多行或较长的脚本先通过 `put` 上传，再执行脚本文件。服务器要求 keyboard-interactive / MFA 交互验证时，`exec` / SFTP 会明确失败，不会等待输入；请让用户在真实终端运行交互式 `edgessh connect HOST_ID`（`Ctrl+]` 退出）或在网页终端完成验证。
 
 ```json
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
@@ -205,6 +207,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
 | 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
+| 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 最多 16 MiB，64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
 | 文件大小 | 上传单文件最多 2 GiB，下载单文件最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`） |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放 |

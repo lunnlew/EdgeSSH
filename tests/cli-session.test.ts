@@ -15,6 +15,11 @@ function fixture(mode: string, extra = {}) {
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
   const session = new SSHSession(ws, socket, config);
   session.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
+  session.sendChannelData = async (channel: any, chunk: any) => {
+    const payload = new Uint8Array(chunk.payloadLength);
+    channel.writeChannelDataPayload(payload, 0, chunk.source, chunk.sourceOffset, chunk.bytesConsumed);
+    sent.push(payload);
+  };
   session.phase = 'auth'; session.authRequestSent = true;
   return { session, messages, sent, closed: () => closed };
 }
@@ -42,6 +47,63 @@ test('long file transfers allow up to 24 hours without extending exec or termina
     assert.throws(() => parseConnectMessage({ ...base, timeoutMs }));
   }
   assert.throws(() => parseConnectMessage({ ...base, mode: 'sftp', timeoutMs: 86_400_001 }));
+});
+test('exec stdin is opt-in, boolean, and only valid in exec mode', () => {
+  assert.equal(parseConnectMessage({ ...base, mode: 'exec', command: 'cat', stdin: true }).stdin, true);
+  assert.equal(parseConnectMessage({ ...base, mode: 'exec', command: 'cat', stdin: false }).stdin, undefined);
+  for (const extra of [
+    { mode: 'exec', command: 'cat', stdin: 'yes' },
+    { mode: 'sftp', stdin: true },
+    { ...base, stdin: true },
+  ]) assert.throws(() => parseConnectMessage({ ...base, ...extra }));
+});
+test('exec stdin streams bounded binary input with flow control and deferred EOF', async () => {
+  const f = fixture('exec', { command: 'cat', stdin: true });
+  await f.session.handleAuth(52, new Uint8Array([52]));
+  await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /not ready/);
+  await f.session.handleChannel(91, frame(91, [0, 42, 4, 32768]));
+  await f.session.handleChannel(99, frame(99, [0]));
+  assert.equal(f.messages.filter(message => message.type === 'ready').length, 1);
+  assert.notEqual(f.sent.at(-1)![0], 96);
+  await f.session.handleClientMessage(Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]).buffer);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(f.messages.filter(message => message.type === 'exec_input_ack'), [{ type: 'exec_input_ack', bytes: 4 }]);
+  let chunks = f.sent.filter(payload => payload[0] === 94);
+  assert.equal(chunks.length, 1);
+  assert.deepEqual([...chunks[0].slice(9)], [1, 2, 3, 4]);
+  await f.session.handleClientMessage(JSON.stringify({ type: 'exec_eof' }));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.sent.some(payload => payload[0] === 96), false);
+  await f.session.handleChannel(93, frame(93, [0, 4]));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  chunks = f.sent.filter(payload => payload[0] === 94);
+  assert.equal(chunks.length, 2);
+  assert.deepEqual([...chunks[1].slice(9)], [5, 6, 7, 8]);
+  assert.deepEqual(f.messages.filter(message => message.type === 'exec_input_ack'), [
+    { type: 'exec_input_ack', bytes: 4 }, { type: 'exec_input_ack', bytes: 8 },
+  ]);
+  assert.equal(f.sent.at(-1)![0], 96);
+  await assert.rejects(f.session.handleClientMessage(new Uint8Array([9]).buffer), /already closed/);
+  await assert.rejects(f.session.handleClientMessage(JSON.stringify({ type: 'exec_eof' })), /already sent/);
+  f.session.close(true);
+});
+test('exec stdin enforces frame and total limits and stays disabled by default', async () => {
+  const f = fixture('exec', { command: 'cat', stdin: true });
+  await f.session.handleAuth(52, new Uint8Array([52]));
+  await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
+  await f.session.handleChannel(99, frame(99, [0]));
+  await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(64 * 1024 + 1)), /exceeds 64 KiB/);
+  f.session.execInputBytes = 16 * 1024 * 1024;
+  await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /16 MiB/);
+  f.session.close(true);
+  const g = fixture('exec', { command: 'cat' });
+  await g.session.handleAuth(52, new Uint8Array([52]));
+  await g.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
+  await g.session.handleChannel(99, frame(99, [0]));
+  assert.equal(g.sent.at(-1)![0], 96);
+  await assert.rejects(g.session.handleClientMessage(new ArrayBuffer(1)), /disabled/);
+  await assert.rejects(g.session.handleClientMessage(JSON.stringify({ type: 'exec_eof' })), /disabled/);
+  g.session.close(true);
 });
 test('exec uses no PTY/probe, separates streams, reads exit status, and closes TCP', async () => {
   const f = fixture('exec', { command: 'printf hello; exit 7' });

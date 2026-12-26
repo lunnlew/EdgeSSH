@@ -98,7 +98,13 @@ https://ssh.example.com/api/auth/me
 - 在空的测试工作区（或先确认不会与已有主机混淆）执行 `edgessh import ./backup.json --dry-run`，确认只输出去重前的数量且不创建任何主机/密钥；去掉 `--dry-run` 后导入成功、主机数与密钥链数一致，并确认 keychain 引用已重映射到新 ID。使用错误口令/被篡改的备份文件时应明确失败且不写入。
 - 恢复完成后删除备份文件并清理测试主机/密钥链；不要将真实备份文件或口令提交到仓库或粘贴进对话。导入不是事务，测试中若中途失败需人工核对已创建的部分项。
 
-## 10. 清理测试数据
+## 10. CLI exec 标准输入
+
+- 运行 `printf 'hello\n' | edgessh exec HOST_ID --json --stdin -- 'cat'`，确认返回 `stdout:"hello\n"` 且退出码为 0；不传 `--stdin` 时默认是空 stdin（立即 EOF）。
+- 准备一个二进制测试文件，使用 `edgessh exec HOST_ID --json --stdin-file ./input.bin -- 'sha256sum'`，确认远端哈希与本地一致；`--stdin` 与 `--stdin-file` 同时使用或用于非 `exec` 命令时应报错。
+- 远端命令提前退出（如 `head -c 4`）时不应卡住读取本地输入；超过 16 MiB 的输入应明确失败而不是截断后成功。
+
+## 11. 清理测试数据
 
 删除本次创建的临时主机记录和目标服务器上的测试文件。不要清空整个 D1，也不要删除 `d1_migrations` 表。
 

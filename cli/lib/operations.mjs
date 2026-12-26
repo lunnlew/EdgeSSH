@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs';
 import { lstat, open, rename, rm, link } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -212,7 +213,9 @@ export async function connect(client, host, options, mode, command, agentIdentit
     term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
     ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
     ...(wireJump ? { jump: wireJump } : {}),
-    ...(mode ? { mode } : {}), ...(command ? { command } : {}), timeoutMs: options.timeout * 1000,
+    ...(mode ? { mode } : {}), ...(command ? { command } : {}),
+    ...(mode === 'exec' && (options.stdin === true || options['stdin-file'] !== undefined) ? { stdin: true } : {}),
+    timeoutMs: options.timeout * 1000,
   });
   const trust = async message => {
     if (message.type !== 'host_key') return;
@@ -253,23 +256,159 @@ export async function connect(client, host, options, mode, command, agentIdentit
   });
   return channel;
 }
-export async function execute(channel, options) {
-  let size = 0;
-  const stdout = [], stderr = [];
-  const result = await channel.until('exec_result', async message => {
-    if (message.type !== 'exec_output') return;
-    const bytes = Buffer.from(message.data, 'base64');
-    size += bytes.length;
-    if (size > options['max-output']) throw new Error('Command output limit exceeded; narrow the command or increase --max-output');
-    if (options.json) (message.stream === 'stderr' ? stderr : stdout).push(bytes);
-    else {
-      const target = message.stream === 'stderr' ? process.stderr : process.stdout;
-      if (!target.write(bytes)) await once(target, 'drain');
-    }
+const EXEC_STDIN_LIMIT = 16 * 1024 * 1024;
+const EXEC_STDIN_CHUNK = 64 * 1024;
+const EXEC_STDIN_WINDOW = 512 * 1024;
+
+function waitForReadable(stream, signal) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      stream.off('readable', onReady);
+      stream.off('end', onReady);
+      stream.off('close', onReady);
+      stream.off('error', onError);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onReady = () => { cleanup(); resolve(); };
+    const onError = error => { cleanup(); reject(error); };
+    const onAbort = () => { cleanup(); resolve(); };
+    stream.once('readable', onReady);
+    stream.once('end', onReady);
+    stream.once('close', onReady);
+    stream.once('error', onError);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted || stream.readableLength > 0 || stream.readableEnded || stream.destroyed) onReady();
   });
+}
+
+async function* readInputStream(stream, signal) {
+  let failure = null;
+  const onError = error => { failure = error; };
+  stream.on('error', onError);
+  try {
+    for (;;) {
+      if (failure) throw failure;
+      if (signal.aborted) return;
+      let chunk;
+      while ((chunk = stream.read()) !== null) {
+        if (signal.aborted) return;
+        yield chunk;
+      }
+      if (failure) throw failure;
+      if (stream.readableEnded || stream.destroyed) return;
+      await waitForReadable(stream, signal);
+    }
+  } finally {
+    stream.off('error', onError);
+    stream.pause();
+  }
+}
+
+class ExecInputFlow {
+  constructor() {
+    this.sent = 0;
+    this.acked = 0;
+    this.waiters = new Set();
+  }
+  acknowledge(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes <= this.acked) return;
+    this.acked = bytes;
+    for (const wake of [...this.waiters]) wake();
+  }
+  async waitForWindow(signal) {
+    while (this.sent - this.acked >= EXEC_STDIN_WINDOW) {
+      if (signal.aborted) throw signal.reason || new Error('Interrupted');
+      await new Promise((resolve, reject) => {
+        const abort = () => { cleanup(); reject(signal.reason || new Error('Interrupted')); };
+        const wake = () => { cleanup(); resolve(); };
+        const cleanup = () => {
+          this.waiters.delete(wake);
+          signal.removeEventListener('abort', abort);
+        };
+        this.waiters.add(wake);
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) abort();
+      });
+    }
+  }
+}
+
+async function sendExecInput(channel, options, flow, signal, stdin) {
+  let stream = stdin;
+  let owned = false;
+  if (options['stdin-file'] !== undefined) {
+    stream = createReadStream(options['stdin-file']);
+    owned = true;
+  }
+  let total = 0;
+  try {
+    for await (const raw of readInputStream(stream, signal)) {
+      if (signal.aborted) return;
+      const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      let offset = 0;
+      while (offset < data.length) {
+        if (signal.aborted) return;
+        const remaining = EXEC_STDIN_LIMIT - total;
+        if (remaining <= 0) throw new Error('Standard input exceeds 16 MiB limit');
+        const end = Math.min(data.length, offset + Math.min(EXEC_STDIN_CHUNK, remaining));
+        const chunk = data.subarray(offset, end);
+        await flow.waitForWindow(signal);
+        if (signal.aborted) return;
+        channel.send(chunk);
+        flow.sent += chunk.length;
+        total += chunk.length;
+        offset = end;
+      }
+    }
+    if (signal.aborted) return;
+    channel.send({ type: 'exec_eof' });
+  } finally {
+    if (owned) stream.destroy();
+    else { stream.pause(); stream.unref?.(); }
+  }
+}
+
+export async function execute(channel, options, io = {}) {
+  const stdin = io.stdin ?? process.stdin;
+  const stdout = io.stdout ?? process.stdout;
+  const stderr = io.stderr ?? process.stderr;
+  let size = 0;
+  const stdoutChunks = [], stderrChunks = [];
+  const wantsInput = options.stdin === true || options['stdin-file'] !== undefined;
+  const flow = wantsInput ? new ExecInputFlow() : null;
+  const stopInput = new AbortController();
+  let finished = false;
+  let sender = null;
+  if (wantsInput) {
+    sender = sendExecInput(channel, options, flow, stopInput.signal, stdin).catch(error => {
+      if (finished || stopInput.signal.aborted) return;
+      const failure = error instanceof Error ? error : new Error(String(error));
+      channel.fail(failure);
+      channel.close();
+    });
+  }
+  let result;
+  try {
+    result = await channel.until('exec_result', async message => {
+      if (message.type === 'exec_input_ack') { flow?.acknowledge(message.bytes); return; }
+      if (message.type !== 'exec_output') return;
+      const bytes = Buffer.from(message.data, 'base64');
+      size += bytes.length;
+      if (size > options['max-output']) throw new Error('Command output limit exceeded; narrow the command or increase --max-output');
+      if (options.json) (message.stream === 'stderr' ? stderrChunks : stdoutChunks).push(bytes);
+      else {
+        const target = message.stream === 'stderr' ? stderr : stdout;
+        if (!target.write(bytes)) await once(target, 'drain');
+      }
+    });
+    finished = true;
+  } finally {
+    stopInput.abort();
+    await sender;
+  }
   // Missing SSH exit-status must not be reported as success.
   const exitCode = result.exitCode === null || result.signal ? 255 : result.exitCode;
-  if (options.json) process.stdout.write(`${JSON.stringify({ stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'), exitCode, signal: result.signal })}\n`);
+  if (options.json) stdout.write(`${JSON.stringify({ stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), exitCode, signal: result.signal })}\n`);
   return Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? exitCode : 255;
 }
 export async function terminal(channel) {

@@ -14,7 +14,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh hosts                              List hosts (JSON, no credentials)
   edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
   edgessh import <file> [--dry-run]          Restore hosts/keychain from encrypted backup
-  edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code
+  edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (64 MiB max)
@@ -27,6 +27,8 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
+  --stdin                  Exec: stream local stdin to the remote command (16 MiB max)
+  --stdin-file <file>      Exec: stream a local file to the remote command's stdin
   --timeout <seconds>      Lifetime including connection (exec:60, get/put:21600, others:600)
                           get/put allow 1..86400; other commands allow 1..600
   --max-output <bytes>     Exec output limit, default 1048576, max 16777216
@@ -59,7 +61,7 @@ let json = false;
 try {
   const parsed = parseArgs({ allowPositionals: true, options: {
     url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-    timeout: { type: 'string' }, 'max-output': { type: 'string' }, fingerprint: { type: 'string' },
+    timeout: { type: 'string' }, 'max-output': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, fingerprint: { type: 'string' },
     'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
     agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
     'passphrase-file': { type: 'string' },
@@ -74,6 +76,8 @@ try {
     const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options['dry-run'] && command !== 'import') throw new Error('--dry-run is only valid with import');
+    if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw new Error('--stdin and --stdin-file are only valid with exec');
+    if (options.stdin && options['stdin-file'] !== undefined) throw new Error('Use either --stdin or --stdin-file, not both');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw new Error('--agent-socket and --agent-key require --agent');
     if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw new Error('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw new Error('--passphrase-file is only valid with export or import');

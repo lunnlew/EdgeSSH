@@ -19,7 +19,7 @@
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
-| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机 |
+| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；`exec` 支持一次性的 `--stdin` / `--stdin-file` 标准输入（上限 16 MiB） |
 | 加密备份/恢复 | CLI `export/import <file>`：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥；口令 12..1024 字节，来自 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file`；`import --dry-run` 校验不写入；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
 | 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
@@ -43,6 +43,7 @@
 - `workers.dev` 和自定义域名均可作为正式入口，使用所选模式的认证保护。
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
+- CLI `exec` 标准输入默认立即 EOF；显式 `--stdin` 或 `--stdin-file` 时最多发送 16 MiB，CLI 按 64 KiB 分块且最多 512 KiB 在途，服务端每帧最多 64 KiB、输入队列最多 1 MiB，并只在写入 SSH 通道后回传确认。读取失败、超出上限或连接中断会中止本次 `exec`，不重试也不截断后当作成功；该输入不是 PTY，也不能用于响应 keyboard-interactive/MFA 提示。
 - keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 - 配置主机 CA 公钥后，KEX 会优先协商主机证书算法；若服务器未提供主机证书，仍按普通主机密钥流程确认指纹。主机证书验证只在 KEX/Rekey 时执行一次签名、有效期、主机名与 critical options 检查，不增加会话时长或长期通道，适合 Workers Free 配额。
 - ProxyJump 最多 4 跳：第一跳必须是公网主机，后续跳板机与最终目标必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 域名，每跳端口独立校验并排除 25，链中不得重复 `host:port`。Worker 只拨号第一跳，后续链路都经上一跳已认证会话的 `direct-tcpip` 通道逐级转发；每跳独立进行 SSH KEX、认证、主机指纹/主机证书校验（`hopIndex` 1 起始）。每跳各占一次握手，仍只使用 1 个出站 TCP socket，不增加 DO 时长系数，适合 Workers Free 配额。

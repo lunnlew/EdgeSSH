@@ -50,6 +50,7 @@ export interface SSHConnectionConfig {
   hostCaKey?: string;
   mode?: 'forward' | 'exec' | 'sftp';
   command?: string;
+  stdin?: boolean;
   timeoutMs?: number;
   jump?: JumpConnectionConfig;
 }
@@ -205,10 +206,11 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey' && raw.authMethod !== 'agent') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'timeoutMs', 'jump']);
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'stdin', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
+  if (raw.stdin !== undefined && (typeof raw.stdin !== 'boolean' || raw.mode !== 'exec')) throw new Error('Invalid exec stdin setting');
   const maxTimeoutMs = raw.mode === 'sftp' ? 86_400_000 : 600_000;
   if (raw.timeoutMs !== undefined && (typeof raw.timeoutMs !== 'number' || !Number.isInteger(raw.timeoutMs) || raw.timeoutMs < 1000 || raw.timeoutMs > maxTimeoutMs)) throw new Error('Invalid session timeout');
   const size = normalizeTerminalSize(raw.cols ?? 120, raw.rows ?? 40);
@@ -279,6 +281,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     ...(hostCaKey !== undefined ? { hostCaKey } : {}),
     ...(raw.mode ? { mode: raw.mode as SSHConnectionConfig['mode'] } : {}),
     ...(raw.mode === 'exec' ? { command: raw.command as string } : {}),
+    ...(raw.mode === 'exec' && raw.stdin === true ? { stdin: true } : {}),
     ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp'
       ? { timeoutMs: (raw.timeoutMs as number | undefined) ?? (raw.mode === 'exec' ? 60_000 : 600_000) } : {}),
     ...(jump ? { jump } : {}),
