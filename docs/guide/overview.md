@@ -25,7 +25,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
 
 | 能力 | 说明 |
 | --- | --- |
-| 主机管理 | 保存地址、端口、用户名、分组和认证信息；支持搜索、编辑与删除；CLI `export/import` 支持本地加密备份/恢复 |
+| 主机管理 | 保存地址、端口、用户名、分组和认证信息；支持搜索、编辑与删除；浏览器本地收藏、最近连接与 `Ctrl/Cmd+K` 命令面板；CLI `export/import` 支持本地加密备份/恢复 |
 | 备份恢复 | CLI `export/import` 全量导出主机/凭据/跳板凭据/密钥链私钥并本地 scrypt+AES-256-GCM 加密；恢复时重映射密钥链引用，`--dry-run` 可先校验 |
 | SSH 认证 | 密码、keyboard-interactive MFA、OpenSSH/PEM/PKCS#8 私钥、用户证书与主机 CA 证书；CLI `--agent` 可使用本机 SSH agent 公钥认证 |
 | 地球视图 | 根据公网 IP 显示主机位置；位置不代表在线状态，圆点颜色跟随端口探测状态 |

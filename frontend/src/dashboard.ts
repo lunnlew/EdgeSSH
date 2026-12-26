@@ -10,6 +10,8 @@ import { AgentCliPage } from './agent-cli-page';
 import { countryFlag } from './flags';
 import { systemIcon } from './os-icons';
 import { testConnection } from './connection-test';
+import { HostPreferences } from './host-preferences';
+import { CommandPalette, type CommandPaletteItem } from './command-palette';
 import './dashboard.css';
 
 interface DashboardActions {
@@ -99,6 +101,10 @@ const icons = {
   shield: '<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z"/><path d="m8 12 3 3 5-6"/>',
   search: '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
+  star: '<path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9Z"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-2 2-2-2-2 2"/>',
+  bot: '<rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M8 13h.01M16 13h.01M9 19v2m6-2v2"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
 };
 function icon(name: keyof typeof icons): string { return `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name]}</svg>`; }
 
@@ -127,6 +133,8 @@ export class Dashboard {
   private readonly statusQueued = new Set<string>();
   private statusActive = 0;
   private statusScrollFrame = 0;
+  private readonly preferences = new HostPreferences();
+  private readonly palette: CommandPalette;
   private meshIp: string | null = null;
   private meshOriginIp: string | null = null;
   private firstJumpMeta?: CloudHostJump;
@@ -305,6 +313,7 @@ export class Dashboard {
           <div class="dialog-actions"><button class="home-button close-dialog" type="button">取消</button><button class="home-button" id="test-cloud-host" type="button">测试连接</button><button class="home-button primary" id="save-cloud-host" type="submit">加密保存</button></div>
         </form>
       </dialog>`;
+    this.palette = new CommandPalette(this.root);
     this.setupPalette();
     document.body.prepend(this.root);
     this.get('.home-layout').append(this.actions.files.root);
@@ -411,9 +420,15 @@ export class Dashboard {
       this.updateGlobeRotation();
     });
     document.addEventListener('keydown', (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && this.isHome && !this.dialog.open) {
-        event.preventDefault(); this.get<HTMLInputElement>('#host-search').focus();
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
+      if (this.palette.isOpen) {
+        event.preventDefault();
+        this.palette.focusSearch();
+        return;
       }
+      if (!this.isHome || !this.authenticated || this.dialog.open || this.busy) return;
+      event.preventDefault();
+      this.openCommandPalette();
     });
     const back = document.createElement('button');
     back.className = 'icon-button home-back'; back.textContent = '← 主机总览'; back.type = 'button';
@@ -576,7 +591,9 @@ export class Dashboard {
     const button = this.get<HTMLButtonElement>('#refresh-hosts');
     button.disabled = true;
     try {
-      this.setHosts(await this.actions.refresh());
+      const hosts = await this.actions.refresh();
+      this.preferences.prune(hosts.map((host) => host.id));
+      this.setHosts(hosts);
       this.get('#home-notice').hidden = true;
       if (forceStatus) this.refreshHostStatuses(true);
     }
@@ -601,6 +618,7 @@ export class Dashboard {
   }
 
   openWorkspace(): void {
+    this.palette.close();
     this.closePaletteMenu?.();
     this.agentCli.hide();
     this.actions.keychain.hide();
@@ -697,6 +715,7 @@ export class Dashboard {
 
   private signedOut(): void {
     // Authentication revocation must not be blocked by an unsavable draft.
+    this.palette.close();
     void this.actions.leaveWorkspace(true);
     this.actions.snippets.clear();
     this.actions.keychain.clear();
@@ -738,66 +757,92 @@ export class Dashboard {
       empty.querySelector('p')!.textContent = this.hosts.length ? '试试其他名称、分组或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
       list.append(empty); return;
     }
+    const favoriteHosts = hosts.filter((host) => this.preferences.isFavorite(host.id));
+    const sections: { label: string; hosts: CloudHost[] }[] = [];
+    if (favoriteHosts.length) sections.push({ label: `★ 收藏 · ${favoriteHosts.length}`, hosts: favoriteHosts });
     for (const group of new Set(hosts.map((host) => host.group))) {
+      const groupHosts = hosts.filter((host) => host.group === group && !this.preferences.isFavorite(host.id));
+      if (groupHosts.length) sections.push({ label: `${group} · ${groupHosts.length}`, hosts: groupHosts });
+    }
+    for (const section of sections) {
       const heading = document.createElement('h3'); heading.className = 'host-group-heading';
-      heading.textContent = `${group} · ${hosts.filter((host) => host.group === group).length}`; list.append(heading);
-      for (const host of hosts.filter((host) => host.group === group)) {
-        const row = document.createElement('article'); row.className = 'host-row'; row.dataset.hostId = host.id;
-        const symbol = document.createElement('span'); symbol.className = 'host-symbol';
-        symbol.innerHTML = systemIcon(host.system, icon('server'));
-        const systemLabel = host.system
-          ? [host.system.name, host.system.version, host.system.architecture].filter(Boolean).join(' · ')
-          : '连接主机后自动探测操作系统';
-        symbol.title = systemLabel;
-        symbol.setAttribute('role', 'img');
-        symbol.setAttribute('aria-label', systemLabel);
-        const copy = document.createElement('div'); copy.className = 'host-copy';
-        const nameLine = document.createElement('div'); nameLine.className = 'host-name-line';
-        const name = document.createElement('strong'); name.textContent = host.name;
-        const status = this.createHostStatusElement(host.id);
-        this.applyHostStatus(status, this.hostStatusEntry(host));
-        nameLine.append(name, status);
-        const hops = jumpChainHops(host.jump);
-        if (hops.length) {
-          const badge = document.createElement('span'); badge.className = 'host-jump-badge';
-          badge.textContent = `经 ${hops.length} 跳`;
-          badge.title = `跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`;
-          nameLine.append(badge);
-        }
-        const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;
-        copy.append(nameLine, address);
-        const location = document.createElement('span'); location.className = 'host-location';
-        const locationText = document.createElement('span'); locationText.className = 'host-location-text';
-        if (host.location) {
-          const place = host.location.city || host.location.region || host.location.country;
-          locationText.textContent = place;
-          location.title = [place, host.location.region, host.location.ip].filter(Boolean).join(' · ');
-          location.append(countryFlag(host.location.countryCode), locationText);
-        } else {
-          location.classList.add('unknown');
-          locationText.textContent = '位置未知';
-          location.append(locationText);
-        }
-        const relocate = document.createElement('button'); relocate.type = 'button'; relocate.className = 'host-location-refresh';
-        relocate.innerHTML = icon('refresh'); relocate.title = '重新获取公网 IP 与位置';
-        relocate.setAttribute('aria-label', `重新获取 ${host.name} 的公网 IP 与位置`);
-        relocate.addEventListener('click', () => void this.refreshLocation(host, relocate));
-        location.append(relocate);
-        const connect = document.createElement('button'); connect.className = 'home-button connect-host'; connect.textContent = '连接'; connect.type = 'button';
-        connect.addEventListener('click', () => void this.connectHost(host));
-        const edit = document.createElement('button'); edit.className = 'host-row-action'; edit.textContent = '编辑'; edit.type = 'button'; edit.setAttribute('aria-label', `编辑 ${host.name}`);
-        edit.addEventListener('click', () => this.openEditor(host));
-        const remove = document.createElement('button'); remove.className = 'host-row-action delete'; remove.textContent = '×'; remove.type = 'button'; remove.setAttribute('aria-label', `删除 ${host.name}`);
-        remove.addEventListener('click', async () => {
-          if (!confirm(`删除主机「${host.name}」及保存的凭据？此操作不会删除服务器。`)) return;
-          remove.disabled = true;
-          try { await removeHost(host.id); await this.refresh(); }
-          catch (error) { this.notice(error instanceof Error ? error.message : '删除失败。'); remove.disabled = false; }
-        });
-        row.append(symbol, copy, location, connect, edit, remove); list.append(row);
-      }
+      heading.textContent = section.label; list.append(heading);
+      for (const host of section.hosts) list.append(this.createHostRow(host));
     }
     this.refreshHostStatuses();
+  }
+
+  private createHostRow(host: CloudHost): HTMLElement {
+    const row = document.createElement('article'); row.className = 'host-row'; row.dataset.hostId = host.id;
+    const symbol = document.createElement('span'); symbol.className = 'host-symbol';
+    symbol.innerHTML = systemIcon(host.system, icon('server'));
+    const systemLabel = host.system
+      ? [host.system.name, host.system.version, host.system.architecture].filter(Boolean).join(' · ')
+      : '连接主机后自动探测操作系统';
+    symbol.title = systemLabel;
+    symbol.setAttribute('role', 'img');
+    symbol.setAttribute('aria-label', systemLabel);
+    const copy = document.createElement('div'); copy.className = 'host-copy';
+    const nameLine = document.createElement('div'); nameLine.className = 'host-name-line';
+    const favorite = document.createElement('button'); favorite.type = 'button'; favorite.className = 'host-favorite';
+    favorite.dataset.favoriteHost = host.id;
+    const favorited = this.preferences.isFavorite(host.id);
+    favorite.setAttribute('aria-pressed', String(favorited));
+    favorite.setAttribute('aria-label', `${favorited ? '取消收藏' : '收藏'} ${host.name}`);
+    favorite.title = `${favorited ? '取消收藏' : '收藏'}（仅保存在此浏览器）`;
+    favorite.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons.star}</svg>`;
+    favorite.addEventListener('click', () => {
+      this.preferences.toggleFavorite(host.id);
+      this.renderList();
+      this.root.querySelector<HTMLElement>(`.host-row[data-host-id="${CSS.escape(host.id)}"] .host-favorite`)?.focus();
+    });
+    const name = document.createElement('strong'); name.textContent = host.name;
+    const status = this.createHostStatusElement(host.id);
+    this.applyHostStatus(status, this.hostStatusEntry(host));
+    nameLine.append(favorite, name, status);
+    const hops = jumpChainHops(host.jump);
+    if (hops.length) {
+      const badge = document.createElement('span'); badge.className = 'host-jump-badge';
+      badge.textContent = `经 ${hops.length} 跳`;
+      badge.title = `跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`;
+      nameLine.append(badge);
+    }
+    const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;
+    copy.append(nameLine, address);
+    const location = document.createElement('span'); location.className = 'host-location';
+    const locationText = document.createElement('span'); locationText.className = 'host-location-text';
+    if (host.location) {
+      const place = host.location.city || host.location.region || host.location.country;
+      locationText.textContent = place;
+      location.title = [place, host.location.region, host.location.ip].filter(Boolean).join(' · ');
+      location.append(countryFlag(host.location.countryCode), locationText);
+    } else {
+      location.classList.add('unknown');
+      locationText.textContent = '位置未知';
+      location.append(locationText);
+    }
+    const relocate = document.createElement('button'); relocate.type = 'button'; relocate.className = 'host-location-refresh';
+    relocate.innerHTML = icon('refresh'); relocate.title = '重新获取公网 IP 与位置';
+    relocate.setAttribute('aria-label', `重新获取 ${host.name} 的公网 IP 与位置`);
+    relocate.addEventListener('click', () => void this.refreshLocation(host, relocate));
+    location.append(relocate);
+    const connect = document.createElement('button'); connect.className = 'home-button connect-host'; connect.textContent = '连接'; connect.type = 'button';
+    connect.addEventListener('click', () => void this.connectHost(host));
+    const edit = document.createElement('button'); edit.className = 'host-row-action'; edit.textContent = '编辑'; edit.type = 'button'; edit.setAttribute('aria-label', `编辑 ${host.name}`);
+    edit.addEventListener('click', () => this.openEditor(host));
+    const remove = document.createElement('button'); remove.className = 'host-row-action delete'; remove.textContent = '×'; remove.type = 'button'; remove.setAttribute('aria-label', `删除 ${host.name}`);
+    remove.addEventListener('click', async () => {
+      if (!confirm(`删除主机「${host.name}」及保存的凭据？此操作不会删除服务器。`)) return;
+      remove.disabled = true;
+      try {
+        await removeHost(host.id);
+        this.preferences.prune(this.hosts.filter((item) => item.id !== host.id).map((item) => item.id));
+        await this.refresh();
+      }
+      catch (error) { this.notice(error instanceof Error ? error.message : '删除失败。'); remove.disabled = false; }
+    });
+    row.append(symbol, copy, location, connect, edit, remove);
+    return row;
   }
 
   private createHostStatusElement(hostId: string): HTMLElement {
@@ -962,9 +1007,61 @@ export class Dashboard {
     if (this.busy) return;
     this.busy = true; this.root.setAttribute('aria-busy', 'true');
     this.notice(`正在读取 ${host.name} 的连接凭据…`);
-    try { await this.actions.connect(host); this.openWorkspace(); this.get('#home-notice').hidden = true; }
+    try {
+      await this.actions.connect(host);
+      this.preferences.recordRecent(host.id);
+      this.openWorkspace();
+      this.get('#home-notice').hidden = true;
+    }
     catch (error) { this.notice(error instanceof Error ? error.message : '连接准备失败。'); }
     finally { this.busy = false; this.root.removeAttribute('aria-busy'); }
+  }
+
+  private openCommandPalette(): void {
+    if (!this.authenticated) return;
+    const items: CommandPaletteItem[] = [];
+    const byId = new Map(this.hosts.map((host) => [host.id, host]));
+    const recents = this.preferences.recentIds
+      .map((id) => byId.get(id))
+      .filter((host): host is CloudHost => Boolean(host));
+    const recentIds = new Set(recents.map((host) => host.id));
+    for (const host of recents) items.push(this.commandHostItem(host, '最近连接'));
+    const remaining = this.hosts
+      .filter((host) => !recentIds.has(host.id))
+      .sort((left, right) => Number(this.preferences.isFavorite(right.id)) - Number(this.preferences.isFavorite(left.id))
+        || left.name.localeCompare(right.name, 'zh-CN'));
+    for (const host of remaining) items.push(this.commandHostItem(host, recents.length ? '全部主机' : '主机'));
+
+    const commands: CommandPaletteItem[] = [
+      { id: 'view-files', group: '快捷操作', label: '打开文件管理', description: '浏览、上传下载和在线编辑', icon: icon('folder'), keywords: 'files sftp 文件', run: () => this.showFiles() },
+      { id: 'view-snippets', group: '快捷操作', label: '打开代码片段', description: '管理可复用的命令片段', icon: icon('snippets'), keywords: 'snippets 片段', run: () => this.showSnippets() },
+      { id: 'view-keychain', group: '快捷操作', label: '打开密钥链', description: '管理云端保存的私钥与证书', icon: icon('key'), keywords: 'keychain key 密钥', run: () => this.showKeychain() },
+      { id: 'view-forward', group: '快捷操作', label: '打开端口转发', description: '配置并预览远程 HTTP 服务', icon: icon('forward'), keywords: 'forward proxy 转发', run: () => this.showForwarding() },
+      { id: 'view-agent-cli', group: '快捷操作', label: '打开 Agent CLI', description: '查看本机命令行接入方式', icon: icon('bot'), keywords: 'agent cli 命令行', run: () => this.showAgentCli() },
+      { id: 'action-add-host', group: '快捷操作', label: '新建主机', description: '添加一台加密保存的 SSH 主机', icon: icon('plus'), keywords: 'add host new 添加', run: () => this.openEditor() },
+      { id: 'action-quick-connect', group: '快捷操作', label: '快速连接', description: '打开完整 SSH 工作台并重新填写目标', icon: icon('terminal'), keywords: 'quick connect ssh 临时', run: () => this.get<HTMLButtonElement>('#quick-connect').click() },
+      { id: 'action-refresh-hosts', group: '快捷操作', label: '刷新主机列表', description: '重新加载主机并检测全部端口状态', icon: icon('refresh'), keywords: 'refresh status 刷新 在线', run: () => void this.refresh(true) },
+    ];
+    items.push(...commands);
+    this.palette.setItems(items);
+    this.palette.open();
+  }
+
+  private commandHostItem(host: CloudHost, group: string): CommandPaletteItem {
+    const favorite = this.preferences.isFavorite(host.id);
+    return {
+      id: `host:${host.id}`,
+      group,
+      label: host.name,
+      description: `${host.username}@${host.host}:${host.port}`,
+      hint: favorite ? '★ 收藏' : (host.group || '未分组'),
+      icon: icon('server'),
+      keywords: [
+        host.host, host.username, host.group ?? '', host.location?.city ?? '',
+        ...jumpChainHops(host.jump).map((hop) => `${hop.username}@${hop.host}:${hop.port}`),
+      ].join(' '),
+      run: () => void this.connectHost(host),
+    };
   }
 
   private openEditor(host?: CloudHost): void {

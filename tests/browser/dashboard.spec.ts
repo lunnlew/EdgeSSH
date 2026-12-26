@@ -10,12 +10,16 @@ const host = {
 
 async function dashboardFixture(page: Page, options: {
   mesh?: boolean;
+  session?: boolean;
   status?: Record<string, unknown> | ((hostId: string) => unknown);
 } = {}) {
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/me') {
       return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
+    }
+    if (path === '/api/session' && options.session) {
+      return route.fulfill({ json: { ticket: 'test-ticket', sessionId: 'test-session' } });
     }
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
     const statusMatch = /^\/api\/hosts\/([^/]+)\/status$/.exec(path);
@@ -134,6 +138,71 @@ test('主机列表与地球圆点同步显示 TCP 端口状态，手动刷新会
   await expect(page.locator('.host-row .host-status').first()).toContainText('离线');
   await expect(page.locator('.globe-marker[data-host-id="alpha"]')).toHaveClass(/\bstatus-offline\b/);
   await expect(page.locator('.globe-marker[data-host-id="alpha"]')).toHaveAttribute('aria-label', /端口不可达/);
+});
+
+test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快捷操作', async ({ page }) => {
+  await dashboardFixture(page);
+  const favorite = page.getByRole('button', { name: '收藏 Tokyo production' });
+  await expect(favorite).toHaveAttribute('aria-pressed', 'false');
+  await favorite.click();
+  await expect(page.getByRole('button', { name: '取消收藏 Tokyo production' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.host-group-heading').first()).toHaveText('★ 收藏 · 1');
+  expect(await page.evaluate(() => localStorage.getItem('workers-webssh.favoriteHostIds'))).toBe('["alpha"]');
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: '取消收藏 Tokyo production' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.host-group-heading').first()).toHaveText('★ 收藏 · 1');
+
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  const input = palette.getByRole('combobox', { name: '搜索主机和操作' });
+  await expect(palette).toBeVisible();
+  await expect(input).toBeFocused();
+  await expect(palette.getByRole('group', { name: '主机' })).toContainText('Tokyo production');
+  await expect(palette.getByRole('group', { name: '快捷操作' })).toContainText('打开文件管理');
+
+  await input.fill('文件');
+  await expect(palette.getByRole('option')).toHaveCount(1);
+  await expect(palette.getByRole('option')).toContainText('打开文件管理');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('body')).toHaveAttribute('data-view', 'files');
+  await expect(palette).toBeHidden();
+
+  await page.locator('#rail-overview').click();
+  await expect(page.locator('body')).toHaveAttribute('data-view', 'dashboard');
+  await page.keyboard.press('Control+k');
+  await expect(palette).toBeVisible();
+  await input.fill('新建');
+  await expect(palette.getByRole('option')).toHaveCount(1);
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog', { name: '添加主机' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(palette).toBeHidden();
+
+  await page.keyboard.press('Control+k');
+  await input.fill('no-such-target');
+  await expect(palette.getByText('没有匹配的主机或操作')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(palette).toBeHidden();
+
+  await page.getByRole('button', { name: '取消收藏 Tokyo production' }).click();
+  await expect(page.locator('.host-group-heading').first()).toHaveText('生产环境 · 1');
+  expect(await page.evaluate(() => localStorage.getItem('workers-webssh.favoriteHostIds'))).toBe('[]');
+});
+
+test('连接过的主机在命令面板中优先显示为最近连接', async ({ page }) => {
+  await dashboardFixture(page, { session: true });
+  await page.locator('.connect-host').click();
+  await expect(page.locator('body')).toHaveAttribute('data-view', 'workspace');
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]')))
+    .toEqual([expect.objectContaining({ id: 'alpha', at: expect.any(Number) })]);
+
+  await page.reload();
+  await expect(page.locator('#host-list')).toContainText(host.name);
+  await page.keyboard.press('Control+k');
+  const palette = page.getByRole('dialog', { name: '命令面板' });
+  await expect(palette.getByRole('group', { name: '最近连接' })).toContainText(host.name);
+  await expect(palette.getByRole('group', { name: '主机' })).toHaveCount(0);
 });
 
 test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => {
