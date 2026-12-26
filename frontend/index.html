@@ -349,6 +349,13 @@
                     </svg>
                     <span class="button-label" data-i18n-zh="高亮" data-i18n-en="Highlight">高亮</span>
                   </button>
+                  <button id="terminal-search-toggle" class="toolbar-button" type="button" aria-pressed="false" aria-label="搜索终端输出" aria-controls="terminal-search">
+                    <svg class="toolbar-button-icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <circle cx="10" cy="10" r="6" />
+                      <path d="m15 15 5 5" />
+                    </svg>
+                    <span class="button-label" data-i18n-zh="搜索" data-i18n-en="Search">搜索</span>
+                  </button>
                   <button id="clear-terminal" class="toolbar-button" type="button" aria-label="清屏" data-i18n-aria-label-zh="清屏" data-i18n-aria-label-en="Clear">
                     <svg class="toolbar-button-icon" viewBox="0 0 24 24" aria-hidden="true">
                       <path d="M3 6h18" />
@@ -386,6 +393,14 @@
                   >从连接面板建立 SSH 连接，开始加密的边缘会话。</p>
                   <button id="empty-connect" class="small-button" type="button" data-i18n-zh="配置连接" data-i18n-en="Configure connection">配置连接</button>
                 </div>
+                <div id="terminal-search" class="terminal-search" role="search" aria-label="搜索终端输出" data-i18n-aria-label-zh="搜索终端输出" data-i18n-aria-label-en="Search terminal output" hidden>
+                  <input id="terminal-search-input" type="search" placeholder="查找终端输出…" aria-label="查找终端输出" data-i18n-placeholder-zh="查找终端输出…" data-i18n-placeholder-en="Find in terminal output…" data-i18n-aria-label-zh="查找终端输出" data-i18n-aria-label-en="Find in terminal output" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+                  <span id="terminal-search-count" class="terminal-search-count" role="status" aria-live="polite"></span>
+                  <button id="terminal-search-case" class="terminal-search-button" type="button" aria-pressed="false" aria-label="区分大小写" title="区分大小写" data-i18n-aria-label-zh="区分大小写" data-i18n-aria-label-en="Match case" data-i18n-title-zh="区分大小写" data-i18n-title-en="Match case">Aa</button>
+                  <button id="terminal-search-prev" class="terminal-search-button" type="button" aria-label="上一个匹配" title="上一个匹配（Shift+Enter）" data-i18n-aria-label-zh="上一个匹配" data-i18n-aria-label-en="Previous match" data-i18n-title-zh="上一个匹配（Shift+Enter）" data-i18n-title-en="Previous match (Shift+Enter)">↑</button>
+                  <button id="terminal-search-next" class="terminal-search-button" type="button" aria-label="下一个匹配" title="下一个匹配（Enter）" data-i18n-aria-label-zh="下一个匹配" data-i18n-aria-label-en="Next match" data-i18n-title-zh="下一个匹配（Enter）" data-i18n-title-en="Next match (Enter)">↓</button>
+                  <button id="terminal-search-close" class="terminal-search-button" type="button" aria-label="关闭搜索" title="关闭搜索（Esc）" data-i18n-aria-label-zh="关闭搜索" data-i18n-aria-label-en="Close search" data-i18n-title-zh="关闭搜索（Esc）" data-i18n-title-en="Close search (Esc)">×</button>
+                </div>
               </div>
 
               <div id="terminal-tools" class="terminal-tools">
@@ -403,6 +418,10 @@
                     <button class="terminal-key terminal-key-control" type="button" data-terminal-key="ctrl-d" aria-label="Ctrl+D 退出" data-i18n-aria-label-zh="Ctrl+D 退出" data-i18n-aria-label-en="Ctrl+D Exit">Ctrl+D</button>
                     <button class="terminal-key terminal-key-control" type="button" data-terminal-key="ctrl-z" aria-label="Ctrl+Z 挂起" data-i18n-aria-label-zh="Ctrl+Z 挂起" data-i18n-aria-label-en="Ctrl+Z Suspend">Ctrl+Z</button>
                     <button class="terminal-key terminal-key-control" type="button" data-terminal-key="ctrl-l" aria-label="Ctrl+L 清屏" data-i18n-aria-label-zh="Ctrl+L 清屏" data-i18n-aria-label-en="Ctrl+L Clear">Ctrl+L</button>
+                    <span class="terminal-key-divider" aria-hidden="true"></span>
+                    <button id="terminal-font-decrease" class="terminal-key terminal-key-font" type="button" aria-label="减小终端字号" title="减小终端字号">A-</button>
+                    <button id="terminal-font-increase" class="terminal-key terminal-key-font" type="button" aria-label="增大终端字号" title="增大终端字号">A+</button>
+                    <button id="terminal-font-reset" class="terminal-key terminal-key-font terminal-key-font-size" type="button" aria-label="重置终端字号" title="重置终端字号">13</button>
                   </div>
                   <button id="command-editor-toggle" class="command-editor-toggle" type="button" aria-controls="command-editor" aria-expanded="true" aria-label="收起命令编辑器" title="命令编辑器" data-i18n-title-zh="命令编辑器" data-i18n-title-en="Command editor">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" /></svg>

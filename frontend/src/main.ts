@@ -20,6 +20,8 @@ import { resetTerminalForConnection } from './terminal-session';
 import { installTerminalClipboard } from './terminal-clipboard';
 import { attachTerminalHighlights } from './terminal-highlights';
 import { createTerminalTools, type TerminalToolsController } from './terminal-tools';
+import { createTerminalSearch, type TerminalSearchController } from './terminal-search';
+import { clampTerminalFontSize, DEFAULT_TERMINAL_FONT_SIZE, loadTerminalFontSize, MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE, saveTerminalFontSize, TERMINAL_FONT_SIZE_STEP } from './terminal-preferences';
 import { WebSocketReconnectManager } from './ws-reconnect';
 import type { ReconnectLogEntry } from './ws-reconnect';
 import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from './auth-prompt';
@@ -335,6 +337,11 @@ const ui = {
   emptyConnect: element<HTMLButtonElement>('empty-connect'),
   clearTerminal: element<HTMLButtonElement>('clear-terminal'),
   terminalHighlight: element<HTMLButtonElement>('terminal-highlight'),
+  terminalSearch: element<HTMLElement>('terminal-search'),
+  terminalSearchToggle: element<HTMLButtonElement>('terminal-search-toggle'),
+  terminalFontDecrease: element<HTMLButtonElement>('terminal-font-decrease'),
+  terminalFontIncrease: element<HTMLButtonElement>('terminal-font-increase'),
+  terminalFontReset: element<HTMLButtonElement>('terminal-font-reset'),
   fullscreenTerminal: element<HTMLButtonElement>('fullscreen-terminal'),
   eventMessage: element<HTMLElement>('event-message'),
   fileManagerTab: element<HTMLButtonElement>('file-manager-tab'),
@@ -372,6 +379,22 @@ const ui = {
 initAuthPromptDialog(new AuthPromptDialog(
   ui.authPromptDialog, ui.authPromptForm, ui.authPromptTitle, ui.authPromptTarget, ui.authPromptDescription, ui.authPromptFields,
 ));
+
+function updateTerminalFontControls(): void {
+  const decreaseLabel = bilingual('减小终端字号', 'Decrease terminal font size');
+  const increaseLabel = bilingual('增大终端字号', 'Increase terminal font size');
+  const resetLabel = bilingual(`重置终端字号（当前 ${terminalFontSize}）`, `Reset terminal font size (current ${terminalFontSize})`);
+  ui.terminalFontDecrease.setAttribute('aria-label', decreaseLabel);
+  ui.terminalFontDecrease.title = decreaseLabel;
+  ui.terminalFontDecrease.disabled = terminalFontSize <= MIN_TERMINAL_FONT_SIZE;
+  ui.terminalFontIncrease.setAttribute('aria-label', increaseLabel);
+  ui.terminalFontIncrease.title = increaseLabel;
+  ui.terminalFontIncrease.disabled = terminalFontSize >= MAX_TERMINAL_FONT_SIZE;
+  ui.terminalFontReset.textContent = String(terminalFontSize);
+  ui.terminalFontReset.setAttribute('aria-label', resetLabel);
+  ui.terminalFontReset.title = resetLabel;
+  ui.terminalFontReset.disabled = terminalFontSize === DEFAULT_TERMINAL_FONT_SIZE;
+}
 
 function updateRevealPasswordButton(): void {
   const revealed = ui.password.type === 'text';
@@ -424,6 +447,8 @@ function applyLanguage(language: Language, persist = false): void {
   if (fileTree) fileTree.setLanguage();
   if (processManager) processManager.setLanguage();
   terminalTools?.refreshLanguage();
+  terminalSearch?.refreshLanguage();
+  updateTerminalFontControls();
 
   if (persist) {
     try { localStorage.setItem(LANGUAGE_STORAGE_KEY, language); } catch { /* Language still applies for this page. */ }
@@ -473,6 +498,8 @@ let fileManager: FileManager;
 let fileTree: FileTree;
 let processManager: ProcessManager;
 let terminalTools: TerminalToolsController | undefined;
+let terminalSearch: TerminalSearchController | undefined;
+let terminalFontSize = loadTerminalFontSize();
 let sshReconnectManager: WebSocketReconnectManager | null = null;
 let reconnectParams: {
   host: string; port: number; username: string; authMethod: string;
@@ -713,7 +740,7 @@ const terminal = new Terminal({
   cursorBlink: true,
   cursorStyle: 'block',
   fontFamily: 'Cascadia Code, SFMono-Regular, Consolas, Liberation Mono, monospace',
-  fontSize: 13,
+  fontSize: terminalFontSize,
   lineHeight: 1.18,
   letterSpacing: 0,
   macOptionClickForcesSelection: true,
@@ -737,6 +764,13 @@ terminalTools = createTerminalTools({
   focusTerminal: () => terminal.focus(),
   refitTerminal: () => fitTerminal(true),
   localize: bilingual,
+});
+terminalSearch = createTerminalSearch({
+  terminal,
+  root: ui.terminalSearch,
+  toggle: ui.terminalSearchToggle,
+  localize: bilingual,
+  focusTerminal: () => terminal.focus(),
 });
 fileManager = new FileManager({
   elements: collectFileManagerElements(),
@@ -1867,6 +1901,7 @@ function createSshReconnectFactory(): () => Promise<WebSocket> {
         return;
       }
       // Reset terminal for the new session.
+      terminalSearch?.close(false);
       resetTerminalForConnection(terminal);
       fitTerminal(true);
 
@@ -1982,6 +2017,7 @@ async function connect(): Promise<void> {
   const abortController = new AbortController();
   authorizationAbort = abortController;
   ui.terminalEmpty.hidden = true;
+  terminalSearch?.close(false);
   resetTerminalForConnection(terminal);
   fitTerminal(false);
 
@@ -2168,6 +2204,7 @@ async function disconnect(reason = bilingual('已由用户断开连接', 'Discon
   if ((connectionState as ConnectionState) === 'disconnecting') return false;
   const generation = ++connectGeneration;
   setState('disconnecting');
+  terminalSearch?.close(false);
   currentSessionId = '';
   pendingHistory = null;
   authorizationAbort?.abort();
@@ -2423,6 +2460,17 @@ ui.emptyConnect.addEventListener('click', () => {
   requestAnimationFrame(() => ui.host.focus());
 });
 ui.clearTerminal.addEventListener('click', () => terminal.clear());
+function setTerminalFontSize(value: number, persist = true): void {
+  const size = clampTerminalFontSize(value);
+  terminalFontSize = size;
+  terminal.options.fontSize = size;
+  if (persist) saveTerminalFontSize(size);
+  updateTerminalFontControls();
+  fitTerminal(true);
+}
+ui.terminalFontDecrease.addEventListener('click', () => setTerminalFontSize(terminalFontSize - TERMINAL_FONT_SIZE_STEP));
+ui.terminalFontIncrease.addEventListener('click', () => setTerminalFontSize(terminalFontSize + TERMINAL_FONT_SIZE_STEP));
+ui.terminalFontReset.addEventListener('click', () => setTerminalFontSize(DEFAULT_TERMINAL_FONT_SIZE));
 ui.fullscreenTerminal.addEventListener('click', async () => {
   if (document.fullscreenElement === ui.terminalCard) await document.exitFullscreen();
   else await ui.terminalCard.requestFullscreen();

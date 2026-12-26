@@ -599,6 +599,7 @@ Random Encryption Key
 | ECDSA | ✅ P-256 / P-384 / P-521 |
 | OpenSSH User Certificates | ✅ Ed25519 / RSA / ECDSA P-256/P-384/P-521；证书公钥须与私钥匹配 |
 | OpenSSH Host Certificates | ✅ 配置 CA 公钥后验证 Ed25519 / ECDSA / RSA SHA-2 证书；校验签名、有效期、主机名与 critical options |
+| 终端搜索与字号 | ✅ 本地搜索当前缓冲区与滚动历史、匹配计数、大小写切换、`Ctrl+Shift+F`/`Cmd+F`；10–24 px 字号仅保存在浏览器，不增加 Worker / D1 请求 |
 | File Manager | ✅ |
 | 断点续传与自动重试 | ✅ 网页与 CLI 上传/下载中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`） |
 | 目录递归传输（网页） | ✅ 网页文件管理器上传目录、下载目录为 ZIP；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |

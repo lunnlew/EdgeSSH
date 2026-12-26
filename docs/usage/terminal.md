@@ -34,6 +34,8 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 - 全屏模式。
 - 当前会话日志。
 - UTF-8、GB18030 与 Big5 解码。
+- 当前缓冲区搜索（含滚动历史）：点击「搜索」或按 `Ctrl+Shift+F`（macOS 为 `Cmd+F`），支持匹配计数、`Enter` / `Shift+Enter` 跳转、区分大小写和 `Esc` 关闭；高亮最多显示 1,000 个匹配。搜索只读取浏览器内的终端缓冲区，不会向远端发送输入，也不产生 Worker / D1 / Durable Object 请求。
+- 终端字号：快捷键工具栏中的 `A-` / `A+` 在 10–24 px 之间调整，按当前字号按钮恢复默认 13 px；字号仅保存在当前浏览器 `localStorage`，刷新后保留，不写入云端。
 
 如果中文乱码，先确认服务器 Locale，再切换 EdgeSSH 的终端编码。编码设置只影响浏览器怎样解释字节，不会修改远端系统 Locale。
 
