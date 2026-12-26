@@ -552,3 +552,56 @@ test('工作台原生表格大目录只渲染视口附近的行并支持首尾�
   await expect(renderedRows).toContainText('server-1999.log');
   await expect(page.locator('#file-manager-status')).toHaveText('匹配 1 / 2000 个项目');
 });
+
+test('文件列表本地排序在独立页与工作台同步并记忆偏好', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const fixture = await fileFixture(page);
+  const rootEntries = fixture.directories.get('/root')!;
+  const byName = new Map(rootEntries.map((item) => [item.name, item]));
+  byName.get('README.md')!.mtime = 100;
+  byName.get('nginx.conf')!.mtime = 300;
+  byName.get('backups')!.mtime = 200;
+  byName.get('deploy')!.mtime = 400;
+  await connectFiles(page);
+
+  const listNames = () => page.locator('.files-list .files-list-name > span').allTextContents();
+  const nativeNames = () => page.locator('#file-table-body .file-name-cell > span:last-child').allTextContents();
+  await expect.poll(listNames).toEqual(['backups', 'deploy', 'nginx.conf', 'README.md']);
+  await expect(page.locator('.files-list-header th[data-column="name"]')).toHaveCount(0);
+  await expect(page.locator('.files-list-header button[data-sort-key="name"]').locator('..')).toHaveAttribute('aria-sort', 'ascending');
+  const sftpCallsBefore = fixture.calls.filter((call) => call.type === 'sftp_list').length;
+
+  const sizeHeader = page.locator('.files-list-header button[data-sort-key="size"]');
+  await sizeHeader.click();
+  await expect.poll(listNames).toEqual(['backups', 'deploy', 'nginx.conf', 'README.md']);
+  await expect(sizeHeader.locator('..')).toHaveAttribute('aria-sort', 'descending');
+  await sizeHeader.click();
+  await expect.poll(listNames).toEqual(['backups', 'deploy', 'README.md', 'nginx.conf']);
+  await expect(sizeHeader.locator('..')).toHaveAttribute('aria-sort', 'ascending');
+
+  const mtimeHeader = page.locator('.files-list-header button[data-sort-key="mtime"]');
+  await mtimeHeader.click();
+  await expect.poll(listNames).toEqual(['deploy', 'backups', 'nginx.conf', 'README.md']);
+  await expect(mtimeHeader.locator('..')).toHaveAttribute('aria-sort', 'descending');
+  await expect(page.evaluate(() => localStorage.getItem('workers-webssh.fileSort'))).resolves.toBe('{"key":"mtime","direction":"desc"}');
+
+  await page.locator('#files-terminal').click();
+  await page.locator('#file-manager-tab').click();
+  await expect(page.locator('.file-table th[data-column="mtime"]')).toHaveAttribute('aria-sort', 'descending');
+  await expect(page.locator('.file-table th[data-column="size"]')).toHaveAttribute('aria-sort', 'none');
+  await expect.poll(nativeNames).toEqual(['deploy', 'backups', 'nginx.conf', 'README.md']);
+
+  await page.locator('.file-table button[data-sort-key="size"]').click();
+  await expect(page.locator('.file-table th[data-column="size"]')).toHaveAttribute('aria-sort', 'descending');
+  await expect(page.locator('.file-table th[data-column="mtime"]')).toHaveAttribute('aria-sort', 'none');
+  await expect.poll(nativeNames).toEqual(['backups', 'deploy', 'nginx.conf', 'README.md']);
+  await expect(page.evaluate(() => localStorage.getItem('workers-webssh.fileSort'))).resolves.toBe('{"key":"size","direction":"desc"}');
+  await page.locator('.file-table button[data-sort-key="name"]').click();
+  await expect.poll(nativeNames).toEqual(['backups', 'deploy', 'nginx.conf', 'README.md']);
+  await page.locator('.file-table button[data-sort-key="name"]').click();
+  await expect.poll(nativeNames).toEqual(['deploy', 'backups', 'README.md', 'nginx.conf']);
+
+  expect(fixture.calls.filter((call) => call.type === 'sftp_list')).toHaveLength(sftpCallsBefore);
+  expect(errors).toEqual([]);
+});

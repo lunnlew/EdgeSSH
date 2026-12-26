@@ -3,13 +3,17 @@ import { createRoot, type Root } from 'react-dom/client';
 import { Tree, type NodeRendererProps, type RowRendererProps, type TreeApi } from 'react-arborist';
 import { fileKind, fileKindLabels, fileKindPaths } from './file-kind';
 import { fileListHeaders } from './file-list-model';
+import type { FileSortKey } from './file-sort';
 import type { FileListItem, FileListSnapshot, FileListView } from './file-list-view';
 import './file-list.css';
 
 interface FileListActions {
   select(index: number): void;
   activate(index: number): void;
+  sort(key: FileSortKey): void;
 }
+
+const SORTABLE_HEADERS: Array<FileSortKey | undefined> = ['name', 'size', 'type', 'mtime'];
 
 function FileRow({ node, attrs, innerRef, children }: RowRendererProps<FileListItem>) {
   return <div {...attrs} ref={innerRef} className={`files-list-row${node.isSelected ? ' is-selected' : ''}`}
@@ -50,8 +54,20 @@ function FileList({ snapshot, actions }: { snapshot: FileListSnapshot; actions: 
   }, []);
   const headers = fileListHeaders(snapshot.chinese);
   return <>
-    <div className="files-list-header files-list-columns" aria-hidden="true">
-      {headers.map((title, index) => <span key={title} className={index ? `column-${index - 1}` : ''}>{title}</span>)}
+    <div className="files-list-header files-list-columns" role="row">
+      {headers.map((title, index) => {
+        const key = SORTABLE_HEADERS[index];
+        const active = key !== undefined && snapshot.sort?.key === key;
+        const direction = active ? snapshot.sort?.direction : undefined;
+        return <span key={title} role="columnheader" className={index ? `column-${index - 1}` : ''}
+          aria-sort={active ? (direction === 'asc' ? 'ascending' : 'descending') : key ? 'none' : undefined}>
+          {key
+            ? <button type="button" className="files-list-sort-button" data-sort-key={key} onClick={() => actions.sort(key)}>
+              {title}<span className="files-list-sort-indicator" aria-hidden="true">{active ? (direction === 'asc' ? '↑' : '↓') : '↕'}</span>
+            </button>
+            : title}
+        </span>;
+      })}
     </div>
     <div className="files-list-viewport" ref={viewport} onKeyDownCapture={(event) => {
       // Arborist 的 Enter 默认用于内联改名；这里保持文件管理器“Enter 打开”的既有约定。

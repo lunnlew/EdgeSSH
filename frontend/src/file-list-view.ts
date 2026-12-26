@@ -1,3 +1,4 @@
+import type { FileSort } from './file-sort';
 import type { SFTPEntry } from './file-manager';
 
 export interface FileListItem {
@@ -13,6 +14,7 @@ export interface FileListSnapshot {
   items: FileListItem[];
   selectedId?: string;
   chinese: boolean;
+  sort?: FileSort;
   /** 目录切换或刷新时变化；筛选与语言切换保持同值以避免重挂载列表。 */
   resetKey?: string;
 }

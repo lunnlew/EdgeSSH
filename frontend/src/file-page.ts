@@ -86,6 +86,7 @@ export class FilePage {
       this.list = new ArboristFileList(host, {
         select: (index) => this.manager.selectEntry(index),
         activate: (index) => this.manager.activateIndex(index),
+        sort: (key) => this.manager.sortBy(key),
       });
       this.panel.querySelector<HTMLTableElement>('.file-table')!.hidden = true;
       this.manager.setListView(this.list);

@@ -234,6 +234,7 @@ Worker 通过 Workers VPC 绑定（`MESH`）直接拨号 Mesh IP，不经公网�
 EdgeSSH 内置了一个基于 SFTP 的文件管理器：
 
 - 浏览服务器目录；按名称筛选当前目录（本地过滤，保留可见选中项与键盘导航）
+- 点击表头按名称、大小、类型或修改时间本地排序（目录优先，偏好仅保存在当前浏览器）
 - 上传与下载（中断自动重试与续传）
 - 上传目录、下载目录为 ZIP（保留层级，跳过符号链接）
 - 新建文件夹（支持 `a/b/c` 多级路径与绝对路径）
@@ -600,6 +601,7 @@ Random Encryption Key
 | ECDSA | ✅ P-256 / P-384 / P-521 |
 | OpenSSH User Certificates | ✅ Ed25519 / RSA / ECDSA P-256/P-384/P-521；证书公钥须与私钥匹配 |
 | OpenSSH Host Certificates | ✅ 配置 CA 公钥后验证 Ed25519 / ECDSA / RSA SHA-2 证书；校验签名、有效期、主机名与 critical options |
+| 文件列表排序 | ✅ 点击表头按名称/大小/类型/修改时间排序（目录优先、再次点击切换方向）；只重排本地条目、不增加 SFTP 请求；偏好仅存浏览器 `localStorage` |
 | 终端搜索与字号 | ✅ 本地搜索当前缓冲区与滚动历史、匹配计数、大小写切换、`Ctrl+Shift+F`/`Cmd+F`；10–24 px 字号仅保存在浏览器，不增加 Worker / D1 请求 |
 | File Manager | ✅ |
 | 断点续传与自动重试 | ✅ 网页与 CLI 上传/下载中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`） |

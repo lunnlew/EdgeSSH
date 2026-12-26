@@ -1,5 +1,6 @@
 import type { FileListView } from './file-list-view';
 import { fileListColumns } from './file-list-model';
+import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './file-sort';
 import type { SftpClientMessage, SftpUploadStartMessage } from '../../src/shared/protocol';
 import { TextReadBuffer } from './file-text-buffer';
 import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './file-language';
@@ -383,6 +384,7 @@ export class FileManager {
   private history = ['/'];
   private historyIndex = 0;
   private entries: SFTPEntry[] = [];
+  private fileSort: FileSort = loadFileSort();
   private selectedIndex = -1;
   /** 当前目录的名称筛选条件（已去除首尾空白）；只过滤本地列表，不发起额外 SFTP 请求。 */
   private filterQuery = '';
@@ -690,6 +692,36 @@ export class FileManager {
     this.renderEntries();
   }
 
+  /** 切换本地排序：只重排当前目录已加载条目，不发起 SFTP 请求。 */
+  sortBy(key: FileSortKey): void {
+    if (!this.ready || !isFileSortKey(key)) return;
+    const next = nextFileSort(this.fileSort, key);
+    this.fileSort = next;
+    saveFileSort(next);
+    const selectedName = this.selectedEntry()?.name;
+    this.entries = sortFileEntries(this.entries, next, this.isChinese() ? 'zh-CN' : 'en');
+    this.updateFilteredEntries();
+    this.selectedIndex = selectedName === undefined
+      ? -1
+      : this.entries.findIndex((entry, index) => entry.name === selectedName && this.visibleIndices.includes(index));
+    this.elements.tableWrap.scrollTop = 0;
+    this.renderEntries();
+    this.updateSortHeaders();
+    this.updateControls();
+  }
+
+  private updateSortHeaders(): void {
+    const table = this.elements.tableWrap.querySelector('.file-table');
+    if (!table) return;
+    for (const header of table.querySelectorAll<HTMLTableCellElement>('thead th[data-column]')) {
+      const key = header.dataset.column;
+      if (!isFileSortKey(key) || !header.querySelector('button[data-sort-key]')) continue;
+      header.setAttribute('aria-sort', key === this.fileSort.key
+        ? (this.fileSort.direction === 'asc' ? 'ascending' : 'descending')
+        : 'none');
+    }
+  }
+
   /** 由连接层告知当前主机 id；只有带 id 的连接才会记住路径。 */
   setHostId(hostId: string | null): void {
     this.hostId = hostId;
@@ -780,12 +812,8 @@ export class FileManager {
     this.directoryFetches.clear();
   }
 
-  private sortedEntries(entries: SFTPEntry[]): SFTPEntry[] {
-    return [...entries].sort((left, right) => {
-      if (left.type === 'directory' && right.type !== 'directory') return -1;
-      if (left.type !== 'directory' && right.type === 'directory') return 1;
-      return left.name.localeCompare(right.name, this.isChinese() ? 'zh-CN' : 'en', { numeric: true, sensitivity: 'base' });
-    });
+  private sortedEntries(entries: SFTPEntry[], sort: FileSort = this.fileSort): SFTPEntry[] {
+    return sortFileEntries(entries, sort, this.isChinese() ? 'zh-CN' : 'en');
   }
 
   /**
@@ -1366,6 +1394,14 @@ export class FileManager {
           : Math.max(0, Math.min(last, (Number.isInteger(current) ? current : 0) + (event.key === 'ArrowUp' ? -1 : 1)));
       this.selectVisiblePosition(next);
     }, { signal });
+    const table = this.elements.tableWrap.querySelector('.file-table');
+    table?.addEventListener('click', (event) => {
+      const button = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-sort-key]');
+      if (!button || !table.contains(button)) return;
+      const key = button.dataset.sortKey;
+      if (isFileSortKey(key)) this.sortBy(key);
+    }, { signal });
+    this.updateSortHeaders();
   }
 
   private async handleSocketData(data: SocketData, generation: number): Promise<void> {
@@ -2280,6 +2316,7 @@ export class FileManager {
       this.listView.render({
         chinese: this.isChinese(),
         selectedId: this.selectedEntry()?.name,
+        sort: this.fileSort,
         resetKey: String(this.listResetRevision),
         items: this.visibleIndices.map((index) => {
           const entry = this.entries[index];
@@ -3096,6 +3133,8 @@ export class FileManager {
     const idle = this.ready && !this.hasTransfer() && !this.uploadConfirmationPending && this.editorRequest === null;
     this.elements.path.disabled = !this.ready;
     this.elements.filter.disabled = !this.ready;
+    this.elements.tableWrap.querySelectorAll<HTMLButtonElement>('.file-table button[data-sort-key]')
+      .forEach((button) => { button.disabled = !this.ready; });
     this.elements.back.disabled = !this.ready || this.historyIndex <= 0;
     this.elements.up.disabled = !this.ready || this.cwd === '/';
     // 列目录失败时 cwd 仍是上次成功路径，允许用主目录按钮恢复，而不把错误页锁在原处。
