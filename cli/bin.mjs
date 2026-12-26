@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { compileFindNameFilter, connect, downloadDirectoryResumable, downloadResumable, execute, findRemoteEntries, hostByName, parseModeSpec, parseOwnershipSpec, sftp, syncDirectoryResumable, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
+import { compileFindNameFilter, connect, downloadDirectoryResumable, downloadResumable, execute, findRemoteEntries, hostByName, parseModeSpec, parseOwnershipSpec, readTextRemote, sftp, syncDirectoryResumable, terminal, uploadDirectoryResumable, uploadResumable } from './lib/operations.mjs';
 import { parseLocalForwardSpec, parseRemoteForwardSpec, parseSocks5Port, runForwardCommand } from './lib/tunnel.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
@@ -23,6 +23,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh ls <host> [path]                    List remote directory
   edgessh find <host> [path] [--name <glob>] [--type <kind>] [--max-depth <n>]  Search remote tree (read-only)
   edgessh get <host> <remote> <local>         Download file (64 MiB max) or directory with -r
+  edgessh cat <host> <path>                   Print remote UTF-8 text file (2 MiB max; use get for larger or binary)
   edgessh put <host> <local> <remote>         Upload file (2 GiB max) or directory with -r
   edgessh sync <host> push <localDir> <remoteDir>  Mirror local dir to remote (changed files need --force)
   edgessh sync <host> pull <remoteDir> <localDir>  Mirror remote dir to local (changed files need --force)
@@ -111,7 +112,7 @@ try {
   const [command, ...args] = parsed.positionals;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], find: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], forward: [1, 1], ls: [1, 2], find: [1, 2], get: [3, 3], put: [3, 3], sync: [4, 4], mkdir: [2, 2], cat: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], stat: [2, 2], chmod: [3, 3], chown: [3, 3], symlink: [3, 3], readlink: [2, 2], df: [1, 2] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw new Error('Invalid command or arguments. Run edgessh --help');
     if (options.recursive && !['rm', 'get', 'put', 'chmod', 'chown'].includes(command)) throw new Error('--recursive is only valid with rm, get, put, chmod or chown');
     if (options.parents && command !== 'mkdir') throw new Error('--parents is only valid with mkdir');
@@ -304,7 +305,11 @@ try {
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
               const channel = await sftp(client, main);
-              if (sftpConfig) {
+              if (command === 'cat') {
+                const { bytes, ...result } = await readTextRemote(channel, args[1]);
+                if (json) process.stdout.write(`${JSON.stringify(result)}\n`);
+                else if (bytes.length > 0) process.stdout.write(bytes);
+              } else if (sftpConfig) {
                 channel.send({ ...sftpConfig, requestId: 'cli' });
                 const result = await channel.until(`${sftpConfig.type}_result`);
                 process.stdout.write(`${JSON.stringify(result)}\n`);

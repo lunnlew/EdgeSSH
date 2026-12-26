@@ -135,6 +135,31 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       result = await cli('ls', '-p', 'fixture', directory); assert.equal(result.code, 1);
       assert.match(result.stderr, /--parents is only valid with mkdir/);
     });
+    await t.test('cat prints UTF-8 text without a temporary file and rejects binary/oversized files', async () => {
+      const textPath = join(directory, 'cat-note.txt');
+      const text = '第一行\nsecond line\n';
+      await writeFile(textPath, text);
+      let result = await cli('cat', 'fixture', textPath); assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stdout, text);
+      result = await cli('cat', 'fixture', textPath, '--json'); assert.equal(result.code, 0, result.stderr);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.path, textPath); assert.equal(parsed.content, text);
+      assert.equal(parsed.size, Buffer.byteLength(text)); assert.equal(typeof parsed.mtime, 'number');
+      assert.equal('bytes' in parsed, false);
+      const binaryPath = join(directory, 'cat-binary.bin');
+      await writeFile(binaryPath, Buffer.from([0x41, 0x00, 0x42]));
+      result = await cli('cat', 'fixture', binaryPath); assert.equal(result.code, 1);
+      assert.match(result.stderr, /binary/);
+      const invalidPath = join(directory, 'cat-invalid.txt');
+      await writeFile(invalidPath, Buffer.from([0xff, 0xfe, 0x61]));
+      result = await cli('cat', 'fixture', invalidPath); assert.equal(result.code, 1);
+      assert.match(result.stderr, /UTF-8/);
+      const largePath = join(directory, 'cat-large.txt');
+      await writeFile(largePath, Buffer.alloc(2 * 1024 * 1024 + 1, 0x61));
+      result = await cli('cat', 'fixture', largePath); assert.equal(result.code, 1);
+      assert.match(result.stderr, /2 MiB/);
+      result = await cli('cat', 'fixture', join(directory, 'cat-missing.txt')); assert.equal(result.code, 1);
+    });
     await t.test('recursive put/get transfers directory trees, skips symlinks and enforces overwrite rules', async () => {
       const sourceDir = join(directory, 'tree-src');
       const recursiveBinary = Buffer.alloc(150_000);

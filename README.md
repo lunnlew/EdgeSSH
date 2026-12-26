@@ -75,7 +75,7 @@ edgessh forward "主机名" --socks5 1080
 edgessh forward "主机名" -R 8080:127.0.0.1:3000
 ```
 
-支持交互终端、目录查看、只读递归查找（`find --name/--type/--max-depth`，最多扫描 10,000 项、不跟随符号链接）、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录（`mkdir -p` 递归创建缺失父目录）、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`，CLI 支持 `-r` 递归且不跟随符号链接）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
+支持交互终端、目录查看、只读递归查找（`find --name/--type/--max-depth`，最多扫描 10,000 项、不跟随符号链接）、只读文本查看（`cat`，≤2 MiB UTF-8 文本，二进制/非法编码拒绝）、上传下载、递归目录传输与增量镜像同步（`sync push/pull`，默认跳过未变化文件，变化覆盖需 `--force`，删除多余需 `--delete`，支持 `--dry-run`）、创建目录（`mkdir -p` 递归创建缺失父目录）、重命名、删除、只读元数据查询（`stat` / `readlink` / `df`）、权限与属主修改（`chmod` / `chown`，CLI 支持 `-r` 递归且不跟随符号链接）和符号链接创建（`symlink`），以及本机 127.0.0.1 上的通用 TCP 转发（`-L` 可重复）、SOCKS5 代理和经 SSH 服务器的反向端口转发（`-R` 可重复，远端监听地址默认 127.0.0.1，支持端口 0 让服务器分配；非回环监听受服务器 GatewayPorts 等策略限制）。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限；`forward` 在前台运行直到 Ctrl+C 或 `--timeout`，每个会话最多 24 个并发隧道通道与 24 个反向端口注册，目标连接由远端 SSH 服务器按其转发策略发起（Worker 仍只建立到 SSH 服务器的单个出站 TCP 连接）。CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）。安装、登录、指纹确认、Agent 用法和资源消耗说明见 [CLI 文档](cli/README.md)。
 
 ## 为什么是 EdgeSSH？
 
@@ -607,6 +607,7 @@ Random Encryption Key
 | 断点续传与自动重试 | ✅ 网页与 CLI 上传/下载中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`） |
 | 目录递归传输 | ✅ 网页上传目录、下载目录为 ZIP；CLI `get/put -r`；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
 | 目录增量同步（CLI） | ✅ `edgessh sync push/pull`；按大小+秒级 mtime 跳过未变化文件并保留 mtime；默认冲突中止，`--force` 覆盖变化、`--delete` 删除多余、`--dry-run` 仅计划；限制同递归传输 |
+| 只读文本查看（CLI） | ✅ `edgessh cat <host> <path>`；复用在线编辑器的文本读取协议，仅接受 ≤2 MiB UTF-8 文本，二进制/非法编码/超限明确报错并提示改用 `get`；默认输出原始字节，`--json` 返回 `{ path, content, size, mtime }` |
 | 远程文件查找（CLI） | ✅ `edgessh find [path] --name <glob> --type <kind> --max-depth <n>`；只读递归遍历、不跟随符号链接；最多扫描 10,000 项/64 层，超限或目录截断返回 `truncated: true` |
 | 加密备份/恢复（CLI） | ✅ `edgessh export/import <file>`；本地 scrypt + AES-256-GCM 加密全部主机凭据/跳板凭据/密钥链私钥，口令来自环境变量或 `--passphrase-file`；`import --dry-run` 只校验不写入；非事务、最多 200 主机/100 密钥链/32 MiB |
 | Recursive Delete | ✅ 单次最多 10,000 项 / 64 层，不跟随符号链接（网页确认与 CLI `rm -r`） |

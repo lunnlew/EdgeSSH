@@ -148,6 +148,8 @@ edgessh exec HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock -- 'ho
 edgessh ls HOST_ID /var/log
 edgessh find HOST_ID /var/log --name '*.log' --type file --max-depth 3
 edgessh get HOST_ID /var/log/app.log ./app.log
+edgessh cat HOST_ID /etc/nginx/nginx.conf
+edgessh cat HOST_ID /etc/nginx/nginx.conf --json
 edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh mkdir -p HOST_ID /tmp/my-agent-task/releases/2026-12
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
@@ -166,7 +168,7 @@ edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 edgessh rm -r HOST_ID /tmp/my-agent-task
 ```
 
-`get/put` 默认传输单个文件；加 `-r`（或 `--recursive`）后递归传输目录：`put -r <本地目录> <远端目录>` 创建远端目录树并逐文件上传，`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。递归操作会跳过符号链接与特殊文件并在结果的 `skipped` 中计数，不是批量同步或差异比较工具；单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB，结果 JSON 返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试；中途失败不回滚，已完成项会保留，需要人工检查。文件操作结果为 JSON。`mkdir` 默认只创建最后一级目录，目标已存在时报错；加 `-p`（或 `--parents`，CLI **0.14.0+**）递归创建缺失父目录，已存在目录可继续，任一级组件是普通文件或符号链接时明确报错，路径含 `..` 段直接拒绝；该选项复用服务端既有的 `sftp_mkdirp` 控制消息，只能用于 `mkdir`。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
+`get/put` 默认传输单个文件；加 `-r`（或 `--recursive`）后递归传输目录：`put -r <本地目录> <远端目录>` 创建远端目录树并逐文件上传，`get -r <远端目录> <本地目录>` 创建本地目录树并逐文件下载。递归操作会跳过符号链接与特殊文件并在结果的 `skipped` 中计数，不是批量同步或差异比较工具；单次最多 10,000 项、64 层，上传合计上限 2 GiB、下载合计上限 64 MiB，结果 JSON 返回 `{ path, files, directories, skipped, size }`。递归操作复用同一条 SSH/SFTP 会话并逐文件续传重试；中途失败不回滚，已完成项会保留，需要人工检查。文件操作结果为 JSON。`cat <host> <path>`（CLI **0.15.0+**）只读输出远端 UTF-8 文本文件，复用在线编辑器的 `sftp_read_text` 消息：单文件上限 **2 MiB**，前 8 KiB 含 NUL 字节的二进制文件、非法 UTF-8 文本与超限文件都会明确报错并提示改用 `get`；默认原样写出文件字节到 stdout（不追加换行），`--json` 输出 `{ path, content, size, mtime }`（不包含底层字节缓存）；不创建本地临时文件、不打开 Shell/PTY，路径同样受 4096 字节与 NUL 校验；二进制或更大的文件请用 `get` 下载（上限 64 MiB）。`mkdir` 默认只创建最后一级目录，目标已存在时报错；加 `-p`（或 `--parents`，CLI **0.14.0+**）递归创建缺失父目录，已存在目录可继续，任一级组件是普通文件或符号链接时明确报错，路径含 `..` 段直接拒绝；该选项复用服务端既有的 `sftp_mkdirp` 控制消息，只能用于 `mkdir`。`rmdir` 只删除空目录，`rm -r`（或 `--recursive`）递归删除目录及其内容；递归删除会先完整遍历再开始删除，单次最多 10,000 项、64 层且不跟随符号链接，超限时不删除任何内容。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -288,7 +290,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put/sync/find/forward 默认 21600 秒（get/put/sync 含重试与续传），最多 86400 秒；元数据操作默认 600 秒 |
 | 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
-| 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
+| 文件大小 | 上传单文件或目录合计最多 2 GiB，下载单文件或目录合计最多 64 MiB；`cat` 只读 UTF-8 文本，上限 2 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持单文件断点续传、自动重试（`--retries`）与递归 `get/put -r`（单次最多 10,000 项/64 层，跳过符号链接与特殊文件），无批量同步 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接；递归 `get/put -r`、`sync push/pull` 与只读 `find` 复用同一 SSH/SFTP 会话；`forward` 在前台保持单个 SSH 会话并复用其 `direct-tcpip` / `forwarded-tcpip` 通道（最多 24 个并发通道与 24 个反向端口注册），成功/失败后释放 |
 | 端口转发 | `forward -L` / `--socks5` 仅绑定 `127.0.0.1`；`-R` 由 SSH 服务器在远端监听并桥接到固定本地目标（默认绑定 `127.0.0.1`，受服务器策略限制）；转发及 `-R` 监听期间持续占用 DO duration，不自动重连、无后台 daemon、无单独解绑命令 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
