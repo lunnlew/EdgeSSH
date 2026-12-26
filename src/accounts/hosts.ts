@@ -268,8 +268,8 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
         await refreshLocation(payload);
         row.encrypted_payload = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, row.id);
       }));
-      await env.DB.batch(stale.map(({ row }) => env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ?')
-        .bind(row.encrypted_payload, row.id, accountId)));
+      await env.DB.batch(stale.map(({ row }) => env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
+        .bind(row.encrypted_payload, row.id, accountId, row.updated_at)));
     }
     return json({ hosts: records.map(({ row, payload }) => metadata(row.id, payload, row.updated_at)) });
   }
@@ -304,17 +304,17 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     if (action === 'location' && request.method === 'POST') {
       await refreshLocation(previous);
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
-      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ?')
-        .bind(encrypted, id, accountId).run();
-      if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
+      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
+        .bind(encrypted, id, accountId, previousRow.updated_at).run();
+      if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
       return json({ host: metadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'system' && request.method === 'POST') {
       previous.system = systemInfo(await readJSON(request));
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
-      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ?')
-        .bind(encrypted, id, accountId).run();
-      if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
+      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
+        .bind(encrypted, id, accountId, previousRow.updated_at).run();
+      if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
       return json({ host: metadata(id, previous, previousRow.updated_at) });
     }
   }

@@ -490,6 +490,52 @@ test('主机与跳板机保存可选主机 CA 公钥，支持沿用、清除与�
   }), /跳板机主机 CA 公钥格式无效/);
 });
 
+test('系统信息写入遇到并发修改时返回冲突，不覆盖新主机资料', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const id = crypto.randomUUID();
+  const base = {
+    name: '并发主机', group: '个人', host: '8.8.8.8', port: 22, username: 'root',
+    authMethod: 'password', password: 'race-secret', initialCommand: '', termType: 'xterm',
+    encoding: 'utf-8', fingerprint: '', location: { country: 'Test' }, system: null,
+  };
+  f.sqlite.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run(
+    id, 'owner', await encryptHost(base, f.env.ENCRYPTION_KEY, 'owner', id), 100,
+  );
+  // 路由读取主机后、写回前模拟另一处保存：updated_at 已变化，旧载荷必须写不进去。
+  const env = {
+    ...f.env,
+    DB: {
+      prepare(sql: string) {
+        const statement = f.env.DB.prepare(sql);
+        let target = statement;
+        const wrapped = {
+          bind(...values: unknown[]) { target = statement.bind(...values); return wrapped; },
+          async first() { return target.first(); },
+          async all() { return target.all(); },
+          async run() {
+            if (sql.startsWith('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')) {
+              f.sqlite.prepare('UPDATE hosts SET updated_at = ? WHERE id = ?').run(200, id);
+            }
+            return target.run();
+          },
+        };
+        return wrapped;
+      },
+    },
+  };
+  const path = `/api/hosts/${id}/system`;
+  await assert.rejects(
+    hostsRoute(new Request(`https://example.com${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ family: 'linux', distribution: 'debian', name: 'Debian', version: '12', architecture: 'x64' }),
+    }), env as any, 'owner', path),
+    (error: any) => error.status === 409 && /主机已更改/.test(error.message),
+  );
+  const row = f.sqlite.prepare('SELECT encrypted_payload, updated_at FROM hosts WHERE id = ?').get(id) as any;
+  assert.equal(row.updated_at, 200);
+  assert.equal((await decryptHost(row.encrypted_payload, f.env.ENCRYPTION_KEY, 'owner', id)).system, null);
+});
+
 test('DO 解析密钥链时补齐证书并交给 SSH 会话', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
   const cert = sshCertificateFixture('ed25519');
