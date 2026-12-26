@@ -518,3 +518,54 @@ test('公网跳板机模式收集两层凭据并保存跳板机配置', async ({
     password: 'jump-secret', fingerprint: `SHA256:${'A'.repeat(43)}`,
   });
 });
+
+test('从 SSH 配置本地解析并填入主机表单，不发送网络请求', async ({ page }) => {
+  await dashboardFixture(page);
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/') && request.method() !== 'GET') writes.push(`${request.method()} ${url.pathname}`);
+  });
+
+  await page.locator('.home-section-heading [data-add]').click();
+  const importPanel = page.locator('#ssh-config-import');
+  await importPanel.locator('summary').click();
+  await page.locator('#ssh-config-text').fill(`
+Host bastion
+  HostName 203.0.113.10
+  User ops
+  Port 2222
+
+Host app
+  HostName 10.0.0.5
+  User deploy
+  Port 2200
+  IdentityFile "~/.ssh/app key"
+  ProxyJump bastion
+`);
+  await page.locator('#parse-ssh-config').click();
+  await expect(page.locator('#ssh-config-status')).toHaveText('已解析 2 个主机（仅本地预览，尚未保存）。');
+  const select = page.locator('#ssh-config-alias');
+  await expect(select.locator('option')).toHaveCount(2);
+  await select.selectOption({ label: 'app · deploy@10.0.0.5:2200' });
+  const summary = page.locator('#ssh-config-summary');
+  await expect(summary).toContainText('目标：deploy@10.0.0.5:2200');
+  await expect(summary).toContainText('跳板机链：ops@203.0.113.10:2222');
+  await expect(summary).toContainText('IdentityFile：~/.ssh/app key');
+
+  await page.locator('#apply-ssh-config').click();
+  expect(writes).toEqual([]);
+  await expect(page.locator('#cloud-host-form input[name="name"]')).toHaveValue('app');
+  await expect(page.locator('#cloud-host-form input[name="host"]')).toHaveValue('10.0.0.5');
+  await expect(page.locator('#cloud-host-form input[name="port"]')).toHaveValue('2200');
+  await expect(page.locator('#cloud-host-form input[name="username"]')).toHaveValue('deploy');
+  await expect(page.locator('#cloud-host-form select[name="authMethod"]')).toHaveValue('publickey');
+  await expect(page.locator('#cloud-host-form select[name="onboardingMode"]')).toHaveValue('jump');
+  await expect(page.locator('#jump-onboarding input[name="jumpHost"]')).toHaveValue('203.0.113.10');
+  await expect(page.locator('#jump-onboarding input[name="jumpPort"]')).toHaveValue('2222');
+  await expect(page.locator('#jump-onboarding input[name="jumpUsername"]')).toHaveValue('ops');
+  await expect(page.locator('#host-form-error')).toContainText('已填入 app 的连接元数据');
+  await expect(importPanel).not.toHaveAttribute('open');
+  await expect(page.locator('#cloud-host-form textarea[name="privateKey"]')).toBeFocused();
+  expect(writes).toEqual([]);
+});

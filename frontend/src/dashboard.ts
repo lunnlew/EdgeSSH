@@ -12,6 +12,7 @@ import { systemIcon } from './os-icons';
 import { testConnection } from './connection-test';
 import { HostPreferences } from './host-preferences';
 import { CommandPalette, type CommandPaletteItem } from './command-palette';
+import { MAX_SSH_CONFIG_BYTES, parseSshConfig, type SshConfigHost } from './ssh-config';
 import './dashboard.css';
 
 interface DashboardActions {
@@ -114,6 +115,8 @@ export class Dashboard {
   private group = '';
   private globe?: HostGlobe;
   private editing?: CloudHost;
+  private sshImportHosts: SshConfigHost[] = [];
+  private sshImportWarnings: string[] = [];
   private busy = false;
   private isHome = true;
   private rotation: 'initial' | 'paused' | 'resumed' | 'forced' = 'initial';
@@ -200,6 +203,19 @@ export class Dashboard {
         <form id="cloud-host-form" autocomplete="off">
           <div class="dialog-heading"><div><p class="home-eyebrow">ENCRYPTED HOST</p><h2 id="host-dialog-title">添加主机</h2></div><button type="button" class="home-button close-dialog" aria-label="关闭">×</button></div>
           <p class="dialog-intro">保存到你的云端主机库，不会写入浏览器本地存储。</p>
+          <details class="host-ssh-import" id="ssh-config-import">
+            <summary>从本机 SSH 配置导入</summary>
+            <p class="credential-help">粘贴 ~/.ssh/config 文本或选择本地文件。解析仅在浏览器内完成，配置文件不会上传；浏览器也无法读取 IdentityFile 指向的私钥，请在保存前手动填写凭据。</p>
+            <div class="host-form-grid">
+              <label class="wide">选择本地配置文件<input id="ssh-config-file" type="file" accept=".config,text/plain"></label>
+              <label class="wide">或粘贴配置文本<textarea id="ssh-config-text" rows="5" maxlength="${MAX_SSH_CONFIG_BYTES}" spellcheck="false" placeholder="Host web&#10;  HostName 203.0.113.10&#10;  User deploy&#10;  Port 22"></textarea></label>
+              <div class="wide host-ssh-import-actions"><button type="button" class="home-button" id="parse-ssh-config">解析配置</button></div>
+              <label class="wide" id="ssh-config-alias-field" hidden>选择主机<select id="ssh-config-alias"></select></label>
+              <p class="wide host-ssh-import-summary" id="ssh-config-summary" hidden></p>
+              <p class="wide host-ssh-import-status" id="ssh-config-status" role="status" hidden></p>
+              <div class="wide host-ssh-import-actions" id="ssh-config-apply-row" hidden><button type="button" class="home-button primary" id="apply-ssh-config">填入表单</button></div>
+            </div>
+          </details>
           <div class="host-form-grid">
             <label class="wide" id="cloud-mode-field">连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option><option value="jump">公网跳板机 → 内网主机</option></select></label>
             <label>名称<input name="name" maxlength="80" placeholder="例如：Tokyo VPS" required></label>
@@ -408,6 +424,10 @@ export class Dashboard {
       }
     });
     this.get('#test-cloud-host').addEventListener('click', () => void this.test());
+    this.get<HTMLInputElement>('#ssh-config-file').addEventListener('change', () => void this.readSshConfigFile());
+    this.get('#parse-ssh-config').addEventListener('click', () => this.parseSshImport());
+    this.get<HTMLSelectElement>('#ssh-config-alias').addEventListener('change', () => this.updateSshImportPreview());
+    this.get('#apply-ssh-config').addEventListener('click', () => this.applySshImport());
     this.form.addEventListener('submit', (event) => { event.preventDefault(); void this.save(); });
     const rotationButton = this.get('#pause-globe');
     rotationButton.addEventListener('click', () => {
@@ -1069,6 +1089,7 @@ export class Dashboard {
     this.resetMeshOnboarding();
     this.returnFocus = document.activeElement as HTMLElement;
     this.editing = host; this.form.reset();
+    this.resetSshImport(!host);
     this.field('onboardingMode').value = host?.jump ? 'jump' : 'direct';
     this.updateModeOptions();
     (this.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
@@ -1108,6 +1129,137 @@ export class Dashboard {
     this.get('#host-form-error').hidden = true;
     this.updateCredentialFields(); this.updateMeshFields(); this.updateJumpFields();
     this.dialog.showModal(); this.field('name').focus();
+  }
+
+  private resetSshImport(visible: boolean): void {
+    const details = this.get<HTMLDetailsElement>('#ssh-config-import');
+    details.hidden = !visible;
+    details.open = false;
+    this.get<HTMLInputElement>('#ssh-config-file').value = '';
+    this.get<HTMLTextAreaElement>('#ssh-config-text').value = '';
+    this.sshImportHosts = [];
+    this.sshImportWarnings = [];
+    this.get<HTMLSelectElement>('#ssh-config-alias').replaceChildren();
+    this.get('#ssh-config-alias-field').hidden = true;
+    this.get('#ssh-config-summary').hidden = true;
+    this.get('#ssh-config-summary').textContent = '';
+    this.get('#ssh-config-apply-row').hidden = true;
+    this.showSshImportStatus('');
+  }
+
+  private showSshImportStatus(message: string, ok = false): void {
+    const node = this.get('#ssh-config-status');
+    node.textContent = message;
+    node.classList.toggle('is-success', ok);
+    node.hidden = !message;
+  }
+
+  private async readSshConfigFile(): Promise<void> {
+    const input = this.get<HTMLInputElement>('#ssh-config-file');
+    const file = input.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_SSH_CONFIG_BYTES) {
+      input.value = '';
+      this.showSshImportStatus(`配置文件超过 ${MAX_SSH_CONFIG_BYTES / 1024} KiB，未读取。`);
+      return;
+    }
+    try {
+      const text = await file.text();
+      if (!this.dialog.open || input.files?.[0] !== file) return;
+      this.get<HTMLTextAreaElement>('#ssh-config-text').value = text;
+      this.parseSshImport();
+    } catch {
+      if (input.files?.[0] !== file) return;
+      input.value = '';
+      this.showSshImportStatus('读取配置文件失败，请改为粘贴配置文本。');
+    }
+  }
+
+  private parseSshImport(): void {
+    const parsed = parseSshConfig(this.get<HTMLTextAreaElement>('#ssh-config-text').value);
+    this.sshImportHosts = parsed.hosts;
+    this.sshImportWarnings = parsed.warnings;
+    const select = this.get<HTMLSelectElement>('#ssh-config-alias');
+    select.replaceChildren();
+    for (const [index, entry] of parsed.hosts.entries()) {
+      const option = document.createElement('option');
+      option.value = String(index);
+      option.textContent = `${entry.alias} · ${entry.username ? `${entry.username}@` : ''}${entry.host}:${entry.port}`;
+      select.append(option);
+    }
+    if (!parsed.hosts.length) {
+      this.get('#ssh-config-alias-field').hidden = true;
+      this.get('#ssh-config-summary').hidden = true;
+      this.get('#ssh-config-apply-row').hidden = true;
+      this.showSshImportStatus(parsed.warnings.length ? parsed.warnings.join(' ') : '未找到可导入的 Host 条目。');
+      return;
+    }
+    this.updateSshImportPreview();
+    this.showSshImportStatus(`已解析 ${parsed.hosts.length} 个主机（仅本地预览，尚未保存）。`, true);
+  }
+
+  private updateSshImportPreview(): void {
+    const select = this.get<HTMLSelectElement>('#ssh-config-alias');
+    const entry = this.sshImportHosts[Number(select.value)];
+    const summary = this.get('#ssh-config-summary');
+    if (!entry) {
+      this.get('#ssh-config-alias-field').hidden = true;
+      summary.hidden = true;
+      this.get('#ssh-config-apply-row').hidden = true;
+      return;
+    }
+    const lines = [`目标：${entry.username ? `${entry.username}@` : ''}${entry.host}:${entry.port}${entry.username ? '' : '（未指定用户）'}`];
+    if (entry.jumps.length) {
+      lines.push(`跳板机链：${entry.jumps.map((hop) => `${hop.username ? `${hop.username}@` : ''}${hop.host}:${hop.port}`).join(' → ')}`);
+    }
+    if (entry.identityFile) lines.push(`IdentityFile：${entry.identityFile}（仅提示，需手动上传或填写私钥）`);
+    for (const note of [...this.sshImportWarnings, ...entry.warnings]) lines.push(`提示：${note}`);
+    summary.textContent = lines.join('\n');
+    summary.hidden = false;
+    this.get('#ssh-config-alias-field').hidden = false;
+    this.get('#ssh-config-apply-row').hidden = false;
+  }
+
+  private applySshImport(): void {
+    if (this.editing) return;
+    const select = this.get<HTMLSelectElement>('#ssh-config-alias');
+    const entry = this.sshImportHosts[Number(select.value)];
+    if (!entry) return;
+    this.resetMeshOnboarding();
+    this.resetJumpHops();
+    this.firstJumpMeta = undefined;
+    this.firstJumpCredentials = undefined;
+    this.savedJumpCredentials.clear();
+    this.field('name').value = entry.alias.slice(0, 80);
+    this.field('host').value = entry.host;
+    this.field('port').value = String(entry.port);
+    if (entry.username) this.field('username').value = entry.username.slice(0, 128);
+    this.field('authMethod').value = entry.identityFile ? 'publickey' : 'password';
+    for (const name of ['password', 'privateKey', 'keyPassphrase', 'certificate'] as const) this.field(name).value = '';
+    (this.get('#ssh-config-file').closest('details') as HTMLDetailsElement).open = false;
+    if (entry.jumps.length) {
+      this.field('onboardingMode').value = 'jump';
+      const first = entry.jumps[0];
+      this.field('jumpHost').value = first.host;
+      this.field('jumpPort').value = String(first.port);
+      if (first.username) this.field('jumpUsername').value = first.username.slice(0, 128);
+      this.field('jumpAuthMethod').value = 'publickey';
+      for (const name of ['jumpPassword', 'jumpPrivateKey', 'jumpKeyPassphrase', 'jumpCertificate'] as const) this.field(name).value = '';
+      for (const hop of entry.jumps.slice(1)) {
+        const row = this.appendJumpHop();
+        if (!row) break;
+        this.setHopField(row, 'host', hop.host);
+        this.setHopField(row, 'port', String(hop.port));
+        if (hop.username) this.setHopField(row, 'username', hop.username.slice(0, 128));
+      }
+    } else {
+      this.field('onboardingMode').value = 'direct';
+    }
+    this.updateCredentialFields();
+    this.updateMeshFields();
+    this.updateJumpFields();
+    this.showFormResult(`已填入 ${entry.alias} 的连接元数据；请补充认证凭据后测试或保存。`, true);
+    (this.field(entry.identityFile ? 'privateKey' : 'password') as HTMLElement).focus();
   }
 
   private resetJumpHops(): void {

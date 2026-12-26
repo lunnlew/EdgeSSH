@@ -150,6 +150,7 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 
 - 保存、编辑服务器信息
 - 搜索与整理主机，收藏常用主机并用 `Ctrl/Cmd+K` 命令面板快速跳转（仅保存在当前浏览器）
+- 从本机 `~/.ssh/config` 本地解析 Host/地址/端口/用户/ProxyJump 元数据并预填新增主机表单（配置不上传、不读取私钥）
 - 记录系统类型与服务器所在地
 - 在主机列表和地球视图查看 TCP 端口在线状态（不验证 SSH 登录）
 - 从 Dashboard 直接跳进 SSH
@@ -609,6 +610,7 @@ Random Encryption Key
 | OS Detection | ✅ |
 | 在线状态 | ✅ 列表与地球圆点同步显示 TCP 端口探测状态；无凭据、无 SSH 握手；ProxyJump 仅第一跳入口，Mesh 经 VPC 绑定 |
 | 收藏与命令面板 | ✅ 浏览器本地收藏与最近连接；`Ctrl/Cmd+K` 搜索主机和快捷操作；不额外请求 Worker 或 D1 |
+| SSH 配置导入 | ✅ 新增主机时浏览器本地解析 `~/.ssh/config`（`Host`/`HostName`/`User`/`Port`/`ProxyJump`/`IdentityFile` 预览）；不上传配置、不读取私钥、不额外请求 Worker / D1 |
 | Code Snippets | ✅ |
 | HTTP Port Forward | ✅ |
 | Multiple Admins | ❌ |
