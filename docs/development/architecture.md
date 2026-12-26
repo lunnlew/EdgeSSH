@@ -60,9 +60,13 @@ SSHSession（src/backend/session.ts）
 
 `POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端与 CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。
 
+### `src/backend/host-status.ts`：主机端口探测
+
+`GET /api/hosts/:id/status` 仅针对账号隔离且已保存的主机执行 TCP 探测，不读取或发送凭据，不写入 D1。`hostProbeTarget()` 将普通主机映射为 `target`、Mesh IPv4 映射为 `mesh`、ProxyJump 映射为第一跳公网入口 `gateway`；`probeHostTarget()` 复用 `assertPublicTarget()` 防 SSRF/DNS 重绑定，普通目标只连接已校验 IP，Mesh 仅经 `env.MESH` 拨号，4 秒预算内连接后立即关闭，不进行 SSH 握手或 banner 校验。结果为共享契约 `HostStatusResult`：`online`/`offline`/`unknown` 与 `target`/`gateway`/`mesh` 分开表达，避免把第一跳入口可达误标成内网目标在线。前端仅在总览可见行发起探测、限制并发并按约 60 秒 TTL 复用，手动刷新列表会强制重测。
+
 ### `src/shared/host-contracts.ts`：跨层主机契约
 
-`HostLocation`、`HostSystemInfo`、`CloudHost`、`CloudHostJump` 是 Worker 与前端的纯类型契约。前端 `cloud-api.ts` 以 `import type` 从该文件引入并再导出，Worker 传输加密前的记录、主机 API 与内置示例都使用同一组字段。新增主机字段时先修改共享契约，再修改 Worker 映射、前端表单和测试；不要在两端各复制一份 interface。
+`HostLocation`、`HostSystemInfo`、`CloudHost`、`CloudHostJump`、`HostStatusResult` 是 Worker 与前端的纯类型契约。前端 `cloud-api.ts` 以 `import type` 从该文件引入并再导出，Worker 传输加密前的记录、主机 API 与内置示例都使用同一组字段。新增主机字段时先修改共享契约，再修改 Worker 映射、前端表单和测试；不要在两端各复制一份 interface。
 
 ### `src/shared/protocol.ts`：SFTP 与进程控制消息
 

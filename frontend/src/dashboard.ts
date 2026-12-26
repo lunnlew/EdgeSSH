@@ -1,5 +1,5 @@
-import { api, saveHost, removeHost, refreshHostLocation, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type Credentials, type HostInput, type JumpHostInput } from './cloud-api';
-import type { CloudHost, CloudHostJump } from '../../src/shared/host-contracts';
+import { api, saveHost, removeHost, refreshHostLocation, probeHostStatus, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode, getMeshNodeStatus, deleteMeshNode, type Credentials, type HostInput, type JumpHostInput } from './cloud-api';
+import type { CloudHost, CloudHostJump, HostReachabilityState, HostStatusScope } from '../../src/shared/host-contracts';
 import type { HostGlobe } from './globe';
 import type { FilePage } from './file-page';
 import type { Snippets } from './snippets';
@@ -24,6 +24,49 @@ interface DashboardActions {
 
 const paletteKey = 'workers-webssh.dashboardPalette';
 const MAX_JUMP_HOPS = 4;
+const HOST_STATUS_TTL_MS = 60_000;
+const HOST_STATUS_POLL_MS = 30_000;
+const HOST_STATUS_CONCURRENCY = 4;
+type HostStatusViewState = 'checking' | HostReachabilityState;
+interface HostStatusEntry {
+  signature: string;
+  state: HostStatusViewState;
+  checkedAt?: number;
+  latencyMs?: number;
+  scope?: HostStatusScope;
+  detail?: string;
+}
+interface HostStatusRequest {
+  hostId: string;
+  signature: string;
+}
+function hostStatusSignature(host: CloudHost): string {
+  return host.jump
+    ? `gateway:${host.jump.host}:${host.jump.port}`
+    : `target:${host.host}:${host.port}`;
+}
+function hostStatusLabel(entry?: HostStatusEntry): string {
+  if (!entry || entry.state === 'checking') return '检测中';
+  if (entry.state === 'unknown') return '未知';
+  const online = entry.state === 'online';
+  if (entry.scope === 'gateway') return online ? '入口可达' : '入口离线';
+  if (entry.scope === 'mesh') return online ? '节点可达' : '节点离线';
+  return online ? '在线' : '离线';
+}
+function hostStatusDescription(entry?: HostStatusEntry): string {
+  if (!entry || entry.state === 'checking') return '正在检测 TCP 端口连通性…';
+  const checkedAt = entry.checkedAt
+    ? ` · ${new Date(entry.checkedAt).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+    : '';
+  if (entry.state === 'unknown') {
+    return `无法判断在线状态${entry.detail ? `：${entry.detail}` : ''}${checkedAt}`;
+  }
+  const target = entry.scope === 'gateway' ? '第一跳公网入口'
+    : entry.scope === 'mesh' ? 'Mesh 节点' : '目标主机';
+  const latency = entry.latencyMs === undefined ? '' : ` · ${Math.round(entry.latencyMs)} ms`;
+  const detail = entry.detail ? ` · ${entry.detail}` : '';
+  return `${target} TCP 端口${entry.state === 'online' ? '可连接' : '不可连接'}${latency}${detail}${checkedAt}（仅检测端口，不验证 SSH 登录）`;
+}
 const STATIC_JUMP_FIELDS: Record<string, string> = {
   host: 'jumpHost', port: 'jumpPort', username: 'jumpUsername', authMethod: 'jumpAuthMethod',
   password: 'jumpPassword', privateKey: 'jumpPrivateKey', keychainId: 'jumpKeychainId',
@@ -77,6 +120,11 @@ export class Dashboard {
   private meshAvailable = false;
   private meshNodeId: string | null = null;
   private meshPoll: ReturnType<typeof setInterval> | null = null;
+  private readonly hostStatuses = new Map<string, HostStatusEntry>();
+  private readonly statusQueue: HostStatusRequest[] = [];
+  private readonly statusQueued = new Set<string>();
+  private statusActive = 0;
+  private statusScrollFrame = 0;
   private meshIp: string | null = null;
   private meshOriginIp: string | null = null;
   private firstJumpMeta?: CloudHostJump;
@@ -128,7 +176,7 @@ export class Dashboard {
               <div class="globe-heading"><p class="home-eyebrow">A SMALLER WORLD</p><h2 id="globe-heading">散布全球，<br><span>就在手边。</span></h2><p>点击国旗，即刻连接。</p></div>
               <div class="host-globe" id="host-globe" aria-label="主机地理分布，可拖动旋转；也可使用主机列表连接"></div>
               <div class="globe-meta"><span id="region-count">0 个地区</span><button id="pause-globe" class="home-text-button" aria-pressed="false">暂停旋转</button></div>
-              <p class="globe-caption">城市级近似定位 · 位置不代表在线状态</p>
+              <p class="globe-caption">城市级近似定位 · 在线状态见主机列表</p>
             </section>
           </div>
           <section class="home-bottom" aria-label="存储与连接信息">
@@ -292,7 +340,18 @@ export class Dashboard {
     this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
     this.dialog.addEventListener('close', () => { this.stopMeshPoll(); this.form.reset(); this.editing = undefined; this.returnFocus?.focus(); });
     this.get('#host-search').addEventListener('input', () => this.renderList());
-    this.get('#refresh-hosts').addEventListener('click', () => void this.refresh());
+    this.get('#host-list').addEventListener('scroll', () => {
+      if (this.statusScrollFrame) return;
+      this.statusScrollFrame = requestAnimationFrame(() => {
+        this.statusScrollFrame = 0;
+        this.refreshVisibleHostStatuses();
+      });
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) this.refreshVisibleHostStatuses();
+    });
+    window.setInterval(() => this.refreshVisibleHostStatuses(), HOST_STATUS_POLL_MS);
+    this.get('#refresh-hosts').addEventListener('click', () => void this.refresh(true));
     this.get('#rail-overview').addEventListener('click', async () => {
       if (!this.actions.files.confirmLeave()) return;
       if (!this.isHome && !(await this.actions.leaveWorkspace())) return;
@@ -495,6 +554,8 @@ export class Dashboard {
     this.hosts = hosts;
     this.actions.files.setHosts(hosts);
     this.forwarding.setHosts(hosts);
+    const hostIds = new Set(hosts.map((host) => host.id));
+    for (const id of this.hostStatuses.keys()) if (!hostIds.has(id)) this.hostStatuses.delete(id);
     if (this.group && !hosts.some((host) => host.group === this.group)) this.group = '';
     this.renderFilters(); this.renderList();
     this.globe?.setHosts(hosts);
@@ -502,10 +563,14 @@ export class Dashboard {
     this.get('#host-total').textContent = `${hosts.length} 台主机 · ${hosts.filter((host) => !host.location).length} 台位置未知`;
   }
 
-  async refresh(): Promise<void> {
+  async refresh(forceStatus = false): Promise<void> {
     const button = this.get<HTMLButtonElement>('#refresh-hosts');
     button.disabled = true;
-    try { this.setHosts(await this.actions.refresh()); this.get('#home-notice').hidden = true; }
+    try {
+      this.setHosts(await this.actions.refresh());
+      this.get('#home-notice').hidden = true;
+      if (forceStatus) this.refreshVisibleHostStatuses(true);
+    }
     catch (error) { this.notice(error instanceof Error ? error.message : '主机加载失败，请重试。'); }
     finally { button.disabled = false; }
   }
@@ -523,6 +588,7 @@ export class Dashboard {
     document.body.dataset.view = 'dashboard';
     this.globe?.refreshColors();
     this.updateGlobeRotation();
+    this.refreshVisibleHostStatuses();
   }
 
   openWorkspace(): void {
@@ -625,6 +691,9 @@ export class Dashboard {
     void this.actions.leaveWorkspace(true);
     this.actions.snippets.clear();
     this.actions.keychain.clear();
+    this.hostStatuses.clear();
+    this.statusQueue.length = 0;
+    this.statusQueued.clear();
     this.authenticated = false;
     this.get('#account-label').textContent = '未登录';
     const action = this.get<HTMLAnchorElement>('#account-action');
@@ -664,7 +733,7 @@ export class Dashboard {
       const heading = document.createElement('h3'); heading.className = 'host-group-heading';
       heading.textContent = `${group} · ${hosts.filter((host) => host.group === group).length}`; list.append(heading);
       for (const host of hosts.filter((host) => host.group === group)) {
-        const row = document.createElement('article'); row.className = 'host-row';
+        const row = document.createElement('article'); row.className = 'host-row'; row.dataset.hostId = host.id;
         const symbol = document.createElement('span'); symbol.className = 'host-symbol';
         symbol.innerHTML = systemIcon(host.system, icon('server'));
         const systemLabel = host.system
@@ -676,7 +745,9 @@ export class Dashboard {
         const copy = document.createElement('div'); copy.className = 'host-copy';
         const nameLine = document.createElement('div'); nameLine.className = 'host-name-line';
         const name = document.createElement('strong'); name.textContent = host.name;
-        nameLine.append(name);
+        const status = this.createHostStatusElement(host.id);
+        this.applyHostStatus(status, this.hostStatusEntry(host));
+        nameLine.append(name, status);
         const hops = jumpChainHops(host.jump);
         if (hops.length) {
           const badge = document.createElement('span'); badge.className = 'host-jump-badge';
@@ -716,6 +787,116 @@ export class Dashboard {
         });
         row.append(symbol, copy, location, connect, edit, remove); list.append(row);
       }
+    }
+    this.refreshVisibleHostStatuses();
+  }
+
+  private createHostStatusElement(hostId: string): HTMLElement {
+    const element = document.createElement('span');
+    element.className = 'host-status checking';
+    element.dataset.hostStatus = hostId;
+    const dot = document.createElement('span');
+    dot.className = 'host-status-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.className = 'host-status-text';
+    element.append(dot, text);
+    return element;
+  }
+
+  private applyHostStatus(element: HTMLElement, entry?: HostStatusEntry): void {
+    const state = entry?.state ?? 'checking';
+    element.classList.remove('checking', 'online', 'offline', 'unknown');
+    element.classList.add(state);
+    const label = hostStatusLabel(entry);
+    const text = element.querySelector<HTMLElement>('.host-status-text');
+    if (text) text.textContent = label;
+    element.title = hostStatusDescription(entry);
+    element.setAttribute('aria-label', `在线状态：${label}${entry?.detail ? `，${entry.detail}` : ''}`);
+  }
+
+  private updateHostStatusElement(hostId: string): void {
+    const host = this.hosts.find((item) => item.id === hostId);
+    const entry = host ? this.hostStatusEntry(host) : undefined;
+    for (const element of this.root.querySelectorAll<HTMLElement>('.host-status[data-host-status]')) {
+      if (element.dataset.hostStatus === hostId) this.applyHostStatus(element, entry);
+    }
+  }
+
+  private hostStatusEntry(host: CloudHost): HostStatusEntry | undefined {
+    const entry = this.hostStatuses.get(host.id);
+    return entry?.signature === hostStatusSignature(host) ? entry : undefined;
+  }
+
+  private refreshVisibleHostStatuses(force = false): void {
+    if (!this.authenticated || !this.isHome || document.hidden) return;
+    const list = this.get('#host-list');
+    const bounds = list.getBoundingClientRect();
+    if (bounds.width === 0 || bounds.height === 0) return;
+    const margin = 80;
+    for (const row of list.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom < bounds.top - margin || rect.top > bounds.bottom + margin) continue;
+      const host = this.hosts.find((item) => item.id === row.dataset.hostId);
+      if (host) this.requestHostStatus(host, force);
+    }
+  }
+
+  private requestHostStatus(host: CloudHost, force = false): void {
+    if (!this.authenticated) return;
+    const signature = hostStatusSignature(host);
+    const entry = this.hostStatuses.get(host.id);
+    if (!force && entry?.signature === signature) {
+      if (entry.state === 'checking') return;
+      if (entry.checkedAt !== undefined && Date.now() - entry.checkedAt < HOST_STATUS_TTL_MS) return;
+    }
+    const key = `${host.id}:${signature}`;
+    if (this.statusQueued.has(key)) return;
+    this.statusQueued.add(key);
+    this.statusQueue.push({ hostId: host.id, signature });
+    if (!entry || entry.signature !== signature) {
+      this.hostStatuses.set(host.id, { signature, state: 'checking' });
+      this.updateHostStatusElement(host.id);
+    }
+    this.pumpHostStatusQueue();
+  }
+
+  private pumpHostStatusQueue(): void {
+    while (this.statusActive < HOST_STATUS_CONCURRENCY && this.statusQueue.length) {
+      const request = this.statusQueue.shift()!;
+      const key = `${request.hostId}:${request.signature}`;
+      const host = this.hosts.find((item) => item.id === request.hostId);
+      if (!this.authenticated || !host || hostStatusSignature(host) !== request.signature) {
+        this.statusQueued.delete(key);
+        continue;
+      }
+      this.statusActive++;
+      void probeHostStatus(host.id)
+        .then((result) => {
+          if (!this.authenticated) return;
+          const current = this.hosts.find((item) => item.id === request.hostId);
+          if (!current || hostStatusSignature(current) !== request.signature) return;
+          this.hostStatuses.set(host.id, {
+            signature: request.signature, state: result.status, checkedAt: result.checkedAt,
+            latencyMs: result.latencyMs, scope: result.scope, detail: result.detail,
+          });
+          this.updateHostStatusElement(host.id);
+        })
+        .catch((error) => {
+          if (!this.authenticated) return;
+          const current = this.hosts.find((item) => item.id === request.hostId);
+          if (!current || hostStatusSignature(current) !== request.signature) return;
+          this.hostStatuses.set(host.id, {
+            signature: request.signature, state: 'unknown', checkedAt: Date.now(),
+            detail: error instanceof Error ? error.message : '在线状态检测暂不可用。',
+          });
+          this.updateHostStatusElement(host.id);
+        })
+        .finally(() => {
+          this.statusQueued.delete(key);
+          this.statusActive--;
+          this.pumpHostStatusQueue();
+        });
     }
   }
 

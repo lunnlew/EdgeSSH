@@ -1,6 +1,6 @@
 import { demoApiResult } from './demo-hosts';
 
-import type { CloudHost, CloudHostJump, HostSystemInfo } from '../../src/shared/host-contracts';
+import type { CloudHost, CloudHostJump, HostStatusResult, HostSystemInfo } from '../../src/shared/host-contracts';
 
 export interface JumpHostInput {
   host: string;
@@ -99,6 +99,24 @@ export function jumpHopCount(jump?: CloudHostJump): number {
 
 export const refreshHostLocation = async (id: string): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/location`, 'POST')).host;
+
+export function isHostStatusResult(value: unknown): value is HostStatusResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const result = value as Record<string, unknown>;
+  return ['online', 'offline', 'unknown'].includes(result.status as string)
+    && ['target', 'gateway', 'mesh'].includes(result.scope as string)
+    && typeof result.host === 'string' && Number.isInteger(result.port)
+    && (result.port as number) >= 1 && (result.port as number) <= 65535
+    && typeof result.checkedAt === 'number' && Number.isFinite(result.checkedAt)
+    && (result.latencyMs === undefined || (typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs) && result.latencyMs >= 0))
+    && (result.detail === undefined || typeof result.detail === 'string');
+}
+
+export async function probeHostStatus(id: string): Promise<HostStatusResult> {
+  const result = await api<unknown>(`/api/hosts/${id}/status`);
+  if (!isHostStatusResult(result)) throw new APIError('在线状态检测暂不可用。', 502);
+  return result;
+}
 export const updateHostSystem = async (id: string, system: HostSystemInfo): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/system`, 'POST', system)).host;
 export const saveHost = async (input: HostInput, id?: string): Promise<CloudHost> =>

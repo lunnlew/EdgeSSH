@@ -8,13 +8,23 @@ const host = {
   hasCredential: true, updatedAt: Date.now(),
 };
 
-async function dashboardFixture(page: Page, options: { mesh?: boolean } = {}) {
+async function dashboardFixture(page: Page, options: {
+  mesh?: boolean;
+  status?: Record<string, unknown> | ((hostId: string) => unknown);
+} = {}) {
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/me') {
       return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     }
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
+    const statusMatch = /^\/api\/hosts\/([^/]+)\/status$/.exec(path);
+    if (statusMatch) {
+      const result = typeof options.status === 'function'
+        ? options.status(statusMatch[1])
+        : options.status?.[statusMatch[1]];
+      return route.fulfill({ json: result ?? {} });
+    }
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
     if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
@@ -93,6 +103,30 @@ test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机',
   await expect(page.locator('#host-list')).toContainText(host.name);
   await page.getByRole('button', { name: '＋ 添加主机', exact: true }).click();
   await expect(page.getByRole('dialog', { name: '添加主机' })).toBeVisible();
+});
+
+test('主机列表显示 TCP 端口状态，手动刷新会重新检测', async ({ page }) => {
+  let statusCalls = 0;
+  await dashboardFixture(page, {
+    status: (hostId) => {
+      statusCalls += 1;
+      return {
+        status: 'online', scope: 'target', host: host.host, port: host.port,
+        checkedAt: Date.now(), latencyMs: 18,
+      };
+    },
+  });
+
+  const status = page.locator('.host-row .host-status').first();
+  await expect(status).toHaveClass(/\bonline\b/);
+  await expect(status).toContainText('在线');
+  await expect(status).toHaveAttribute('title', /目标主机 TCP 端口可连接 · 18 ms/);
+  await expect(status).toHaveAttribute('aria-label', '在线状态：在线');
+  expect(statusCalls).toBe(1);
+
+  await page.locator('#refresh-hosts').click();
+  await expect.poll(() => statusCalls).toBeGreaterThan(1);
+  await expect(page.locator('.host-row .host-status').first()).toContainText('在线');
 });
 
 test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => {

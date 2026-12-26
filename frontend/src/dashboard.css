@@ -215,6 +215,15 @@ body[data-view]:not([data-view='workspace']) .toast-region {
 .host-copy { min-width: 0; }
 .host-name-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .host-name-line strong { min-width: 0; }
+.host-status { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--home-muted); font-size: 10px; line-height: 1.4; white-space: nowrap; }
+.host-status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.host-status.checking { color: var(--home-muted); }
+.host-status.checking .host-status-dot { animation: host-status-pulse 1.2s ease-in-out infinite; }
+.host-status.online { color: var(--home-success); }
+.host-status.offline { color: var(--home-danger); }
+.host-status.unknown { color: var(--home-muted); }
+@keyframes host-status-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .host-status.checking .host-status-dot { animation: none; opacity: .65; } }
 .host-jump-badge { flex: none; padding: 1px 6px; border-radius: 999px; color: var(--home-accent-hover); background: var(--home-accent-soft); font-size: 10px; font-weight: 600; line-height: 1.5; white-space: nowrap; }
 .host-copy strong { display: block; font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host-copy > span { display: block; font-size: 12px; color: var(--home-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; font-family: var(--home-mono); }

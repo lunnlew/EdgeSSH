@@ -1,5 +1,6 @@
 import { MAX_JUMP_HOPS, parseConnectMessage, type Env, type JumpConnectionConfig } from '../types';
 import { isInternalTarget, isMeshAddress, isPrivateAddress } from '../backend/security';
+import { hostProbeTarget, probeHostTarget } from '../backend/host-status';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost } from './location';
@@ -259,7 +260,7 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
 }
 
 export async function hostsRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
-  const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system))?)?$/.exec(pathname);
+  const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
   if (!id && request.method === 'GET') {
@@ -325,6 +326,9 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
         .bind(encrypted, id, accountId, previousRow.updated_at).run();
       if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
       return json({ host: metadata(id, previous, previousRow.updated_at) });
+    }
+    if (action === 'status' && request.method === 'GET') {
+      return json(await probeHostTarget(env, hostProbeTarget(previous)));
     }
   }
   if (action || (id ? request.method !== 'PUT' : request.method !== 'POST')) throw new APIError('不支持此请求方法。', 405);

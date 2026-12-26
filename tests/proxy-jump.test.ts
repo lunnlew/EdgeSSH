@@ -10,6 +10,10 @@ const bundle = await build({
     contents: `export * from './src/types.ts'; export * from './src/accounts/hosts.ts'; export * from './src/backend/security.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts',
   },
+  plugins: [{ name: 'no-real-sockets', setup(build) {
+    build.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({ path: 'sockets', namespace: 'test' }));
+    build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: 'export function connect() { throw Error("Real sockets forbidden"); }' }));
+  } }],
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const { parseConnectMessage, hostsRoute, isInternalTarget } =

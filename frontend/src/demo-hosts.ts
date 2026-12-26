@@ -1,4 +1,4 @@
-import type { CloudHost } from '../../src/shared/host-contracts';
+import type { CloudHost, HostStatusResult } from '../../src/shared/host-contracts';
 
 const now = Date.now();
 
@@ -37,6 +37,16 @@ export function demoApiResult(path: string, method: string): unknown | undefined
   if (method !== 'GET') return undefined;
   if (path === '/api/auth/me') return { account: { username: 'Demo Admin' } };
   if (path === '/api/hosts') return { hosts: DEMO_HOSTS };
+  const statusMatch = /^\/api\/hosts\/([^/]+)\/status$/.exec(path);
+  if (statusMatch) {
+    const host = DEMO_HOSTS.find((item) => item.id === statusMatch[1]);
+    if (!host) return undefined;
+    const offline = host.id === 'demo-sydney';
+    return {
+      status: offline ? 'offline' : 'online', scope: 'target', host: host.host, port: host.port,
+      checkedAt: Date.now(), ...(offline ? { detail: '连接超时' } : { latencyMs: 24 }),
+    } satisfies HostStatusResult;
+  }
   if (path === '/api/forward-rules') return { rules: [] };
   return undefined;
 }

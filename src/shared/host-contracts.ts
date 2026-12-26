@@ -73,3 +73,17 @@ export interface CloudHost {
   jump?: CloudHostJump;
   updatedAt: number;
 }
+
+export type HostReachabilityState = 'online' | 'offline' | 'unknown';
+export type HostStatusScope = 'target' | 'gateway' | 'mesh';
+
+/** 主机端口探测结果；gateway 只代表第一跳公网入口，mesh 表示节点地址。 */
+export interface HostStatusResult {
+  status: HostReachabilityState;
+  scope: HostStatusScope;
+  host: string;
+  port: number;
+  checkedAt: number;
+  latencyMs?: number;
+  detail?: string;
+}
