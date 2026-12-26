@@ -1,6 +1,7 @@
 import { SSH_MSG_CHANNEL_SUCCESS } from '../types';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
+import type { SftpServerMessage } from '../shared/protocol';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -324,7 +325,7 @@ export class SftpController {
     return value;
   }
 
-  private sendJson(value: unknown): void {
+  private sendJson(value: SftpServerMessage): void {
     if (this.webSocket?.readyState === WebSocket.OPEN) this.webSocket.send(JSON.stringify(value));
   }
 

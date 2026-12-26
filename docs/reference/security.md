@@ -94,7 +94,7 @@ CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签�
 
 ## 实现边界
 
-协议握手、认证状态机与数据包分帧位于 `src/ssh/client.ts`；会话编排、SFTP 与进程面板分别位于 `src/backend/session.ts`、`src/backend/sftp-controller.ts` 与 `src/backend/process-controller.ts`。各层通过注入的主机回调通信，跨层主机字段统一来自 `src/shared/host-contracts.ts`。模块职责、协议不变量与加固测试见[模块边界与协议约定](/development/architecture)。
+协议握手、认证状态机与数据包分帧位于 `src/ssh/client.ts`；会话编排、SFTP 与进程面板分别位于 `src/backend/session.ts`、`src/backend/sftp-controller.ts` 与 `src/backend/process-controller.ts`。各层通过注入的主机回调通信，跨层主机字段统一来自 `src/shared/host-contracts.ts`，SFTP/进程控制消息契约位于 `src/shared/protocol.ts`。模块职责、算法支持矩阵、禁止降级规则与加固测试见[模块边界与协议约定](/development/architecture)。
 
 ## 会话边界
 

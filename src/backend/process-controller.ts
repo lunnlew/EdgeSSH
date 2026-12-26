@@ -6,6 +6,7 @@ import { SSHChannel } from '../ssh/channel';
 import { ProcessSnapshotSampler } from './process-snapshot-sampler';
 import { PROCESS_MONITOR_COMMAND, PROCESS_SNAPSHOT_MARKER } from './process-monitor-command';
 import { retainTrailingMarkerPrefix } from './process-framing';
+import type { ProcessServerMessage } from '../shared/protocol';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -46,7 +47,7 @@ export interface ProcessControllerHost {
   unregisterChannel(channelID: number): void;
   sendEncrypted(payload: Uint8Array): Promise<void>;
   closeAuxiliaryChannel(channel: SSHChannel): Promise<void>;
-  sendJson(value: unknown): void;
+  sendJson(value: ProcessServerMessage): void;
 }
 
 /**
@@ -387,7 +388,7 @@ export class ProcessController {
   }
 
   /** Low-level writer; SSHSession exposes a replaceable sendProcessJson facade for tests. */
-  send(value: unknown): void {
+  send(value: ProcessServerMessage): void {
     if (this.webSocket?.readyState === WebSocket.OPEN) this.webSocket.send(JSON.stringify(value));
   }
 

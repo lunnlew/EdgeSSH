@@ -32,6 +32,7 @@ import { ProcessController } from './process-controller';
 import { base64Bytes, readSSHString, readUint32 } from '../ssh/utils';
 import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
+import type { ProcessServerMessage } from '../shared/protocol';
 
 export { SSHAuthDefectError, SSHKeyExchangeError } from '../ssh/client';
 
@@ -733,7 +734,7 @@ export class SSHSession {
     await this.process.handleClientMessage(message);
   }
 
-  private sendProcessJson(value: unknown): void {
+  private sendProcessJson(value: ProcessServerMessage): void {
     this.process.send(value);
   }
 

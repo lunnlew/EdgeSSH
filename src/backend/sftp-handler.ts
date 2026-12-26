@@ -10,6 +10,7 @@ import {
   type SFTPDirEntry,
 } from '../ssh/sftp';
 import { TextFileError, assertTextFileSize, TextFileDecoder } from './text-file';
+import type { SftpListEntry, SftpServerMessage } from '../shared/protocol';
 
 const MAX_PATH_BYTES = 4096;
 const MAX_DIRECTORY_ENTRIES = 2000;
@@ -29,7 +30,7 @@ const MAX_KNOWN_DIRECTORIES = 4096;
 const UPLOAD_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
 type SendChannelData = (channel: SSHChannel, chunk: ChannelDataChunk) => Promise<void>;
-type SendJSON = (message: unknown) => void;
+type SendJSON = (message: SftpServerMessage) => void;
 type SendBinary = (data: Uint8Array) => void;
 
 interface UploadState {
@@ -139,7 +140,7 @@ export class SFTPHandler {
       const resolvedPath = await this.client.realpath(path || '.');
       const handle = await this.client.openDir(resolvedPath);
       this.rememberKnownDirectory(resolvedPath);
-      const entries: Record<string, unknown>[] = [];
+      const entries: SftpListEntry[] = [];
       let responseBytes = 0;
       let isTruncated = false;
       try {
@@ -521,7 +522,9 @@ export class SFTPHandler {
       } else {
         await this.client.removeFile(path);
       }
-      this.sendJSON({ type: `sftp_${operation}_result`, requestId, path, success: true });
+      this.sendJSON(directory
+        ? { type: 'sftp_rmdir_result', requestId, path, success: true }
+        : { type: 'sftp_delete_result', requestId, path, success: true });
     } catch (error) {
       this.reportError(operation, error, requestId);
     }
@@ -910,7 +913,7 @@ export class SFTPHandler {
     throw new SFTPConflictError('The destination file already exists');
   }
 
-  private formatEntry(entry: SFTPDirEntry): Record<string, unknown> {
+  private formatEntry(entry: SFTPDirEntry): SftpListEntry {
     const attrs = entry.attrs;
     const kind = getSFTPFileKind(attrs);
     const type = kind === 'directory' || kind === 'symlink' ? kind : kind === 'file' ? 'file' : 'other';

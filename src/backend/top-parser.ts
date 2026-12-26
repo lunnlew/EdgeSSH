@@ -1,44 +1,6 @@
-export interface ProcessMetrics {
-  cpuPercent: number | null;
-  loadAverage: [number, number, number] | null;
-  memory: ResourceUsage | null;
-  swap: ResourceUsage | null;
-  network: NetworkSample[] | null;
-}
+import type { NetworkSample, ProcessEntry, ProcessMetrics, ProcessSnapshot, ResourceUsage } from '../shared/protocol';
 
-export interface ResourceUsage {
-  usedBytes: number;
-  totalBytes: number;
-  percent: number;
-}
-
-// Network interface samples from a single top-monitor tick. The server emits
-// one row per non-virtual interface (cumulative rx/tx byte counters, capped at
-// MAX_NETWORK_INTERFACES rows); the frontend differentiates successive samples
-// of the selected interface with a local clock to compute the upload /
-// download rate.
-export interface NetworkSample {
-  iface: string;
-  rxBytes: number;
-  txBytes: number;
-}
-
-export interface ProcessEntry {
-  pid: number;
-  user: string;
-  memoryBytes: number | null;
-  memoryPercent: number | null;
-  cpuPercent: number | null;
-  state: string;
-  time: string;
-  command: string;
-}
-
-export interface ProcessSnapshot {
-  metrics: ProcessMetrics;
-  processes: ProcessEntry[];
-  timestamp: number;
-}
+export type { NetworkSample, ProcessEntry, ProcessMetrics, ProcessSnapshot, ResourceUsage };
 
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
 const MAX_PROCESSES = 512;

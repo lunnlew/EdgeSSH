@@ -1,4 +1,6 @@
 import type { FileListView } from './file-list-view';
+import { fileListColumns } from './file-list-model';
+import type { SftpClientMessage, SftpUploadStartMessage } from '../../src/shared/protocol';
 import { TextReadBuffer } from './file-text-buffer';
 import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './file-language';
 import type { EditorDocument, EditorSaveResult, FileEditor } from './file-editor';
@@ -882,7 +884,7 @@ export class FileManager {
       cancelSent: false,
     };
     this.showProgress('download', entry.name, 0);
-    this.send({ type: 'sftp_download', requestId, path });
+    this.send({ type: 'sftp_download', requestId, path, offset: 0 });
     this.updateControls();
   }
 
@@ -1575,7 +1577,7 @@ export class FileManager {
   }
 
   private sendUploadStart(state: UploadState, resume: boolean): void {
-    const message: JsonRecord = {
+    const message: SftpUploadStartMessage = {
       type: 'sftp_upload_start', requestId: state.requestId, path: state.path,
       size: state.source.size, overwrite: state.overwrite, uploadId: state.uploadId,
       ...(resume ? { resume: true } : {}),
@@ -2282,12 +2284,7 @@ export class FileManager {
           const entry = this.entries[index];
           return {
             id: entry.name, name: entry.name, index, entry,
-            columns: [
-              entry.type === 'directory' ? '' : this.formatSize(entry.size),
-              this.localize(this.typeLabel(entry.type)), this.formatDate(entry.mtime),
-              String(entry.permissions), entry.owner ?? String(entry.uid ?? ''),
-              entry.group ?? String(entry.gid ?? ''),
-            ],
+            columns: this.fileListColumnValues(entry),
           };
         }),
       });
@@ -2339,14 +2336,15 @@ export class FileManager {
       name.textContent = entry.name;
       nameWrap.append(icon, name);
       nameCell.append(nameWrap);
+      const columns = this.fileListColumnValues(entry);
       row.append(
         nameCell,
-        this.cell(entry.type === 'directory' ? '' : this.formatSize(entry.size)),
-        this.localizedCell(this.typeLabel(entry.type)),
-        this.cell(this.formatDate(entry.mtime)),
-        this.cell(String(entry.permissions ?? '')),
-        this.cell(entry.owner ?? String(entry.uid ?? '')),
-        this.cell(entry.group ?? String(entry.gid ?? '')),
+        this.cell(columns[0]),
+        this.cell(columns[1]),
+        this.cell(columns[2]),
+        this.cell(columns[3]),
+        this.cell(columns[4]),
+        this.cell(columns[5]),
       );
       fragment.append(row);
     }
@@ -2457,7 +2455,9 @@ export class FileManager {
       return;
     }
     const requestId = this.createRequest(target.recursive ? 'mkdirp' : 'mkdir', target.path);
-    this.send({ type: target.recursive ? 'sftp_mkdirp' : 'sftp_mkdir', requestId, path: target.path });
+    this.send(target.recursive
+      ? { type: 'sftp_mkdirp', requestId, path: target.path }
+      : { type: 'sftp_mkdir', requestId, path: target.path });
     this.setStatus({ zh: '正在新建文件夹…', en: 'Creating folder…' });
   }
 
@@ -2492,7 +2492,9 @@ export class FileManager {
     const path = joinPath(this.cwd, entry.name);
     const operation = directory ? 'rmtree' : 'delete';
     const requestId = this.createRequest(operation, path);
-    this.send({ type: directory ? 'sftp_rmtree' : 'sftp_delete', requestId, path });
+    this.send(directory
+      ? { type: 'sftp_rmtree', requestId, path }
+      : { type: 'sftp_delete', requestId, path });
     this.setStatus({ zh: '正在删除…', en: 'Deleting…' });
   }
 
@@ -3040,7 +3042,7 @@ export class FileManager {
     return state && state.requestId === requestId && state.generation === this.generation ? state : null;
   }
 
-  private send(message: JsonRecord): void {
+  private send(message: SftpClientMessage): void {
     if (this.isSocketOpen()) this.socket!.send(JSON.stringify(message));
   }
 
@@ -3286,6 +3288,14 @@ export class FileManager {
     this.elements.progressCancel.textContent = this.localize({ zh: '取消', en: 'Cancel' });
     delete this.elements.progress.dataset.operation;
     delete this.elements.progress.dataset.name;
+  }
+
+  private fileListColumnValues(entry: SFTPEntry): string[] {
+    return fileListColumns(entry, {
+      size: (item) => this.formatSize(item.size),
+      type: (item) => this.localize(this.typeLabel(item.type)),
+      mtime: (item) => this.formatDate(item.mtime),
+    });
   }
 
   private formatSize(bytes: number | string): string {

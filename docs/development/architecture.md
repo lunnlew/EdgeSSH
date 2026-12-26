@@ -23,6 +23,8 @@ SSHSession（src/backend/session.ts）
 公网 SSH 目标 / Mesh / ProxyJump 链
 ```
 
+`src/shared/` 只放编译后擦除的契约类型：`host-contracts.ts` 描述主机资料，`protocol.ts` 描述 SFTP 与进程面板的 WebSocket 控制报文。Worker 与前端都从同一份类型导入，运行时仍各自校验不可信输入。
+
 ## 各模块负责什么
 
 ### `src/ssh/client.ts`：SSH 协议客户端
@@ -54,7 +56,15 @@ SSHSession（src/backend/session.ts）
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 
-`HostLocation`、`HostSystemInfo`、`CloudHost`、`CloudHostJump` 是 Worker、前端与 CLI 共同依赖的纯类型契约。前端 `cloud-api.ts` 以 `import type` 从该文件引入并再导出，Worker 传输加密前的记录、主机 API 与内置示例都使用同一组字段。新增主机字段时先修改共享契约，再修改 Worker 映射、前端表单和测试；不要在两端各复制一份 interface。
+`HostLocation`、`HostSystemInfo`、`CloudHost`、`CloudHostJump` 是 Worker 与前端的纯类型契约。前端 `cloud-api.ts` 以 `import type` 从该文件引入并再导出，Worker 传输加密前的记录、主机 API 与内置示例都使用同一组字段。新增主机字段时先修改共享契约，再修改 Worker 映射、前端表单和测试；不要在两端各复制一份 interface。
+
+### `src/shared/protocol.ts`：SFTP 与进程控制消息
+
+`SftpClientMessage` / `SftpServerMessage` 与 `ProcessClientMessage` / `ProcessServerMessage` 固定 WebSocket 文本控制帧的 `type`、请求 ID 和字段类型；`ProcessSnapshot` 等后端解析模型也从这里导出，前端 `process-manager.ts` 直接复用。前端发送 SFTP 控制消息时以 `SftpClientMessage` 约束参数，后端 `SFTPHandler` / `SftpController` / `ProcessController` 发送消息时以服务端联合类型约束。新增字段时先更新契约，再改前后端和处理函数；传入的消息首先仍是 `unknown`，必须继续按现有规则做运行时校验，不能因为有了类型就跳过边界检查。
+
+### 文件列表的两套渲染器
+
+独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/file-list-model.ts` 中的列顺序、表头文案与格式化入口；`file-manager.ts` 只负责把目录条目和本地化后的 size/type/mtime 交给共享列模型。选中项、键盘语义、过滤与远端操作仍由 `FileManager` 统一处理。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
 
 ## 协议与资源硬边界
 
@@ -69,6 +79,26 @@ SSHSession（src/backend/session.ts）
 - SFTP 上传排队字节、进程监控缓冲、系统探测、键盘交互轮次与响应长度、延迟出站均有明确上限。
 - EdgeSSH 不重新实现 `cat`、`mkdir -p`、`cp`、`scp`、`rsync` 等通用工具；它提供的是让这些工具/现有 SSH 能力在浏览器工作区中可用所需的通道、文件操作与转发支持。
 
+## 协议栈治理
+
+`src/ssh/` 是独立安全边界：服务端、网络和输入全部视为不可信；协议栈不得为兼容性静默降级，也不得在失败后自动改用更弱的算法集合。
+
+| 类别 | 支持范围 | 约束 |
+| --- | --- | --- |
+| 密钥交换 | `mlkem768x25519-sha256`（运行时提供所需 ML-KEM/Ed25519 原语时优先）、`curve25519-sha256`、`ecdh-sha2-nistp256` | 仅从 `SUPPORTED_KEX_ALGORITHMS` 与显式混合算法探测结果协商；strict KEX 两端标记匹配时启用 |
+| 加密 | `aes256-gcm@openssh.com`、`aes128-gcm@openssh.com`、`aes256-ctr`、`aes192-ctr`、`aes128-ctr` | AEAD 模式无独立 MAC；CTR 按方向分别协商 EtM MAC，缺失公共算法即失败 |
+| MAC | `hmac-sha2-512-etm@openssh.com`、`hmac-sha2-256-etm@openssh.com`、`hmac-sha2-256`、`hmac-sha2-512` | 拒绝 `hmac-sha1`；AEAD 方向不协商 MAC，CTR 优先 EtM |
+| 主机密钥 | Ed25519、ECDSA P-256/P-384/P-521、RSA SHA-2（`rsa-sha2-512` / `rsa-sha2-256`）；配置 CA 时优先 OpenSSH 主机证书 | 拒绝 `ssh-rsa` SHA-1；主机密钥算法必须与 KEX 协商结果兼容，rekey 期间主机密钥不得变化 |
+| 用户认证 | password、publickey（PEM/PKCS#8、OpenSSH 证书、加密私钥）、agent、keyboard-interactive/MFA | 认证成功后清除凭据引用；主机信任或认证缺陷不自动重试；交互提示轮次、时长与响应长度有上限 |
+| SFTP | v3 分块读写、目录列表、受控删除/建目录/重命名/权限修改、续传 | 路径校验、条目数/响应字节/上传总量/并发读/排队写入都有上限 |
+
+治理规则：
+
+- 优先使用运行时 WebCrypto 原语；必须用 TypeScript 实现的解析、分帧和加密模式保持最小化，并与独立实现或标准测试向量比对。
+- 新增算法必须同时提供：算法常量与能力探测、协商位置、失败/降级测试，以及真实 OpenSSH 互操作验收；不要在没有测试矩阵时扩大支持面。
+- 协议错误、不可接受的算法、主机信任失败、认证缺陷和 strict KEX 违规必须终止或拒绝，不能换用更弱参数重试。
+- 运行时能力变化（Workers WebCrypto 新增或移除 ML-KEM、ML-DSA/Ed25519 支持）由能力探测决定，不依赖部署配置或 UI。
+
 ## 协议加固测试
 
 `tests/ssh-protocol-hardening.test.ts` 与 `tests/ssh-client-hardening.test.ts` 覆盖畸形帧、截断 KEX/扩展消息、非法字段、控制消息校验、版本横幅上限与通道消息路由。其余协议测试分布在：
@@ -77,10 +107,11 @@ SSHSession（src/backend/session.ts）
 - `tests/ssh-kex.test.ts`、`tests/ssh-mlkem768x25519.test.ts`：算法协商与混合后量子 KEX。
 - `tests/ssh-etm.test.ts`：EtM 与 GCM 认证帧。
 - `tests/sftp-*.test.ts`、`tests/process-monitor-cpu.test.ts`、`tests/cli-session.test.ts`：控制器与通道行为。
+- `tests/file-list-model.test.ts` 与 `tests/browser/files.spec.ts`：原生表格/React 列表共享列行为。
 
 ## 修改建议
 
 - 协议行为修改放在 `src/ssh/`，并为畸形输入、状态顺序和资源上限补测试；会话层只负责编排。
-- 新增浏览器与 Worker 共享字段时放进 `src/shared/`，保持 type-only 导出，避免把运行时后端代码打进前端。
+- 新增浏览器与 Worker 共享字段或控制消息时放进 `src/shared/`，保持 type-only 导出，避免把运行时后端代码打进前端；消息仍须在接收端做运行时校验。
 - `tests/*.test.ts` 通过 esbuild 打包真实源码后动态导入；测试里访问控制器内部字段时，遵循现有 fixture（如 `session.client`、`session.sftp`、`session.process`）的写法。
 - 完成修改后运行 `npm run typecheck`、`npm test` 与 `npm run build:web`；涉及界面或连接行为时再按 `docs/development/local.md` 做浏览器与真实目标验收。

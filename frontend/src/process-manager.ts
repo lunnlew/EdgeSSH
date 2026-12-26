@@ -1,3 +1,14 @@
+import type {
+  NetworkSample,
+  ProcessClientMessage,
+  ProcessEntry,
+  ProcessKillResultMessage,
+  ProcessSnapshotMessage,
+  ResourceUsage,
+} from '../../src/shared/protocol';
+
+export type { NetworkSample } from '../../src/shared/protocol';
+
 export interface ProcessManagerElements {
   panel: HTMLElement;
   tableBody: HTMLTableSectionElement;
@@ -23,63 +34,12 @@ export interface ProcessManagerElements {
   toastRegion: HTMLElement;
 }
 
-interface ResourceUsage {
-  usedBytes: number;
-  totalBytes: number;
-  percent: number;
-}
-
-interface ProcessEntry {
-  pid: number;
-  user: string;
-  memoryBytes: number | null;
-  memoryPercent: number | null;
-  cpuPercent: number | null;
-  state: string;
-  time: string;
-  command: string;
-}
-
 type ProcessSortKey = 'pid' | 'user' | 'memoryBytes' | 'memoryPercent' | 'cpuPercent' | 'state' | 'time' | 'command';
 type SortDirection = 'ascending' | 'descending';
-
-interface ProcessSnapshot {
-  type: 'process_snapshot';
-  metrics: {
-    cpuPercent: number | null;
-    loadAverage: [number, number, number] | null;
-    memory: ResourceUsage | null;
-    swap: ResourceUsage | null;
-    network: NetworkSample[] | null;
-  };
-  processes: ProcessEntry[];
-  timestamp: number;
-}
-
-// Per-interface cumulative-byte network samples for the current tick. The
-// server forwards the raw counters for every non-virtual interface (capped at
-// MAX_NETWORK_INTERFACES); the frontend differentiates two successive samples
-// of the selected interface with a local clock to compute the upload /
-// download rate that drives the sparkline.
-export interface NetworkSample {
-  iface: string;
-  rxBytes: number;
-  txBytes: number;
-}
 
 interface PendingKillContext {
   pid: number;
   command: string;
-}
-
-interface ProcessKillResult {
-  type: 'process_kill_result';
-  pid: number;
-  requestId: string;
-  ok: boolean;
-  exitStatus: number | null;
-  stdout: string;
-  stderr: string;
 }
 
 interface ProcessManagerOptions {
@@ -151,9 +111,9 @@ function isProcess(value: unknown): value is ProcessEntry {
     && typeof process.command === 'string' && process.command.length <= 4096;
 }
 
-function isSnapshot(value: unknown): value is ProcessSnapshot {
+function isSnapshot(value: unknown): value is ProcessSnapshotMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const snapshot = value as Partial<ProcessSnapshot>;
+  const snapshot = value as Partial<ProcessSnapshotMessage>;
   const metrics = snapshot.metrics;
   return snapshot.type === 'process_snapshot'
     && typeof snapshot.timestamp === 'number' && Number.isFinite(snapshot.timestamp)
@@ -211,7 +171,7 @@ export class ProcessManager {
   private readonly onNetworkSample: ((samples: NetworkSample[] | null, timestamp: number) => void) | undefined;
   private socket: WebSocket | null = null;
   private generation = 0;
-  private snapshot: ProcessSnapshot | null = null;
+  private snapshot: ProcessSnapshotMessage | null = null;
   private sortKey: ProcessSortKey = 'cpuPercent';
   private sortDirection: SortDirection = 'descending';
   private readonly progressAnimations = new Map<HTMLProgressElement, number>();
@@ -300,7 +260,7 @@ export class ProcessManager {
         );
       }
       this.reconnectAttempts = 0;
-      socket.send(JSON.stringify({ type: 'process_start' }));
+      this.send({ type: 'process_start' });
     });
     socket.addEventListener('message', (event) => {
       if (!this.isCurrent(socket, generation) || typeof event.data !== 'string') return;
@@ -438,7 +398,7 @@ export class ProcessManager {
     if (!context) return;
     this.pendingKills.delete(requestId);
     this.pendingKillsByPid.delete(context.pid);
-    const result: ProcessKillResult = {
+    const result: ProcessKillResultMessage = {
       type: 'process_kill_result',
       pid: typeof value.pid === 'number' ? value.pid : context.pid,
       requestId,
@@ -496,7 +456,7 @@ export class ProcessManager {
       this.pendingKillsByPid.set(pid, requestId);
       this.setKillConfirmPending(true);
       try {
-        this.socket.send(JSON.stringify({ type: 'process_kill', pid, requestId }));
+        this.send({ type: 'process_kill', pid, requestId });
       } catch (error) {
         // Synchronous failure (closed socket, etc.) — roll back and surface to the user.
         const detail = error instanceof Error ? error.message : String(error);
@@ -577,7 +537,7 @@ export class ProcessManager {
     }
   }
 
-  private renderKillDialogResult(result: ProcessKillResult): void {
+  private renderKillDialogResult(result: ProcessKillResultMessage): void {
     const dialog = this.elements.killDialog;
     const target = this.elements.killDialogResult;
     const language = this.getLanguage();
@@ -608,7 +568,7 @@ export class ProcessManager {
     // button (which now reads "Done").
   }
 
-  private toastKillResult(result: ProcessKillResult): void {
+  private toastKillResult(result: ProcessKillResultMessage): void {
     const reason = result.stderr.trim() || result.stdout.trim();
     let zh: string;
     let en: string;
@@ -818,6 +778,10 @@ export class ProcessManager {
     amountElement.textContent = `${formatBytes(usage.usedBytes)}/${formatBytes(usage.totalBytes)}`;
   }
 
+  private send(message: ProcessClientMessage): void {
+    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
+  }
+
   private setStatus(zh: string, en: string): void {
     this.elements.status.textContent = this.getLanguage() === 'zh-CN' ? zh : en;
   }
@@ -836,7 +800,8 @@ export class ProcessManager {
     this.socket = null;
     this.generation++;
     if (!socket) return;
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'process_stop' }));
+    const stop: ProcessClientMessage = { type: 'process_stop' };
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(stop));
     if (socket.readyState < WebSocket.CLOSING) socket.close(1000, 'Process monitor reset');
   }
 

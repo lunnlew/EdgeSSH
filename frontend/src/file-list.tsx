@@ -2,6 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Tree, type NodeRendererProps, type RowRendererProps, type TreeApi } from 'react-arborist';
 import { fileKind, fileKindLabels, fileKindPaths } from './file-kind';
+import { fileListHeaders } from './file-list-model';
 import type { FileListItem, FileListSnapshot, FileListView } from './file-list-view';
 import './file-list.css';
 
@@ -47,9 +48,7 @@ function FileList({ snapshot, actions }: { snapshot: FileListSnapshot; actions: 
     media.addEventListener('change', update);
     return () => { observer.disconnect(); media.removeEventListener('change', update); };
   }, []);
-  const headers = snapshot.chinese
-    ? ['名称', '大小', '类型', '修改时间', '权限', '用户', '组']
-    : ['Name', 'Size', 'Type', 'Modified', 'Permissions', 'Owner', 'Group'];
+  const headers = fileListHeaders(snapshot.chinese);
   return <>
     <div className="files-list-header files-list-columns" aria-hidden="true">
       {headers.map((title, index) => <span key={title} className={index ? `column-${index - 1}` : ''}>{title}</span>)}
