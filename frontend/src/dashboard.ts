@@ -232,6 +232,23 @@ export class Dashboard {
             <label class="wide">初始命令<input name="initialCommand" maxlength="4096" placeholder="可选"></label>
             <label>终端类型<input name="termType" value="xterm-256color" maxlength="64" required></label>
             <label>编码<select name="encoding"><option value="utf-8">UTF-8</option><option value="gb18030">GB18030</option><option value="big5">Big5</option></select></label>
+            <label class="wide">会话机房
+              <select name="sessionPlacement">
+                <option value="auto">自动（按主机位置）</option>
+                <option value="apac-ne">亚太东北（apac-ne）</option>
+                <option value="apac-se">亚太东南（apac-se）</option>
+                <option value="apac">亚太（apac）</option>
+                <option value="oc">大洋洲（oc）</option>
+                <option value="weur">西欧（weur）</option>
+                <option value="eeur">东欧（eeur）</option>
+                <option value="me">中东（me）</option>
+                <option value="afr">非洲（afr）</option>
+                <option value="wnam">北美西部（wnam）</option>
+                <option value="enam">北美东部（enam）</option>
+                <option value="sam">南美（sam）</option>
+              </select>
+              <small class="credential-help">仅影响新会话的 Durable Object 初始机房；Cloudflare 按可用性和距离尽力放置，不保证固定机房。</small>
+            </label>
           </div></details>
           <p class="host-form-disclosure">首次保存会将解析后的公网 IP 发给 IPWho 服务查询城市，不发送密码或私钥。</p>
           <p id="host-form-error" class="host-form-error" role="alert" hidden></p>
@@ -739,6 +756,7 @@ export class Dashboard {
     for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'initialCommand', 'termType', 'encoding'] as const) {
       if (host) this.field(name).value = String(host[name] ?? '');
     }
+    this.field('sessionPlacement').value = host?.sessionPlacement ?? 'auto';
     if (host?.keychainId) this.field('authMethod').value = 'keychain';
     fillKeychainSelect(this.field('keychainId') as HTMLSelectElement, this.actions.keychain.keys, host?.keychainId ?? '');
     fillKeychainSelect(this.field('jumpKeychainId') as HTMLSelectElement, this.actions.keychain.keys);
@@ -1196,6 +1214,7 @@ export class Dashboard {
       username: value('username').trim(), authMethod: value('authMethod') === 'password' ? 'password' : 'publickey',
       fingerprint: value('fingerprint').trim(), hostCaKey: value('hostCaKey').trim(),
       initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
+      sessionPlacement: value('sessionPlacement') as HostInput['sessionPlacement'],
       ...(this.meshOriginIp ? { locationHost: this.meshOriginIp } : {}),
       ...(jump ? { jump } : {}),
     };

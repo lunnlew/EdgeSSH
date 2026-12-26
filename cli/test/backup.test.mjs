@@ -31,7 +31,7 @@ function createFakeApi() {
       meta: {
         id: 'h2', name: 'keyed', group: 'dev', host: 'example.org', port: 2222, username: 'deploy',
         authMethod: 'publickey', keychainId: 'k2', certificate: 'CERT-2', initialCommand: 'ls',
-        termType: 'xterm-256color', encoding: 'utf-8', fingerprint: 'SHA256:keyed', hasCredential: true,
+        termType: 'xterm-256color', encoding: 'utf-8', fingerprint: 'SHA256:keyed', sessionPlacement: 'apac-ne', hasCredential: true,
       },
       credential: { keychainId: 'k2', certificate: 'CERT-2' },
     },
@@ -158,6 +158,7 @@ test('backup export encrypts host credentials and keychain secrets, then restore
   assert.equal(direct.termType, 'xterm-256color');
   assert.equal(keyed.keychainId, target.createdKeys[1].id);
   assert.equal(keyed.certificate, 'CERT-2');
+  assert.equal(keyed.sessionPlacement, 'apac-ne');
   assert.equal(keyed.port, 2222);
   assert.equal(jumped.keychainId, target.createdKeys[2].id);
   assert.equal(jumped.hostCaKey, 'HOSTCA');

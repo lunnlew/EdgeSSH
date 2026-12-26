@@ -21,6 +21,23 @@ export interface HostSystemInfo {
   architecture: string;
 }
 
+/** Cloudflare Durable Object 的粗粒度位置提示。 */
+export type SessionPlacementRegion =
+  | 'wnam'
+  | 'enam'
+  | 'sam'
+  | 'weur'
+  | 'eeur'
+  | 'apac'
+  | 'apac-ne'
+  | 'apac-se'
+  | 'oc'
+  | 'afr'
+  | 'me';
+
+/** auto 按主机定位推导，其余值只影响新会话的首次 Durable Object 创建位置。 */
+export type SessionPlacement = 'auto' | SessionPlacementRegion;
+
 export interface CloudHostJump {
   host: string;
   port: number;
@@ -50,6 +67,7 @@ export interface CloudHost {
   fingerprint: string;
   hostCaKey?: string;
   location: HostLocation | null;
+  sessionPlacement: SessionPlacement;
   system: HostSystemInfo | null;
   hasCredential: boolean;
   jump?: CloudHostJump;

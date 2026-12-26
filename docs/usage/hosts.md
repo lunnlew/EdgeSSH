@@ -18,6 +18,8 @@
 
 高级设置中的「主机 CA 公钥」可填写单行 OpenSSH 公钥（Ed25519、ECDSA P-256/P-384/P-521 或 RSA），用于验证服务器提供的 OpenSSH 主机证书；留空则按普通主机密钥确认指纹。保存地址时，Worker 会解析公网 IP 并尝试获取城市信息。定位失败不会阻止保存或连接；地球上的点位只表示记录位置，不表示服务器在线。
 
+高级设置中的「会话机房」用于让新会话的 Durable Object 首次创建时尽量靠近目标主机：默认 `auto` 根据主机定位映射到 Cloudflare 的粗粒度区域（如 `apac-ne`、`weur`、`enam`），也可手动指定 `wnam`、`enam`、`sam`、`weur`、`eeur`、`apac`、`apac-ne`、`apac-se`、`oc`、`afr`、`me`。ProxyJump 使用第一跳公网地址的位置，Mesh 节点在可获取公网出口 IP 时使用出口位置。该设置在建立新会话时通过 Durable Object `locationHint` 传入；Cloudflare 仅尽力选择邻近机房，不保证固定机房，不支持在会话创建后迁移，定位缺失或错误时可直接手动指定或保持 `auto`。
+
 ## 内网主机：Mesh 与多跳 ProxyJump
 
 新增或编辑主机时均可选择「常规 SSH 主机」或「公网跳板机（ProxyJump，最多 4 跳）」；部署启用 Mesh 时，新增主机还可选择「Cloudflare Mesh 节点」：

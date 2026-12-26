@@ -16,8 +16,11 @@ const MAX_JUMP_HOPS = 4;
 const HOST_FIELDS = [
   'name', 'group', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey',
   'certificate', 'keychainId', 'keyPassphrase', 'initialCommand', 'termType', 'encoding',
-  'fingerprint', 'hostCaKey',
+  'fingerprint', 'hostCaKey', 'sessionPlacement',
 ];
+const SESSION_PLACEMENTS = new Set([
+  'auto', 'wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'apac-ne', 'apac-se', 'oc', 'afr', 'me',
+]);
 const JUMP_FIELDS = [
   'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate',
   'keychainId', 'keyPassphrase', 'fingerprint', 'hostCaKey',
@@ -91,6 +94,7 @@ function sanitizeScalarFields(raw, fields, label) {
   if (typeof result.certificate === 'string' && result.certificate.length > 64 * 1024) throw new Error(`Invalid backup ${label} certificate`);
   if (typeof result.keyPassphrase === 'string' && (result.keyPassphrase.length < 1 || result.keyPassphrase.length > 1024)) throw new Error(`Invalid backup ${label} key passphrase`);
   if (typeof result.keychainId === 'string' && result.keychainId.length > 64) throw new Error(`Invalid backup ${label} keychain reference`);
+  if (result.sessionPlacement !== undefined && !SESSION_PLACEMENTS.has(result.sessionPlacement)) throw new Error(`Invalid backup ${label} session placement`);
   return result;
 }
 
@@ -328,6 +332,8 @@ async function collectHostsBackup(client) {
       encoding: typeof host.encoding === 'string' ? host.encoding : 'utf-8',
       fingerprint: typeof host.fingerprint === 'string' ? host.fingerprint : '',
       ...(typeof host.hostCaKey === 'string' && host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
+      ...(typeof host.sessionPlacement === 'string' && SESSION_PLACEMENTS.has(host.sessionPlacement)
+        ? { sessionPlacement: host.sessionPlacement } : {}),
       ...(authMethod === 'publickey'
         ? (keychainId
           ? { keychainId, ...(typeof certificate === 'string' && certificate ? { certificate } : {}) }

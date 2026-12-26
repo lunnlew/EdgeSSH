@@ -11,6 +11,8 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ▼ HTTPS / WebSocket
 Worker（src/worker.ts）
   ├─ 身份校验、D1 密文主机库、一次性票据与附着令牌
+  ├─ session-ticket.ts：票据签发与首次 DO locationHint
+  ├─ accounts/session-placement.ts：主机定位 → Cloudflare 区域提示
   ▼ RPC
 Durable Object（src/backend/durable-object.ts）
   ▼
@@ -53,6 +55,10 @@ SSHSession（src/backend/session.ts）
 ### `src/backend/process-controller.ts`：进程面板附着通道
 
 负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限、进程/系统采集命令通道，以及逐次 kill 的独立 exec 通道追踪。它通过 `ProcessControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道，并直接把 JSON 控制报文写到附着 WebSocket。
+
+### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
+
+`POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端与 CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 

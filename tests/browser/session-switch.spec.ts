@@ -10,6 +10,7 @@ const host = (id: string, name: string, address: string) => ({
 async function fixture(page: Page) {
   const hosts = [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const connections: any[] = [];
+  const sessionRequests: any[] = [];
   const sockets: WebSocketRoute[] = [];
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -18,7 +19,10 @@ async function fixture(page: Page) {
     }
     if (path === '/api/hosts') return route.fulfill({ json: { hosts } });
     if (path.endsWith('/credentials')) return route.fulfill({ json: { password: 'test-only-password' } });
-    if (path === '/api/session') return route.fulfill({ json: { ticket: 'test-ticket', sessionId: crypto.randomUUID() } });
+    if (path === '/api/session') {
+      sessionRequests.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ticket: 'test-ticket', sessionId: crypto.randomUUID() } });
+    }
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
     if (path === '/api/forwarding') return route.fulfill({ json: { available: false, trustedAvailable: true } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
@@ -36,7 +40,7 @@ async function fixture(page: Page) {
   });
   await page.goto('/');
   await expect(page.locator('#host-list')).toContainText('Tokyo production');
-  return { connections, sockets };
+  return { connections, sessionRequests, sockets };
 }
 
 /** 连接成功后 markReady() 会折叠左侧栏，操作主机列表前需要先展开。 */
@@ -54,6 +58,7 @@ test('未登录的主机显示“连接”，而不是复用他人会话的“�
   await expect(button).toHaveAttribute('data-action', 'disconnect');
   await expect.poll(() => f.connections.length).toBe(1);
   expect(f.connections[0].host).toBe('192.0.2.10');
+  expect(f.sessionRequests[0]).toEqual({ hostId: 'alpha' });
 
   // 切换左侧栏中的另一台主机：会话仍属于第一台，按钮应回到“连接”。
   await openPanel(page);
@@ -66,6 +71,7 @@ test('未登录的主机显示“连接”，而不是复用他人会话的“�
   await button.click();
   await expect.poll(() => f.connections.length).toBe(2);
   expect(f.connections[1].host).toBe('192.0.2.20');
+  expect(f.sessionRequests[1]).toEqual({ hostId: 'beta' });
   await expect.poll(() => f.sockets.length).toBe(2);
   await expect(button).toHaveAttribute('data-action', 'disconnect');
 });

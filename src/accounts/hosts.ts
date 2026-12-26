@@ -3,8 +3,9 @@ import { isInternalTarget, isMeshAddress, isPrivateAddress } from '../backend/se
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost } from './location';
-import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo } from '../shared/host-contracts';
+import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo, SessionPlacement } from '../shared/host-contracts';
 import { readKeychainKey } from './keychain';
+import { isSessionPlacement } from './session-placement';
 
 export interface JumpPayload {
   host: string;
@@ -39,6 +40,7 @@ export interface HostPayload {
   fingerprint: string;
   hostCaKey?: string;
   location: HostLocation | null;
+  sessionPlacement?: SessionPlacement;
   locationHost?: string;
   locationCheckedAt?: number;
   system?: HostSystemInfo | null;
@@ -62,11 +64,12 @@ function safeJumpMetadata(jump: JumpPayload): CloudHostJump {
 }
 
 function metadata(id: string, payload: HostPayload, updatedAt: number): CloudHost {
-  const { password, privateKey, keyPassphrase, locationCheckedAt, jump, ...safe } = payload;
+  const { password, privateKey, keyPassphrase, locationCheckedAt, jump, sessionPlacement, ...safe } = payload;
   const safeJump = jump ? safeJumpMetadata(jump) : undefined;
   return {
     ...safe,
     ...(safeJump ? { jump: safeJump } : {}),
+    sessionPlacement: sessionPlacement ?? 'auto',
     system: payload.system ?? null, id, updatedAt,
     hasCredential: password !== undefined || Boolean(privateKey) || Boolean(payload.keychainId),
   };
@@ -230,6 +233,11 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
   const locationHost = requestedLocationHost && requestedLocationHost.length <= 253 && !isPrivateAddress(requestedLocationHost)
     ? requestedLocationHost
     : jumpConfig?.host ?? (previous?.host === connection.host ? previous?.locationHost : undefined);
+  let sessionPlacement: SessionPlacement = previous?.sessionPlacement ?? 'auto';
+  if (body.sessionPlacement !== undefined) {
+    if (!isSessionPlacement(body.sessionPlacement)) throw new APIError('会话机房设置无效。');
+    sessionPlacement = body.sessionPlacement;
+  }
   return {
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
     group: text(body, 'group', 40, '个人').trim() || '个人',
@@ -242,6 +250,7 @@ function validate(body: Record<string, unknown>, previous?: HostPayload): HostPa
     encoding, fingerprint: connection.expectedFingerprint ?? '',
     ...(hostCaKey !== undefined ? { hostCaKey } : {}),
     location: previous?.location ?? null,
+    sessionPlacement,
     ...(locationHost ? { locationHost } : {}),
     locationCheckedAt: previous?.locationCheckedAt,
     system: previous?.host === connection.host ? previous.system ?? null : null,

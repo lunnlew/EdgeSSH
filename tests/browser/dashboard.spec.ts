@@ -107,6 +107,7 @@ test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => 
   await expect(editor.getByLabel('SSH 用户名')).toHaveValue(host.username);
   await expect(editor.getByLabel('端口', { exact: true })).toHaveValue(String(host.port));
   await expect(editor.locator('select[name="authMethod"]')).toHaveValue(host.authMethod);
+  await expect(editor.locator('select[name="sessionPlacement"]')).toHaveValue('auto');
   await expect(editor.locator('textarea[name="privateKey"]')).toHaveValue('');
   await expect(page.locator('dialog[aria-labelledby="forward-key-heading"]')).not.toHaveAttribute('open', '');
 
@@ -330,6 +331,8 @@ test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ pa
 
   await page.locator('select[name="authMethod"]').selectOption('publickey');
   await page.locator('#cloud-host-form textarea[name="privateKey"]').fill('-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----');
+  await page.locator('#cloud-host-form details.host-advanced summary').click();
+  await page.locator('#cloud-host-form select[name="sessionPlacement"]').selectOption('apac-ne');
   await page.evaluate(() => {
     const el = document.querySelector('#cloud-host-form input[name="fingerprint"]') as HTMLInputElement;
     el.value = `SHA256:${'A'.repeat(43)}`;
@@ -338,6 +341,7 @@ test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ pa
   await expect.poll(() => saved).not.toBeNull();
   expect(saved!.host).toBe('100.96.0.9');
   expect(saved!.locationHost).toBe('8.8.8.8');
+  expect(saved!.sessionPlacement).toBe('apac-ne');
 });
 
 test('编辑常规主机时可切换为跳板机模式并要求填写新的跳板机凭据', async ({ page }) => {

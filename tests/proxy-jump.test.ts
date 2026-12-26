@@ -145,6 +145,32 @@ test('hostsRoute stores jump credentials encrypted and never exposes them in met
     /使用跳板机时，内网主机必须是私网 IP 或内部域名/);
 });
 
+test('hostsRoute 保存会话机房偏好并默认 auto，更新省略时保留旧值', async () => {
+  const { request } = fixture();
+  const payload = {
+    name: '机房偏好', group: '测试', host: '10.0.0.5', port: 2200, username: 'ubuntu',
+    authMethod: 'publickey', privateKey: target.privateKey, fingerprint: target.expectedFingerprint,
+    jump: {
+      host: 'jump.example.com', port: 2222, username: 'ops', authMethod: 'password',
+      password: 'jump-secret', fingerprint: jump.expectedFingerprint,
+    },
+  };
+  const created = await request('POST', '/api/hosts', payload);
+  assert.equal(created.status, 201);
+  const host = (await created.json() as any).host;
+  assert.equal(host.sessionPlacement, 'auto');
+
+  const updated = await (await request('PUT', `/api/hosts/${host.id}`, { ...payload, sessionPlacement: 'apac-ne' })).json() as any;
+  assert.equal(updated.host.sessionPlacement, 'apac-ne');
+
+  const retained = await (await request('PUT', `/api/hosts/${host.id}`, payload)).json() as any;
+  assert.equal(retained.host.sessionPlacement, 'apac-ne');
+
+  const listed = await (await request('GET', '/api/hosts')).json() as any;
+  assert.equal(listed.hosts.find((item: any) => item.id === host.id).sessionPlacement, 'apac-ne');
+  await assert.rejects(() => request('POST', '/api/hosts', { ...payload, sessionPlacement: 'moon' }), /会话机房设置无效/);
+});
+
 test('hostsRoute stores and resolves multi-hop jump credentials per hop', async () => {
   const { request } = fixture();
   const payload = {

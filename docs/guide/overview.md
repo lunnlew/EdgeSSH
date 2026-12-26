@@ -19,7 +19,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
                          └─ D1：单管理员的加密主机资料
 ```
 
-浏览器不会直接连接 SSH 服务器。每个连接会话由 Durable Object 隔离，Worker 通过 Cloudflare TCP Sockets 连接目标的公网 SSH 端口。
+浏览器不会直接连接 SSH 服务器。每个连接会话由 Durable Object 隔离，Worker 通过 Cloudflare TCP Sockets 连接目标的公网 SSH 端口。已保存主机的会话可按主机位置或手动选择的「会话机房」在首次创建 Durable Object 时传入 `locationHint`，让执行 SSH TCP 连接的实例尽量靠近目标主机。
 
 ## 主要能力
 

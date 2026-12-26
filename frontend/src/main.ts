@@ -478,6 +478,7 @@ let reconnectParams: {
   host: string; port: number; username: string; authMethod: string;
   password?: string; privateKey?: string; certificate?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
   hostCaKey?: string;
+  hostId?: string;
   jump?: JumpHostInput;
   term: string; encoding: string;
 } | null = null;
@@ -955,6 +956,7 @@ function readProfileFromForm(password: string): Promise<SavedProfile> {
     name: existing?.name ?? host,
     group: existing?.group ?? '个人',
     location: existing?.location ?? null,
+    sessionPlacement: existing?.sessionPlacement ?? 'auto',
     system: existing?.system ?? null,
     hasCredential: true,
     host,
@@ -1820,11 +1822,11 @@ function failActiveConnection(activeSocket: WebSocket | null, closeReason: strin
   if (activeSocket && activeSocket.readyState < WebSocket.CLOSING) activeSocket.close(CLIENT_CLOSE_SESSION_ERROR, closeReason);
 }
 
-async function issueTicket(signal: AbortSignal): Promise<{ ticket: string; sessionId: string }> {
+async function issueTicket(signal: AbortSignal, hostId?: string): Promise<{ ticket: string; sessionId: string }> {
   const response = await fetch('/api/session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({}),
+    body: JSON.stringify(hostId ? { hostId } : {}),
     signal,
   });
   let payload: { ticket?: string; sessionId?: string; error?: string } = {};
@@ -1846,7 +1848,7 @@ function createSshReconnectFactory(): () => Promise<WebSocket> {
   return async (): Promise<WebSocket> => {
     const params = reconnectParams!;
     const abortController = new AbortController();
-    const { ticket, sessionId } = await issueTicket(abortController.signal);
+    const { ticket, sessionId } = await issueTicket(abortController.signal, params.hostId);
     currentSessionId = sessionId;
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -2018,7 +2020,8 @@ async function connect(): Promise<void> {
     // Resolve encryption during the SSH handshake so ready can usually save synchronously.
     void historyProfile.catch(() => undefined);
     pendingHistory = { generation, target: currentTargetKey, profile: historyProfile };
-    const ticketRequest = issueTicket(abortController.signal);
+    const savedHostId = profiles.find((item) => targetKey(item.host, item.port, item.username) === currentTargetKey)?.id;
+    const ticketRequest = issueTicket(abortController.signal, savedHostId);
     const { ticket, sessionId } = await ticketRequest;
     currentSessionId = sessionId;
     if (authorizationAbort === abortController) authorizationAbort = null;
@@ -2034,7 +2037,7 @@ async function connect(): Promise<void> {
     activeSocket.binaryType = 'arraybuffer';
 
     // Persist connection parameters so the reconnect factory can reuse them.
-    reconnectParams = { host, port, username, authMethod: method, term, encoding: ui.encoding.value };
+    reconnectParams = { host, port, username, authMethod: method, term, encoding: ui.encoding.value, hostId: savedHostId };
     if (method === 'password') reconnectParams.password = password;
     else if (keychainId) reconnectParams.keychainId = keychainId;
     else reconnectParams.privateKey = privateKey;

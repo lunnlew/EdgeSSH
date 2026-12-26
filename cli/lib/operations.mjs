@@ -212,7 +212,7 @@ export async function connect(client, host, options, mode, command, agentIdentit
       ...(wireJump ? { jump: wireJump } : {}),
     };
   }
-  const ticket = await client.request('/api/session', {});
+  const ticket = await client.request('/api/session', { hostId: host.id });
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
     type: 'connect', host: host.host, port: host.port, username: host.username,

@@ -45,7 +45,15 @@ async function fixture(run, options = {}) {
     if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'target-key' });
     if (request.url === '/api/hosts/h1/jump-credentials') return json({ password: 'jump-secret' });
     if (request.url === '/api/hosts/h1/jump-credentials?hop=1') return json({ password: 'inner-hop-secret' });
-    if (request.url === '/api/session') return json({ ticket: 'ticket', sessionId: 'session' });
+    if (request.url === '/api/session') {
+      let body = '';
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        seen.sessionRequest = JSON.parse(body);
+        json({ ticket: 'ticket', sessionId: 'session' });
+      });
+      return;
+    }
     response.writeHead(404); response.end();
   });
   const wss = new WebSocketServer({ server: listener });
@@ -132,6 +140,7 @@ test('ProxyJump host fetches jump credentials, confirms both host keys and pins 
     const host = (await client.request('/api/hosts')).hosts[0];
     const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
     try {
+      assert.deepEqual(seen.sessionRequest, { hostId: 'h1' });
       assert.equal(seen.connect.host, '172.30.0.50');
       assert.equal(seen.connect.port, 2222);
       assert.equal(seen.connect.privateKey, 'target-key');
