@@ -2,9 +2,9 @@ import type { JsonRecord } from './model';
 import type { EditorUploadRequest } from './editor-session';
 import { DownloadTransfer } from './download-transfer';
 import { UploadTransfer } from './upload-transfer';
-import type { FileTransferDeps, TransferBinaryData, TransferHost } from './transfer-types';
+import type { FileTransferDeps, TransferHost } from './transfer-types';
 
-/** 文件传输协调器：上行与下行子控制器共享生命周期、取消与错误归类。 */
+/** 文件传输协调器：上行走 WebSocket 分块续传，下行交给浏览器原生 HTTP 下载。 */
 export class FileTransferController {
   private readonly deps: FileTransferDeps;
   private readonly uploader: UploadTransfer;
@@ -25,16 +25,20 @@ export class FileTransferController {
     return this.uploader.hasWork() || this.downloader.hasWork();
   }
 
+  /** SFTP 断线自动重连时只保留可续传的上传任务；浏览器原生下载无法续传。 */
+  hasResumableTransfers(): boolean {
+    return this.uploader.hasWork();
+  }
+
   isUploadConfirmationPending(): boolean {
     return this.uploader.isUploadConfirmationPending();
   }
 
   /** 进度条语言刷新所需的取消 / 结束状态。 */
   progressFlags(operation: 'upload' | 'download'): { cancelling: boolean; endSent: boolean } {
-    const transferCancelling = this.uploader.stateCancelling() ?? this.downloader.stateCancelling() ?? false;
-    const folderCancelling = operation === 'upload' ? this.uploader.folderCancelling() : this.downloader.folderCancelling();
+    const cancelling = (operation === 'upload' ? this.uploader.stateCancelling() : this.downloader.stateCancelling()) ?? false;
     return {
-      cancelling: transferCancelling || folderCancelling,
+      cancelling,
       endSent: this.uploader.isEndSent(),
     };
   }
@@ -61,11 +65,26 @@ export class FileTransferController {
     this.uploader.beginEditorUpload(request);
   }
 
-  /** 连接重置：可选保留传输状态等待新会话续传，否则中断所有传输。 */
+  /** 连接重置：上传保留续传状态；浏览器原生下载在连接失效后无法续传，直接收尾提示重新发起。 */
   onConnectionReset(preserveTransfer: boolean): void {
     this.uploader.onConnectionReset(preserveTransfer);
-    this.downloader.onConnectionReset(preserveTransfer);
-    if (!preserveTransfer) this.abort(false);
+    if (!preserveTransfer) {
+      this.abort(false);
+      return;
+    }
+    this.abortDownload();
+  }
+
+  /** 连接失效时中止浏览器原生下载状态并提示重新发起。 */
+  abortDownload(): void {
+    if (!this.downloader.hasWork()) return;
+    this.downloader.abort();
+    this.deps.hideProgress();
+    this.deps.showError(this.deps.localize({
+      zh: '连接中断，下载未能完成，请重新发起。',
+      en: 'The connection was lost before the download finished; start it again.',
+    }));
+    this.deps.updateControls();
   }
 
   abort(updateControls: boolean): void {
@@ -77,15 +96,10 @@ export class FileTransferController {
     if (updateControls) this.deps.updateControls();
   }
 
-  /**
-   * SFTP 重连成功后，把未完成的传输从已确认位置继续：
-   * 上传由服务端半文件大小决定起点，下载从客户端已收到的字节偏移继续。
-   */
+  /** SFTP 重连成功后仅续传仍在进行的上传任务。 */
   resume(): void {
     if (this.uploader.resumeSingle()) return;
-    if (this.downloader.resumeSingle()) return;
-    if (this.uploader.resumeFolder()) return;
-    this.downloader.resumeFolder();
+    this.uploader.resumeFolder();
   }
 
   async uploadFolder(files: File[]): Promise<void> {
@@ -94,10 +108,6 @@ export class FileTransferController {
 
   handleFolderMkdirpResult(message: JsonRecord): boolean {
     return this.uploader.handleFolderMkdirpResult(message);
-  }
-
-  handleFolderListResult(message: JsonRecord): boolean {
-    return this.downloader.handleFolderListResult(message);
   }
 
   async handleUploadReady(message: JsonRecord): Promise<void> {
@@ -120,17 +130,13 @@ export class FileTransferController {
     this.downloader.handleDownloadProgress(message);
   }
 
-  async handleBinary(data: TransferBinaryData, generation: number): Promise<void> {
-    await this.downloader.handleBinary(data, generation);
-  }
-
   handleDownloadDone(message: JsonRecord): void {
     this.downloader.handleDownloadDone(message);
   }
 
-  /** 目录上传 / 目录下载在途请求失败时优先按对应目录流程收尾。 */
+  /** 目录上传在途请求失败时优先按目录流程收尾。 */
   handlePendingError(requestId: string, message: JsonRecord): boolean {
-    return this.uploader.handlePendingError(requestId, message) || this.downloader.handlePendingError(requestId, message);
+    return this.uploader.handlePendingError(requestId, message);
   }
 
   /** 处理传输相关的服务端错误；返回 false 时交给调用方走普通错误提示。 */
@@ -146,8 +152,7 @@ export class FileTransferController {
 
   private failTransfer(message: string): void {
     if (this.uploader.failFolderTransfer(message)) return;
-    if (this.downloader.failFolderTransfer(message)) return;
-    const requestId = this.uploader.requestId() ?? this.downloader.requestId();
+    const requestId = this.uploader.requestId();
     if (requestId) this.deps.deletePending(requestId);
     this.abort(true);
     this.deps.showError(message);

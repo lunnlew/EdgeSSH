@@ -1,38 +1,74 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { crc32, toDosDateTime, ZipWriter } from '../frontend/src/features/files/zip.ts';
+import { crc32, toDosDateTime, zipArchiveChunks, zipArchiveSize, type ZipStreamEntry } from '../src/backend/zip-stream.ts';
 
 function concatParts(parts: Uint8Array[]): Buffer {
   return Buffer.concat(parts.map((part) => Buffer.from(part)));
 }
 
-function parseLocalEntries(buf: Buffer) {
-  const entries: Array<{ name: string; data: Buffer; flags: number; method: number; crc: number; offset: number }> = [];
-  let offset = 0;
-  while (offset + 4 <= buf.length && buf.readUInt32LE(offset) === 0x04034b50) {
-    const flags = buf.readUInt16LE(offset + 6);
-    const method = buf.readUInt16LE(offset + 8);
-    const time = buf.readUInt16LE(offset + 10);
-    const date = buf.readUInt16LE(offset + 12);
-    const crc = buf.readUInt32LE(offset + 14);
-    const compressed = buf.readUInt32LE(offset + 18);
-    const uncompressed = buf.readUInt32LE(offset + 22);
-    const nameLength = buf.readUInt16LE(offset + 26);
-    const extraLength = buf.readUInt16LE(offset + 28);
-    const name = buf.subarray(offset + 30, offset + 30 + nameLength).toString('utf8');
-    const dataStart = offset + 30 + nameLength + extraLength;
-    const data = buf.subarray(dataStart, dataStart + compressed);
-    entries.push({ name, data, flags, method, crc, offset });
-    assert.equal(compressed, uncompressed);
-    assert.ok(time >= 0 && date >= 0);
-    offset = dataStart + compressed;
+async function collect(entries: ZipStreamEntry[], options?: Parameters<typeof zipArchiveChunks>[1]): Promise<Buffer> {
+  const parts: Uint8Array[] = [];
+  for await (const chunk of zipArchiveChunks(entries, options)) parts.push(chunk);
+  return concatParts(parts);
+}
+
+function parseZip(buf: Buffer) {
+  const endOffset = buf.length - 22;
+  assert.equal(buf.readUInt32LE(endOffset), 0x06054b50);
+  const count = buf.readUInt16LE(endOffset + 8);
+  const centralOffset = buf.readUInt32LE(endOffset + 16);
+  const centralSize = buf.readUInt32LE(endOffset + 12);
+  assert.equal(buf.readUInt16LE(endOffset + 10), count);
+  assert.equal(buf.readUInt16LE(endOffset + 20), 0);
+  const entries: Array<{
+    name: string; flags: number; method: number; crc: number; size: number;
+    external: number; localOffset: number; data: Buffer;
+  }> = [];
+  let offset = centralOffset;
+  for (let index = 0; index < count; index++) {
+    assert.equal(buf.readUInt32LE(offset), 0x02014b50);
+    const flags = buf.readUInt16LE(offset + 8);
+    const method = buf.readUInt16LE(offset + 10);
+    const crc = buf.readUInt32LE(offset + 16);
+    const compressed = buf.readUInt32LE(offset + 20);
+    const size = buf.readUInt32LE(offset + 24);
+    const nameLength = buf.readUInt16LE(offset + 28);
+    const external = buf.readUInt32LE(offset + 38);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
+    assert.equal(compressed, size);
+    assert.equal(buf.readUInt32LE(localOffset), 0x04034b50);
+    const localFlags = buf.readUInt16LE(localOffset + 6);
+    const localMethod = buf.readUInt16LE(localOffset + 8);
+    assert.equal(localFlags, flags);
+    assert.equal(localMethod, method);
+    const localNameLength = buf.readUInt16LE(localOffset + 26);
+    const localExtraLength = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const data = buf.subarray(dataStart, dataStart + size);
+    if ((flags & 0x0008) !== 0) {
+      assert.equal(buf.readUInt32LE(localOffset + 14), 0);
+      assert.equal(buf.readUInt32LE(localOffset + 18), 0);
+      assert.equal(buf.readUInt32LE(localOffset + 22), 0);
+      const descriptor = dataStart + size;
+      assert.equal(buf.readUInt32LE(descriptor), 0x08074b50);
+      assert.equal(buf.readUInt32LE(descriptor + 4), crc);
+      assert.equal(buf.readUInt32LE(descriptor + 8), size);
+      assert.equal(buf.readUInt32LE(descriptor + 12), size);
+    }
+    entries.push({ name, flags, method, crc, size, external, localOffset, data: Buffer.from(data) });
+    offset += 46 + nameLength;
   }
-  return { entries, centralOffset: offset };
+  assert.equal(offset - centralOffset, centralSize);
+  return { entries };
 }
 
 test('crc32 matches standard vector and DOS timestamps clamp to valid range', () => {
   assert.equal(crc32(new TextEncoder().encode('123456789')), 0xcbf43926);
   assert.equal(crc32(new TextEncoder().encode('hello')), 0x3610a686);
+  const first = crc32(new TextEncoder().encode('hello'));
+  assert.equal(first, 0x3610a686);
+  assert.equal(crc32(new TextEncoder().encode('hello'), first), crc32(new TextEncoder().encode('hellohello')));
   const timestamp = toDosDateTime(new Date(2024, 0, 2, 3, 4, 6));
   assert.equal(timestamp.date, ((2024 - 1980) << 9) | (1 << 5) | 2);
   assert.equal(timestamp.time, (3 << 11) | (4 << 5) | (6 >> 1));
@@ -42,59 +78,77 @@ test('crc32 matches standard vector and DOS timestamps clamp to valid range', ()
   assert.equal(defaulted.date, (1 << 5) | 1);
 });
 
-test('ZipWriter writes UTF-8 store entries, directories, central directory and end record', () => {
-  const writer = new ZipWriter();
+test('zipArchiveChunks streams UTF-8 store entries with data descriptors, central directory and size preview', async () => {
   const mtime = new Date(2024, 5, 7, 8, 9, 10);
-  writer.addDirectory('folder/', mtime);
-  writer.addFile('folder/a.txt', new TextEncoder().encode('hello'), mtime);
-  writer.addFile('folder/sub/中文.txt', new TextEncoder().encode('你好'), mtime);
-  const parts = writer.finishParts();
-  const buf = concatParts(parts);
-  const { entries, centralOffset } = parseLocalEntries(buf);
-  assert.deepEqual(entries.map((entry) => entry.name), ['folder/', 'folder/a.txt', 'folder/sub/中文.txt']);
-  assert.ok(entries.every((entry) => entry.flags === 0x0800 && entry.method === 0));
-  assert.deepEqual(entries[1].data, Buffer.from('hello'));
-  assert.equal(entries[1].crc, crc32(new TextEncoder().encode('hello')));
-  assert.deepEqual(entries[2].data, Buffer.from('你好'));
-  assert.equal(entries[0].data.length, 0);
+  const hello = new TextEncoder().encode('hello');
+  const chinese = new TextEncoder().encode('你好');
+  const entries: ZipStreamEntry[] = [
+    { name: 'folder/', directory: true, size: 0, mtime },
+    {
+      name: 'folder/a.txt', size: hello.length, mtime,
+      open: async function* () { yield hello.subarray(0, 2); yield new Uint8Array(0); yield hello.subarray(2); },
+    },
+    { name: 'folder/sub/中文.txt', size: chinese.length, mtime, open: async function* () { yield chinese; } },
+  ];
+  const progress: number[] = [];
+  const buf = await collect(entries, { onProgress: (written) => progress.push(written) });
+  assert.equal(buf.length, zipArchiveSize(entries));
+  assert.equal(progress.at(-1), buf.length);
+  assert.ok(progress.every((value, index) => index === 0 || value > progress[index - 1]));
 
-  // Central directory records point at the local headers.
-  let offset = centralOffset;
-  const centralRecords: Array<{ name: string; localOffset: number; external: number }> = [];
-  while (buf.readUInt32LE(offset) === 0x02014b50) {
-    const external = buf.readUInt32LE(offset + 38);
-    const localOffset = buf.readUInt32LE(offset + 42);
-    const nameLength = buf.readUInt16LE(offset + 28);
-    const name = buf.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
-    centralRecords.push({ name, localOffset, external });
-    offset += 46 + nameLength;
-  }
-  assert.equal(centralRecords.length, 3);
-  assert.deepEqual(centralRecords.map((record) => record.localOffset), entries.map((entry) => entry.offset));
-  assert.equal(centralRecords[0].external & 0x10, 0x10);
-  assert.equal(centralRecords[0].external >>> 16, 0o040755);
-  assert.equal(centralRecords[1].external >>> 16, 0o100644);
+  const { entries: parsed } = parseZip(buf);
+  assert.deepEqual(parsed.map((entry) => entry.name), ['folder/', 'folder/a.txt', 'folder/sub/中文.txt']);
+  assert.ok(parsed.every((entry) => entry.method === 0 && (entry.flags & 0x0800) !== 0));
+  assert.equal(parsed[0].flags, 0x0800);
+  assert.equal(parsed[0].size, 0);
+  assert.equal(parsed[0].data.length, 0);
+  assert.equal(parsed[1].flags, 0x0808);
+  assert.deepEqual(parsed[1].data, Buffer.from('hello'));
+  assert.equal(parsed[1].crc, crc32(hello));
+  assert.deepEqual(parsed[2].data, Buffer.from('你好'));
+  assert.equal(parsed[2].crc, crc32(chinese));
 
-  const end = buf.subarray(offset);
-  assert.equal(end.length, 22);
-  assert.equal(end.readUInt32LE(0), 0x06054b50);
-  assert.equal(end.readUInt16LE(8), 3);
-  assert.equal(end.readUInt16LE(10), 3);
-  assert.equal(end.readUInt32LE(12), offset - centralOffset);
-  assert.equal(end.readUInt32LE(16), centralOffset);
-  assert.equal(buf.length, offset + 22);
+  assert.equal(parsed[0].external & 0x10, 0x10);
+  assert.equal(parsed[0].external >>> 16, 0o040755);
+  assert.equal(parsed[1].external >>> 16, 0o100644);
+  const centralOffsets = parsed.map((entry) => entry.localOffset);
+  assert.deepEqual(centralOffsets, [...centralOffsets].sort((left, right) => left - right));
+  assert.ok(centralOffsets[0] === 0);
 });
 
-test('ZipWriter rejects path traversal and invalid names', () => {
-  const writer = new ZipWriter();
-  assert.throws(() => writer.addFile('../evil.txt', new Uint8Array([1])), /Invalid ZIP entry name/);
-  assert.throws(() => writer.addFile('/abs/file.txt', new Uint8Array([1])), /Invalid ZIP entry name/);
-  assert.throws(() => writer.addFile('folder/a\\b.txt', new Uint8Array([1])), /Invalid ZIP entry name/);
-  assert.throws(() => writer.addFile('folder/..', new Uint8Array([1])), /Invalid ZIP entry name/);
-  assert.throws(() => writer.addFile('folder/dir/', new Uint8Array([1])), /Invalid ZIP entry name/);
-  assert.throws(() => writer.addDirectory('folder/./'), /Invalid ZIP entry name/);
-  writer.addDirectory('folder');
-  const buf = concatParts(writer.finishParts());
-  assert.equal(buf.subarray(30, 37).toString('utf8'), 'folder/');
-  assert.throws(() => writer.addFile('folder/late.txt', new Uint8Array([2])), /already finished/);
+test('zipArchiveChunks normalizes directory names and validates entries', async () => {
+  const { entries } = parseZip(await collect([{ name: 'folder', directory: true, size: 0 }]));
+  assert.equal(entries[0].name, 'folder/');
+
+  const invalid: Array<Partial<ZipStreamEntry>> = [
+    { name: '../evil.txt', size: 1, open: async function* () { yield new Uint8Array(1); } },
+    { name: '/abs/file.txt', size: 1, open: async function* () { yield new Uint8Array(1); } },
+    { name: 'folder/a\\b.txt', size: 1, open: async function* () { yield new Uint8Array(1); } },
+    { name: 'folder/..', size: 1, open: async function* () { yield new Uint8Array(1); } },
+    { name: 'folder/dir/', size: 1, open: async function* () { yield new Uint8Array(1); } },
+    { name: 'folder/./', directory: true, size: 0 },
+    { name: 'folder/file', size: 1 },
+    { name: 'folder/dir', directory: true, size: 1 },
+  ];
+  for (const entry of invalid) {
+    await assert.rejects(collect([entry as ZipStreamEntry]), /Invalid ZIP entry name|requires a content reader|must be empty/);
+  }
+});
+
+test('zipArchiveChunks detects truncated, oversized and cancelled streams', async () => {
+  await assert.rejects(
+    collect([{ name: 'a.txt', size: 3, open: async function* () { yield new Uint8Array([1, 2]); } }]),
+    /did not match declared size/,
+  );
+  await assert.rejects(
+    collect([{ name: 'a.txt', size: 2, open: async function* () { yield new Uint8Array([1, 2, 3]); } }]),
+    /more data than declared/,
+  );
+  let checks = 0;
+  await assert.rejects(
+    collect([{ name: 'a.txt', size: 1, open: async function* () { yield new Uint8Array([1]); } }], {
+      assertActive: () => { if (++checks > 1) throw new Error('Download cancelled'); },
+    }),
+    /Download cancelled/,
+  );
 });

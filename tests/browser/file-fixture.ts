@@ -1,4 +1,6 @@
-import type { Page, WebSocketRoute } from '@playwright/test';
+import type { Page, Route, WebSocketRoute } from '@playwright/test';
+import { zipArchiveChunks, zipArchiveSize, type ZipStreamEntry } from '../../src/backend/zip-stream.ts';
+import { downloadContentDisposition } from '../../src/backend/download-response.ts';
 
 const fingerprint = `SHA256:${'A'.repeat(43)}`;
 const host = (id: string, name: string, address: string) => ({
@@ -13,7 +15,7 @@ const entry = (name: string, type = 'file', size = 12) => ({
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
-export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; dropDownloadAt?: number } = {}) {
+export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean } = {}) {
   const hosts = options.noHosts ? [] : [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const directories = new Map([
     ['/', [entry('root', 'directory')]],
@@ -25,11 +27,11 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   const calls: Array<Record<string, any>> = [];
   const sshSockets: WebSocketRoute[] = [];
   const sftpSockets: WebSocketRoute[] = [];
-  const downloaded: Array<Record<string, any>> = [];
+  const nativeDownloads: Array<{ kind: string; path: string; requestId: string }> = [];
+  const pendingDownloads = new Map<string, { cancel: () => void; release: () => void }>();
   const uploadedFiles = new Map<string, Buffer>();
   const downloadContents = new Map<string, Buffer>();
   const downloadMtimes = new Map<string, number>();
-  const downloadRequestCount = { value: 0 };
   let upload: { requestId: string; path: string; size: number; uploadId?: string; overwrite?: boolean; resume?: boolean } | undefined;
   const uploaded: Buffer[] = [];
   const uploadStats = { bytes: 0, chunks: 0, maxChunk: 0 };
@@ -38,8 +40,119 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
     ['/root/README.md', { content: '# Edge SSH\n\n<script>window.__xss = 1</script>\n\n[bad](javascript:alert(1))\n', mtime: 1_790_100_000 }],
     ['/root/nginx.conf', { content: 'server {\n  listen 80;\n}\n', mtime: 1_790_100_000 }],
   ]);
+  const sendDownloadMessage = (message: Record<string, unknown>) => {
+    sftpSockets.at(-1)?.send(JSON.stringify(message));
+  };
+  const downloadHeaders = (filename: string, zip: boolean): Record<string, string> => ({
+    'Content-Type': zip ? 'application/zip' : 'application/octet-stream',
+    'Content-Disposition': downloadContentDisposition(filename),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  async function handleNativeDownload(route: Route): Promise<void> {
+    const url = new URL(route.request().url());
+    const kind = url.searchParams.get('kind') ?? '';
+    const path = url.searchParams.get('path') ?? '';
+    const requestId = url.searchParams.get('requestId') ?? '';
+    nativeDownloads.push({ kind, path, requestId });
+    const slash = path.lastIndexOf('/');
+    const parent = slash >= 0 ? path.slice(0, slash) || '/' : '/';
+    const name = path.slice(slash + 1);
+    let data: Buffer;
+    let filename: string;
+    let size: number;
+    let mtime: number | null = null;
+    if (kind === 'folder') {
+      const rootPath = path.replace(/\/+$/, '') || '/';
+      if (!directories.has(rootPath)) {
+        sendDownloadMessage({ type: 'sftp_error', requestId, operation: 'download', message: 'No such folder' });
+        return route.fulfill({ status: 404, json: { error: 'No such folder' } });
+      }
+      const zipDirectories: string[] = [];
+      const zipFiles: Array<{ relative: string; remotePath: string; size: number; mtime: number; content: Buffer }> = [];
+      const walk = (directoryPath: string, relative: string): void => {
+        for (const child of directories.get(directoryPath) ?? []) {
+          const childRelative = relative ? `${relative}/${child.name}` : child.name;
+          const childPath = directoryPath === '/' ? `/${child.name}` : `${directoryPath}/${child.name}`;
+          if (child.type === 'directory') {
+            zipDirectories.push(childRelative);
+            walk(childPath, childRelative);
+          } else if (child.type === 'file') {
+            const content = downloadContents.get(childPath) ?? Buffer.from('hello files\n');
+            zipFiles.push({
+              relative: childRelative, remotePath: childPath, size: content.length,
+              mtime: downloadMtimes.get(childPath) ?? Number(child.mtime ?? 1_790_100_000), content,
+            });
+          }
+        }
+      };
+      walk(rootPath, '');
+      zipDirectories.sort((left, right) => {
+        const depth = left.split('/').length - right.split('/').length;
+        return depth || (left < right ? -1 : left > right ? 1 : 0);
+      });
+      zipFiles.sort((left, right) => (left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0));
+      const entries: ZipStreamEntry[] = [
+        { name: `${name}/`, directory: true, size: 0 },
+        ...zipDirectories.map((relative): ZipStreamEntry => ({ name: `${name}/${relative}/`, directory: true, size: 0 })),
+        ...zipFiles.map((file): ZipStreamEntry => ({
+          name: `${name}/${file.relative}`, mtime: file.mtime, size: file.size,
+          open: async function* () { yield file.content; },
+        })),
+      ];
+      const parts: Uint8Array[] = [];
+      for await (const chunk of zipArchiveChunks(entries)) parts.push(chunk);
+      data = Buffer.concat(parts.map((part) => Buffer.from(part)));
+      filename = `${name}.zip`;
+      size = zipArchiveSize(entries);
+      if (data.length !== size) throw new Error('ZIP size preview mismatch');
+      mtime = null;
+    } else {
+      data = downloadContents.get(path) ?? Buffer.from('hello files\n');
+      filename = name;
+      size = data.length;
+      mtime = downloadMtimes.get(path) ?? 1_790_100_000;
+    }
+    sendDownloadMessage({
+      type: 'sftp_download_start', requestId, filename, offset: 0, size,
+      ...(mtime === null ? {} : { mtime }),
+    });
+    if (options.holdDownload) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (cancelled: boolean): void => {
+          if (settled) return;
+          settled = true;
+          pendingDownloads.delete(requestId);
+          if (cancelled) {
+            sendDownloadMessage({ type: 'sftp_download_cancelled', requestId });
+            route.abort().catch(() => undefined).finally(resolve);
+          } else {
+            route.fulfill({
+              status: 200,
+              headers: { ...downloadHeaders(filename, kind === 'folder'), 'Content-Length': String(size) },
+              body: data,
+            }).then(() => {
+              sendDownloadMessage({ type: 'sftp_download_progress', requestId, loaded: size, total: size });
+              sendDownloadMessage({ type: 'sftp_download_done', requestId, filename, size });
+            }).catch(() => undefined).finally(resolve);
+          }
+        };
+        pendingDownloads.set(requestId, { cancel: () => finish(true), release: () => finish(false) });
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: { ...downloadHeaders(filename, kind === 'folder'), 'Content-Length': String(size) },
+      body: data,
+    });
+    sendDownloadMessage({ type: 'sftp_download_progress', requestId, loaded: size, total: size });
+    sendDownloadMessage({ type: 'sftp_download_done', requestId, filename, size });
+  }
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/sftp-download') return handleNativeDownload(route);
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/session') return route.fulfill({ json: { ticket: 'test-ticket', sessionId: crypto.randomUUID() } });
     if (path.endsWith('/credentials')) {
@@ -197,36 +310,15 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
           ...(options.omitUploadMtime ? {} : { mtime: target?.mtime }),
         });
       }
-      if (type === 'sftp_download') {
-        downloaded.push(message);
-        if (options.holdDownload) return;
-        const data = downloadContents.get(path) ?? Buffer.from('hello files\n');
-        const mtime = downloadMtimes.get(path) ?? 1_790_100_000;
-        const startOffset = Number.isSafeInteger(message.offset) && message.offset >= 0 ? message.offset : 0;
-        const requestIndex = downloadRequestCount.value++;
-        send({
-          type: 'sftp_download_start', requestId, filename: name(path), size: data.length,
-          offset: startOffset, mtime,
-        });
-        if (options.dropDownloadAt === requestIndex) {
-          const half = startOffset + Math.max(1, Math.floor((data.length - startOffset) / 2));
-          if (half > startOffset) ws.send(data.subarray(startOffset, half));
-          send({ type: 'sftp_download_progress', requestId, loaded: Math.max(startOffset, half), total: data.length });
-          setTimeout(() => { void ws.close({ code: 1011, reason: 'network drop' }); }, 10);
-          return;
-        }
-        if (startOffset < data.length) ws.send(data.subarray(startOffset));
-        send({
-          type: 'sftp_download_progress', requestId, loaded: data.length, total: data.length,
-        });
-        send({ type: 'sftp_download_done', requestId, filename: name(path), size: data.length });
+      if (type === 'sftp_download_cancel') {
+        pendingDownloads.get(requestId)?.cancel();
       }
     });
   });
   await page.goto('/');
   await page.locator('#rail-files').click();
   return {
-    hosts, calls, sshSockets, sftpSockets, downloaded, uploaded, uploadedFiles, uploadStats,
+    hosts, calls, sshSockets, sftpSockets, nativeDownloads, pendingDownloads, uploaded, uploadedFiles, uploadStats,
     directories, textFiles, downloadContents, downloadMtimes,
   };
 }

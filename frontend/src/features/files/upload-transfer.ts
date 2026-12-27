@@ -31,11 +31,9 @@ export class UploadTransfer {
   }
 
   stateCancelling(): boolean | null {
-    return this.uploadState ? this.uploadState.cancelling : null;
-  }
-
-  folderCancelling(): boolean {
-    return Boolean(this.folderUpload?.cancelling);
+    if (this.uploadState) return this.uploadState.cancelling;
+    if (this.folderUpload) return this.folderUpload.cancelling;
+    return null;
   }
 
   isEndSent(): boolean {

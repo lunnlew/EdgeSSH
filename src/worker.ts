@@ -14,6 +14,7 @@ import { auditRoute } from './accounts/audit';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
 import { clientAddress, issueSessionTicket } from './backend/session-ticket';
+import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
 
 export { SSHSessionDO };
 
@@ -70,6 +71,32 @@ async function sftpUpgrade(request: Request, env: Env, accountId: string): Promi
     method: 'GET',
     headers,
   }));
+  if (response.status === 401) return jsonError('Invalid SFTP attachment token', 401);
+  return response;
+}
+
+async function sftpDownload(request: Request, env: Env, accountId: string): Promise<Response> {
+  if (request.method !== 'GET') return jsonError('Method not allowed', 405);
+  const url = new URL(request.url);
+  const sessionId = url.searchParams.get('session');
+  const token = url.searchParams.get('token');
+  const path = url.searchParams.get('path') ?? '';
+  const requestId = url.searchParams.get('requestId') ?? '';
+  const kind = url.searchParams.get('kind');
+  if (!sessionId || !token) return jsonError('Missing SFTP attachment authorization', 401);
+  if (!path || !DOWNLOAD_REQUEST_ID_PATTERN.test(requestId) || (kind !== 'file' && kind !== 'folder')) {
+    return jsonError('Invalid download request', 400);
+  }
+  let id: DurableObjectId;
+  try { id = env.SSH_SESSIONS.idFromString(sessionId); } catch { return jsonError('Invalid session identifier', 401); }
+  const headers = new Headers();
+  headers.set('x-account-id', accountId);
+  headers.set('x-sftp-attach-token', token);
+  const internal = new URL('https://session.internal/sftp-download');
+  internal.searchParams.set('path', path);
+  internal.searchParams.set('requestId', requestId);
+  internal.searchParams.set('kind', kind);
+  const response = await env.SSH_SESSIONS.get(id).fetch(new Request(internal, { method: 'GET', headers }));
   if (response.status === 401) return jsonError('Invalid SFTP attachment token', 401);
   return response;
 }
@@ -151,6 +178,10 @@ export default {
       if (url.pathname === '/api/sftp') {
         if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
         return corsResponse(await sftpUpgrade(request, env, account!.id));
+      }
+      if (url.pathname === '/api/sftp-download') {
+        if (request.method !== 'GET') return jsonError('Method not allowed', 405);
+        return await sftpDownload(request, env, account!.id);
       }
       if (url.pathname === '/api/processes') {
         if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));

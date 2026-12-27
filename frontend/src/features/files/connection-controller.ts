@@ -138,6 +138,25 @@ export class FileConnectionController {
     return this.socket?.readyState === WebSocket.OPEN;
   }
 
+  /** 由 SFTP 附着地址派生同源下载接口，浏览器直接流式保存响应。 */
+  nativeDownloadUrl(kind: 'file' | 'folder', path: string, requestId: string): string | null {
+    if (!this.url) return null;
+    let target: URL;
+    try {
+      target = new URL(this.url, window.location.href);
+    } catch {
+      return null;
+    }
+    target.protocol = target.protocol === 'wss:' ? 'https:' : target.protocol === 'ws:' ? 'http:' : target.protocol;
+    target.pathname = '/api/sftp-download';
+    target.hash = '';
+    for (const key of ['kind', 'path', 'requestId']) target.searchParams.delete(key);
+    target.searchParams.set('kind', kind);
+    target.searchParams.set('path', path);
+    target.searchParams.set('requestId', requestId);
+    return target.href;
+  }
+
   private isCurrent(socket: WebSocket, generation: number): boolean {
     return this.socket === socket && this.currentGeneration === generation;
   }

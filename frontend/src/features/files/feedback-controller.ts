@@ -41,6 +41,7 @@ export class FileFeedbackController {
   private readonly clearNotice: () => void;
   private readonly updateControls: () => void;
   private statusCopy: LocalizedText = DISCONNECTED;
+  private readonly downloadFrames = new Set<HTMLIFrameElement>();
 
   constructor(deps: FileFeedbackDeps) {
     this.elements = deps.elements;
@@ -69,7 +70,13 @@ export class FileFeedbackController {
     this.updateProgressLanguage();
   }
 
+  private closeDownloads(): void {
+    for (const frame of this.downloadFrames) frame.remove();
+    this.downloadFrames.clear();
+  }
+
   showDisconnected(channelLost = false, detail?: LocalizedText): void {
+    this.closeDownloads();
     this.hideProgress();
     if (channelLost) this.setStatus(detail ?? DISCONNECTED_CHANNEL);
     else this.updateStatusText(DISCONNECTED);
@@ -122,16 +129,14 @@ export class FileFeedbackController {
     delete this.elements.progress.dataset.name;
   }
 
-  saveBlob(blob: Blob, name: string): void {
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = name;
-    link.hidden = true;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  /** 让浏览器直接处理 HTTP 下载响应流，不在页面内存中保存文件内容。 */
+  openDownload(url: string): void {
+    this.closeDownloads();
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.src = url;
+    this.downloadFrames.add(frame);
+    document.body.append(frame);
   }
 
   localize(copy: LocalizedText): string {

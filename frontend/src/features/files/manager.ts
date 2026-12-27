@@ -80,7 +80,7 @@ export class FileManager {
       onSocketError: () => this.feedback.showError(this.feedback.localize({ zh: '文件服务连接失败。', en: 'The file service connection failed.' })),
       onInvalidAddress: () => this.feedback.showError(this.feedback.localize({ zh: '文件传输地址无效。', en: 'The file transfer address is invalid.' })),
       onSocketClosed: (event, keepTransfers, willReconnect) => this.handleSocketClosed(event, keepTransfers, willReconnect),
-      isTransferActive: () => this.transfer.hasActiveTransfers(),
+      isTransferActive: () => this.transfer.hasResumableTransfers(),
       onReconnectScheduled: (resuming) => this.handleReconnectScheduled(resuming),
       onReconnectGiveUp: () => this.handleReconnectGiveUp(),
     });
@@ -150,7 +150,8 @@ export class FileManager {
       showProgress: (operation, name, percent) => this.feedback.showProgress(operation, name, percent),
       hideProgress: () => this.feedback.hideProgress(),
       updateProgressLanguage: () => this.feedback.updateProgressLanguage(),
-      saveBlob: (blob, name) => this.feedback.saveBlob(blob, name),
+      downloadUrl: (kind, path, requestId) => this.connection.nativeDownloadUrl(kind, path, requestId),
+      openDownload: (url) => this.feedback.openDownload(url),
       completeEditorSave: (mtime) => this.editorSession.completeSave(mtime),
       abortEditorSave: () => this.editorSession.handleTransferAborted(),
       handleEditorSaveError: (conflict, fromAutosave, serverMessage) => this.editorSession.handleSaveError(conflict, fromAutosave, serverMessage),
@@ -270,6 +271,7 @@ export class FileManager {
 
   private handleSocketClosed(event: CloseEvent, keepTransfers: boolean, willReconnect: boolean): void {
     this.ready = false;
+    this.transfer.abortDownload();
     if (!keepTransfers) this.transfer.abort(false);
     this.requests.clear();
     this.editorSession.resetRequests();

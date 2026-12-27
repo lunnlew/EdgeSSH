@@ -1,6 +1,5 @@
 import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import type { LocalizedText, SFTPEntry } from './model';
-import type { ZipWriter } from './zip';
 
 /** 上传来源：本地文件或编辑器里的文本内容。 */
 export interface UploadSource {
@@ -35,15 +34,16 @@ export interface UploadState {
   cancelSent: boolean;
 }
 
+/** 浏览器原生下载状态：字节由 HTTP 响应直接写入磁盘，前端只跟踪进度与取消。 */
 export interface DownloadState {
   generation: number;
   requestId: string;
   path: string;
+  /** 进度与状态显示名；目录下载为 `<目录名>.zip`。 */
   name: string;
+  /** 目录下载的根目录名；文件下载为 null。 */
+  folderRoot: string | null;
   expectedSize: number | null;
-  mtime: number | null;
-  received: number;
-  chunks: ArrayBuffer[];
   started: boolean;
   cancelling: boolean;
   cancelSent: boolean;
@@ -71,32 +71,6 @@ export interface FolderUploadState {
   totalSize: number;
 }
 
-export interface FolderDownloadEntry {
-  relative: string;
-  remotePath: string;
-  size: number;
-  mtime: number | null;
-}
-
-export interface FolderDownloadState {
-  generation: number;
-  rootName: string;
-  zip: ZipWriter;
-  scanQueue: Array<{ remotePath: string; relative: string; depth: number }>;
-  pendingList: string | null;
-  directories: string[];
-  files: FolderDownloadEntry[];
-  fileIndex: number;
-  entryCount: number;
-  skipped: number;
-  totalSize: number;
-  completedBytes: number;
-  prepared: boolean;
-  cancelling: boolean;
-}
-
-export type TransferBinaryData = ArrayBuffer | ArrayBufferView | Blob;
-
 export interface FileTransferDeps {
   localize(copy: LocalizedText): string;
   confirmAction(message: string): boolean | Promise<boolean>;
@@ -121,7 +95,8 @@ export interface FileTransferDeps {
   showProgress(operation: 'upload' | 'download', name: string, percent: number): void;
   hideProgress(): void;
   updateProgressLanguage(): void;
-  saveBlob(blob: Blob, name: string): void;
+  downloadUrl(kind: 'file' | 'folder', path: string, requestId: string): string | null;
+  openDownload(url: string): void;
   completeEditorSave(mtime: number | null): void;
   abortEditorSave(): void;
   handleEditorSaveError(conflict: boolean, fromAutosave: boolean, serverMessage: string): void;

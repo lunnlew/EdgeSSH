@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { crc32 } from '../../src/backend/zip-stream.ts';
 import { connectFiles, fileFixture } from './file-fixture';
 
 async function chooseFolder(page: Page, entries: Array<{ name: string; relative: string; content?: string; size?: number }>) {
@@ -25,30 +26,44 @@ interface ParsedZipEntry {
 }
 
 function parseZip(buf: Buffer): ParsedZipEntry[] {
-  const entries: ParsedZipEntry[] = [];
-  let offset = 0;
-  while (offset + 4 <= buf.length) {
-    const signature = buf.readUInt32LE(offset);
-    if (signature === 0x02014b50) break;
-    expect(signature).toBe(0x04034b50);
-    const flags = buf.readUInt16LE(offset + 6);
-    const method = buf.readUInt16LE(offset + 8);
-    const crc = buf.readUInt32LE(offset + 14);
-    const compressed = buf.readUInt32LE(offset + 18);
-    const uncompressed = buf.readUInt32LE(offset + 22);
-    const nameLength = buf.readUInt16LE(offset + 26);
-    const extraLength = buf.readUInt16LE(offset + 28);
-    const name = buf.subarray(offset + 30, offset + 30 + nameLength).toString('utf8');
-    const dataStart = offset + 30 + nameLength + extraLength;
-    const data = buf.subarray(dataStart, dataStart + compressed);
-    entries.push({ name, data, flags, method, crc, directory: name.endsWith('/') });
-    expect(compressed).toBe(uncompressed);
-    offset = dataStart + compressed;
-  }
-  // End of central directory follows the entries; check basic structure.
   const endOffset = buf.length - 22;
   expect(buf.readUInt32LE(endOffset)).toBe(0x06054b50);
-  expect(buf.readUInt16LE(endOffset + 10)).toBe(entries.length);
+  const count = buf.readUInt16LE(endOffset + 10);
+  const centralSize = buf.readUInt32LE(endOffset + 12);
+  const centralOffset = buf.readUInt32LE(endOffset + 16);
+  const entries: ParsedZipEntry[] = [];
+  let offset = centralOffset;
+  for (let index = 0; index < count; index++) {
+    expect(buf.readUInt32LE(offset)).toBe(0x02014b50);
+    const flags = buf.readUInt16LE(offset + 8);
+    const method = buf.readUInt16LE(offset + 10);
+    const crc = buf.readUInt32LE(offset + 16);
+    const compressed = buf.readUInt32LE(offset + 20);
+    const uncompressed = buf.readUInt32LE(offset + 24);
+    const nameLength = buf.readUInt16LE(offset + 28);
+    const extraLength = buf.readUInt16LE(offset + 30);
+    const commentLength = buf.readUInt16LE(offset + 32);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
+    expect(compressed).toBe(uncompressed);
+    expect(buf.readUInt32LE(localOffset)).toBe(0x04034b50);
+    expect(buf.readUInt16LE(localOffset + 6)).toBe(flags);
+    expect(buf.readUInt16LE(localOffset + 8)).toBe(method);
+    const localNameLength = buf.readUInt16LE(localOffset + 26);
+    const localExtraLength = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const data = buf.subarray(dataStart, dataStart + compressed);
+    if ((flags & 0x0008) !== 0) {
+      const descriptor = dataStart + compressed;
+      expect(buf.readUInt32LE(descriptor)).toBe(0x08074b50);
+      expect(buf.readUInt32LE(descriptor + 4)).toBe(crc);
+      expect(buf.readUInt32LE(descriptor + 8)).toBe(compressed);
+      expect(buf.readUInt32LE(descriptor + 12)).toBe(compressed);
+    }
+    entries.push({ name, data, flags, method, crc, directory: name.endsWith('/') });
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  expect(offset - centralOffset).toBe(centralSize);
   return entries;
 }
 
@@ -192,27 +207,26 @@ test('网页下载目录打包为 ZIP，保留空目录并跳过符号链接', a
     'deploy-dir/app.conf',
     'deploy-dir/releases/v1.log',
   ]);
-  for (const entry of entries) {
-    expect(entry.flags & 0x0800).toBe(0x0800);
-    expect(entry.method).toBe(0);
-  }
+  expect(entries.map((entry) => [entry.flags, entry.method])).toEqual([
+    [0x0800, 0], [0x0800, 0], [0x0800, 0], [0x0808, 0], [0x0808, 0],
+  ]);
   expect(entries[0].directory).toBe(true);
   expect(entries[1].directory).toBe(true);
   expect(entries[2].directory).toBe(true);
   expect(entries[3].data.equals(appContent)).toBe(true);
   expect(entries[4].data.equals(logContent)).toBe(true);
-  const requests = fixture.downloaded.map((request) => [request.path, request.expectedSize, request.expectedMtime]);
-  expect(requests).toEqual([
-    ['/root/deploy-dir/app.conf', 64, 1_790_100_000],
-    ['/root/deploy-dir/releases/v1.log', 128, 1_790_100_000],
-  ]);
+  expect(entries[3].crc).toBe(crc32(appContent));
+  expect(entries[4].crc).toBe(crc32(logContent));
+  expect(fixture.nativeDownloads.map((item) => [item.kind, item.path])).toEqual([['folder', '/root/deploy-dir']]);
+  expect(fixture.nativeDownloads[0].requestId).toMatch(/^[A-Za-z0-9._:-]{1,64}$/);
+  expect(fixture.calls.filter((call) => call.type === 'sftp_download')).toHaveLength(0);
   await expect(page.locator('#file-manager-status')).toContainText('已下载目录 deploy-dir');
   await expect(page.locator('#file-manager-progress')).toBeHidden();
 });
 
-test('网页目录下载中途断线后自动重连续传当前文件并完成 ZIP', async ({ page }) => {
+test('网页目录下载走服务端流式 ZIP，不经过浏览器分块协议', async ({ page }) => {
   test.setTimeout(30_000);
-  const fixture = await fileFixture(page, { dropDownloadAt: 0 });
+  const fixture = await fileFixture(page, { holdDownload: true });
   const base = fixture.directories.get('/root')![2];
   const content = Buffer.alloc(150_000);
   for (let index = 0; index < content.length; index++) content[index] = index % 251;
@@ -222,21 +236,20 @@ test('网页目录下载中途断线后自动重连续传当前文件并完成 Z
   fixture.downloadMtimes.set('/root/big-dir/chunk.bin', 1_790_100_000);
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'big-dir', exact: true }).click();
-  const downloading = page.waitForEvent('download');
+  await expect(page.locator('#file-download')).toBeEnabled();
   await page.locator('#file-download').click();
-  await expect.poll(() => fixture.sftpSockets.length, { timeout: 10_000 }).toBe(2);
-  const download = await downloading;
-  const entries = parseZip(await (await import('node:fs/promises')).readFile(await download.path()));
-  expect(entries.map((entry) => entry.name)).toEqual(['big-dir/', 'big-dir/chunk.bin']);
-  expect(entries[1].data.equals(content)).toBe(true);
-  const requests = fixture.downloaded.map((request) => [request.path, request.offset]);
-  expect(requests).toEqual([
-    ['/root/big-dir/chunk.bin', 0],
-    ['/root/big-dir/chunk.bin', 75_000],
-  ]);
-  expect(fixture.downloaded[1].expectedSize).toBe(content.length);
-  expect(fixture.downloaded[1].expectedMtime).toBe(1_790_100_000);
-  await expect(page.locator('#file-manager-status')).toContainText('已下载目录 big-dir');
+  await expect.poll(() => fixture.nativeDownloads.length).toBe(1);
+  const record = fixture.nativeDownloads[0];
+  expect(record.kind).toBe('folder');
+  expect(record.path).toBe('/root/big-dir');
+  await expect(page.locator('#file-manager-progress')).toBeVisible();
+  await page.locator('#file-manager-progress-cancel').click();
+  await expect(page.locator('#file-manager-status')).toContainText('已取消下载目录 big-dir');
+  await expect(page.locator('#file-manager-progress')).toBeHidden();
+  const cancel = fixture.calls.find((call) => call.type === 'sftp_download_cancel');
+  expect(cancel).toBeDefined();
+  expect(cancel.requestId).toBe(record.requestId);
+  expect(fixture.calls.filter((call) => call.type === 'sftp_download')).toHaveLength(0);
 });
 
 test('网页上传目录中途断线后续传当前文件并继续剩余文件', async ({ page }) => {

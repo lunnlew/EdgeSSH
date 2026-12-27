@@ -1,6 +1,6 @@
 import { SSH_MSG_CHANNEL_SUCCESS } from '../types';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
-import { SFTPHandler } from './sftp-handler';
+import { SFTPHandler, type DownloadStreamResult } from './sftp-handler';
 import type { SftpServerMessage } from '../shared/protocol';
 
 interface PendingChannelOpen {
@@ -129,6 +129,19 @@ export class SftpController {
       return;
     }
     await this.queueTask(operation, requestId, () => this.handleControl(value));
+  }
+
+  /** 浏览器原生下载：直接向 Durable Object 的 HTTP 处理器返回字节流。 */
+  async openDownloadStream(requestId: string, kind: 'file' | 'folder', path: string): Promise<DownloadStreamResult> {
+    const handler = this.handler;
+    if (!handler || !handler.isReady()) {
+      const message = 'SFTP is not ready';
+      this.sendError('download', message, requestId);
+      throw new Error(message);
+    }
+    return kind === 'folder'
+      ? handler.openFolderDownloadStream(requestId, path)
+      : handler.openDownloadStream(requestId, path);
   }
 
   async handleControl(value: Record<string, unknown>): Promise<void> {

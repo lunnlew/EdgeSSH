@@ -3,6 +3,7 @@ import { MAX_JUMP_HOPS, parseConnectMessage, type Env, type JumpConnectionConfig
 import { assertPublicTarget, isInternalTarget, isMeshAddress, toSocketHostname } from './security';
 import { createTicket, verifyTicket } from './security';
 import { SSHSession } from './session';
+import { DOWNLOAD_REQUEST_ID_PATTERN, downloadContentDisposition } from './download-response';
 import { SSHAuthDefectError } from '../ssh/client';
 import { SSHAuth } from '../ssh/auth';
 import { parseKeyboardInteractiveResponse, type KeyboardInteractiveChallenge } from '../ssh/auth-password';
@@ -157,6 +158,7 @@ export class SSHSessionDO implements DurableObject {
       catch { return previewError('远端端口不可达或 SSH 服务未允许 TCP 转发。', 502); }
     }
     if (url.pathname === '/sftp') return this.attachSFTP(request);
+    if (url.pathname === '/sftp-download') return this.downloadSFTP(request);
     if (url.pathname === '/processes') return this.attachProcesses(request);
     if (url.pathname !== '/connect') return Response.json({ error: 'Not found' }, { status: 404 });
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
@@ -527,6 +529,44 @@ export class SSHSessionDO implements DurableObject {
         secret.fill(0);
       }
     });
+  }
+
+  /** 浏览器原生下载：校验附着令牌与账号后，把 SFTP 读取流直接作为 HTTP 响应返回。 */
+  private async downloadSFTP(request: Request): Promise<Response> {
+    if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405 });
+    const token = request.headers.get('x-sftp-attach-token');
+    if (!token || !ATTACH_TOKEN_PATTERN.test(token)) {
+      return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
+    }
+    const attach = this.sftpAttachTokens.get(token);
+    if (!attach || attach.mainWebSocket.readyState !== WebSocket.OPEN) {
+      if (attach) this.deleteSFTPAttachToken(token, attach);
+      return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
+    }
+    if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
+    const url = new URL(request.url);
+    const path = url.searchParams.get('path') ?? '';
+    const requestId = url.searchParams.get('requestId') ?? '';
+    const kind = url.searchParams.get('kind');
+    if (!path || !DOWNLOAD_REQUEST_ID_PATTERN.test(requestId) || (kind !== 'file' && kind !== 'folder')) {
+      return Response.json({ error: 'Invalid download request' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    try {
+      const download = await attach.session.openDownloadStream(requestId, kind, path);
+      const headers = new Headers({
+        'Content-Type': kind === 'folder' ? 'application/zip' : 'application/octet-stream',
+        'Content-Disposition': downloadContentDisposition(download.filename),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      if (download.size !== null) headers.set('Content-Length', String(download.size));
+      return new Response(download.stream, { status: 200, headers });
+    } catch (error) {
+      return Response.json(
+        { error: error instanceof Error ? error.message : 'Download failed' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
   }
 
   private attachSFTP(request: Request): Response {

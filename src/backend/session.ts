@@ -25,6 +25,7 @@ import {
 } from '../ssh/auth-password';
 import { SSHChannel } from '../ssh/channel';
 import { SftpController } from './sftp-controller';
+import type { DownloadStreamResult } from './sftp-handler';
 import { ProcessController } from './process-controller';
 import { base64Bytes, readSSHString, readUint32 } from '../ssh/utils';
 import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';
@@ -715,6 +716,10 @@ export class SSHSession {
 
   async handleSFTPClientMessage(message: string | ArrayBuffer): Promise<void> {
     await this.sftp.handleClientMessage(message);
+  }
+
+  openDownloadStream(requestId: string, kind: 'file' | 'folder', path: string): Promise<DownloadStreamResult> {
+    return this.sftp.openDownloadStream(requestId, kind, path);
   }
 
   private queueInput(data: Uint8Array): void {

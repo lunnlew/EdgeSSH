@@ -10,6 +10,7 @@ import {
   type SFTPDirEntry,
 } from '../ssh/sftp';
 import { TextFileError, assertTextFileSize, TextFileDecoder } from './text-file';
+import { zipArchiveChunks, zipArchiveSize, type ZipStreamEntry } from './zip-stream';
 import type { SftpListEntry, SftpServerMessage } from '../shared/protocol';
 
 const MAX_PATH_BYTES = 4096;
@@ -62,6 +63,21 @@ export interface UploadResumeOptions {
 interface DownloadState {
   requestId: string;
   cancelled: boolean;
+  onCancel?: () => void;
+}
+
+interface FolderZipFile {
+  relative: string;
+  remotePath: string;
+  size: number;
+  mtime: number | null;
+}
+
+export interface DownloadStreamResult {
+  stream: ReadableStream<Uint8Array>;
+  filename: string;
+  size: number | null;
+  mtime: number | null;
 }
 
 /** 打开时的远端 mtime 已变；拒绝写入，由前端提示用户决定是否覆盖。 */
@@ -235,8 +251,272 @@ export class SFTPHandler {
     }
   }
 
+  /** 为浏览器原生 HTTP 下载打开单文件字节流；进度与取消仍通过现有 SFTP WebSocket 通道同步。 */
+  async openDownloadStream(requestId: string, path: string): Promise<DownloadStreamResult> {
+    const download: DownloadState = { requestId, cancelled: false };
+    let handle: Uint8Array | null = null;
+    let started = false;
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      if (this.activeDownload) throw new Error('Another download is already in progress');
+      this.activeDownload = download;
+      const attrs = await this.client.stat(path);
+      this.assertDownloadActive(download);
+      const kind = getSFTPFileKind(attrs);
+      if (kind !== 'file' && kind !== 'unknown') throw new Error('Remote download path is not a regular file');
+      const size = this.safeSize(attrs);
+      if (size !== null && size > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
+      handle = await this.client.openFile(path, SFTP_OPEN_FLAGS.READ);
+      this.assertDownloadActive(download);
+      const filename = path.split('/').filter(Boolean).pop() || 'download';
+      const mtime = typeof attrs.mtime === 'number' ? attrs.mtime : null;
+      this.sendJSON({
+        type: 'sftp_download_start', requestId, filename, offset: 0,
+        ...(size === null ? {} : { size }),
+        ...(mtime === null ? {} : { mtime }),
+      });
+      started = true;
+      return {
+        filename, size, mtime,
+        stream: this.createDownloadStream(download, filename, size === null ? null : size, this.readFileChunks(handle, 0, size, () => this.assertDownloadActive(download)), {
+          close: async () => {
+            if (handle) {
+              const current = handle;
+              handle = null;
+              await this.client.closeHandle(current).catch(() => undefined);
+            }
+            if (this.activeDownload === download) this.activeDownload = null;
+          },
+        }),
+      };
+    } catch (error) {
+      if (handle) await this.client.closeHandle(handle).catch(() => undefined);
+      if (this.activeDownload === download) this.activeDownload = null;
+      if (!started) {
+        if (download.cancelled) this.sendJSON({ type: 'sftp_download_cancelled', requestId });
+        else this.reportError('download', error, requestId);
+      }
+      throw error;
+    }
+  }
+
+  /** 服务端递归扫描目录并流式生成不压缩 ZIP；浏览器只接收最终响应流。 */
+  async openFolderDownloadStream(requestId: string, path: string): Promise<DownloadStreamResult> {
+    const download: DownloadState = { requestId, cancelled: false };
+    let started = false;
+    try {
+      this.assertReady();
+      this.validatePath(path);
+      if (this.activeDownload) throw new Error('Another download is already in progress');
+      this.activeDownload = download;
+      const folder = await this.scanFolderZip(path, () => this.assertDownloadActive(download));
+      const entries: ZipStreamEntry[] = [
+        { name: `${folder.rootName}/`, size: 0, directory: true },
+        ...folder.directories.map((relative): ZipStreamEntry => ({
+          name: `${folder.rootName}/${relative}/`, size: 0, directory: true,
+        })),
+        ...folder.files.map((file): ZipStreamEntry => ({
+          name: `${folder.rootName}/${file.relative}`,
+          mtime: file.mtime,
+          size: file.size,
+          open: () => this.readRemoteFile(file.remotePath, file.size, () => this.assertDownloadActive(download)),
+        })),
+      ];
+      const zipSize = zipArchiveSize(entries);
+      const filename = `${folder.rootName}.zip`;
+      this.sendJSON({ type: 'sftp_download_start', requestId, filename, offset: 0, size: zipSize });
+      started = true;
+      const chunks = zipArchiveChunks(entries, { assertActive: () => this.assertDownloadActive(download) });
+      return {
+        filename, size: zipSize, mtime: null,
+        stream: this.createDownloadStream(download, filename, zipSize, chunks, {
+          close: async () => {
+            if (this.activeDownload === download) this.activeDownload = null;
+          },
+        }),
+      };
+    } catch (error) {
+      if (this.activeDownload === download) this.activeDownload = null;
+      if (!started) {
+        if (download.cancelled) this.sendJSON({ type: 'sftp_download_cancelled', requestId });
+        else this.reportError('download', error, requestId);
+      }
+      throw error;
+    }
+  }
+
+  /** 把已校验的读块序列接到 HTTP Response 流上，并负责完成/取消/错误通知与句柄释放。 */
+  private createDownloadStream(
+    download: DownloadState,
+    filename: string,
+    size: number | null,
+    chunks: AsyncGenerator<Uint8Array, void, void>,
+    cleanup: { close: () => Promise<void> },
+  ): ReadableStream<Uint8Array> {
+    let closed = false;
+    let finished = false;
+    let emitted = 0;
+    let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      await cleanup.close();
+    };
+    const notifyCancelled = (): void => {
+      if (finished) return;
+      finished = true;
+      this.sendJSON({ type: 'sftp_download_cancelled', requestId: download.requestId });
+    };
+    download.onCancel = () => {
+      notifyCancelled();
+      void close();
+      try { controllerRef?.error(new Error('Download cancelled')); } catch { /* stream is already closed */ }
+    };
+    return new ReadableStream<Uint8Array>({
+      start: (controller) => { controllerRef = controller; },
+      pull: async (controller) => {
+        controllerRef = controller;
+        if (download.cancelled || finished) {
+          try { controller.error(new Error('Download cancelled')); } catch { /* ignore */ }
+          return;
+        }
+        try {
+          const { value, done } = await chunks.next();
+          if (finished) return;
+          if (done) {
+            if (size !== null && emitted !== size) throw new Error('File changed or was truncated while reading');
+            finished = true;
+            await close();
+            this.sendJSON({ type: 'sftp_download_done', requestId: download.requestId, filename, size: emitted });
+            controller.close();
+            return;
+          }
+          emitted += value.length;
+          if (size === null && emitted > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
+          this.sendJSON(size === null
+            ? { type: 'sftp_download_progress', requestId: download.requestId, loaded: emitted }
+            : { type: 'sftp_download_progress', requestId: download.requestId, loaded: emitted, total: size });
+          controller.enqueue(value);
+        } catch (error) {
+          if (finished) return;
+          finished = true;
+          await close();
+          if (download.cancelled) {
+            this.sendJSON({ type: 'sftp_download_cancelled', requestId: download.requestId });
+          } else {
+            this.reportError('download', error, download.requestId);
+          }
+          try { controller.error(error instanceof Error ? error : new Error(String(error))); } catch { /* ignore */ }
+        }
+      },
+      cancel: async () => {
+        download.cancelled = true;
+        notifyCancelled();
+        await close();
+      },
+    });
+  }
+
   cancelDownload(requestId: string): void {
-    if (this.activeDownload?.requestId === requestId) this.activeDownload.cancelled = true;
+    const download = this.activeDownload;
+    if (!download || download.requestId !== requestId || download.cancelled) return;
+    download.cancelled = true;
+    download.onCancel?.();
+  }
+
+  private async scanFolderZip(
+    path: string,
+    assertActive: () => void,
+  ): Promise<{ rootName: string; directories: string[]; files: FolderZipFile[] }> {
+    const target = path.replace(/\/+$/, '') || '/';
+    const segments = target.split('/').filter(Boolean);
+    if (segments.some((segment) => segment === '.' || segment === '..')) throw new Error('Invalid remote folder path');
+    const rootName = segments[segments.length - 1];
+    if (!rootName || rootName.includes('\\') || /[\x00-\x1f/]/.test(rootName)) throw new Error('The folder name is invalid.');
+    const rootAttrs = await this.client.lstat(target);
+    assertActive();
+    if (getSFTPFileKind(rootAttrs) !== 'directory') throw new Error('Remote folder download requires a directory');
+    const encoder = new TextEncoder();
+    const directories: string[] = [];
+    const files: FolderZipFile[] = [];
+    let entryCount = 0;
+    let totalSize = 0;
+    const walk = async (directoryPath: string, relative: string, depth: number): Promise<void> => {
+      assertActive();
+      const handle = await this.client.openDir(directoryPath);
+      try {
+        for (;;) {
+          const batch = await this.client.readDir(handle);
+          assertActive();
+          if (batch === null || batch.length === 0) break;
+          for (const entry of batch) {
+            if (entry.filename === '.' || entry.filename === '..') continue;
+            const nameBytes = encoder.encode(entry.filename).length;
+            if (nameBytes < 1 || nameBytes > MAX_FILENAME_BYTES || entry.filename.includes('\0')
+              || entry.filename.includes('/') || entry.filename.includes('\\')) {
+              throw new Error('The remote directory contains an invalid filename; it cannot be downloaded as a ZIP.');
+            }
+            if (++entryCount > MAX_RMTREE_ENTRIES) {
+              throw new Error('The remote folder contains more than 10000 entries; refusing to build the ZIP.');
+            }
+            const childRelative = relative ? `${relative}/${entry.filename}` : entry.filename;
+            const childPath = directoryPath.endsWith('/') ? `${directoryPath}${entry.filename}` : `${directoryPath}/${entry.filename}`;
+            this.validatePath(childPath);
+            const kind = getSFTPFileKind(entry.attrs);
+            if (kind === 'directory') {
+              const childDepth = depth + 1;
+              if (childDepth > MAX_RMTREE_DEPTH) {
+                throw new Error('The remote folder tree is deeper than 64 levels and cannot be downloaded as a ZIP.');
+              }
+              directories.push(childRelative);
+              await walk(childPath, childRelative, childDepth);
+            } else if (kind === 'file') {
+              const size = this.safeSize(entry.attrs);
+              if (size === null) throw new Error('The remote file size is invalid; it cannot be downloaded as a ZIP.');
+              if (size > MAX_DOWNLOAD_SIZE) {
+                throw new Error('The folder contains a file larger than 64 MiB; it cannot be downloaded as a ZIP.');
+              }
+              totalSize += size;
+              if (totalSize > MAX_DOWNLOAD_SIZE) {
+                throw new Error('The folder exceeds the 64 MiB download limit and cannot be downloaded as a ZIP.');
+              }
+              files.push({
+                relative: childRelative,
+                remotePath: childPath,
+                size,
+                mtime: typeof entry.attrs.mtime === 'number' ? entry.attrs.mtime : null,
+              });
+            }
+          }
+        }
+      } finally {
+        await this.client.closeHandle(handle).catch(() => undefined);
+      }
+    };
+    await walk(target, '', 0);
+    directories.sort((left, right) => {
+      const leftDepth = left.split('/').length;
+      const rightDepth = right.split('/').length;
+      return leftDepth - rightDepth || (left < right ? -1 : left > right ? 1 : 0);
+    });
+    files.sort((left, right) => (left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0));
+    return { rootName, directories, files };
+  }
+
+  private async *readRemoteFile(
+    path: string,
+    size: number,
+    assertActive: () => void,
+  ): AsyncGenerator<Uint8Array, void, void> {
+    this.validatePath(path);
+    const handle = await this.client.openFile(path, SFTP_OPEN_FLAGS.READ);
+    try {
+      assertActive();
+      yield* this.readFileChunks(handle, 0, size, assertActive);
+    } finally {
+      await this.client.closeHandle(handle).catch(() => undefined);
+    }
   }
 
   /**

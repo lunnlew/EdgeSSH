@@ -42,51 +42,20 @@ test('上传中断后 SFTP 自动重连并从服务端已落盘偏移续传', as
   await expect(page.locator('.files-list')).toContainText('resume.bin');
 });
 
-test('下载中断后 SFTP 自动重连并按已收字节偏移续传，最终文件完整', async ({ page }) => {
+test('浏览器原生下载不随 SFTP 断线续传，重连后需重新发起', async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdDownload: true });
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).click();
   await expect(page.locator('#file-download')).toBeEnabled();
   await page.locator('#file-download').click();
-  await expect.poll(() => fixture.downloaded.length).toBe(1);
-  const first = fixture.downloaded[0];
-  expect(first.offset ?? 0).toBe(0);
-  const content = 'hello files\n';
-  const mtime = 1_790_100_000;
-  fixture.sftpSockets[0].send(JSON.stringify({
-    type: 'sftp_download_start', requestId: first.requestId, filename: 'README.md',
-    size: content.length, offset: 0, mtime,
-  }));
-  await fixture.sftpSockets[0].send(Buffer.from(content.slice(0, 5)));
-  fixture.sftpSockets[0].send(JSON.stringify({
-    type: 'sftp_download_progress', requestId: first.requestId, loaded: 5, total: content.length,
-  }));
-  await fixture.sftpSockets[0].close({ code: 1011, reason: 'network drop' });
-
-  await expect.poll(() => fixture.sftpSockets.length, { timeout: 10_000 }).toBe(2);
-  await expect.poll(() => fixture.downloaded.length).toBe(2);
-  const resumed = fixture.downloaded[1];
-  expect(resumed.requestId).toBe(first.requestId);
-  expect(resumed.offset).toBe(5);
-  expect(resumed.expectedSize).toBe(content.length);
-  expect(resumed.expectedMtime).toBe(mtime);
-
-  fixture.sftpSockets[1].send(JSON.stringify({
-    type: 'sftp_download_start', requestId: resumed.requestId, filename: 'README.md',
-    size: content.length, offset: 5, mtime,
-  }));
-  await fixture.sftpSockets[1].send(Buffer.from(content.slice(5)));
-  fixture.sftpSockets[1].send(JSON.stringify({
-    type: 'sftp_download_progress', requestId: resumed.requestId, loaded: content.length, total: content.length,
-  }));
-  const downloading = page.waitForEvent('download');
-  fixture.sftpSockets[1].send(JSON.stringify({
-    type: 'sftp_download_done', requestId: resumed.requestId, filename: 'README.md', size: content.length,
-  }));
-  const download = await downloading;
-  expect(download.suggestedFilename()).toBe('README.md');
-  expect(await readFile((await download.path())!, 'utf8')).toBe(content);
-  await expect(page.locator('#file-manager-status')).toContainText('已下载 README.md');
+  await expect.poll(() => fixture.nativeDownloads.length).toBe(1);
+  await expect(page.locator('#file-manager-progress')).toBeVisible();
+  fixture.sftpSockets[0].close({ code: 1011, reason: 'network drop' });
+  await expect(page.locator('#file-manager-error')).toContainText('连接中断，下载未能完成，请重新发起。', { timeout: 800 });
   await expect(page.locator('#file-manager-progress')).toBeHidden();
+  await expect.poll(() => fixture.sftpSockets.length, { timeout: 10_000 }).toBe(2);
+  expect(fixture.nativeDownloads).toHaveLength(1);
+  expect(fixture.calls.filter((call) => call.type === 'sftp_download')).toHaveLength(0);
+  fixture.pendingDownloads.forEach((pending) => pending.cancel());
 });

@@ -48,7 +48,6 @@ export class FileMessageRouter {
       return;
     }
     if (type === 'sftp_list_result') {
-      if (this.deps.transfer.handleFolderListResult(message)) return;
       this.deps.directory.handleListResult(message);
       return;
     }
@@ -134,7 +133,6 @@ export class FileMessageRouter {
   }
 
   private async handleBinary(data: Exclude<FileConnectionData, string>, generation: number): Promise<void> {
-    if (await this.deps.editorSession.handleBinary(data, generation)) return;
-    await this.deps.transfer.handleBinary(data, generation);
+    await this.deps.editorSession.handleBinary(data, generation);
   }
 }
