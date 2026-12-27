@@ -9,15 +9,11 @@ import type {
 import {
   formatBytes, formatPercent, isProcessSnapshot, processTimeSeconds, usageColor,
 } from './model';
+import { ProcessKillDialog } from './kill-dialog';
 
 // Auto-reconnect for the process monitor after an unexpected drop.
 const RECONNECT_MAX_ATTEMPTS = 3;
 const RECONNECT_DELAYS: readonly number[] = [1000, 2000, 4000];
-// Hard cap on the stdout/stderr text we render from a kill result. Backend already truncates
-// the wire payload, but the frontend keeps its own ceiling so a malformed payload cannot fill
-// the dialog / toast with megabytes of text.
-const KILL_RESULT_TEXT_LIMIT = 2048;
-
 export interface ProcessManagerElements {
   panel: HTMLElement;
   tableBody: HTMLTableSectionElement;
@@ -45,11 +41,6 @@ export interface ProcessManagerElements {
 
 type ProcessSortKey = 'pid' | 'user' | 'memoryBytes' | 'memoryPercent' | 'cpuPercent' | 'state' | 'time' | 'command';
 type SortDirection = 'ascending' | 'descending';
-
-interface PendingKillContext {
-  pid: number;
-  command: string;
-}
 
 interface ProcessManagerOptions {
   elements: ProcessManagerElements;
@@ -84,12 +75,7 @@ export class ProcessManager {
   private url: string | null = null;
   private reconnectTimer: number | null = null;
   private reconnectAttempts = 0;
-  // requestId -> pending kill request context. The backend matches by requestId, so the map is
-  // keyed that way; we keep the PID alongside so the dialog can render against the right row.
-  private readonly pendingKills = new Map<string, PendingKillContext>();
-  // pid -> requestId for the kill that is currently awaiting an SSH response. Used to dedupe
-  // accidental repeat clicks on the same row while a previous request is still in flight.
-  private readonly pendingKillsByPid = new Map<number, string>();
+  private readonly killDialog: ProcessKillDialog;
 
   constructor(options: ProcessManagerOptions) {
     this.elements = options.elements;
@@ -98,6 +84,20 @@ export class ProcessManager {
     this.onReconnect = options.onReconnect;
     this.onToast = options.onToast;
     this.onNetworkSample = options.onNetworkSample;
+    this.killDialog = new ProcessKillDialog({
+      elements: {
+        dialog: this.elements.killDialog,
+        pid: this.elements.killDialogPid,
+        command: this.elements.killDialogCommand,
+        result: this.elements.killDialogResult,
+        confirmButton: this.elements.killConfirmButton,
+      },
+      getLanguage: this.getLanguage,
+      canSend: () => this.socket?.readyState === WebSocket.OPEN,
+      send: (message) => this.send(message),
+      toast: (zh, en, kind) => this.bilingualToast(zh, en, kind),
+      render: () => this.render(),
+    });
     this.elements.panel.addEventListener('click', (event) => {
       const target = event.target as HTMLElement;
       const sortButton = target.closest<HTMLButtonElement>('[data-process-sort]');
@@ -113,7 +113,7 @@ export class ProcessManager {
         // Avoids depending on the table's column order via children.item(N), which breaks when
         // columns are added or rearranged.
         const command = killButton.title || '--';
-        this.openKillDialog(pid, command);
+        this.killDialog.open(pid, command);
         return;
       }
       const copyCell = target.closest<HTMLTableCellElement>('[data-process-copy-value]');
@@ -137,7 +137,6 @@ export class ProcessManager {
       event.preventDefault();
       void this.copyProcessValue(value, copyCell.dataset.processCopyKind as 'pid' | 'command' | undefined);
     });
-    this.bindKillDialog();
     this.render();
   }
 
@@ -195,18 +194,7 @@ export class ProcessManager {
     this.clearReconnectTimer();
     this.resetSocket();
     this.snapshot = null;
-    for (const requestId of this.pendingKills.keys()) {
-      this.pendingKillsByPid.delete(this.pendingKills.get(requestId)!.pid);
-    }
-    this.pendingKills.clear();
-    if (this.elements.killDialog.open) this.elements.killDialog.close('reject');
-    this.elements.killDialogResult.hidden = true;
-    this.elements.killDialogResult.removeAttribute('data-state');
-    this.elements.killDialogResult.textContent = '';
-    this.elements.killDialog.removeAttribute('data-state');
-    this.elements.killDialog.removeAttribute('data-request-id');
-    this.elements.killDialog.removeAttribute('data-pid');
-    this.elements.killDialog.removeAttribute('data-command');
+    this.killDialog.reset();
     this.render();
   }
 
@@ -283,202 +271,8 @@ export class ProcessManager {
     } else if (value.type === 'process_error' && typeof value.message === 'string') {
       this.showError(value.message, value.message);
     } else if (value.type === 'process_kill_result') {
-      this.handleKillResult(value);
+      this.killDialog.handleResult(value);
     }
-  }
-
-  private handleKillResult(value: Record<string, unknown>): void {
-    const requestId = typeof value.requestId === 'string' ? value.requestId : '';
-    const context = requestId ? this.pendingKills.get(requestId) : undefined;
-    if (!context) return;
-    this.pendingKills.delete(requestId);
-    this.pendingKillsByPid.delete(context.pid);
-    const result: ProcessKillResultMessage = {
-      type: 'process_kill_result',
-      pid: typeof value.pid === 'number' ? value.pid : context.pid,
-      requestId,
-      ok: value.ok === true,
-      exitStatus: typeof value.exitStatus === 'number' && Number.isFinite(value.exitStatus) ? value.exitStatus : null,
-      stdout: typeof value.stdout === 'string' ? value.stdout : '',
-      stderr: typeof value.stderr === 'string' ? value.stderr : '',
-    };
-    if (this.elements.killDialog.open && this.elements.killDialog.dataset.requestId === requestId) {
-      this.renderKillDialogResult(result);
-    } else {
-      this.toastKillResult(result);
-    }
-  }
-
-  private bindKillDialog(): void {
-    const dialog = this.elements.killDialog;
-    // Native <dialog method="dialog"> form submissions will close the dialog. We intercept the
-    // confirm button so we can flip it into a pending state, fire the WebSocket message, and
-    // keep the dialog open until the server responds.
-    this.elements.killConfirmButton.addEventListener('click', (event) => {
-      const dataset = dialog.dataset;
-      if (dataset.state === 'pending') {
-        // The user clicked again while waiting for the server; ignore the repeat.
-        event.preventDefault();
-        return;
-      }
-      if (dataset.state === 'done') {
-        // After a result, the same button acts as "Close" — let the form submit normally.
-        return;
-      }
-      const pid = Number.parseInt(dataset.pid ?? '', 10);
-      if (!Number.isSafeInteger(pid) || pid <= 0) {
-        event.preventDefault();
-        dialog.close('reject');
-        return;
-      }
-      if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-        event.preventDefault();
-        this.bilingualToast('进程监控尚未就绪，无法发送请求。', 'The process monitor is not ready yet; cannot send the request.', 'error');
-        dialog.close('reject');
-        return;
-      }
-      if (this.pendingKillsByPid.has(pid)) {
-        event.preventDefault();
-        this.bilingualToast(`PID ${pid} 的结束请求仍在处理中。`, `A kill request for PID ${pid} is already in progress.`, 'error');
-        dialog.close('reject');
-        return;
-      }
-      event.preventDefault();
-      const requestId = this.generateRequestId();
-      dataset.state = 'pending';
-      dataset.requestId = requestId;
-      this.pendingKills.set(requestId, { pid, command: dataset.command ?? '' });
-      this.pendingKillsByPid.set(pid, requestId);
-      this.setKillConfirmPending(true);
-      try {
-        this.send({ type: 'process_kill', pid, requestId });
-      } catch (error) {
-        // Synchronous failure (closed socket, etc.) — roll back and surface to the user.
-        const detail = error instanceof Error ? error.message : String(error);
-        this.pendingKills.delete(requestId);
-        this.pendingKillsByPid.delete(pid);
-        dataset.state = '';
-        delete dataset.requestId;
-        this.setKillConfirmPending(false);
-        this.bilingualToast(`无法发送结束请求：${detail}`, `Could not send the kill request: ${detail}`, 'error');
-        dialog.close('reject');
-        this.render();
-      }
-    });
-    dialog.addEventListener('close', () => {
-      const dataset = dialog.dataset;
-      const pendingRequestId = dataset.state === 'pending' ? dataset.requestId ?? '' : '';
-      // If the user dismissed the dialog while a kill was still pending, keep the request
-      // alive on the wire so the result still flows back as a toast. Only the local UI state
-      // resets here.
-      dataset.state = '';
-      delete dataset.requestId;
-      this.elements.killDialogResult.hidden = true;
-      this.elements.killDialogResult.removeAttribute('data-state');
-      this.elements.killDialogResult.textContent = '';
-      this.setKillConfirmPending(false);
-      // If the dialog closed with the cancel button (or Esc) before confirmation, no
-      // requestId was ever registered, so this is a no-op.
-      if (pendingRequestId) {
-        // The result handler will fall back to a toast because the dialog is no longer open.
-      }
-      this.render();
-    });
-  }
-
-  private openKillDialog(pid: number, command: string): void {
-    const existing = this.pendingKillsByPid.get(pid);
-    if (existing) {
-      this.bilingualToast(`PID ${pid} 的结束请求仍在处理中。`, `A kill request for PID ${pid} is already in progress.`, 'error');
-      return;
-    }
-    const dialog = this.elements.killDialog;
-    const dataset = dialog.dataset;
-    dataset.pid = String(pid);
-    dataset.command = command;
-    dataset.state = '';
-    delete dataset.requestId;
-    this.elements.killDialogPid.textContent = String(pid);
-    this.elements.killDialogCommand.textContent = command || '--';
-    this.elements.killDialogResult.hidden = true;
-    this.elements.killDialogResult.removeAttribute('data-state');
-    this.elements.killDialogResult.textContent = '';
-    this.setKillConfirmPending(false);
-    if (typeof dialog.showModal === 'function') {
-      if (dialog.open) dialog.close('reject');
-      dialog.showModal();
-    }
-  }
-
-  private setKillConfirmPending(pending: boolean): void {
-    const button = this.elements.killConfirmButton;
-    const labelPending = this.getLanguage() === 'zh-CN' ? '发送中…' : 'Sending…';
-    const labelDone = this.getLanguage() === 'zh-CN' ? '完成' : 'Done';
-    const labelIdle = this.getLanguage() === 'zh-CN' ? '确定结束' : 'Terminate';
-    if (pending) {
-      button.disabled = true;
-      button.dataset.pendingLabel = labelPending;
-      button.textContent = labelPending;
-      button.dataset.state = 'pending';
-    } else {
-      button.disabled = false;
-      delete button.dataset.pendingLabel;
-      delete button.dataset.state;
-      if (this.elements.killDialog.dataset.requestId && this.elements.killDialog.dataset.state === 'done') {
-        button.textContent = labelDone;
-      } else {
-        button.textContent = labelIdle;
-      }
-    }
-  }
-
-  private renderKillDialogResult(result: ProcessKillResultMessage): void {
-    const dialog = this.elements.killDialog;
-    const target = this.elements.killDialogResult;
-    const language = this.getLanguage();
-    dialog.dataset.state = 'done';
-    const lines: string[] = [];
-    if (result.ok) {
-      target.dataset.state = 'success';
-      lines.push(language === 'zh-CN'
-        ? `已向远端发送 SIGTERM 信号 (PID ${result.pid})。`
-        : `Sent SIGTERM to PID ${result.pid} on the remote host.`);
-    } else {
-      target.dataset.state = 'error';
-      const reason = result.stderr.trim() || result.stdout.trim() || (language === 'zh-CN' ? '远端未返回原因' : 'No reason returned by the remote host');
-      lines.push(language === 'zh-CN' ? `结束失败：${reason}` : `Terminate failed: ${reason}`);
-    }
-    if (result.stdout.trim()) {
-      lines.push('--- stdout ---');
-      lines.push(this.truncateForDisplay(result.stdout));
-    }
-    if (result.stderr.trim()) {
-      lines.push('--- stderr ---');
-      lines.push(this.truncateForDisplay(result.stderr));
-    }
-    target.textContent = lines.join('\n');
-    target.hidden = false;
-    this.setKillConfirmPending(false);
-    // After the result arrives, let the user close the dialog with a click on the confirm
-    // button (which now reads "Done").
-  }
-
-  private toastKillResult(result: ProcessKillResultMessage): void {
-    const reason = result.stderr.trim() || result.stdout.trim();
-    let zh: string;
-    let en: string;
-    if (result.ok) {
-      zh = `已结束 PID ${result.pid}`;
-      en = `Terminated PID ${result.pid}`;
-    } else if (reason) {
-      zh = `结束 PID ${result.pid} 失败：${reason.slice(0, 240)}`;
-      en = `Failed to terminate PID ${result.pid}: ${reason.slice(0, 240)}`;
-    } else {
-      zh = `结束 PID ${result.pid} 失败`;
-      en = `Failed to terminate PID ${result.pid}`;
-    }
-    const kind: 'info' | 'error' = result.ok ? 'info' : 'error';
-    this.bilingualToast(zh, en, kind);
   }
 
   private bilingualToast(zh: string, en: string, kind: 'info' | 'error' = 'info'): void {
@@ -507,21 +301,6 @@ export class ProcessManager {
       },
       () => this.bilingualToast('无法访问剪贴板。', 'Could not access the clipboard.', 'error'),
     );
-  }
-
-  private truncateForDisplay(text: string): string {
-    if (text.length <= KILL_RESULT_TEXT_LIMIT) return text;
-    return `${text.slice(0, KILL_RESULT_TEXT_LIMIT)}\n…`;
-  }
-
-  private generateRequestId(): string {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID();
-    }
-    // Fallback for environments without crypto.randomUUID — still unique enough for a short
-    // session, and bounded to 64 characters to satisfy the backend validator.
-    const random = Math.random().toString(36).slice(2, 10);
-    return `req-${Date.now().toString(36)}-${random}`;
   }
 
   private render(): void {
@@ -577,7 +356,7 @@ export class ProcessManager {
       killButton.className = 'process-kill-button';
       killButton.type = 'button';
       killButton.dataset.processKillPid = String(process.pid);
-      const inFlight = this.pendingKillsByPid.has(process.pid);
+      const inFlight = this.killDialog.isPending(process.pid);
       killButton.disabled = inFlight;
       killButton.dataset.i18nZh = killLabelZh;
       killButton.dataset.i18nEn = killLabelEn;
