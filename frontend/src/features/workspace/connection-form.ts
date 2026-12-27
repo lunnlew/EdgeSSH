@@ -7,6 +7,7 @@
   import { bilingual, getLanguage, localize, messageTranslation, type LocalizedMessage } from '../../i18n';
   import type { AuthMethod } from '../../connection-types';
   import type { HostSystemInfo } from '../../../../src/shared/host-contracts';
+  import { buildConnectionLink, type ConnectionLinkPrefill } from './connection-link';
 
   const MAX_KEY_BYTES = 65_536;
   const SUPPORTED_PRIVATE_KEY_PATTERN = /-----BEGIN (?:OPENSSH PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|PRIVATE KEY)-----/;
@@ -67,7 +68,7 @@
     currentRememberedFingerprint(): string;
     setActiveJump(jump: JumpHostInput | undefined): void;
     refreshState(): void;
-    setDashboardHosts(profiles: SavedProfile[]): void;
+    setHosts(profiles: SavedProfile[]): void;
     filePage(): { setMessage(message: string, error?: boolean): void } | undefined;
     toast(message: string, kind?: 'info' | 'error'): void;
     handleSubmit(): void;
@@ -327,6 +328,42 @@
     return null;
   }
 
+  applyConnectionLink(prefill: ConnectionLinkPrefill): void {
+    if (prefill.host) this.ui.host.value = prefill.host;
+    if (prefill.port !== undefined) {
+      const raw = prefill.port.trim();
+      const port = raw === '' ? 22 : Number(raw);
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+        this.showFormError(bilingual('连接链接中的端口无效。', 'Invalid port in the connection link.'));
+        return;
+      }
+      this.ui.port.value = String(port);
+    }
+    if (prefill.username) this.ui.username.value = prefill.username;
+    if (prefill.term) this.ui.termType.value = prefill.term;
+    if (prefill.encoding) this.ui.encoding.value = prefill.encoding;
+  }
+
+  copyConnectionLink(): void {
+    this.applyFormDefaults();
+    const error = this.validateProfileFields();
+    if (error) {
+      this.showFormError(error);
+      return;
+    }
+    const link = buildConnectionLink({
+      host: this.normalizeHost(this.ui.host.value),
+      port: this.ui.port.value || '22',
+      username: this.ui.username.value.trim(),
+      term: this.ui.termType.value,
+      ...(this.ui.encoding.value !== 'utf-8' ? { encoding: this.ui.encoding.value } : {}),
+    }, location.origin);
+    void navigator.clipboard.writeText(link).then(
+      () => this.deps.toast(bilingual('连接链接已复制（不含凭据）。', 'Connection link copied (credentials excluded).')),
+      () => this.deps.toast(bilingual('无法访问剪贴板。', 'Could not access the clipboard.'), 'error'),
+    );
+  }
+
   private validateConnection(): string | null {
     const profileError = this.validateProfileFields();
     if (profileError) return profileError;
@@ -493,7 +530,7 @@
 
   renderProfiles(): void {
     const profiles = this.deps.hostStore.profiles;
-    this.deps.setDashboardHosts(profiles);
+    this.deps.setHosts(profiles);
     this.ui.profileList.replaceChildren();
     this.ui.profileCount.textContent = String(profiles.length);
     if (profiles.length === 0) {

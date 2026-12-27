@@ -270,7 +270,7 @@ test('复制连接链接只含预填参数，打开后停留在工作台表单�
   const copied = await page.evaluate(() => (window as any).__copiedConnectionLink) as string;
   const link = new URL(copied);
   expect(link.pathname).toBe('/workspace');
-  expect(link.searchParams.get('hostname')).toBe('192.0.2.20');
+  expect(link.searchParams.get('host')).toBe('192.0.2.20');
   expect(link.searchParams.get('port')).toBe('2222');
   expect(link.searchParams.get('username')).toBe('deploy');
   expect(link.searchParams.get('term')).toBe('xterm-256color');

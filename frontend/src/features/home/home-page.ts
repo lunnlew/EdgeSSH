@@ -1,36 +1,30 @@
-import { api } from './cloud-api';
-import type { CloudHost } from '../../src/shared/host-contracts';
-import { HostStatusController, HOST_STATUS_POLL_MS } from './features/hosts/status';
-import type { HostGlobe } from './globe';
-import type { FilePage } from './file-page';
-import type { Snippets } from './snippets';
-import { ForwardPage } from './forward-page';
-import { createElement, KeyRound, Bot } from 'lucide';
-import { Keychain } from './keychain';
-import { HostEditor } from './features/hosts/editor';
-import { BackupDialog } from './features/hosts/backup-dialog';
-import { HostAlertsController } from './features/hosts/alerts';
-import { HostListView } from './features/hosts/list';
-import { PalettePicker } from './features/hosts/palette-picker';
-import { HomeCommandMenu } from './features/hosts/command-menu';
-import { dashboardTemplate } from './features/hosts/view';
-import { AgentCliPage } from './agent-cli-page';
-import { HostPreferences } from './host-preferences';
-import { SecurityDialog } from './security-dialog';
-import type { RouteName, RouteParams } from './app/routes';
-import './dashboard.css';
+import { api } from '../../cloud-api';
+import type { CloudHost } from '../../../../src/shared/host-contracts';
+import { HostStatusController, HOST_STATUS_POLL_MS } from '../hosts/status';
+import type { HostGlobe } from '../../globe';
+import type { Keychain } from '../../keychain';
+import { HostEditor } from '../hosts/editor';
+import { BackupDialog } from '../hosts/backup-dialog';
+import { HostAlertsController } from '../hosts/alerts';
+import { HostListView } from '../hosts/list';
+import { PalettePicker } from '../hosts/palette-picker';
+import { HomeCommandMenu } from '../hosts/command-menu';
+import { dashboardTemplate } from '../hosts/view';
+import { HostPreferences } from '../../host-preferences';
+import { SecurityDialog } from '../../security-dialog';
+import type { RouteName, RouteParams } from '../../app/routes';
+import '../../dashboard.css';
 
-interface DashboardActions {
-  files: FilePage;
-  snippets: Snippets;
+interface HomePageActions {
   keychain: Keychain;
   navigate(name: RouteName, params?: RouteParams): Promise<boolean>;
   refresh(): Promise<CloudHost[]>;
   quickConnect(): void;
+  confirmLeaveFiles(): boolean;
   leaveWorkspace(force?: boolean): Promise<boolean>;
 }
 
-export class Dashboard {
+export class HomePage {
   readonly root = document.createElement('section');
   private hosts: CloudHost[] = [];
   private globe?: HostGlobe;
@@ -47,21 +41,12 @@ export class Dashboard {
   private readonly list: HostListView;
   private readonly palettePicker: PalettePicker;
   private readonly commandMenu: HomeCommandMenu;
-  private readonly forwarding = new ForwardPage();
-  private readonly agentCli = new AgentCliPage();
   private readonly preferences = new HostPreferences();
 
-  constructor(private readonly actions: DashboardActions) {
+  constructor(private readonly actions: HomePageActions) {
     this.root.id = 'dashboard';
     this.root.innerHTML = dashboardTemplate();
     document.body.prepend(this.root);
-    this.get('.home-layout').append(this.actions.files.root);
-    this.get('.home-layout').append(this.actions.snippets.page);
-    this.get('.home-layout').append(this.forwarding.root);
-    this.get('.home-layout').append(this.actions.keychain.root);
-    this.get('.home-layout').append(this.agentCli.root);
-    this.get('#rail-keychain').prepend(createElement(KeyRound));
-    this.get('#rail-agent-cli').prepend(createElement(Bot));
 
     this.alerts = new HostAlertsController({
       root: this.root,
@@ -163,19 +148,10 @@ export class Dashboard {
       event.preventDefault();
       this.commandMenu.open();
     });
-    const back = document.createElement('button');
-    back.className = 'icon-button home-back'; back.textContent = '← 主机总览'; back.type = 'button';
-    back.addEventListener('click', () => { void this.actions.navigate('home'); });
-    document.querySelector('#app .topbar-actions')!.prepend(back);
-    const files = document.createElement('button');
-    files.className = 'icon-button home-back'; files.textContent = '文件管理'; files.type = 'button';
-    files.addEventListener('click', () => { void this.actions.navigate('files'); });
-    document.querySelector('#app .topbar-actions')!.prepend(files);
-    const forwarding = document.createElement('button');
-    forwarding.className = 'icon-button home-back'; forwarding.textContent = '端口转发'; forwarding.type = 'button';
-    forwarding.addEventListener('click', () => { void this.actions.navigate('forward'); });
-    document.querySelector('#app .topbar-actions')!.append(forwarding);
   }
+
+  get layout(): HTMLElement { return this.get('.home-layout'); }
+  get content(): HTMLElement { return this.get('.home-content'); }
 
   private updateGlobeRotation(): void {
     this.globe?.setActive(this.isHome && !this.paused, this.rotation === 'forced');
@@ -188,7 +164,6 @@ export class Dashboard {
     this.get('#account-label').textContent = account.username;
     this.get('.account-avatar').textContent = account.username.slice(0, 1).toUpperCase();
     this.get('#auth-provider-label').textContent = provider === 'github' ? 'GitHub' : 'Access';
-    this.agentCli.setProvider(provider);
     const action = this.get<HTMLAnchorElement>('#account-action');
     action.textContent = '退出'; action.title = '退出登录'; action.href = '/api/auth/logout';
   }
@@ -203,7 +178,7 @@ export class Dashboard {
     if (this.globeLoading) return this.globeLoading;
     this.globeLoading = (async () => {
       try {
-        const { HostGlobe } = await import('./globe');
+        const { HostGlobe } = await import('../../globe');
         this.globe = new HostGlobe(
           this.get('#host-globe'),
           (host) => this.connectHost(host),
@@ -229,8 +204,6 @@ export class Dashboard {
 
   setHosts(hosts: CloudHost[]): void {
     this.hosts = hosts;
-    this.actions.files.setHosts(hosts);
-    this.forwarding.setHosts(hosts);
     const hostIds = new Set(hosts.map((host) => host.id));
     this.statusController.prune(hostIds);
     this.alerts.prune(hostIds);
@@ -255,106 +228,36 @@ export class Dashboard {
   }
 
   showHome(): void {
-    this.agentCli.hide();
-    this.actions.keychain.hide();
-    this.forwarding.hide();
-    this.actions.files.hide();
-    this.actions.snippets.hide();
     this.isHome = true; this.root.hidden = false;
-    this.get('.home-content').hidden = false;
+    this.content.hidden = false;
     this.selectNavigation('rail-overview');
-    document.getElementById('app')!.hidden = true;
     this.globe?.refreshColors();
     this.updateGlobeRotation();
     if (this.authenticated && !this.globe) void this.mountGlobe();
     this.statusController.refresh();
   }
 
-  showWorkspace(loadSnippets = true): void {
+  deactivateHome(): void {
+    this.isHome = false;
+    this.globe?.setActive(false);
+  }
+
+  prepareWorkspace(): void {
     if (this.backup.isOpen && !this.backup.isBusy) this.backup.close();
     if (this.securityDialog.open) this.securityDialog.close();
     this.commandMenu.close();
     this.palettePicker.close();
-    this.agentCli.hide();
-    this.actions.keychain.hide();
-    this.forwarding.hide();
-    this.actions.files.hide();
-    this.actions.snippets.hide();
-    this.isHome = false; this.root.hidden = true;
-    document.getElementById('app')!.hidden = false;
-    this.globe?.setActive(false);
-    window.dispatchEvent(new Event('resize'));
-    if (loadSnippets) this.actions.snippets.load();
-  }
-
-  showFiles(): void {
-    this.agentCli.hide();
-    this.actions.keychain.hide();
-    this.forwarding.hide();
-    this.actions.snippets.hide();
-    this.isHome = false; this.root.hidden = false;
-    this.get('.home-content').hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.selectNavigation('rail-files');
-    this.globe?.setActive(false);
-    this.actions.files.show();
-  }
-
-  showSnippets(): void {
-    this.agentCli.hide();
-    this.actions.keychain.hide();
-    this.forwarding.hide();
-    // 仅切换视图，不结束 SSH；在片段页编辑后可回到同一会话。
-    this.actions.files.hide();
-    this.isHome = false; this.root.hidden = false;
-    this.get('.home-content').hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.selectNavigation('rail-snippets');
-    this.globe?.setActive(false);
-    this.actions.snippets.show();
-  }
-
-  showForwarding(): void {
-    this.agentCli.hide();
-    this.actions.keychain.hide();
-    this.actions.files.hide();
-    this.actions.snippets.hide();
-    this.isHome = false; this.root.hidden = false;
-    this.get('.home-content').hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.selectNavigation('rail-forward');
-    this.globe?.setActive(false);
-    this.forwarding.show();
-  }
-
-  showKeychain(): void {
-    this.agentCli.hide();
-    this.actions.files.hide(); this.actions.snippets.hide(); this.forwarding.hide();
-    this.isHome = false; this.root.hidden = false;
-    this.get('.home-content').hidden = true;
-    document.getElementById('app')!.hidden = true; this.selectNavigation('rail-keychain');
-    this.get('#rail-keychain').scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    this.globe?.setActive(false); this.actions.keychain.show();
-  }
-
-  showAgentCli(): void {
-    this.actions.files.hide(); this.actions.snippets.hide(); this.forwarding.hide(); this.actions.keychain.hide();
-    this.isHome = false; this.root.hidden = false;
-    this.get('.home-content').hidden = true;
-    document.getElementById('app')!.hidden = true; this.selectNavigation('rail-agent-cli');
-    this.get('#rail-agent-cli').scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    this.globe?.setActive(false); this.agentCli.show();
   }
 
   private async quickConnect(): Promise<void> {
     if (this.editor.isBusy) return;
-    if (!this.actions.files.confirmLeave()) return;
+    if (!this.actions.confirmLeaveFiles()) return;
     if (!(await this.actions.leaveWorkspace())) return;
     if (!(await this.actions.navigate('workspace'))) return;
     this.actions.quickConnect();
   }
 
-  private selectNavigation(id: string): void {
+  selectNavigation(id: string): void {
     this.root.querySelectorAll<HTMLElement>('.rail-item').forEach((button) => {
       button.classList.toggle('selected', button.id === id);
       if (button.id === id) button.setAttribute('aria-current', 'page');
@@ -363,11 +266,7 @@ export class Dashboard {
   }
 
   handleSignedOut(): void {
-    // Authentication revocation must not be blocked by an unsavable draft.
     this.commandMenu.close();
-    void this.actions.leaveWorkspace(true);
-    this.actions.snippets.clear();
-    this.actions.keychain.clear();
     this.statusController.clear();
     this.alerts.reset();
     if (this.securityDialog.open) this.securityDialog.close();
@@ -378,7 +277,6 @@ export class Dashboard {
     this.setHosts([]);
     this.get('#host-list').textContent = '请点击右上角「登录」验证管理员身份。';
     this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain').forEach((button) => { button.disabled = true; });
-    this.showHome();
   }
 
   private updateHostStatusElement(hostId: string): void {

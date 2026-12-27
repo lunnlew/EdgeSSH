@@ -1,9 +1,13 @@
 import { createElement, Maximize, Minimize } from 'lucide';
-import { Dashboard } from './dashboard';
 import { AppNavigator } from './app/navigation';
+import { AppShell } from './app/shell';
+import type { RouteName, RouteParams } from './app/routes';
+import { HomePage } from './features/home/home-page';
 import { HostStore } from './features/hosts/store';
 import { FilePage } from './file-page';
 import { Snippets } from './snippets';
+import { ForwardPage } from './forward-page';
+import { AgentCliPage } from './agent-cli-page';
 import { Keychain, fillKeychainSelect } from './keychain';
 import { FileManager, collectFileManagerElements } from './file-manager';
 import { FileTree } from './file-tree';
@@ -17,8 +21,8 @@ import { AuthPromptDialog, initAuthPromptDialog } from './auth-prompt';
 import { initPwa } from './pwa';
 import './style.css';
 
-import { CompatibilityBridge } from './features/workspace/compatibility';
 import { collectWorkspaceElements, element } from './features/workspace/elements';
+import { readConnectionLink } from './features/workspace/connection-link';
 import { SshSession } from './features/workspace/session';
 import {
   bilingual, getLanguage, setLanguage, type Language,
@@ -65,7 +69,7 @@ const connectionForm = new ConnectionForm({
   currentRememberedFingerprint: () => session.currentRememberedFingerprint,
   setActiveJump: (jump) => { session.setActiveJump(jump); },
   refreshState: () => session.setState(session.connectionState),
-  setDashboardHosts: (profiles) => dashboard?.setHosts(profiles),
+  setHosts: (profiles) => shell?.setHosts(profiles),
   filePage: () => filePage,
   toast: (message, kind) => workspaceChrome.toast(message, kind),
   handleSubmit: () => {
@@ -120,33 +124,10 @@ function applyLanguage(language: Language, persist = false): void {
 
 }
 
-let dashboard: Dashboard | undefined;
+let shell: AppShell | undefined;
 let navigation: AppNavigator | undefined;
 let keychain: Keychain;
 let filePage: FilePage | undefined;
-const compatibility = new CompatibilityBridge({
-  elements: {
-    host: ui.host, port: ui.port, username: ui.username, password: ui.password,
-    privateKey: ui.privateKey, certificate: ui.certificate, hostCaKey: ui.hostCaKey,
-    initialCommand: ui.initialCommand, termType: ui.termType, encoding: ui.encoding,
-    fingerprint: ui.fingerprint, keychainId: ui.keychainId,
-  },
-  isActive: () => session.isActive(),
-  clearCredentials: () => connectionForm.clearCredentials(),
-  setAuthMethod: (method) => connectionForm.setAuthMethod(method),
-  resetHistoryForOptions: () => { connectionForm.historyPasswordLoadGeneration++; connectionForm.historyPasswordLoading = false; },
-  markPasswordDirty: () => { connectionForm.passwordDirty = true; },
-  applyFormDefaults: () => connectionForm.applyFormDefaults(),
-  validateProfileFields: () => connectionForm.validateProfileFields(),
-  showFormError: (message) => connectionForm.showFormError(message),
-  normalizeHost: (host) => connectionForm.normalizeHost(host),
-  toast: (message, kind) => workspaceChrome.toast(message, kind),
-  connect: () => session.connect(),
-  disconnect: () => session.disconnect(),
-  send: (data) => session.sendTerminalData(data),
-  fit: () => session.fitTerminal(true),
-  setDecoder: (encoding) => session.setEncoding(encoding),
-});
 
 let fileManager: FileManager;
 let fileTree: FileTree;
@@ -281,7 +262,7 @@ function applyTerminalTheme(): void {
   networkMetrics.redraw();
 }
 
-ui.shareLink.addEventListener('click', () => compatibility.copySafeLink());
+ui.shareLink.addEventListener('click', () => connectionForm.copyConnectionLink());
 ui.panelToggle.addEventListener('click', () => {
   const opening = !workspaceChrome.panelOpen;
   workspaceChrome.setPanelOpen(opening);
@@ -390,8 +371,8 @@ async function initialize(): Promise<void> {
   ui.sessionTitle.textContent = bilingual('无活动会话', 'No active session');
   ui.sessionSubtitle.textContent = bilingual('选择目标并连接', 'Choose a target and connect');
   ui.eventMessage.textContent = bilingual('Worker 运行时待命', 'Worker runtime standing by');
-  compatibility.installCompatibilityApi();
-  compatibility.applyURLParameters();
+  const linkPrefill = readConnectionLink(location.search);
+  if (linkPrefill) connectionForm.applyConnectionLink(linkPrefill);
   // 两个视图共用指纹确认、交互验证与通知，不能随隐藏的终端容器一起消失。
   document.body.append(ui.hostKeyDialog, ui.authPromptDialog, ui.toastRegion);
   const leaveWorkspace = async (force = false): Promise<boolean> => {
@@ -399,7 +380,7 @@ async function initialize(): Promise<void> {
     connectionForm.clearCredentials();
     return true;
   };
-  filePage = new FilePage(ui.fileManagerPanel, {
+  const page = new FilePage(ui.fileManagerPanel, {
     connect: async (host) => {
       const loading = connectionForm.applyProfile(host);
       const selectionGeneration = connectionForm.historyPasswordLoadGeneration;
@@ -413,25 +394,27 @@ async function initialize(): Promise<void> {
       if (session.connectionState === 'idle' || session.connectionState === 'error') workspaceChrome.setPanelOpen(true);
     },
   }, fileManager);
+  filePage = page;
   keychain = new Keychain(() => { void navigation?.navigate('workspace'); });
   keychain.addEventListener('change', () => fillKeychainSelect(ui.keychainId, keychain.keys));
   ui.form.querySelector('input[name="authMethod"][value="keychain"]')!.addEventListener('change', () => void keychain.load());
   element('manage-keychain').addEventListener('click', () => { void navigation?.navigate('keychain'); });
-  dashboard = new Dashboard({
+  const snippets = new Snippets(ui.terminalCard, (snippet) => {
+    // 片段只进入草稿，尤其多行命令不能通过粘贴意外立即执行。
+    const input = document.getElementById('command-editor-input') as HTMLTextAreaElement;
+    if (input.value.trim() && input.value !== snippet.command
+      && !confirm(bilingual('替换命令编辑器中的现有内容？', 'Replace the current command draft?'))) return;
+    input.value = snippet.command;
+    input.dispatchEvent(new Event('input'));
+    if (document.getElementById('command-editor')!.hidden) document.getElementById('command-editor-toggle')!.click();
+    input.focus();
+    workspaceChrome.toast(bilingual('已填入命令编辑器，确认后再发送。', 'Added to the command editor. Review before sending.'), 'info');
+  }, () => { void navigation?.navigate('workspace'); }, () => { void navigation?.navigate('snippets'); });
+  const navigate = (name: RouteName, params?: RouteParams): Promise<boolean> =>
+    navigation ? navigation.navigate(name, params) : Promise.resolve(false);
+  const home = new HomePage({
     keychain,
-    files: filePage,
-    snippets: new Snippets(ui.terminalCard, (snippet) => {
-      // 片段只进入草稿，尤其多行命令不能通过粘贴意外立即执行。
-      const input = document.getElementById('command-editor-input') as HTMLTextAreaElement;
-      if (input.value.trim() && input.value !== snippet.command
-        && !confirm(bilingual('替换命令编辑器中的现有内容？', 'Replace the current command draft?'))) return;
-      input.value = snippet.command;
-      input.dispatchEvent(new Event('input'));
-      if (document.getElementById('command-editor')!.hidden) document.getElementById('command-editor-toggle')!.click();
-      input.focus();
-      workspaceChrome.toast(bilingual('已填入命令编辑器，确认后再发送。', 'Added to the command editor. Review before sending.'), 'info');
-    }, () => { void navigation?.navigate('workspace'); }, () => { void navigation?.navigate('snippets'); }),
-    navigate: (name, params) => navigation ? navigation.navigate(name, params) : Promise.resolve(false),
+    navigate,
     refresh: async () => {
       const hosts = await hostStore.load();
       connectionForm.renderProfiles();
@@ -442,8 +425,18 @@ async function initialize(): Promise<void> {
       workspaceChrome.setPanelOpen(true);
       requestAnimationFrame(() => { session.fitTerminal(false); ui.host.focus(); });
     },
+    confirmLeaveFiles: () => page.confirmLeave(),
     leaveWorkspace,
   });
+  const appShell = new AppShell({
+    home,
+    files: page,
+    snippets,
+    forwarding: new ForwardPage(),
+    keychain,
+    agentCli: new AgentCliPage(),
+  }, { navigate, leaveWorkspace });
+  shell = appShell;
   initPwa({
     installButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pwa-install]')),
     updateButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pwa-update]')),
@@ -453,7 +446,7 @@ async function initialize(): Promise<void> {
     translate: (zh, en) => bilingual(zh, en),
   });
   navigation = new AppNavigator({
-    dashboard,
+    shell: appShell,
     hostStore,
     connectHost: async (host, isActive) => {
       const loading = connectionForm.applyProfile(host);

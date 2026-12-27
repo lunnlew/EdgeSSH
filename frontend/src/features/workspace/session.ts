@@ -164,10 +164,6 @@ export class SshSession {
     this.activeJump = jump;
   }
 
-  setEncoding(encoding: string): void {
-    this.decoder = this.createDecoder(encoding);
-  }
-
   sendResize(cols: number, rows: number, send: boolean): void {
     if (send && this.connectionState === 'connected' && this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify({ type: 'resize', cols, rows }));

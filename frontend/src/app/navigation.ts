@@ -1,13 +1,13 @@
 import { api } from '../cloud-api';
-import type { Dashboard } from '../dashboard';
 import type { HostStore } from '../features/hosts/store';
 import type { CloudHost } from '../../../src/shared/host-contracts';
-import { hasConnectionLinkParameters } from '../features/workspace/compatibility';
+import { hasConnectionLinkParameters } from '../features/workspace/connection-link';
+import type { AppShell } from './shell';
 import { Router, type NavigationContext } from './router';
 import { matchRoute, routePath, type RouteLocation, type RouteName, type RouteParams } from './routes';
 
 export interface AppNavigationDeps {
-  dashboard: Dashboard;
+  shell: AppShell;
   hostStore: HostStore;
   connectHost(host: CloudHost, isActive: () => boolean): Promise<void>;
   beginLinkLoading(): void;
@@ -36,28 +36,28 @@ export class AppNavigator {
     if (initial?.name === 'connect') {
       // 直达路由先展示工作台加载态，不等待首页主机列表、地球或状态探测。
       document.body.dataset.route = 'workspace';
-      this.deps.dashboard.showWorkspace(false);
+      this.deps.shell.showWorkspace(false);
       this.deps.beginLinkLoading();
     } else {
       document.body.dataset.route = 'home';
-      this.deps.dashboard.showHome();
+      this.deps.shell.showHome();
     }
 
     try {
       const { account, provider } = await api<{ account: { username: string }; provider: string }>('/api/auth/me');
       this.authenticated = true;
-      this.deps.dashboard.setAccount(account, provider);
+      this.deps.shell.setAccount(account, provider);
     } catch (error) {
       this.authenticated = false;
       this.deps.endLinkLoading();
-      this.deps.dashboard.handleSignedOut();
-      this.deps.dashboard.notice(error instanceof Error ? error.message : '无法验证管理员身份。');
+      this.deps.shell.handleSignedOut();
+      this.deps.shell.notice(error instanceof Error ? error.message : '无法验证管理员身份。');
     }
 
     const current = matchRoute(location.pathname);
     // 未知地址、未登录的非首页地址以及无预填参数的 /workspace 都回到主机总览；
-    // 连接链接携带安全参数时保留工作台路由，由 CompatibilityBridge 预填连接表单。
-    const workspaceLink = current?.name === 'workspace' && hasConnectionLinkParameters(location.search, location.hash);
+    // 连接链接携带安全参数时保留工作台路由，由连接表单读取预填字段。
+    const workspaceLink = current?.name === 'workspace' && hasConnectionLinkParameters(location.search);
     if (!current || (!this.authenticated && current.name !== 'home') || (current.name === 'workspace' && !workspaceLink)) {
       history.replaceState(null, '', routePath('home'));
     }
@@ -73,7 +73,7 @@ export class AppNavigator {
     this.authenticated = false;
     this.activation++;
     this.deps.endLinkLoading();
-    this.deps.dashboard.handleSignedOut();
+    this.deps.shell.handleSignedOut();
     void this.router.navigate('home', undefined, { replace: true, force: true });
   };
 
@@ -97,25 +97,25 @@ export class AppNavigator {
     if (from?.name === 'connect' && to.name !== 'connect') this.deps.endLinkLoading();
     switch (to.name) {
       case 'home':
-        await this.deps.dashboard.enterHome();
+        await this.deps.shell.enterHome();
         return;
       case 'workspace':
-        this.deps.dashboard.showWorkspace();
+        this.deps.shell.showWorkspace();
         return;
       case 'files':
-        this.deps.dashboard.showFiles();
+        this.deps.shell.showFiles();
         return;
       case 'snippets':
-        this.deps.dashboard.showSnippets();
+        this.deps.shell.showSnippets();
         return;
       case 'forward':
-        this.deps.dashboard.showForwarding();
+        this.deps.shell.showForwarding();
         return;
       case 'keychain':
-        this.deps.dashboard.showKeychain();
+        this.deps.shell.showKeychain();
         return;
       case 'agent-cli':
-        this.deps.dashboard.showAgentCli();
+        this.deps.shell.showAgentCli();
         return;
       case 'connect':
         await this.enterConnect(to.params.hostId ?? '', generation);
@@ -124,7 +124,7 @@ export class AppNavigator {
   }
 
   private async enterConnect(hostId: string, generation: number): Promise<void> {
-    this.deps.dashboard.showWorkspace(false);
+    this.deps.shell.showWorkspace(false);
     this.deps.beginLinkLoading();
     let host: CloudHost | null;
     try {
@@ -157,13 +157,13 @@ export class AppNavigator {
       return;
     }
     this.deps.endLinkLoading();
-    this.deps.dashboard.recordHostOpen(host.id);
+    this.deps.shell.recordHostOpen(host.id);
     await this.router.navigate('workspace', undefined, { replace: true, notify: false });
   }
 
   private async recoverFromConnect(message: string): Promise<void> {
     this.deps.endLinkLoading();
     await this.router.navigate('home', undefined, { replace: true, force: true });
-    this.deps.dashboard.notice(message);
+    this.deps.shell.notice(message);
   }
 }

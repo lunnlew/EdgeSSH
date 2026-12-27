@@ -2,7 +2,7 @@
 
 ## 维护边界
 
-主机总览继续由 `frontend/src/dashboard.css` 和 `dashboard.ts` 管理，布局、地球和主机列表不因工作台换肤而调整。
+主机总览继续由 `frontend/src/dashboard.css` 和 `frontend/src/features/home/home-page.ts` 管理，布局、地球和主机列表不因工作台换肤而调整。
 
 `frontend/src/workspace-theme.css` 是 EdgeSSH 自有的薄适配层。在 `main.ts` 中紧跟上游 `style.css` 导入，复用总览的 `--home-*` 色彩与字体，将它们映射到上游既有的 `--bg`、`--panel`、`--accent` 等变量。组件覆盖限定在 `#app` 内，避免影响总览。
 
