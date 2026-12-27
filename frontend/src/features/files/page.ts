@@ -1,6 +1,6 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { FileManager } from './manager';
-import type { ArboristFileList } from './list';
+import type { VirtualFileList } from './list';
 import { confirmFileTransferLeave } from './leave-confirmation';
 import './page.css';
 
@@ -25,7 +25,7 @@ export class FilePage {
   private state: FileConnectionState = 'idle';
   private preparing = false;
   private mounted = false;
-  private list: ArboristFileList | null = null;
+  private list: VirtualFileList | null = null;
   private activeTarget: { id?: string; label: string } | null = null;
 
   constructor(private readonly panel: HTMLElement, private readonly actions: FilePageActions, private readonly manager: FileManager) {
@@ -78,13 +78,13 @@ export class FilePage {
 
   private async mountList(): Promise<void> {
     try {
-      // 按需加载 React 和 Arborist，不增加总览及原终端首次打开的脚本负担。
-      const { ArboristFileList } = await import('./list');
+      // 独立页列表按需装配，不增加总览及工作台首次打开的脚本负担。
+      const { VirtualFileList } = await import('./list');
       if (!this.mounted || this.list) return;
       const host = document.createElement('div');
       host.className = 'files-list';
       this.panel.querySelector('.file-table-wrap')!.prepend(host);
-      this.list = new ArboristFileList(host, {
+      this.list = new VirtualFileList(host, {
         select: (index) => this.manager.selectEntry(index),
         activate: (index) => this.manager.activateIndex(index),
         sort: (key) => this.manager.sortBy(key),

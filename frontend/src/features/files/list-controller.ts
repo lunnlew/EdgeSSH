@@ -17,7 +17,7 @@ interface FileBrowserDeps {
   activate(entry: SFTPEntry): void;
 }
 
-/** 文件列表状态与渲染：筛选、排序、原生虚拟表格与 Arborist 共享入口。 */
+/** 文件列表状态与渲染：筛选、排序、原生虚拟表格与独立页虚拟列表共享入口。 */
 export class FileBrowserController {
   private items: SFTPEntry[] = [];
   private fileSort: FileSort = loadFileSort();

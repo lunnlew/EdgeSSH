@@ -6,7 +6,7 @@ export interface FileListColumnFormat {
   mtime(entry: SFTPEntry): string;
 }
 
-/** Shared column order for the native table and the React Arborist list. */
+/** Shared column order for the native table and the standalone virtual list. */
 export function fileListColumns(entry: SFTPEntry, format: FileListColumnFormat): string[] {
   return [
     entry.type === 'directory' ? '' : format.size(entry),

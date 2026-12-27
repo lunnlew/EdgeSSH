@@ -138,7 +138,7 @@ test('常用文件图标、键盘选择和 Enter 导航', async ({ page }, testI
   await page.locator('#file-up').click();
   await list.getByRole('treeitem', { name: 'README.md', exact: true }).click();
   await expect(page.locator('#file-download')).toBeEnabled();
-  await page.screenshot({ path: testInfo.outputPath('files-arborist-icons.png'), fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('files-list-icons.png'), fullPage: true });
   await page.locator('#files-connect').click();
   await expect(list.getByRole('treeitem')).toHaveCount(0);
   await expect(page.locator('#file-download')).toBeDisabled();
