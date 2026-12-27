@@ -1,120 +1,17 @@
-import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
-import { jumpAtHop, toWireJump, type JumpHostInput } from '../../shared/cloud-api';
-import type { FileManager } from '../files/manager';
-import type { FileTree } from '../files/tree';
-import type { ProcessManager } from '../processes/manager';
-import type { HostStore } from '../hosts/store';
+import type { JumpHostInput } from '../../shared/cloud-api';
+import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
 import { WebSocketReconnectManager, type ReconnectLogEntry } from './ws-reconnect';
 import { resolveConnectionControl } from './ui-state';
-import { classifyHostKey, SSH_FINGERPRINT_RE, type HostKeyPrompt } from '../../shared/host-key';
-import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
-import type { AuthMethod, ConnectionState } from './connection-types';
-
-import type { NetworkMetricsController } from './network-metrics';
-import type { WorkspaceTerminal } from './terminal-ui';
-import type { WorkspaceChrome } from './chrome';
-import type { ConnectionForm } from './connection-form';
-import type { FilePage } from '../files/page';
+import type { ConnectionState } from './connection-types';
+import { buildConnectionConfig, createSshReconnectFactory as createReconnectFactory, createSshSocketUrl } from './session-connection';
+import { handleSessionMessage, type SessionMessageHost } from './session-messages';
+import { SessionPromptController } from './session-prompts';
+import type { ReconnectParams, SessionDeps, SessionElements, SessionMessage } from './session-types';
 
 const PING_INTERVAL_MS = 25_000;
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
 const SERVER_CLOSE_AUTH_DEFECT = 4001;
 const CLIENT_CLOSE_PROTOCOL_ERROR = 4002;
-
-export interface SessionMessage {
-  type?: string;
-  event?: string;
-  message?: string;
-  retryable?: boolean;
-  fingerprint?: string;
-  expectedFingerprint?: string;
-  hop?: 'jump' | 'target';
-  hopIndex?: number;
-  keyType?: string;
-  trusted?: boolean;
-  verifiedBy?: string;
-  latency?: number;
-  colo?: string;
-  ts?: number;
-  algorithms?: Record<string, string>;
-  url?: string;
-  system?: unknown;
-  id?: string;
-  name?: string;
-  instruction?: string;
-  prompts?: unknown;
-}
-
-interface ConnectionConfig {
-  type: 'connect';
-  host: string;
-  port: number;
-  username: string;
-  password?: string;
-  authMethod: 'password' | 'publickey';
-  privateKey?: string;
-  certificate?: string;
-  keychainId?: string;
-  keyPassphrase?: string;
-  cols: number;
-  rows: number;
-  term: string;
-  expectedFingerprint?: string;
-  hostCaKey?: string;
-  jump?: Record<string, unknown>;
-}
-
-export interface SessionElements {
-  acceptHostKey: HTMLButtonElement;
-  certificate: HTMLTextAreaElement;
-  connect: HTMLButtonElement;
-  encoding: HTMLSelectElement;
-  fingerprint: HTMLInputElement;
-  formError: HTMLElement;
-  fullscreenFiles: HTMLButtonElement;
-  host: HTMLInputElement;
-  hostCaKey: HTMLTextAreaElement;
-  hostKeyDescription: HTMLElement;
-  hostKeyDialog: HTMLDialogElement;
-  hostKeyExpectedFingerprint: HTMLElement;
-  hostKeyExpectedRow: HTMLElement;
-  hostKeyEyebrow: HTMLElement;
-  hostKeyFingerprint: HTMLElement;
-  hostKeyIcon: HTMLElement;
-  hostKeyTarget: HTMLElement;
-  hostKeyTitle: HTMLElement;
-  hostKeyType: HTMLElement;
-  initialCommand: HTMLInputElement;
-  keyPassphrase: HTMLInputElement;
-  keychainId: HTMLSelectElement;
-  liveOrb: HTMLElement;
-  liveOrbLabel: HTMLElement;
-  metricHostKey: HTMLElement;
-  metricUptime: HTMLElement;
-  password: HTMLInputElement;
-  port: HTMLInputElement;
-  privateKey: HTMLTextAreaElement;
-  rememberHostKey: HTMLInputElement;
-  rememberHostKeyLabel: HTMLElement;
-  sessionSubtitle: HTMLElement;
-  sessionTitle: HTMLElement;
-  termType: HTMLSelectElement;
-  terminalEmpty: HTMLElement;
-  username: HTMLInputElement;
-}
-
-export interface SessionDeps {
-  form: ConnectionForm;
-  hostStore: HostStore;
-  networkMetrics: NetworkMetricsController;
-  terminal: WorkspaceTerminal;
-  chrome: WorkspaceChrome;
-  fileManager: FileManager;
-  fileTree: FileTree;
-  processManager: ProcessManager;
-  filePage(): FilePage | undefined;
-  ensureWorkspaceRoute(): void;
-}
 
 export class SshSession {
   socket: WebSocket | null = null;
@@ -122,35 +19,59 @@ export class SshSession {
   sessionStartedAt = 0;
   uptimeTimer: number | null = null;
   pingTimer: number | null = null;
-  pendingHostKey: HostKeyPrompt | null = null;
-  pendingHostKeyHop: 'jump' | 'target' | undefined;
   activeJump: JumpHostInput | undefined;
   currentTargetKey = '';
   currentTargetLabel = '';
   currentInitialCommand = '';
   initialCommandSent = false;
   decoder = new TextDecoder('utf-8');
-  awaitingHostKeyDecision = false;
-  pendingAuthPrompt: { token: number; id: string; socket: WebSocket; generation: number } | null = null;
-  authPromptToken = 0;
   connectGeneration = 0;
   authorizationAbort: AbortController | null = null;
   currentExpectedFingerprint = '';
   currentRememberedFingerprint = '';
   currentSessionSubtitle: LocalizedMessage = { zh: '选择目标并连接', en: 'Choose a target and connect' };
   currentSessionId = '';
-  sshReconnectManager: WebSocketReconnectManager | null = null;
+  private sshReconnectManager: WebSocketReconnectManager | null = null;
+  private reconnectParams: ReconnectParams | null = null;
   private linkLoading = false;
-  reconnectParams: {
-    host: string; port: number; username: string; authMethod: string;
-    password?: string; privateKey?: string; certificate?: string; keychainId?: string; keyPassphrase?: string; pinnedKey?: string;
-    hostCaKey?: string;
-    hostId?: string;
-    jump?: JumpHostInput;
-    term: string; encoding: string;
-  } | null = null;
+  private readonly prompts: SessionPromptController;
+  private readonly messageHost: SessionMessageHost;
 
-  constructor(private readonly ui: SessionElements, private readonly deps: SessionDeps) {}
+  constructor(private readonly ui: SessionElements, private readonly deps: SessionDeps) {
+    this.prompts = new SessionPromptController({
+      ui: this.ui,
+      form: this.deps.form,
+      chrome: this.deps.chrome,
+      socket: () => this.socket,
+      activeJump: () => this.activeJump,
+      generation: () => this.connectGeneration,
+      targetKey: () => this.currentTargetKey,
+      targetLabel: () => this.currentTargetLabel,
+      expectedFingerprint: () => this.currentExpectedFingerprint,
+      sessionTitle: () => this.ui.sessionTitle.textContent ?? '',
+      updateConnectionStatus: (message) => this.updateConnectionStatus(message),
+      closeProtocolError: (reason) => this.socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, reason),
+      rememberHostKey: (fingerprint) => {
+        this.currentRememberedFingerprint = fingerprint;
+        void this.deps.form.replaceRememberedHostKey(this.currentTargetKey, fingerprint);
+        if (this.deps.form.targetKey() === this.currentTargetKey) this.ui.fingerprint.value = fingerprint;
+      },
+    });
+    this.messageHost = {
+      prompts: this.prompts,
+      form: this.deps.form,
+      chrome: this.deps.chrome,
+      fileManager: this.deps.fileManager,
+      fileTree: this.deps.fileTree,
+      processManager: this.deps.processManager,
+      socket: () => this.socket,
+      targetKey: () => this.currentTargetKey,
+      updateConnectionStatus: (message) => this.updateConnectionStatus(message),
+      markReady: (message) => this.markReady(message),
+      failActiveConnection: (socket, closeReason, displayReason) => this.failActiveConnection(socket, closeReason, displayReason),
+      resetReconnect: () => this.resetReconnect(),
+    };
+  }
 
   isActive(): boolean {
     return this.connectionState === 'connecting' || this.connectionState === 'connected' || this.connectionState === 'disconnecting';
@@ -356,253 +277,7 @@ export class SshSession {
   }
 
   sendHostKeyDecision(accept: boolean): void {
-    if (!this.awaitingHostKeyDecision || !this.pendingHostKey || this.socket?.readyState !== WebSocket.OPEN) return;
-    const hostKey = this.pendingHostKey;
-    this.awaitingHostKeyDecision = false;
-    this.pendingHostKey = null;
-    this.socket.send(JSON.stringify({
-      type: 'host_key_decision',
-      accept,
-      fingerprint: hostKey.fingerprint,
-    }));
-    if (this.pendingHostKeyHop === 'jump') { this.pendingHostKeyHop = undefined; return; }
-    if (accept && this.ui.rememberHostKey.checked && this.currentTargetKey) {
-      this.currentRememberedFingerprint = hostKey.fingerprint;
-      void this.deps.form.replaceRememberedHostKey(this.currentTargetKey, hostKey.fingerprint);
-      if (this.deps.form.targetKey() === this.currentTargetKey) this.ui.fingerprint.value = hostKey.fingerprint;
-    }
-    this.deps.chrome.event(accept
-      ? hostKey.trust === 'changed'
-        ? bilingual('新的主机密钥已明确接受，可以继续认证。', 'The new host key was explicitly accepted; authentication may continue.')
-        : bilingual('主机密钥已接受，可以继续认证。', 'Host key accepted; authentication may continue.')
-      : bilingual('主机密钥已拒绝。', 'Host key rejected.'), 'host-key', !accept);
-  }
-
-  configureHostKeyDialog(hostKey: HostKeyPrompt): void {
-    const changed = hostKey.trust === 'changed';
-    this.ui.hostKeyDialog.classList.toggle('changed', changed);
-    this.ui.hostKeyIcon.textContent = changed ? bilingual('警告', 'ALERT') : bilingual('密钥', 'KEY');
-    this.ui.hostKeyEyebrow.textContent = changed
-      ? bilingual('主机身份已变化', 'HOST IDENTITY CHANGED')
-      : bilingual('主机身份', 'HOST IDENTITY');
-    this.ui.hostKeyTitle.textContent = changed
-      ? bilingual('SSH 主机密钥不匹配', 'SSH host key mismatch')
-      : bilingual('信任此 SSH 主机？', 'Trust this SSH host?');
-    this.ui.hostKeyDescription.textContent = changed
-      ? bilingual(
-        '服务器密钥与之前保存的指纹不同。这可能是正常换钥，也可能是中间人攻击。仅在通过可信渠道确认新指纹后继续。',
-        'The server key differs from the saved fingerprint. This can be a legitimate rotation or a man-in-the-middle attack. Continue only after verifying the new fingerprint through a trusted channel.',
-      )
-      : bilingual(
-        '服务器提供了尚未为此目标固定的密钥。继续前，请通过可信渠道核验。',
-        'The server presented a key that has not been pinned for this target. Verify it through a trusted channel before continuing.',
-      );
-    this.ui.hostKeyExpectedRow.hidden = !changed;
-    this.ui.hostKeyExpectedFingerprint.textContent = changed ? hostKey.expectedFingerprint : '--';
-    this.ui.rememberHostKeyLabel.textContent = changed
-      ? bilingual('替换并记住这个新指纹', 'Replace the saved fingerprint with this new one')
-      : bilingual('下次记住并验证此指纹', 'Remember and verify this fingerprint next time');
-    this.ui.acceptHostKey.textContent = changed
-      ? bilingual('我已核验，替换并继续', 'Verified: replace & continue')
-      : bilingual('信任并继续', 'Trust & continue');
-  }
-
-  clearAuthPrompt(): void {
-    this.pendingAuthPrompt = null;
-    cancelAuthPrompt();
-  }
-
-  clearHostKeyPrompt(): void {
-    this.awaitingHostKeyDecision = false;
-    this.pendingHostKey = null;
-    this.pendingHostKeyHop = undefined;
-    if (this.ui.hostKeyDialog.open) this.ui.hostKeyDialog.close('reject');
-    this.ui.hostKeyDialog.returnValue = '';
-    this.clearAuthPrompt();
-  }
-
-  handleServerMessage(message: SessionMessage): void {
-    const type = message.type ?? 'status';
-    if (type === 'system_info') {
-      const system = this.deps.form.readServerSystemInfo(message.system);
-      if (!system) {
-        this.deps.chrome.event(bilingual('收到无效的系统探测结果。', 'Received an invalid system probe result.'), 'protocol', true);
-        return;
-      }
-      const label = [system.name, system.version, system.architecture].filter(Boolean).join(' · ');
-      this.deps.chrome.event(bilingual(`已探测操作系统：${label}`, `Detected operating system: ${label}`), 'system');
-      void this.deps.form.persistDetectedSystem(this.currentTargetKey, system);
-      return;
-    }
-    if (type === 'sftp_attach') {
-      if (typeof message.url !== 'string' || !message.url.startsWith('/api/sftp?')) {
-        this.deps.chrome.event(bilingual('收到无效的文件管理连接信息。', 'Received invalid file-management connection details.'), 'protocol', true);
-        return;
-      }
-      try {
-        this.deps.fileManager.attach(message.url);
-      } catch {
-        this.deps.chrome.event(bilingual('无法打开文件管理连接。', 'Could not open the file-management connection.'), 'sftp', true);
-        return;
-      }
-      this.deps.fileTree.setReady(true);
-      this.deps.chrome.event(bilingual('文件管理通道已可用。', 'File management channel is available.'), 'sftp');
-      return;
-    }
-    if (type === 'process_attach') {
-      if (typeof message.url !== 'string' || !message.url.startsWith('/api/processes?')) {
-        this.deps.chrome.event(bilingual('收到无效的进程监控连接信息。', 'Received invalid process-monitor connection details.'), 'protocol', true);
-        return;
-      }
-      try {
-        this.deps.processManager.attach(message.url);
-      } catch {
-        this.deps.chrome.event(bilingual('无法打开进程监控连接。', 'Could not open the process-monitor connection.'), 'process', true);
-        return;
-      }
-      this.deps.chrome.event(bilingual('进程监控通道已可用。', 'Process monitor channel is available.'), 'process');
-      return;
-    }
-    if (type === 'auth_prompt') {
-      const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
-      if (!challenge) {
-        this.deps.chrome.event(bilingual('收到无效的 SSH 验证请求。', 'Received an invalid SSH authentication prompt.'), 'protocol', true);
-        this.socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, 'Invalid authentication prompt');
-        return;
-      }
-      if (this.pendingAuthPrompt) {
-        this.deps.chrome.event(bilingual('收到重复的 SSH 验证请求。', 'Received a duplicate SSH authentication prompt.'), 'protocol', true);
-        this.clearAuthPrompt();
-      }
-      const activeSocket = this.socket;
-      if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return;
-      const token = ++this.authPromptToken;
-      const isJump = challenge.hop === 'jump';
-      const hopIndex = challenge.hopIndex ?? 1;
-      const activeHop = jumpAtHop(this.activeJump, hopIndex);
-      const label = isJump
-        ? (activeHop ? `${activeHop.host}:${activeHop.port}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）` : '跳板机')
-        : (this.currentTargetLabel || this.ui.sessionTitle.textContent || this.currentTargetKey || 'SSH 目标');
-      this.pendingAuthPrompt = { token, id: challenge.id, socket: activeSocket, generation: this.connectGeneration };
-      this.deps.chrome.event(bilingual('服务器要求 SSH 交互验证，请在弹窗中填写。', 'The SSH server requested interactive verification; complete the prompt.'), 'auth');
-      this.updateConnectionStatus(localized('等待完成 SSH 交互验证…', 'Waiting for SSH interactive verification…'));
-      void promptAuth(challenge, label).then((responses) => {
-        const pending = this.pendingAuthPrompt;
-        if (!pending || pending.token !== token || pending.socket !== activeSocket) return;
-        this.pendingAuthPrompt = null;
-        if (activeSocket.readyState !== WebSocket.OPEN) return;
-        if (responses === null) {
-          activeSocket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
-          this.deps.chrome.event(bilingual('已取消 SSH 交互验证。', 'SSH interactive verification cancelled.'), 'auth', true);
-          return;
-        }
-        activeSocket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, responses }));
-        this.deps.chrome.event(bilingual('已提交 SSH 交互验证响应。', 'Submitted SSH interactive verification response.'), 'auth');
-      }).catch(() => {
-        const pending = this.pendingAuthPrompt;
-        if (!pending || pending.token !== token) return;
-        this.pendingAuthPrompt = null;
-        this.deps.chrome.event(bilingual('SSH 交互验证失败。', 'SSH interactive verification failed.'), 'auth', true);
-      });
-      return;
-    }
-    if (type === 'host_key') {
-      const isJump = message.hop === 'jump';
-      const hopIndex = message.hopIndex ?? 1;
-      const activeHop = isJump ? jumpAtHop(this.activeJump, hopIndex) : undefined;
-      const fingerprint = message.fingerprint ?? '';
-      const keyType = message.keyType ?? '';
-      const verifiedByCertificate = message.verifiedBy === 'certificate';
-      const expected = isJump
-        ? (message.expectedFingerprint ?? '')
-        : (message.expectedFingerprint ?? this.currentExpectedFingerprint);
-      if (!SSH_FINGERPRINT_RE.test(fingerprint)
-        || !/^[A-Za-z0-9@._+-]{1,128}$/.test(keyType)
-        || typeof message.trusted !== 'boolean'
-        || (message.verifiedBy !== undefined && message.verifiedBy !== 'certificate')
-        || (expected !== '' && !SSH_FINGERPRINT_RE.test(expected))
-        || (!isJump && message.expectedFingerprint !== undefined && message.expectedFingerprint !== this.currentExpectedFingerprint)) {
-        this.deps.chrome.event(bilingual('收到无效的主机密钥消息。', 'Received an invalid host key message.'), 'protocol', true);
-        this.socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, 'Invalid host key message');
-        return;
-      }
-      this.ui.metricHostKey.textContent = keyType.replace('ssh-', '').replace('ecdsa-sha2-', '');
-      this.ui.metricHostKey.title = fingerprint;
-      const trust = classifyHostKey(expected, fingerprint);
-      const shouldTrust = trust === 'matched' || (trust === 'first-seen' && verifiedByCertificate);
-      if (message.trusted !== shouldTrust) {
-        this.deps.chrome.event(bilingual('收到不一致的主机密钥信任消息。', 'Received an inconsistent trusted host key message.'), 'protocol', true);
-        this.socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, 'Invalid trusted host key message');
-        return;
-      }
-      if (trust === 'matched') {
-        this.deps.chrome.event(verifiedByCertificate
-          ? bilingual('主机证书已验证，固定的主机密钥匹配。', 'Host certificate verified; pinned host key matched.')
-          : bilingual('已固定的主机密钥匹配。', 'Pinned host key matched.'), 'host-key');
-        return;
-      }
-      if (verifiedByCertificate) {
-        this.deps.chrome.event(bilingual('主机证书已通过配置的 CA 验证。', 'Host certificate verified by the configured CA.'), 'host-key');
-        return;
-      }
-      this.pendingHostKey = { fingerprint, keyType, expectedFingerprint: expected, trust };
-      this.pendingHostKeyHop = isJump ? 'jump' : 'target';
-      this.awaitingHostKeyDecision = true;
-      this.configureHostKeyDialog(this.pendingHostKey);
-      this.ui.hostKeyTarget.textContent = isJump
-        ? `${activeHop?.host ?? '跳板机'}:${activeHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
-        : (this.ui.sessionTitle.textContent ?? this.currentTargetKey);
-      this.ui.hostKeyType.textContent = keyType;
-      this.ui.hostKeyFingerprint.textContent = fingerprint;
-      this.ui.rememberHostKey.checked = true;
-      this.deps.chrome.event(trust === 'changed'
-        ? bilingual(`认证已暂停：主机密钥从 ${expected} 变为 ${fingerprint}`, `Authentication paused: host key changed from ${expected} to ${fingerprint}`)
-        : bilingual(`认证已暂停，请确认首次见到的主机密钥 ${fingerprint}`, `Authentication paused for first-seen host key ${fingerprint}`), 'host-key', trust === 'changed');
-      if (!this.ui.hostKeyDialog.open) {
-        this.ui.hostKeyDialog.returnValue = '';
-        this.ui.hostKeyDialog.showModal();
-      }
-      return;
-    }
-    if (type === 'ready') {
-      this.markReady(bilingualServerMessage(message.message, message.event ?? 'ready', 'Interactive shell ready'));
-      return;
-    }
-    if (type === 'error') {
-      const text = bilingualServerMessage(message.message, message.event, 'The SSH session failed.', 'SSH 错误');
-      const failedSocket = this.socket;
-      this.deps.chrome.event(text, message.event ?? 'error', true);
-      this.deps.form.showFormError(text);
-      this.deps.chrome.toast(text, 'error');
-      if (message.retryable === false) {
-        // 客户端随后以 4000 关闭会遮住服务端关闭码，先停止重连才能避免重试旧凭据。
-        this.sshReconnectManager?.reset();
-        this.sshReconnectManager = null;
-        this.reconnectParams = null;
-      }
-      this.failActiveConnection(failedSocket, 'SSH session failed', messageTranslation(text));
-      return;
-    }
-    if (type === 'debug') {
-      this.deps.chrome.event(bilingualServerMessage(message.message, message.event, 'Debug event'), 'debug');
-      return;
-    }
-    if (type === 'status') {
-      if (message.event === 'kex_negotiated' && message.message) {
-        this.deps.chrome.event(bilingual(`密钥交换算法（KEX）：${message.message}`, `Key exchange algorithm (KEX): ${message.message}`), 'protocol');
-        return;
-      }
-      const text = bilingualServerMessage(message.message, message.event, 'SSH handshake in progress');
-      this.deps.chrome.event(text, message.event ?? 'status');
-      this.updateConnectionStatus(messageTranslation(text));
-      if (message.event === 'idle_timeout') {
-        // 服务端主动结束会话且关闭码为 1000；清除重连参数避免任何后续自动重连。
-        this.sshReconnectManager?.reset();
-        this.sshReconnectManager = null;
-        this.reconnectParams = null;
-      }
-      if (message.event === 'shell_ready' || message.event === 'ready') this.markReady(text);
-    }
+    this.prompts.sendHostKeyDecision(accept);
   }
 
   async handleSocketData(data: string | ArrayBuffer | Blob, activeSocket: WebSocket, generation: number): Promise<void> {
@@ -620,7 +295,7 @@ export class SshSession {
         return;
       }
       try {
-        this.handleServerMessage(parsed as SessionMessage);
+        handleSessionMessage(parsed as SessionMessage, this.messageHost);
       } catch {
         this.deps.chrome.event(bilingual('处理服务器控制消息时发生错误。', 'Failed to process the server control message.'), 'protocol', true);
         if (activeSocket.readyState < WebSocket.CLOSING) {
@@ -655,7 +330,7 @@ export class SshSession {
     this.deps.fileTree.setReady(false);
     this.deps.processManager.reset();
     this.deps.networkMetrics.reset();
-    this.clearHostKeyPrompt();
+    this.prompts.clearHostKeyPrompt();
     this.deps.form.invalidateHistoryPasswordLoad();
     this.updateConnectionStatus(displayReason);
     this.setState('error');
@@ -683,25 +358,18 @@ export class SshSession {
     return { ticket: payload.ticket, sessionId: payload.sessionId };
   }
 
-  /** Factory that builds a fresh SSH WebSocket for reconnection attempts. */
   createSshReconnectFactory(): () => Promise<WebSocket> {
-    return async (): Promise<WebSocket> => {
-      const params = this.reconnectParams!;
-      const abortController = new AbortController();
-      const { ticket, sessionId } = await this.issueTicket(abortController.signal, params.hostId);
-      this.currentSessionId = sessionId;
-
-      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = new URL('/api/ssh', location.href);
-      url.protocol = protocol;
-      url.searchParams.set('ticket', ticket);
-      url.searchParams.set('session', sessionId);
-
-      const generation = ++this.connectGeneration;
-      const ws = new WebSocket(url);
-      ws.binaryType = 'arraybuffer';
-
-      ws.addEventListener('open', () => {
+    return createReconnectFactory({
+      params: () => this.reconnectParams,
+      issueTicket: (signal, hostId) => this.issueTicket(signal, hostId),
+      setCurrentSessionId: (sessionId) => { this.currentSessionId = sessionId; },
+      nextGeneration: () => ++this.connectGeneration,
+      prepareSocket: (ws, params) => {
+        this.socket = ws;
+        this.currentExpectedFingerprint = params.expectedFingerprint ?? '';
+        this.decoder = this.createDecoder(params.encoding);
+      },
+      onOpen: (ws, params, generation) => {
         if (generation !== this.connectGeneration) {
           ws.close(1000, 'Connection superseded');
           return;
@@ -710,56 +378,25 @@ export class SshSession {
         this.deps.terminal.closeSearch();
         this.deps.terminal.resetForConnection();
         this.fitTerminal(true);
-
-        const config: ConnectionConfig = {
-          type: 'connect',
-          host: params.host,
-          port: params.port,
-          username: params.username,
-          authMethod: params.authMethod as AuthMethod,
-          cols: this.deps.terminal.term.cols,
-          rows: this.deps.terminal.term.rows,
-          term: params.term,
-        };
-        if (params.authMethod === 'password') config.password = params.password;
-        else if (params.keychainId) config.keychainId = params.keychainId;
-        else config.privateKey = params.privateKey;
-        if (params.authMethod === 'publickey' && params.certificate) config.certificate = params.certificate;
-        // 重连时口令必须一并回传，否则加密私钥会在第二次握手上解不开。
-        if (params.authMethod === 'publickey' && params.keyPassphrase) config.keyPassphrase = params.keyPassphrase;
-        if (params.pinnedKey) config.expectedFingerprint = params.pinnedKey;
-        if (params.hostCaKey) config.hostCaKey = params.hostCaKey;
-        if (params.jump) config.jump = toWireJump(params.jump);
-
+        const config = buildConnectionConfig(params, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
         ws.send(JSON.stringify(config));
         this.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
         this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).'), 'transport');
-      }, { once: true });
-
-      ws.addEventListener('message', (socketEvent) => {
-        void this.handleSocketData(socketEvent.data as string | ArrayBuffer | Blob, ws, generation);
-      });
-
-      ws.addEventListener('error', () => {
+      },
+      handleSocketData: (data, ws, generation) => this.handleSocketData(data, ws, generation),
+      onSocketError: (ws) => {
         if (this.socket !== ws) return;
         const message = localized('WebSocket 传输错误。', 'WebSocket transport error.');
         this.deps.chrome.event(localize(message), 'transport', true);
-      });
-
-      this.socket = ws;
-      this.currentExpectedFingerprint = params.pinnedKey ?? '';
-      this.decoder = this.createDecoder(params.encoding);
-      return ws;
-    };
+      },
+    });
   }
 
   /** Handles reconnect lifecycle events and updates the SSH UI accordingly. */
   handleSshReconnectLog(entry: ReconnectLogEntry): void {
     if (entry.event === 'disconnect' && entry.code === SERVER_CLOSE_AUTH_DEFECT) {
       // 控制帧丢失时以关闭码兜底；统一覆盖首次连接和重连工厂创建的 this.socket。
-      this.sshReconnectManager?.reset();
-      this.sshReconnectManager = null;
-      this.reconnectParams = null;
+      this.resetReconnect();
       const reason = bilingual('SSH 认证或主机密钥确认失败，请检查后重试。', 'SSH authentication or host key approval failed; check the settings and try again.');
       this.deps.form.showFormError(reason);
       this.deps.chrome.event(reason, 'disconnect', true);
@@ -840,9 +477,7 @@ export class SshSession {
     // 文件管理不应在隐藏终端里执行用户的初始命令；保存的主机配置仍保持原样。
     this.currentInitialCommand = document.body.dataset.route === 'files' ? '' : this.ui.initialCommand.value;
     this.initialCommandSent = false;
-    this.pendingHostKey = null;
-    this.awaitingHostKeyDecision = false;
-    this.clearAuthPrompt();
+    this.prompts.resetForConnect();
     this.decoder = this.createDecoder(this.ui.encoding.value);
     this.ui.sessionTitle.textContent = this.currentTargetLabel;
     this.updateConnectionStatus(localized('正在授权 Worker 会话...', 'Authorizing Worker session...'));
@@ -868,26 +503,22 @@ export class SshSession {
       this.currentSessionId = sessionId;
       if (this.authorizationAbort === abortController) this.authorizationAbort = null;
       if (generation !== this.connectGeneration) return;
-      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = new URL('/api/ssh', location.href);
-      url.protocol = protocol;
-      url.searchParams.set('ticket', ticket);
-      url.searchParams.set('session', sessionId);
 
-      const activeSocket = new WebSocket(url);
+      const activeSocket = new WebSocket(createSshSocketUrl(ticket, sessionId));
       this.socket = activeSocket;
       activeSocket.binaryType = 'arraybuffer';
 
       // Persist connection parameters so the reconnect factory can reuse them.
-      this.reconnectParams = { host, port, username, authMethod: method, term, encoding: this.ui.encoding.value, hostId: savedHostId };
-      if (method === 'password') this.reconnectParams.password = password;
-      else if (keychainId) this.reconnectParams.keychainId = keychainId;
-      else this.reconnectParams.privateKey = privateKey;
-      if (method === 'publickey' && certificate) this.reconnectParams.certificate = certificate;
-      if (keychainId || privateKey) this.reconnectParams.keyPassphrase = keyPassphrase;
-      if (pinnedKey) this.reconnectParams.pinnedKey = pinnedKey;
-      if (hostCaKey) this.reconnectParams.hostCaKey = hostCaKey;
-      if (this.activeJump) this.reconnectParams.jump = this.activeJump;
+      const connectionParams: ReconnectParams = { host, port, username, authMethod: method, term, encoding: this.ui.encoding.value, hostId: savedHostId };
+      if (method === 'password') connectionParams.password = password;
+      else if (keychainId) connectionParams.keychainId = keychainId;
+      else connectionParams.privateKey = privateKey;
+      if (method === 'publickey' && certificate) connectionParams.certificate = certificate;
+      if (keychainId || privateKey) connectionParams.keyPassphrase = keyPassphrase;
+      if (pinnedKey) connectionParams.expectedFingerprint = pinnedKey;
+      if (hostCaKey) connectionParams.hostCaKey = hostCaKey;
+      if (this.activeJump) connectionParams.jump = this.activeJump;
+      this.reconnectParams = connectionParams;
 
       // Set up (or replace) the SSH reconnect manager.
       this.sshReconnectManager?.reset();
@@ -905,24 +536,7 @@ export class SshSession {
           return;
         }
         this.fitTerminal(false);
-        const config: ConnectionConfig = {
-          type: 'connect',
-          host,
-          port,
-          username,
-          authMethod: method,
-          cols: this.deps.terminal.term.cols,
-          rows: this.deps.terminal.term.rows,
-          term,
-        };
-        if (method === 'password') config.password = password;
-        else if (keychainId) config.keychainId = keychainId;
-        else config.privateKey = privateKey;
-        if (method === 'publickey' && certificate) config.certificate = certificate;
-        if (method === 'publickey' && keyPassphrase) config.keyPassphrase = keyPassphrase;
-        if (this.activeJump) config.jump = toWireJump(this.activeJump);
-        if (pinnedKey) config.expectedFingerprint = pinnedKey;
-        if (hostCaKey) config.hostCaKey = hostCaKey;
+        const config = buildConnectionConfig(connectionParams, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
         activeSocket.send(JSON.stringify(config));
         this.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
         this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输。', 'WebSocket established; opening SSH transport.'), 'transport');
@@ -954,7 +568,7 @@ export class SshSession {
           // reconnect logic that fires independently.
           this.stopTimers();
           this.deps.networkMetrics.reset();
-          this.clearHostKeyPrompt();
+          this.prompts.clearHostKeyPrompt();
           this.deps.form.invalidateHistoryPasswordLoad();
           const reason = bilingual('SSH 连接断开，正在重连…', 'SSH connection lost; reconnecting…');
           this.deps.chrome.event(reason, 'disconnect', true);
@@ -970,7 +584,7 @@ export class SshSession {
         this.deps.fileTree.setReady(false);
         this.deps.processManager.reset();
         this.deps.networkMetrics.reset();
-        this.clearHostKeyPrompt();
+        this.prompts.clearHostKeyPrompt();
         this.deps.form.invalidateHistoryPasswordLoad();
         const reason = closeEvent.reason
           ? bilingualServerMessage(closeEvent.reason)
@@ -987,7 +601,7 @@ export class SshSession {
       if (generation !== this.connectGeneration) return;
       this.deps.form.pendingHistory = null;
       this.deps.form.invalidateHistoryPasswordLoad();
-      this.clearHostKeyPrompt();
+      this.prompts.clearHostKeyPrompt();
       const message = error instanceof DOMException && error.name === 'AbortError'
         ? bilingual('连接授权已取消。', 'Connection authorization was cancelled.')
         : error instanceof Error
@@ -1017,15 +631,13 @@ export class SshSession {
     this.authorizationAbort = null;
     const activeSocket = this.socket;
     this.socket = null;
-    this.sshReconnectManager?.reset();
-    this.sshReconnectManager = null;
-    this.reconnectParams = null;
+    this.resetReconnect();
     this.stopTimers();
     this.deps.fileManager.reset();
     this.deps.fileTree.setReady(false);
     this.deps.processManager.reset();
     this.deps.networkMetrics.reset();
-    this.clearHostKeyPrompt();
+    this.prompts.clearHostKeyPrompt();
     this.deps.form.invalidateHistoryPasswordLoad();
     this.currentExpectedFingerprint = '';
     this.currentRememberedFingerprint = '';
@@ -1057,4 +669,9 @@ export class SshSession {
     }
   }
 
+  private resetReconnect(): void {
+    this.sshReconnectManager?.reset();
+    this.sshReconnectManager = null;
+    this.reconnectParams = null;
+  }
 }
