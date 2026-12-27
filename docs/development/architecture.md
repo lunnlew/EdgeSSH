@@ -78,7 +78,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/process-controller.ts`：进程面板附着通道
 
-负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限、进程/系统采集命令通道，以及逐次 kill 的独立 exec 通道追踪。它通过 `ProcessControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道，并直接把 JSON 控制报文写到附着 WebSocket。
+负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限以及进程/系统采集命令通道；逐次 kill 的独立 exec 通道、超时、stderr/stdout 限长聚合与结果回包拆在 `src/backend/process-kill.ts` 的 `ProcessKillController`。它通过 `ProcessControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道，并直接把 JSON 控制报文写到附着 WebSocket。
 
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 
