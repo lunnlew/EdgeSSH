@@ -36,6 +36,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
 | 进程面板 | 查看 CPU、负载、内存、Swap 与进程列表 |
 | 端口转发 | 网页提供 HTTP 端口转发的 Trusted / Isolated 预览 |
 | 系统识别 | 通过 SSH 探测操作系统、版本与架构 |
+| PWA 离线外壳 | 可安装到桌面 / 主屏；Service Worker 仅缓存同源静态界面外壳，离线时显示离线提示，不缓存 API、认证、SSH/SFTP 或云端数据，新版本由用户点击后切换 |
 
 ## 凭据怎样保存
 

@@ -8,6 +8,8 @@
     "dev": "wrangler dev",
     "dev:web": "vite --config vite.config.ts",
     "build:web": "vite build --config vite.config.ts",
+    "preview:web": "vite preview --config vite.config.ts",
+    "icons:pwa": "node scripts/generate-pwa-icons.mjs",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs",

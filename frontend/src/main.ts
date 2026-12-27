@@ -25,6 +25,7 @@ import { clampTerminalFontSize, DEFAULT_TERMINAL_FONT_SIZE, loadTerminalFontSize
 import { WebSocketReconnectManager } from './ws-reconnect';
 import type { ReconnectLogEntry } from './ws-reconnect';
 import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from './auth-prompt';
+import { initPwa } from './pwa';
 import './style.css';
 
 type AuthMethod = 'password' | 'publickey';
@@ -354,6 +355,7 @@ const ui = {
   eventToggle: element<HTMLButtonElement>('event-toggle'),
   eventLog: element<HTMLElement>('event-log'),
   toastRegion: element<HTMLElement>('toast-region'),
+  networkBanner: element<HTMLElement>('network-banner'),
   hostKeyDialog: element<HTMLDialogElement>('host-key-dialog'),
   hostKeyIcon: element<HTMLElement>('host-key-icon'),
   hostKeyEyebrow: element<HTMLElement>('host-key-eyebrow'),
@@ -2510,6 +2512,7 @@ ui.themeToggle.addEventListener('click', () => {
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch { /* Theme still applies for this page. */ }
   applyTerminalTheme();
+  applyThemeColor();
 });
 ui.hostKeyDialog.addEventListener('cancel', (cancelEvent) => {
   cancelEvent.preventDefault();
@@ -2556,6 +2559,11 @@ document.addEventListener('keydown', (keyEvent) => {
 let storedTheme: string | null = null;
 try { storedTheme = localStorage.getItem(THEME_STORAGE_KEY); } catch { /* Storage can be disabled. */ }
 if (storedTheme === 'light' || storedTheme === 'dark') document.documentElement.dataset.theme = storedTheme;
+function applyThemeColor(): void {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta) meta.content = document.documentElement.dataset.theme === 'light' ? '#edf2f3' : '#080b10';
+}
+applyThemeColor();
 applyTerminalTheme();
 async function initialize(): Promise<void> {
   applyLanguage(currentLanguage);
@@ -2622,6 +2630,14 @@ async function initialize(): Promise<void> {
       clearCredentials();
       return true;
     },
+  });
+  initPwa({
+    installButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pwa-install]')),
+    updateButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pwa-update]')),
+    offlineBanner: ui.networkBanner,
+    production: import.meta.env.PROD,
+    toast,
+    translate: (zh, en) => bilingual(zh, en),
   });
   await dashboard.start();
 }

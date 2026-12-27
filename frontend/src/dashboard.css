@@ -59,6 +59,20 @@ body[data-dashboard-palette='blue'] {
 }
 
 .palette-picker { position: relative; display: inline-flex; flex: none; margin-right: 6px; }
+#dashboard .header-pwa {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--home-muted);
+}
+#dashboard .header-pwa:hover { color: var(--home-ink); background: var(--home-line); }
+#dashboard .header-pwa svg { width: 18px; height: 18px; stroke-width: 1.8; }
 #dashboard #dashboard-theme {
   display: grid;
   width: 34px;

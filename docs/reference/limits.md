@@ -24,6 +24,7 @@
 | 加密备份/恢复 | CLI `export/import <file>` 与网页端「备份 / 恢复」：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥，格式互通；口令 12–1024 字节；CLI 支持 `--dry-run`，网页端支持「仅校验」；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链、4 跳 |
 | 安全与审计 | 可选 TOTP（RFC 6238，HMAC-SHA1，6 位/30 秒，±1 时间窗）二次验证；5 分钟内 `X-Step-Up-Token` 有效；连续 5 次错误锁定 5 分钟；审计日志每账号最多 200 条、仅操作/目标/时间，无凭据/命令/IP |
 | 离线提醒 | 浏览器 `Notification` opt-in；连续 2 次探测离线提醒一次、恢复提醒一次；仅当前页面可见且现有按需探测运行时生效；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
+| PWA / 离线外壳 | 生产构建注册 ES Module Service Worker；预缓存同源 HTML 外壳、入口 JS/CSS、manifest 与图标，运行时静态资源缓存上限 120 个；仅缓存同源 GET 静态资源，离线打开只显示已缓存界面与提示，不提供离线 SSH / 文件管理 / Web Push，新版本需用户点击更新后重载 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
 | 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
 
@@ -43,6 +44,7 @@
 - 地球位置不表示在线状态，也不显示伪造的延迟或在线数。
 - 二次验证与审计：TOTP 密钥以 AES-256-GCM（AAD `edgessh:v1:<accountId>:security:<accountId>`）存入 D1 `workspace_security`，不记录在日志或审计中；`workspace_security` 同时保存失败计数与锁定截止时间（每次错误验证码更新一次 D1 行）。`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT（由 `ENCRYPTION_KEY` 经 HKDF 派生签名密钥），网页只存页面内存、CLI 只存当前进程内存，不写入本地存储或 CLI 配置。敏感操作成功后向 D1 `audit_log` 写入一条记录并清理该账号超出 200 条的旧记录；写入失败只记录服务端错误、不阻止主操作；不记录凭据、私钥、命令、IP 或 User-Agent。打开安全面板按需读取状态与审计，不新增 Cron/DO alarm。
 - 离线提醒：偏好保存于浏览器 `localStorage`（`workers-webssh.statusAlerts`），通知内容只为已加载的主机名、离线/恢复状态与探测明细；不写入 D1、不发送到 Worker，也不新增 Cron、DO alarm、Web Push 订阅或后台连接。浏览器关闭、站点数据清除或权限被撤销后不会继续提醒；同一浏览器多标签页各自维护连续计数。
+- PWA / 离线外壳：Service Worker 作用域为 `/`，只在生产构建注册，只缓存同源 GET 静态资源（HTML 外壳、`/assets/*`、图标、manifest、favicon 与按需加载的同源静态文件，运行时缓存上限 120 个）；明确跳过 `/api/*`、`/auth/*`、`/cli-auth`、`/_forward/*`、`sw.js`、`pwa-sw-policy.js`、带 `Authorization` / `Range` 的请求与含 `Set-Cookie` 的响应，SSH / SFTP / 进程 WebSocket 不经 Service Worker。缓存不存在浏览器本地存储中，不读取或保存 Cookie、凭据、主机资料；安装时预缓存当前页面引用的哈希资源，离线时导航回退到已缓存外壳（没有缓存时返回 503 离线提示页）。首次打开需在线完成安装后离线外壳才生效；清除站点数据或卸载应用会移除缓存。新 Service Worker 不会自动 `skipWaiting`，已有页面点击更新后才切换并重载，旧 `edgessh-pwa-*` 缓存激活时清理；不支持离线 SSH、文件管理、后台同步、Web Push 或周期同步。
 - 首页的收藏与最近连接仅保存在当前浏览器 `localStorage`（主机 ID 及最近连接时间，不含凭据），不写入 D1、不发送 Worker 请求、不跨设备同步；清除站点数据后会重置。命令面板仅在当前页面已加载的主机和操作内搜索，不产生额外网络请求。
 - 终端搜索在当前浏览器已有的终端缓冲区和滚动历史中匹配（高亮最多 1,000 个），不发送输入、不产生网络请求；上下跳转仅移动本地选区。终端字号（10–24 px）偏好同样只保存在当前浏览器 `localStorage`。
 - 主机行在新标签页打开仅通过地址中的 `?hostId=<主机 ID>` 定位主机，链接不含凭据或令牌；新标签页仍需完成管理员验证才会自动进入连接准备流程并清理地址栏参数。主机不存在或已删除时只显示提示，不会建立 SSH/DO 会话或产生额外探测。

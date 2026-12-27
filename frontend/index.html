@@ -5,13 +5,22 @@
     <script type="module" src="/src/language-bootstrap.ts"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#080b10" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="application-name" content="EdgeSSH" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="EdgeSSH" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta
       name="description"
       content="安全的 Cloudflare Workers 原生 WebSSH 终端"
       data-i18n-content-zh="安全的 Cloudflare Workers 原生 WebSSH 终端"
       data-i18n-content-en="A secure, native Cloudflare Workers WebSSH terminal"
     />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icons/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
     <title>EdgeSSH · Private workspace</title>
   </head>
   <body>
@@ -43,6 +52,12 @@
         </div>
 
         <div class="topbar-actions">
+          <button id="install-app" class="icon-button" type="button" data-pwa-install hidden aria-label="安装应用" title="安装应用" data-i18n-aria-label-zh="安装应用" data-i18n-aria-label-en="Install app" data-i18n-title-zh="安装应用" data-i18n-title-en="Install app">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M8 11l4 4 4-4M5 21h14" /></svg>
+          </button>
+          <button id="app-update" class="icon-button" type="button" data-pwa-update hidden aria-label="新版本可用，点击更新" title="新版本可用，点击更新" data-i18n-aria-label-zh="新版本可用，点击更新" data-i18n-aria-label-en="New version available — update now" data-i18n-title-zh="新版本可用，点击更新" data-i18n-title-en="New version available — update now">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 4v7h-7" /></svg>
+          </button>
           <button id="language-toggle" class="icon-button" type="button" aria-label="切换到英文" title="切换到英文" data-language="zh-CN">
             <span class="language-icon" aria-hidden="true"><span>中</span><span>E</span></span>
           </button>
@@ -684,6 +699,10 @@
           </div>
         </form>
       </dialog>
+    </div>
+    <div id="network-banner" class="network-banner" role="status" hidden>
+      <span class="network-banner-dot" aria-hidden="true"></span>
+      <span data-i18n-zh="离线模式：仅显示已缓存的界面外壳，SSH 与云端数据不可用。" data-i18n-en="Offline: only the cached app shell is available; SSH and cloud data are unavailable.">离线模式：仅显示已缓存的界面外壳，SSH 与云端数据不可用。</span>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -8,6 +8,8 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
 浏览器前端（frontend/src）
   ├─ cloud-api.ts：仅使用共享契约类型调用 Worker API
   ├─ file-manager.ts / main.ts：终端、SFTP 与进程面板界面
+  ├─ pwa.ts：PWA 安装提示、离线横幅与 Service Worker 更新提示
+  └─ public/sw.js / pwa-sw-policy.js：只缓存同源静态外壳，跳过所有 API/认证/转发请求
   ▼ HTTPS / WebSocket
 Worker（src/worker.ts）
   ├─ 身份校验、D1 密文主机库、一次性票据与附着令牌
@@ -63,6 +65,10 @@ SSHSession（src/backend/session.ts）
 ### `src/backend/host-status.ts`：主机端口探测
 
 `GET /api/hosts/:id/status` 仅针对账号隔离且已保存的主机执行 TCP 探测，不读取或发送凭据，不写入 D1。`hostProbeTarget()` 将普通主机映射为 `target`、Mesh IPv4 映射为 `mesh`、ProxyJump 映射为第一跳公网入口 `gateway`；`probeHostTarget()` 复用 `assertPublicTarget()` 防 SSRF/DNS 重绑定，普通目标只连接已校验 IP，Mesh 仅经 `env.MESH` 拨号，4 秒预算内连接后立即关闭，不进行 SSH 握手或 banner 校验。结果为共享契约 `HostStatusResult`：`online`/`offline`/`unknown` 与 `target`/`gateway`/`mesh` 分开表达，避免把第一跳入口可达误标成内网目标在线。前端限制并发（4）：总览可见行按约 60 秒 TTL 优先探测，其他主机为地球圆点按更长 TTL 在后台低优先级补全；主机状态同步到列表文案与地球标记的 `status-*` 类名，手动刷新列表会强制重测全部主机。`globe.ts` 只接收视觉状态并着色，不自行发请求或解释 `gateway`/`mesh` 语义。
+
+### PWA 离线外壳
+
+`frontend/src/pwa.ts` 只负责页面层的安装提示、离线横幅与更新按钮，不接触凭据或 SSH 会话；Service Worker 在 `frontend/src/pwa.ts` 仅于生产构建调用 `setupServiceWorker` 注册。缓存策略拆在 `frontend/public/pwa-sw-policy.js`（可与 `tests/pwa.test.ts` 在 Node 中直接验证），`frontend/public/sw.js` 只做安装预缓存、激活清理与导航/静态资源响应。所有 `/api`、`/auth`、`/cli-auth`、`/_forward` 与带 `Authorization` / `Range` / `Set-Cookie` 的请求直接放行到网络，绝不写入离线缓存；修改缓存策略或核心预缓存列表时递增 `SHELL_VERSION`，并同步更新 `tests/pwa.test.ts` 与浏览器测试。`frontend/public/icons/` 由 `scripts/generate-pwa-icons.mjs` 按 favicon 几何生成，不引入外部图像依赖。
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 

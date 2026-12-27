@@ -159,8 +159,13 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 - 用密码、上传的 SSH 私钥（可附加 OpenSSH 用户证书）或密钥链中的已有密钥认证
 - 在高级设置中配置主机 CA 公钥，自动验证 OpenSSH 主机证书
 - 在不同设备间访问同一份工作区
+- 安装为桌面 / 主屏应用（PWA）；离线时只加载已缓存的静态界面外壳并提示离线，SSH 会话、API 与云端数据仍需联网
 
 主机资料与连接凭据会先用 **AES-256-GCM** 加密，再写入 D1。
+
+### 安装为应用（PWA）
+
+部署在 HTTPS 域名后，可以从浏览器地址栏或页面右上角的安装图标把 EdgeSSH 安装为独立窗口应用；iPhone / iPad 使用 Safari 分享菜单中的「添加到主屏幕」。Service Worker 只预缓存同源静态外壳（HTML、入口 JS/CSS、manifest、图标与按需同源静态资源），**不缓存** `/api/*`、`/auth/*`、`/cli-auth`、`/_forward/*`、SSH/SFTP/进程 WebSocket、带 `Authorization`/`Range` 或 `Set-Cookie` 的请求；离线打开只显示已缓存界面与离线横幅，不能连接主机或读取云端数据。发布新版本后，已有页面右上角会出现更新图标，点击后才切换并重载，避免后台强切打断会话；`vite` 本地开发页面不会注册 Service Worker。详见[安装为应用（PWA）](docs/usage/pwa.md)。
 
 ### Mesh 节点入网（内网 / NAT 主机）
 
@@ -705,6 +710,8 @@ npm run dev:web
 | `npm run dev` | Build frontend and start local Worker |
 | `npm run dev:web` | Start Vite frontend |
 | `npm run build:web` | Build frontend |
+| `npm run icons:pwa` | Regenerate PWA PNG icons from the favicon geometry |
+| `npm run preview:web` | Preview the production frontend build locally |
 | `npm run typecheck` | TypeScript check |
 | `npm test` | Run tests |
 | `npm run test:browser` | Browser regression tests |
