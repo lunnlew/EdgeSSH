@@ -6,7 +6,30 @@ function pwaPrecacheManifest(): Plugin {
     name: 'pwa-precache-manifest',
     apply: 'build',
     generateBundle(_options, bundle) {
-      const assets = Object.keys(bundle)
+      const critical = new Set<string>();
+      const visit = (fileName: string): void => {
+        if (critical.has(fileName)) return;
+        const item = bundle[fileName];
+        if (!item || item.type !== 'chunk') return;
+        critical.add(fileName);
+        const metadata = (item as typeof item & { viteMetadata?: { importedCss?: Set<string> } }).viteMetadata;
+        for (const css of metadata?.importedCss ?? []) critical.add(css);
+        for (const imported of item.imports) visit(imported);
+      };
+      const initialFacades = [
+        '/features/home/home-page.ts',
+        '/features/home/globe.ts',
+        '/features/keychain/page.ts',
+      ];
+      for (const [fileName, item] of Object.entries(bundle)) {
+        if (item.type !== 'chunk') continue;
+        const facade = item.facadeModuleId?.replaceAll('\\', '/');
+        if (item.isEntry || initialFacades.some((suffix) => facade?.endsWith(suffix))) visit(fileName);
+      }
+      // 只预缓存入口与首页首屏依赖（首页、地球视图及首页同步加载的密钥链页）；
+      // 其余路由 chunk、终端的 xterm 与编辑器等由 Service Worker 在首次在线访问时
+      // 按需写入 ASSET_CACHE，避免安装后在后台下载全部代码。
+      const assets = [...critical]
         .filter((fileName) => fileName.startsWith('assets/') && /\.(?:js|css)$/.test(fileName))
         .sort()
         .map((fileName) => `/${fileName}`);

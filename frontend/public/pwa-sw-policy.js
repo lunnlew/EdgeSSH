@@ -1,7 +1,7 @@
 // Service Worker 与 Node 测试共用的缓存策略（纯函数，不访问浏览器状态）。
 export const CACHE_PREFIX = 'edgessh-pwa-';
 // 调整缓存策略或预缓存列表时递增，激活阶段会清掉旧版本缓存。
-export const SHELL_VERSION = 'v2';
+export const SHELL_VERSION = 'v3';
 export const SHELL_CACHE = `${CACHE_PREFIX}shell-${SHELL_VERSION}`;
 export const ASSET_CACHE = `${CACHE_PREFIX}assets-${SHELL_VERSION}`;
 export const MAX_RUNTIME_ASSETS = 120;

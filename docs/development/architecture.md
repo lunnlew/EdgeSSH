@@ -107,7 +107,7 @@ SSHSession（src/backend/session.ts）
 
 ### PWA 离线外壳
 
-`frontend/src/app/pwa.ts` 只负责页面层的安装提示、离线横幅与更新按钮，不接触凭据或 SSH 会话；安装按钮按 `[data-pwa-install]` 动态发现，兼容首页懒加载；Service Worker 在 `frontend/src/app/pwa.ts` 仅于生产构建调用 `setupServiceWorker` 注册。构建时 `vite.config.ts` 的 `pwa-precache-manifest` 插件生成 `/pwa-precache-manifest.json`，列出所有路由动态 chunk 与样式；`frontend/public/sw.js` 安装阶段合并该清单与 HTML 壳直接引用的入口资源，保证离线重载时按需路由模块也可用。缓存策略拆在 `frontend/public/pwa-sw-policy.js`（可与 `tests/pwa.test.ts` 在 Node 中直接验证），`frontend/public/sw.js` 只做安装预缓存、激活清理与导航/静态资源响应。所有 `/api`、`/auth`、`/cli-auth`、`/_forward` 与带 `Authorization` / `Range` / `Set-Cookie` 的请求直接放行到网络，绝不写入离线缓存；修改缓存策略或核心预缓存列表时递增 `SHELL_VERSION`，并同步更新 `tests/pwa.test.ts` 与浏览器测试。`frontend/public/icons/` 由 `scripts/generate-pwa-icons.mjs` 按 favicon 几何生成，不引入外部图像依赖。
+`frontend/src/app/pwa.ts` 只负责页面层的安装提示、离线横幅与更新按钮，不接触凭据或 SSH 会话；安装按钮按 `[data-pwa-install]` 动态发现，兼容首页懒加载；Service Worker 在 `frontend/src/app/pwa.ts` 仅于生产构建调用 `setupServiceWorker` 注册。构建时 `vite.config.ts` 的 `pwa-precache-manifest` 插件生成 `/pwa-precache-manifest.json`，只列出入口与首页路由的静态依赖（不再把 xterm、编辑器、独立文件页等懒加载 chunk 塞进安装期预缓存）；`frontend/public/sw.js` 安装阶段合并该清单与 HTML 壳直接引用的入口资源，保证离线重载首页可用，其余路由资源在首次在线访问时由静态资源缓存策略按需写入 `ASSET_CACHE`。缓存策略拆在 `frontend/public/pwa-sw-policy.js`（可与 `tests/pwa.test.ts` 在 Node 中直接验证），`frontend/public/sw.js` 只做安装预缓存、激活清理与导航/静态资源响应。所有 `/api`、`/auth`、`/cli-auth`、`/_forward` 与带 `Authorization` / `Range` / `Set-Cookie` 的请求直接放行到网络，绝不写入离线缓存；修改缓存策略或核心预缓存列表时递增 `SHELL_VERSION`，并同步更新 `tests/pwa.test.ts` 与浏览器测试。`frontend/public/icons/` 由 `scripts/generate-pwa-icons.mjs` 按 favicon 几何生成，不引入外部图像依赖。
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 

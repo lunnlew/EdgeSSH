@@ -114,6 +114,11 @@ test.describe('PWA 离线外壳（生产构建）', () => {
     expect(cacheState.shellKeys).not.toContain('/sw.js');
     expect(cacheState.shellKeys).not.toContain('/pwa-sw-policy.js');
 
+    const precache = await page.evaluate(async () => (await fetch('/pwa-precache-manifest.json')).json() as Promise<string[]>);
+    expect(precache.some((path) => path.includes('/home-page-'))).toBe(true);
+    expect(precache.some((path) => path.includes('/xterm-'))).toBe(false);
+    expect(precache.some((path) => path.includes('/editor-'))).toBe(false);
+
     await context.setOffline(true);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.locator('.home-brand')).toBeVisible({ timeout: 20_000 });
