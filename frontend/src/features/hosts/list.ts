@@ -7,7 +7,7 @@ import { icon, icons } from '../../shared/icons';
 import { jumpChainHops } from './jump';
 import { routePath } from '../../app/routes';
 import { countryFlag } from '../../shared/country-flag';
-import { systemIcon } from './os-icons';
+import { hasSystemIcons, loadSystemIcons, systemIcon } from './os-icons';
 
 export interface HostListDependencies {
   root: HTMLElement;
@@ -25,6 +25,8 @@ export interface HostListDependencies {
 /** 首页主机列表：分组筛选、收藏、行操作与在线状态 DOM 展示。 */
 export class HostListView {
   private group = '';
+  private systemIconsLoading = false;
+  private systemIconsUnavailable = false;
 
   constructor(private readonly deps: HostListDependencies) {}
 
@@ -87,6 +89,23 @@ export class HostListView {
       for (const host of section.hosts) list.append(this.createHostRow(host));
     }
     this.deps.refreshStatus();
+    if (!hasSystemIcons() && !this.systemIconsLoading && !this.systemIconsUnavailable && filtered.some((host) => host.system)) {
+      this.systemIconsLoading = true;
+      void loadSystemIcons()
+        .then(() => this.refreshSystemIcons())
+        .catch(() => { this.systemIconsUnavailable = true; })
+        .finally(() => { this.systemIconsLoading = false; });
+    }
+  }
+
+  private refreshSystemIcons(): void {
+    if (!hasSystemIcons()) return;
+    const hosts = new Map(this.deps.hosts().map((host) => [host.id, host]));
+    for (const row of this.deps.root.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
+      const host = hosts.get(row.dataset.hostId ?? '');
+      const symbol = row.querySelector<HTMLElement>('.host-symbol');
+      if (host?.system && symbol) symbol.innerHTML = systemIcon(host.system, icon('server'));
+    }
   }
 
   private createHostRow(host: CloudHost): HTMLElement {

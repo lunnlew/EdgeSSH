@@ -12,6 +12,7 @@ async function dashboardFixture(page: Page, options: {
   mesh?: boolean;
   session?: boolean;
   status?: Record<string, unknown> | ((hostId: string) => unknown);
+  hosts?: (typeof host)[];
 } = {}) {
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -21,7 +22,7 @@ async function dashboardFixture(page: Page, options: {
     if (path === '/api/session' && options.session) {
       return route.fulfill({ json: { ticket: 'test-ticket', sessionId: 'test-session' } });
     }
-    if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
+    if (path === '/api/hosts') return route.fulfill({ json: { hosts: options.hosts ?? [host] } });
     const hostMatch = /^\/api\/hosts\/([^/]+)$/.exec(path);
     if (hostMatch && route.request().method() === 'GET') {
       if (hostMatch[1] === host.id) return route.fulfill({ json: { host } });
@@ -630,4 +631,28 @@ test('功能页可通过地址直达，侧栏切换与浏览器前进后退同�
   await page.goto('http://127.0.0.1:5173/unknown/path');
   await expect(page).toHaveURL(/\/$/);
   await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
+});
+
+test('主机的操作系统图标数据按需加载并补全列表图标', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', (request) => requests.push(request.url()));
+  await dashboardFixture(page, {
+    hosts: [{
+      ...host,
+      system: { family: 'linux', distribution: 'ubuntu', name: 'Ubuntu', version: '24.04', architecture: 'x86_64' },
+    }],
+  });
+  const symbol = page.locator('.host-row .host-symbol').first();
+  await expect(symbol).toHaveAttribute('title', 'Ubuntu · 24.04 · x86_64');
+  await expect(symbol.locator('.host-os-tile')).toBeVisible();
+  expect(requests.some((url) => url.includes('/src/features/hosts/os-icon-data.ts'))).toBe(true);
+});
+
+test('未探测到系统信息的主机不请求操作系统图标数据', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', (request) => requests.push(request.url()));
+  await dashboardFixture(page);
+  await expect(page.locator('.host-row .host-symbol').first()).toBeVisible();
+  await expect(page.locator('.host-os-tile')).toHaveCount(0);
+  expect(requests.some((url) => url.includes('/src/features/hosts/os-icon-data.ts'))).toBe(false);
 });

@@ -1,41 +1,6 @@
-import {
-  siAlmalinux,
-  siAlpinelinux,
-  siApple,
-  siArchlinux,
-  siCentos,
-  siDebian,
-  siFedora,
-  siFreebsd,
-  siKalilinux,
-  siLinux,
-  siOpensuse,
-  siRedhat,
-  siRockylinux,
-  siUbuntu,
-  type SimpleIcon,
-} from 'simple-icons/icons';
 import type { HostSystemInfo } from '../../../../src/shared/host-contracts';
+import type { OsIconBrands } from './os-icon-data';
 
-const DISTRO_ICONS: Record<string, SimpleIcon> = {
-  almalinux: siAlmalinux,
-  alpine: siAlpinelinux,
-  arch: siArchlinux,
-  centos: siCentos,
-  debian: siDebian,
-  fedora: siFedora,
-  kali: siKalilinux,
-  'opensuse-leap': siOpensuse,
-  'opensuse-tumbleweed': siOpensuse,
-  opensuse: siOpensuse,
-  rhel: siRedhat,
-  rocky: siRockylinux,
-  ubuntu: siUbuntu,
-};
-const WINDOWS_ICON = {
-  hex: '0078D4',
-  path: 'M0 3.45 9.75 2.1v9.4H0V3.45Zm10.83-1.5L24 0v11.5H10.83V1.95ZM0 12.58h9.75v9.32L0 20.55v-7.97Zm10.83 0H24V24l-13.17-1.87v-9.55Z',
-};
 const TILE_COLORS: Record<string, string> = {
   darwin: '656B73',
   fedora: '3977A8',
@@ -46,11 +11,27 @@ const TILE_COLORS: Record<string, string> = {
   rocky: '087E5D',
 };
 
+let systemIcons: OsIconBrands | null = null;
+let systemIconsLoading: Promise<void> | null = null;
+
+export function hasSystemIcons(): boolean {
+  return systemIcons !== null;
+}
+
+export function loadSystemIcons(): Promise<void> {
+  if (systemIcons) return Promise.resolve();
+  systemIconsLoading ??= import('./os-icon-data').then(({ OS_ICON_BRANDS }) => {
+    systemIcons = OS_ICON_BRANDS;
+  });
+  return systemIconsLoading;
+}
+
 export function systemIcon(system: HostSystemInfo | null, fallback: string): string {
-  const brand = system?.family === 'linux' ? DISTRO_ICONS[system.distribution] ?? siLinux
-    : system?.family === 'darwin' ? siApple
-      : system?.family === 'freebsd' ? siFreebsd
-        : system?.family === 'windows' ? WINDOWS_ICON : null;
+  const brand = !systemIcons ? null
+    : system?.family === 'linux' ? systemIcons.linux[system.distribution] ?? systemIcons.linux.linux
+      : system?.family === 'darwin' ? systemIcons.darwin
+        : system?.family === 'freebsd' ? systemIcons.freebsd
+          : system?.family === 'windows' ? systemIcons.windows : null;
   if (!brand) return fallback;
   const colorKey = system?.family === 'linux' ? system.distribution || 'linux' : system?.family ?? '';
   const color = TILE_COLORS[colorKey] ?? brand.hex;
