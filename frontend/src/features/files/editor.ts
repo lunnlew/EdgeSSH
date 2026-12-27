@@ -10,7 +10,8 @@ import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { AutosaveController, editorAutosaveDelay, editorAutosaveInterval, type AutosavePhase } from './autosave';
 import { localizeEditorCopy, type EditorCopy } from './editor-copy';
 import { editorBaseExtensions, editorLineSeparator, languageSupport } from './editor-code-mirror';
-import { renderMarkdownPreview } from './editor-preview';
+import { EditorPreviewPane } from './editor-preview-pane';
+import { handleEditorKeydown } from './editor-keyboard';
 import type { EditorDocument, FileEditorOptions } from './editor-types';
 import { isMarkdownFile } from './language';
 import './editor.css';
@@ -42,14 +43,13 @@ export class FileEditor {
   private readonly fullscreenButton: HTMLButtonElement;
   private readonly closeButton: HTMLButtonElement;
   private readonly host: HTMLElement;
-  private readonly preview: HTMLElement;
   private readonly markdown: boolean;
+  private readonly previewPane: EditorPreviewPane;
   private view: EditorView | null = null;
   private savedDocument: Text | null = null;
   private savingDocument: Text | null = null;
   private dirty = false;
   private saving = false;
-  private previewing = false;
   private disposed = false;
   /** 全屏只是同一个容器的 class 切换，绝不重建 CodeMirror（保住 undo 栈与光标）。 */
   private fullscreen = false;
@@ -110,19 +110,34 @@ export class FileEditor {
     this.fullscreenButton = this.element.querySelector('[data-action="fullscreen"]')!;
     this.closeButton = this.element.querySelector('[data-action="close"]')!;
     this.host = this.element.querySelector('.file-editor-host')!;
-    this.preview = this.element.querySelector('.file-editor-preview')!;
+    this.previewPane = new EditorPreviewPane({
+      previewElement: this.element.querySelector('.file-editor-preview')!,
+      hostElement: this.host,
+      options: this.options,
+      content: () => this.content(),
+      isAvailable: () => !this.disposed && this.view !== null,
+      refresh: () => this.setLanguage(),
+      focusEditor: () => this.view?.focus(),
+    }, this.markdown);
     this.title.textContent = file.name;
     this.pathLabel.textContent = file.path;
     this.pathLabel.title = file.path;
     this.element.setAttribute('aria-labelledby', this.title.id);
     this.previewButton.hidden = !this.markdown;
-    this.previewButton.addEventListener('click', () => void this.togglePreview());
+    this.previewButton.addEventListener('click', () => void this.previewPane.toggle());
     this.fullscreenButton.addEventListener('click', () => this.toggleFullscreen());
     this.saveButton.addEventListener('click', () => this.requestSave());
     this.closeButton.addEventListener('click', () => this.options.requestClose());
     // 冒泡阶段监听：让 CodeMirror 先处理它自己的按键（搜索面板的 Esc、Tab 缩进），
     // 我们再决定要不要继续冒泡到 document。
-    this.element.addEventListener('keydown', (event) => this.handleKeydown(event));
+    this.element.addEventListener('keydown', (event) => handleEditorKeydown(event, {
+      element: this.element,
+      isFullscreen: () => this.fullscreen,
+      requestSave: () => this.requestSave(),
+      toggleFullscreen: () => this.toggleFullscreen(),
+      setFullscreen: (fullscreen) => this.setFullscreen(fullscreen),
+      requestClose: () => this.options.requestClose(),
+    }));
     this.setLanguage();
   }
 
@@ -261,7 +276,7 @@ export class FileEditor {
     this.saveButton.textContent = copy.save;
     this.saveButton.title = copy.saveShortcut;
     this.saveButton.setAttribute('aria-label', copy.saveShortcut);
-    this.previewButton.textContent = this.previewing ? copy.source : copy.preview;
+    this.previewButton.textContent = this.previewPane.previewing ? copy.source : copy.preview;
     const fullscreenLabel = this.fullscreen ? copy.exitFullscreen : copy.fullscreen;
     this.fullscreenButton.textContent = fullscreenLabel;
     this.fullscreenButton.title = fullscreenLabel;
@@ -308,12 +323,12 @@ export class FileEditor {
     if (this.saving) setLiveText(this.stateLabel, copy.saving);
     else if (this.statusOverride && 'saved' in this.statusOverride) setLiveText(this.stateLabel, dirty ? copy.dirty : copy.saved);
     else if (this.statusOverride) setLiveText(this.stateLabel, this.statusOverride.error);
-    else if (this.previewing) setLiveText(this.stateLabel, copy.previewing);
+    else if (this.previewPane.previewing) setLiveText(this.stateLabel, copy.previewing);
     else if (dirty) setLiveText(this.stateLabel, copy.dirty);
     else setLiveText(this.stateLabel, copy.clean);
     this.saveButton.disabled = this.saving || !dirty;
     this.saveButton.textContent = copy.save;
-    this.previewButton.textContent = this.previewing ? copy.source : copy.preview;
+    this.previewButton.textContent = this.previewPane.previewing ? copy.source : copy.preview;
   }
 
   private renderAutosave(): void {
@@ -361,98 +376,4 @@ export class FileEditor {
     if (result === 'retry') this.autosave.defer();
   }
 
-  private async togglePreview(): Promise<void> {
-    if (this.disposed || !this.markdown || !this.view) return;
-    if (this.previewing) {
-      this.previewing = false;
-      this.preview.hidden = true;
-      this.host.hidden = false;
-      this.setLanguage();
-      this.view.focus();
-      return;
-    }
-    this.previewing = true;
-    this.host.hidden = true;
-    this.preview.hidden = false;
-    // 预览层本身可聚焦：否则点完预览焦点掉到 body，挂在容器上的 Esc / Ctrl+S 收不到。
-    this.preview.tabIndex = 0;
-    this.preview.focus();
-    this.setLanguage();
-    this.preview.textContent = this.options.localize({ zh: '正在渲染预览…', en: 'Rendering preview…' });
-    try {
-      const clean = await renderMarkdownPreview(this.content());
-      if (this.disposed || !this.previewing) return;
-      this.preview.innerHTML = clean;
-      if (!clean.trim()) this.preview.textContent = this.copy().empty;
-    } catch {
-      if (this.disposed || !this.previewing) return;
-      this.preview.textContent = this.options.localize({ zh: '预览渲染失败。', en: 'Could not render the preview.' });
-    }
-  }
-
-  private handleKeydown(event: KeyboardEvent): void {
-    // CodeMirror 已经消费的按键（搜索面板的 Esc、Tab 缩进等）：这里只阻断冒泡。
-    // 否则 Esc 会继续冒到 document 上的处理器，把连接面板一起收起（并设为 inert）。
-    if (event.defaultPrevented) {
-      if (event.key === 'Escape') event.stopPropagation();
-      return;
-    }
-    const mod = event.ctrlKey || event.metaKey;
-    // 预览模式下 CodeMirror 不在焦点上，快捷键要在覆盖层统一拦截。
-    if (mod && !event.altKey && event.key.toLowerCase() === 's') {
-      event.preventDefault();
-      this.requestSave();
-      return;
-    }
-    if (mod && !event.altKey && event.shiftKey && event.key.toLowerCase() === 'f') {
-      event.preventDefault();
-      event.stopPropagation();
-      this.toggleFullscreen();
-      return;
-    }
-    if (event.key === 'Tab') {
-      this.trapTab(event);
-      return;
-    }
-    if (event.key !== 'Escape') return;
-    // 搜索面板还开着：让 CodeMirror 独占 Esc，别让 document 把连接面板关掉。
-    if (this.element.querySelector('.cm-panel.cm-search')) {
-      event.stopPropagation();
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    // 全屏时第一次 Esc 只退出全屏，第二次才走关闭确认。
-    if (this.fullscreen) {
-      this.setFullscreen(false);
-      return;
-    }
-    this.options.requestClose();
-  }
-
-  /** 对话框内 Tab 首尾回绕；CodeMirror 自己的 Tab 缩进已被它先消费，不受影响。 */
-  private trapTab(event: KeyboardEvent): void {
-    const focusable = this.focusableElements();
-    if (focusable.length === 0) return;
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const active = document.activeElement;
-    const outside = !this.element.contains(active);
-    if (event.shiftKey && (outside || active === first)) {
-      event.preventDefault();
-      last.focus();
-      return;
-    }
-    if (!event.shiftKey && (outside || active === last)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
-  /** 当前可见、可聚焦的后代元素，按 DOM 顺序。 */
-  private focusableElements(): HTMLElement[] {
-    const selector = 'button:not([disabled]), [href], [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
-    return [...this.element.querySelectorAll<HTMLElement>(selector)]
-      .filter((node) => node.getClientRects().length > 0);
-  }
 }
