@@ -1,35 +1,28 @@
+import { SSH_MSG_CHANNEL_DATA } from '../types.ts';
 import {
-  SSH_MSG_CHANNEL_OPEN,
-  SSH_MSG_CHANNEL_WINDOW_ADJUST,
-  SSH_MSG_CHANNEL_DATA,
-  SSH_MSG_CHANNEL_REQUEST,
-  SSH_MSG_CHANNEL_EOF,
-  SSH_MSG_CHANNEL_CLOSE,
-  SSH_MSG_CHANNEL_FAILURE,
-} from '../types.ts';
-import { encodeString, readUint32, writeUint32 } from './utils.ts';
+  DEFAULT_MAX_PACKET_SIZE,
+  DEFAULT_WINDOW_SIZE,
+  buildClosePayload,
+  buildDirectTCPIPPayload,
+  buildEofPayload,
+  buildExecRequestPayload,
+  buildPtyRequestPayload,
+  buildRequestFailurePayload,
+  buildSessionOpenPayload,
+  buildShellRequestPayload,
+  buildSubsystemRequestPayload,
+  buildWindowAdjustPayload,
+  buildWindowChangePayload,
+} from './channel-wire.ts';
+import { readUint32, writeUint32 } from './utils.ts';
 
-const SESSION_FIELD = encodeString('session');
-const PTY_REQ_FIELD = encodeString('pty-req');
-const SHELL_FIELD = encodeString('shell');
-const EXEC_FIELD = encodeString('exec');
-const SUBSYSTEM_FIELD = encodeString('subsystem');
-const WINDOW_CHANGE_FIELD = encodeString('window-change');
-const EMPTY_TERMINAL_MODES_FIELD = encodeString(new Uint8Array([0]));
 const UINT32_MAX = 0xffffffff;
-const DEFAULT_WINDOW_SIZE = 2 * 1024 * 1024;
-const DEFAULT_MAX_PACKET_SIZE = 32 * 1024;
 
 export interface ChannelDataChunk {
   source: Uint8Array;
   sourceOffset: number;
   bytesConsumed: number;
   payloadLength: number;
-}
-
-function writeBytes(target: Uint8Array, offset: number, source: Uint8Array): number {
-  target.set(source, offset);
-  return offset + source.length;
 }
 
 export class SSHChannel {
@@ -68,33 +61,12 @@ export class SSHChannel {
 
   buildOpenSession(channelID: number = 0): Uint8Array {
     this.localChannelID = channelID;
-
-    const payload = new Uint8Array(1 + SESSION_FIELD.length + 12);
-    let offset = 0;
-    payload[offset++] = SSH_MSG_CHANNEL_OPEN;
-    offset = writeBytes(payload, offset, SESSION_FIELD);
-    writeUint32(payload, offset, this.localChannelID);
-    offset += 4;
-    writeUint32(payload, offset, DEFAULT_WINDOW_SIZE);
-    offset += 4;
-    writeUint32(payload, offset, DEFAULT_MAX_PACKET_SIZE);
-    return payload;
+    return buildSessionOpenPayload(this.localChannelID);
   }
 
   buildOpenDirectTCPIP(channelID: number, host: string, port: number): Uint8Array {
     this.localChannelID = channelID;
-    const fields = [encodeString('direct-tcpip'), encodeString(host), encodeString('127.0.0.1')];
-    const payload = new Uint8Array(1 + fields[0].length + 12 + fields[1].length + 4 + fields[2].length + 4);
-    payload[0] = SSH_MSG_CHANNEL_OPEN;
-    let offset = writeBytes(payload, 1, fields[0]);
-    for (const value of [channelID, DEFAULT_WINDOW_SIZE, DEFAULT_MAX_PACKET_SIZE]) {
-      writeUint32(payload, offset, value); offset += 4;
-    }
-    offset = writeBytes(payload, offset, fields[1]);
-    writeUint32(payload, offset, port); offset += 4;
-    offset = writeBytes(payload, offset, fields[2]);
-    writeUint32(payload, offset, 0);
-    return payload;
+    return buildDirectTCPIPPayload(channelID, host, port);
   }
 
   handleOpenConfirmation(payload: Uint8Array): void {
@@ -129,87 +101,31 @@ export class SSHChannel {
   }
 
   buildPTYRequest(cols: number, rows: number, terminal = 'xterm-256color'): Uint8Array {
-    const terminalField = encodeString(terminal);
-    const payload = new Uint8Array(
-      1 + 4 + PTY_REQ_FIELD.length + 1 + terminalField.length + 16 + EMPTY_TERMINAL_MODES_FIELD.length
-    );
-    let offset = 0;
-    payload[offset++] = SSH_MSG_CHANNEL_REQUEST;
-    writeUint32(payload, offset, this.remoteChannelID);
-    offset += 4;
-    offset = writeBytes(payload, offset, PTY_REQ_FIELD);
-    payload[offset++] = 0x01;
-    offset = writeBytes(payload, offset, terminalField);
-    writeUint32(payload, offset, cols);
-    offset += 4;
-    writeUint32(payload, offset, rows);
-    offset += 4;
-    writeUint32(payload, offset, 0);
-    offset += 4;
-    writeUint32(payload, offset, 0);
-    offset += 4;
-    writeBytes(payload, offset, EMPTY_TERMINAL_MODES_FIELD);
-    return payload;
+    return buildPtyRequestPayload(this.remoteChannelID, cols, rows, terminal);
   }
 
   buildShellRequest(): Uint8Array {
-    const payload = new Uint8Array(1 + 4 + SHELL_FIELD.length + 1);
-    let offset = 0;
-    payload[offset++] = SSH_MSG_CHANNEL_REQUEST;
-    writeUint32(payload, offset, this.remoteChannelID);
-    offset += 4;
-    offset = writeBytes(payload, offset, SHELL_FIELD);
-    payload[offset] = 0x01;
-    return payload;
+    return buildShellRequestPayload(this.remoteChannelID);
   }
 
   buildExecRequest(command: string): Uint8Array {
-    const commandBytes = new TextEncoder().encode(command);
-    if (commandBytes.length === 0 || commandBytes.length > 4096 || /[\0\r\n]/.test(command)) {
-      throw new Error('Invalid SSH exec command');
-    }
-    const commandField = encodeString(commandBytes);
-    const payload = new Uint8Array(1 + 4 + EXEC_FIELD.length + 1 + commandField.length);
-    let offset = 0;
-    payload[offset++] = SSH_MSG_CHANNEL_REQUEST;
-    writeUint32(payload, offset, this.getRemoteChannelID());
-    offset += 4;
-    offset = writeBytes(payload, offset, EXEC_FIELD);
-    payload[offset++] = 0x01;
-    writeBytes(payload, offset, commandField);
-    return payload;
+    return buildExecRequestPayload(this.getRemoteChannelID(), command);
   }
 
   buildSubsystemRequest(subsystem: string): Uint8Array {
-    if (!/^[A-Za-z0-9@._+-]{1,64}$/.test(subsystem)) throw new Error('Invalid SSH subsystem name');
-    const subsystemField = encodeString(subsystem);
-    const payload = new Uint8Array(1 + 4 + SUBSYSTEM_FIELD.length + 1 + subsystemField.length);
-    let offset = 0;
-    payload[offset++] = SSH_MSG_CHANNEL_REQUEST;
-    writeUint32(payload, offset, this.getRemoteChannelID());
-    offset += 4;
-    offset = writeBytes(payload, offset, SUBSYSTEM_FIELD);
-    payload[offset++] = 0x01;
-    writeBytes(payload, offset, subsystemField);
-    return payload;
+    return buildSubsystemRequestPayload(this.getRemoteChannelID(), subsystem);
   }
 
   buildClose(): Uint8Array {
     if (this.closeSent) throw new Error('Channel close was already sent');
     this.closeSent = true;
-    const payload = new Uint8Array(5);
-    payload[0] = SSH_MSG_CHANNEL_CLOSE;
-    writeUint32(payload, 1, this.remoteChannelID);
-    return payload;
+    return buildClosePayload(this.remoteChannelID);
   }
 
   buildEof(): Uint8Array {
     if (this.eofSent) throw new Error('Channel EOF was already sent');
     this.eofSent = true;
-    const payload = new Uint8Array(5);
-    payload[0] = SSH_MSG_CHANNEL_EOF;
-    writeUint32(payload, 1, this.getRemoteChannelID());
-    return payload;
+    return buildEofPayload(this.remoteChannelID);
   }
 
   takeChannelDataChunk(data: Uint8Array, offset: number = 0): ChannelDataChunk | null {
@@ -287,10 +203,7 @@ export class SSHChannel {
   }
 
   buildRequestFailure(): Uint8Array {
-    const payload = new Uint8Array(5);
-    payload[0] = SSH_MSG_CHANNEL_FAILURE;
-    writeUint32(payload, 1, this.remoteChannelID);
-    return payload;
+    return buildRequestFailurePayload(this.remoteChannelID);
   }
 
   handleEof(payload: Uint8Array): void {
@@ -306,29 +219,11 @@ export class SSHChannel {
   }
 
   buildWindowChange(cols: number, rows: number): Uint8Array {
-    const payload = new Uint8Array(1 + 4 + WINDOW_CHANGE_FIELD.length + 1 + 16);
-    let offset = 0;
-    payload[offset++] = SSH_MSG_CHANNEL_REQUEST;
-    writeUint32(payload, offset, this.remoteChannelID);
-    offset += 4;
-    offset = writeBytes(payload, offset, WINDOW_CHANGE_FIELD);
-    payload[offset++] = 0x00;
-    writeUint32(payload, offset, cols);
-    offset += 4;
-    writeUint32(payload, offset, rows);
-    offset += 4;
-    writeUint32(payload, offset, 0);
-    offset += 4;
-    writeUint32(payload, offset, 0);
-    return payload;
+    return buildWindowChangePayload(this.remoteChannelID, cols, rows);
   }
 
   buildWindowAdjust(bytesToAdd: number): Uint8Array {
-    const payload = new Uint8Array(9);
-    payload[0] = SSH_MSG_CHANNEL_WINDOW_ADJUST;
-    writeUint32(payload, 1, this.remoteChannelID);
-    writeUint32(payload, 5, bytesToAdd);
-    return payload;
+    return buildWindowAdjustPayload(this.remoteChannelID, bytesToAdd);
   }
 
   takeLocalWindowAdjustment(threshold: number): number | null {
