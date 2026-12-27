@@ -50,9 +50,9 @@ import {
   isHostCertificateKeyType,
   parseHostCaKey,
   parseSSHHostCertificateBlob,
-  verifyHostCertificate,
   type HostCaKey,
 } from './host-certificate';
+import { verifyHostCertificate } from './host-certificate-verify';
 import {
   base64Bytes,
   concat,

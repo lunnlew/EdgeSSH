@@ -60,7 +60,7 @@ SSHSession（src/backend/session.ts）
 
 `SSHClientHost` 只包含会话层回调：状态通知、主机密钥通知/确认、键盘交互、Agent 签名、认证完成、通道消息、keepalive 回应与远端关闭。新增协议能力应优先放在 `src/ssh/` 并通过该接口通知会话。
 
-`src/ssh/auth.ts` 只负责公钥/Agent 认证请求签名与口令、键盘交互认证转发；OpenSSH/PEM 私钥解析、公钥 blob 校验、DER/PKCS#8 构造与 ECDSA 签名格式转换集中在 `src/ssh/private-key.ts` 的 `SSHPrivateKey`；PEM 容器内的 DER 元素/子节点读取、OID 解码与 INTEGER/OCTET/BIT STRING 校验拆在 `src/ssh/pem-der.ts`；PKCS#8/PKCS#1 DER 构造、ECDSA 签名转 SSH 格式、SSH MPINT 编码与无符号大整数减/模运算拆在 `src/ssh/key-der.ts`。主机密钥/证书签名校验与算法兼容判定独立在 `src/ssh/host-key-verify.ts`，KEX 状态机只负责把校验失败映射为认证缺陷或重交换错误。`src/ssh/sftp.ts` 负责 `SFTPClient` 请求队列、初始化、超时与包分派；帧编码/解析、`Reader`、属性编解码、协议/状态/超时错误类拆在 `src/ssh/sftp-codec.ts`，跨 chunk 的长度前缀分帧与包长校验拆在 `src/ssh/sftp-frame-reader.ts`。
+`src/ssh/auth.ts` 只负责公钥/Agent 认证请求签名与口令、键盘交互认证转发；OpenSSH/PEM 私钥解析、公钥 blob 校验、DER/PKCS#8 构造与 ECDSA 签名格式转换集中在 `src/ssh/private-key.ts` 的 `SSHPrivateKey`；PEM 容器内的 DER 元素/子节点读取、OID 解码与 INTEGER/OCTET/BIT STRING 校验拆在 `src/ssh/pem-der.ts`；PKCS#8/PKCS#1 DER 构造、ECDSA 签名转 SSH 格式、SSH MPINT 编码与无符号大整数减/模运算拆在 `src/ssh/key-der.ts`。主机证书 blob/CA 公钥解析与算法兼容判定集中在 `src/ssh/host-certificate.ts`，证书签名校验、选项列表与主体匹配、ECDSA 签名转原始格式拆在 `src/ssh/host-certificate-verify.ts`；主机密钥/证书签名校验编排与算法兼容判定独立在 `src/ssh/host-key-verify.ts`，KEX 状态机只负责把校验失败映射为认证缺陷或重交换错误。`src/ssh/sftp.ts` 负责 `SFTPClient` 请求队列、初始化、超时与包分派；帧编码/解析、`Reader`、属性编解码、协议/状态/超时错误类拆在 `src/ssh/sftp-codec.ts`，跨 chunk 的长度前缀分帧与包长校验拆在 `src/ssh/sftp-frame-reader.ts`。
 
 ### `src/backend/session.ts`：工作区编排
 

@@ -10,8 +10,8 @@ import {
   isHostCertificateAlgorithmCompatible,
   parseHostCaKey,
   parseSSHHostCertificateBlob,
-  verifyHostCertificate,
 } from '../src/ssh/host-certificate.ts';
+import { verifyHostCertificate } from '../src/ssh/host-certificate-verify.ts';
 import { parseConnectMessage } from '../src/types.ts';
 import {
   createCertificateAuthority,
@@ -231,7 +231,8 @@ test('parseConnectMessage validates hostCaKey for targets and jump hosts', () =>
 test('真实 workerd 支持主机证书解析与 CA 签名校验', async () => {
   const bundle = await build({
     stdin: { contents: `
-      import { parseHostCaKey, parseSSHHostCertificateBlob, verifyHostCertificate } from './src/ssh/host-certificate.ts';
+      import { parseHostCaKey, parseSSHHostCertificateBlob } from './src/ssh/host-certificate.ts';
+      import { verifyHostCertificate } from './src/ssh/host-certificate-verify.ts';
       export default { async fetch(request) {
         const { cases } = await request.json();
         const results = [];
