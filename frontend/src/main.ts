@@ -2,19 +2,19 @@ import { AppNavigator } from './app/navigation';
 import { AppShell } from './app/shell';
 import { applyLanguageAttributes } from './app/language';
 import { showToast } from './app/toast';
-import { AuthPromptDialog, initAuthPromptDialog } from './auth-prompt';
+import { AuthPromptDialog, initAuthPromptDialog } from './shared/auth-prompt';
 import type { RouteName, RouteParams } from './app/routes';
 import type { FilePage } from './features/files/page';
 import type { WorkspaceRuntime } from './features/workspace/runtime';
 import type { Keychain } from './features/keychain/page';
 import { HostStore } from './features/hosts/store';
-import { fillKeychainSelect } from './keychain-select';
-import { initPwa } from './pwa';
-import './dashboard.css';
-import './style.css';
+import { fillKeychainSelect } from './features/keychain/select';
+import { initPwa } from './app/pwa';
+import './styles/dashboard.css';
+import './styles/style.css';
 import {
   bilingual, getLanguage, setLanguage, type Language,
-} from './i18n';
+} from './shared/i18n';
 
 const THEME_STORAGE_KEY = 'workers-webssh.theme';
 

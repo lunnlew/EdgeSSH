@@ -1,5 +1,5 @@
-import { api, jumpAtHop, toWireJump, type JumpHostInput } from './cloud-api';
-import { cancelAuthPrompt, promptAuth, readAuthPrompt } from './auth-prompt';
+import { api, jumpAtHop, toWireJump, type JumpHostInput } from '../../shared/cloud-api';
+import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
 
 export interface TestConnectionInput {
   host: string;

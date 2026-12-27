@@ -1,6 +1,6 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import { CommandPalette, type CommandPaletteItem } from '../../command-palette';
-import type { HostPreferences } from '../../host-preferences';
+import { CommandPalette, type CommandPaletteItem } from './command-palette';
+import type { HostPreferences } from '../../shared/host-preferences';
 import type { RouteName, RouteParams } from '../../app/routes';
 import { jumpChainHops } from './jump';
 import { icon } from './view';

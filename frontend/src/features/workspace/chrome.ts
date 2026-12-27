@@ -1,8 +1,8 @@
 import {
   EVENT_LABELS, bilingual, localize, messageTranslation, translate,
   type LocalizedMessage,
-} from '../../i18n';
-import { resolveConnectionPanel } from '../../ui-state';
+} from '../../shared/i18n';
+import { resolveConnectionPanel } from './ui-state';
 import { showToast } from '../../app/toast';
 
 export type WorkspaceTab = 'files' | 'processes' | 'log';

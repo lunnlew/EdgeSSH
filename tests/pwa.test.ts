@@ -15,7 +15,7 @@ import {
   isStaticAssetPath,
   parsePrecacheManifest,
 } from '../frontend/public/pwa-sw-policy.js';
-import { setupServiceWorker } from '../frontend/src/pwa.ts';
+import { setupServiceWorker } from '../frontend/src/app/pwa.ts';
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
 

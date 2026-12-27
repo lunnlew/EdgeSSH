@@ -1,4 +1,4 @@
-import { api } from '../cloud-api';
+import { api } from '../shared/cloud-api';
 import type { HostStore } from '../features/hosts/store';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import { hasConnectionLinkParameters } from '../features/workspace/connection-link';

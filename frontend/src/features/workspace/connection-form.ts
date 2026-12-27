@@ -1,11 +1,11 @@
-  import { hostCredentials, resolveJumpHostInput, jumpHopCount, type Credentials, type JumpHostInput, type KeychainKey } from '../../cloud-api';
-  import { historyKey, historyLabel } from '../../history';
+  import { hostCredentials, resolveJumpHostInput, jumpHopCount, type Credentials, type JumpHostInput, type KeychainKey } from '../../shared/cloud-api';
+  import { hostIdentityKey, hostIdentityLabel } from '../../shared/host-identity';
   import { HostStore, type SavedProfile } from '../hosts/store';
-  import { fillKeychainSelect } from '../../keychain-select';
-  import { countryFlag } from '../../flags';
-  import { SSH_FINGERPRINT_RE } from '../../host-key';
-  import { bilingual, getLanguage, localize, messageTranslation, type LocalizedMessage } from '../../i18n';
-  import type { AuthMethod } from '../../connection-types';
+  import { fillKeychainSelect } from '../keychain/select';
+  import { countryFlag } from '../../shared/country-flag';
+  import { SSH_FINGERPRINT_RE } from '../../shared/host-key';
+  import { bilingual, getLanguage, localize, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
+  import type { AuthMethod } from './connection-types';
   import type { HostSystemInfo } from '../../../../src/shared/host-contracts';
   import { buildConnectionLink, type ConnectionLinkPrefill } from './connection-link';
 
@@ -159,7 +159,7 @@
     }
 
   passwordContext(profile: Pick<SavedProfile, 'host' | 'port' | 'username'>): string {
-    return historyKey(profile.host, profile.port, profile.username);
+    return hostIdentityKey(profile.host, profile.port, profile.username);
   }
 
 
@@ -264,11 +264,11 @@
   }
 
   targetKey(host = this.normalizeHost(this.ui.host.value), port = Number(this.ui.port.value), username = this.ui.username.value.trim()): string {
-    return historyKey(host, port, username);
+    return hostIdentityKey(host, port, username);
   }
 
   targetLabel(host: string, port: number, username: string): string {
-    return historyLabel(host, port, username);
+    return hostIdentityLabel(host, port, username);
   }
 
   applyFormDefaults(): void {

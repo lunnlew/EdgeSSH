@@ -1,6 +1,6 @@
 import { isLand } from 'mappo';
-import type { CloudHost, HostReachabilityState } from '../../src/shared/host-contracts';
-import { countryFlagEmoji } from './flags';
+import type { CloudHost, HostReachabilityState } from '../../../../src/shared/host-contracts';
+import { countryFlagEmoji } from '../../shared/country-flag';
 
 type Point = [number, number, number];
 export type GlobeHostStatus = 'checking' | HostReachabilityState;

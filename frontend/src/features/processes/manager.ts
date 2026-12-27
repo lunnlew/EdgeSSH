@@ -5,10 +5,10 @@ import type {
   ProcessKillResultMessage,
   ProcessSnapshotMessage,
   ResourceUsage,
-} from '../../src/shared/protocol';
+} from '../../../../src/shared/protocol';
 import {
   formatBytes, formatPercent, isProcessSnapshot, processTimeSeconds, usageColor,
-} from './features/processes/model';
+} from './model';
 
 // Auto-reconnect for the process monitor after an unexpected drop.
 const RECONNECT_MAX_ATTEMPTS = 3;

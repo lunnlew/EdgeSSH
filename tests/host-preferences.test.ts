@@ -5,7 +5,7 @@ import {
   HostPreferences,
   RECENT_HOSTS_STORAGE_KEY,
   type PreferenceStorage,
-} from '../frontend/src/host-preferences.ts';
+} from '../frontend/src/shared/host-preferences.ts';
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));

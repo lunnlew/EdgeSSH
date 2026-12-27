@@ -1,4 +1,4 @@
-import type { CloudHost, HostStatusResult } from '../../src/shared/host-contracts';
+import type { CloudHost, HostStatusResult } from '../../../src/shared/host-contracts';
 
 const now = Date.now();
 

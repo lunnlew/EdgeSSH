@@ -1,5 +1,5 @@
-import { APIError, getHost, listHosts, removeHost, saveHost, updateHostSystem, type Credentials, type HostInput } from '../../cloud-api';
-import { historyKey } from '../../history';
+import { APIError, getHost, listHosts, removeHost, saveHost, updateHostSystem, type Credentials, type HostInput } from '../../shared/cloud-api';
+import { hostIdentityKey } from '../../shared/host-identity';
 import type { CloudHost, HostSystemInfo } from '../../../../src/shared/host-contracts';
 
 export type SavedProfile = CloudHost & Credentials;
@@ -7,7 +7,7 @@ export type SavedProfile = CloudHost & Credentials;
 function fingerprintMap(hosts: readonly SavedProfile[]): Record<string, string> {
   return Object.fromEntries(hosts
     .filter((host) => host.fingerprint)
-    .map((host) => [historyKey(host.host, host.port, host.username), host.fingerprint]));
+    .map((host) => [hostIdentityKey(host.host, host.port, host.username), host.fingerprint]));
 }
 
 /** 主机集合与主机密钥指纹的前端唯一状态源；列表与单主机直达共用。 */
@@ -66,7 +66,7 @@ export class HostStore {
   }
 
   fingerprintFor(host: Pick<SavedProfile, 'host' | 'port' | 'username'>): string {
-    return this.fingerprints[historyKey(host.host, host.port, host.username)] || '';
+    return this.fingerprints[hostIdentityKey(host.host, host.port, host.username)] || '';
   }
 
   fingerprintForTarget(target: string): string {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { commandPaletteMatches, filterCommandPaletteItems, type CommandPaletteItem } from '../frontend/src/command-palette.ts';
+import { commandPaletteMatches, filterCommandPaletteItems, type CommandPaletteItem } from '../frontend/src/features/hosts/command-palette.ts';
 
 function item(overrides: Partial<CommandPaletteItem> & Pick<CommandPaletteItem, 'id' | 'label'>): CommandPaletteItem {
   return { group: '主机', run() {}, ...overrides };

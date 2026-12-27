@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   HostStatusAlertTracker, STATUS_ALERTS_STORAGE_KEY, loadStatusAlertsEnabled, saveStatusAlertsEnabled,
-} from '../frontend/src/status-alerts.ts';
+} from '../frontend/src/features/hosts/status-alerts.ts';
 
 test('离线提醒偏好只使用浏览器存储且容忍读写异常', () => {
   const memory = new Map<string, string>();

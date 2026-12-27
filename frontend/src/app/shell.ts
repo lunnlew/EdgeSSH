@@ -1,5 +1,5 @@
 import { createElement, KeyRound, Bot } from 'lucide';
-import { HostPreferences } from '../host-preferences';
+import { HostPreferences } from '../shared/host-preferences';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import type { HomePage } from '../features/home/home-page';
 import type { FilePage } from '../features/files/page';

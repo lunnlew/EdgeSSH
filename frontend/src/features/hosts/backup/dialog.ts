@@ -76,7 +76,7 @@ export class BackupDialog {
     this.setBackupControlsDisabled(true);
     this.setBackupStatus('backup-export-status', '正在准备导出…');
     try {
-      const { createBrowserBackup } = await import('../../backup-client');
+      const { createBrowserBackup } = await import('./client');
       const result = await createBrowserBackup(passphrase, (message) => this.setBackupStatus('backup-export-status', message));
       const blob = new Blob([result.text], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -118,7 +118,7 @@ export class BackupDialog {
       let text: string;
       try { text = await file.text(); }
       catch { throw new Error('读取备份文件失败。'); }
-      const { restoreBrowserBackup } = await import('../../backup-client');
+      const { restoreBrowserBackup } = await import('./client');
       const result = await restoreBrowserBackup(text, passphrase, {
         dryRun, onProgress: (message) => this.setBackupStatus('backup-import-status', message),
       });

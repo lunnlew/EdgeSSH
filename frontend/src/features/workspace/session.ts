@@ -1,14 +1,14 @@
-import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from '../../auth-prompt';
-import { jumpAtHop, toWireJump, type JumpHostInput } from '../../cloud-api';
+import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
+import { jumpAtHop, toWireJump, type JumpHostInput } from '../../shared/cloud-api';
 import type { FileManager } from '../files/manager';
 import type { FileTree } from '../files/tree';
-import type { ProcessManager } from '../../process-manager';
+import type { ProcessManager } from '../processes/manager';
 import type { HostStore } from '../hosts/store';
-import { WebSocketReconnectManager, type ReconnectLogEntry } from '../../ws-reconnect';
-import { resolveConnectionControl } from '../../ui-state';
-import { classifyHostKey, SSH_FINGERPRINT_RE, type HostKeyPrompt } from '../../host-key';
-import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../i18n';
-import type { AuthMethod, ConnectionState } from '../../connection-types';
+import { WebSocketReconnectManager, type ReconnectLogEntry } from './ws-reconnect';
+import { resolveConnectionControl } from './ui-state';
+import { classifyHostKey, SSH_FINGERPRINT_RE, type HostKeyPrompt } from '../../shared/host-key';
+import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
+import type { AuthMethod, ConnectionState } from './connection-types';
 
 import type { NetworkMetricsController } from './network-metrics';
 import type { WorkspaceTerminal } from './terminal-ui';

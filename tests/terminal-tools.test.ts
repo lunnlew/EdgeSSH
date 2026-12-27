@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyTerminalModifiers } from '../frontend/src/terminal-tools.ts';
+import { applyTerminalModifiers } from '../frontend/src/features/terminal/tools.ts';
 
 test('terminal modifiers convert printable input into Ctrl and Alt sequences', () => {
   assert.equal(applyTerminalModifiers('c', { ctrl: true, alt: false }), '\x03');

@@ -1,5 +1,5 @@
 import type { IBufferCell, IBufferLine, IMarker, Terminal } from '@xterm/xterm';
-import { matchTerminalHighlights, type HighlightKind, type HighlightMatch } from './terminal-highlight-rules';
+import { matchTerminalHighlights, type HighlightKind, type HighlightMatch } from './highlight-rules';
 
 const STORAGE_KEY = 'workers-webssh.terminal-highlight';
 const WRAP_CONTEXT_ROWS = 2;

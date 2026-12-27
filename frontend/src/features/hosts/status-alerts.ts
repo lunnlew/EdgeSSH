@@ -1,4 +1,4 @@
-import type { HostReachabilityState, HostStatusScope } from '../../src/shared/host-contracts';
+import type { HostReachabilityState, HostStatusScope } from '../../../../src/shared/host-contracts';
 
 // 离线提醒偏好只存当前浏览器；检测复用首页现有按需 TCP 探测，不新增 Cron、DO alarm 或 D1 写入。
 export const STATUS_ALERTS_STORAGE_KEY = 'workers-webssh.statusAlerts';

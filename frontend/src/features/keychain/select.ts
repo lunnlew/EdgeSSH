@@ -1,4 +1,4 @@
-import type { KeychainKey } from './cloud-api';
+import type { KeychainKey } from '../../shared/cloud-api';
 
 export function fillKeychainSelect(select: HTMLSelectElement, keys: KeychainKey[], selected = select.value): void {
   select.replaceChildren(new Option('选择密钥', ''));

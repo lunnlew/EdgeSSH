@@ -1,7 +1,7 @@
 import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
-import type { CloudHost, CloudHostJump, HostStatusResult, HostSystemInfo } from '../../src/shared/host-contracts';
+import type { CloudHost, CloudHostJump, HostStatusResult, HostSystemInfo } from '../../../src/shared/host-contracts';
 
 export interface JumpHostInput {
   host: string;

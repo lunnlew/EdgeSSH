@@ -1,7 +1,7 @@
 import type { CloudHost, HostStatusScope } from '../../../../src/shared/host-contracts';
 import {
   HostStatusAlertTracker, loadStatusAlertsEnabled, saveStatusAlertsEnabled, statusAlertNotification,
-} from '../../status-alerts';
+} from './status-alerts';
 
 export interface HostAlertsDependencies {
   root: HTMLElement;

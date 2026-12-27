@@ -1,15 +1,15 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { installTerminalClipboard } from '../../terminal-clipboard';
-import { attachTerminalHighlights } from '../../terminal-highlights';
-import { createTerminalTools, type TerminalToolsController } from '../../terminal-tools';
-import { createTerminalSearch, type TerminalSearchController } from '../../terminal-search';
-import { resetTerminalForConnection } from '../../terminal-session';
+import { installTerminalClipboard } from '../terminal/clipboard';
+import { attachTerminalHighlights } from '../terminal/highlights';
+import { createTerminalTools, type TerminalToolsController } from '../terminal/tools';
+import { createTerminalSearch, type TerminalSearchController } from '../terminal/search';
+import { resetTerminalForConnection } from '../terminal/session';
 import {
   clampTerminalFontSize, DEFAULT_TERMINAL_FONT_SIZE, loadTerminalFontSize,
   MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE, saveTerminalFontSize, TERMINAL_FONT_SIZE_STEP,
-} from '../../terminal-preferences';
+} from '../terminal/preferences';
 import { currentColorScheme, terminalTheme } from './theme';
 
 export interface WorkspaceTerminalElements {

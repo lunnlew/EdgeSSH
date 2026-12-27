@@ -1,4 +1,4 @@
-import { probeHostStatus } from '../../cloud-api';
+import { probeHostStatus } from '../../shared/cloud-api';
 import type { CloudHost, HostReachabilityState, HostStatusScope } from '../../../../src/shared/host-contracts';
 
 export const HOST_STATUS_TTL_MS = 60_000;

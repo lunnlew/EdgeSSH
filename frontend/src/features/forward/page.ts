@@ -1,6 +1,6 @@
-import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump } from '../../cloud-api';
+import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump } from '../../shared/cloud-api';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../auth-prompt';
+import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
 import './page.css';
 import { forwardPageTemplate } from './view';
 

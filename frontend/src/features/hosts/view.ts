@@ -1,4 +1,4 @@
-import { MAX_SSH_CONFIG_BYTES } from '../../ssh-config';
+import { MAX_SSH_CONFIG_BYTES } from './ssh-config';
 
 export const paletteKey = 'workers-webssh.dashboardPalette';
 // 各配色对应的视觉色标定义在 dashboard.css 中，保持颜色变量单一来源。

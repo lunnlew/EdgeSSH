@@ -4,9 +4,9 @@ import {
 import {
   disableSecurityOtp, enableSecurityOtp, listAudit, securityOtpStatus, startSecurityOtpSetup,
   type AuditEntry, type SecurityOtpStatus,
-} from './cloud-api';
-import { clearStepUpToken } from './step-up';
-import './security.css';
+} from '../../shared/cloud-api';
+import { clearStepUpToken } from '../../shared/step-up';
+import '../../shared/security.css';
 
 type TargetResolver = (targetType: string, targetId: string | null) => string | null;
 

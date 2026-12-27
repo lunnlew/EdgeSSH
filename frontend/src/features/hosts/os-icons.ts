@@ -15,7 +15,7 @@ import {
   siUbuntu,
   type SimpleIcon,
 } from 'simple-icons/icons';
-import type { HostSystemInfo } from '../../src/shared/host-contracts';
+import type { HostSystemInfo } from '../../../../src/shared/host-contracts';
 
 const DISTRO_ICONS: Record<string, SimpleIcon> = {
   almalinux: siAlmalinux,

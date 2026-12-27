@@ -1,17 +1,17 @@
-import { api } from '../../cloud-api';
+import { api } from '../../shared/cloud-api';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { HostStatusController, HOST_STATUS_POLL_MS } from '../hosts/status';
-import type { HostGlobe } from '../../globe';
+import type { HostGlobe } from './globe';
 import type { Keychain } from '../keychain/page';
 import { HostEditor } from '../hosts/editor';
-import { BackupDialog } from '../hosts/backup-dialog';
+import { BackupDialog } from '../hosts/backup/dialog';
 import { HostAlertsController } from '../hosts/alerts';
 import { HostListView } from '../hosts/list';
 import { PalettePicker } from '../hosts/palette-picker';
 import { HomeCommandMenu } from '../hosts/command-menu';
 import { dashboardTemplate } from '../hosts/view';
-import { HostPreferences } from '../../host-preferences';
-import { SecurityDialog } from '../../security-dialog';
+import { HostPreferences } from '../../shared/host-preferences';
+import { SecurityDialog } from '../security/dialog';
 import type { RouteName, RouteParams } from '../../app/routes';
 
 interface HomePageActions {
@@ -177,7 +177,7 @@ export class HomePage {
     if (this.globeLoading) return this.globeLoading;
     this.globeLoading = (async () => {
       try {
-        const { HostGlobe } = await import('../../globe');
+        const { HostGlobe } = await import('./globe');
         this.globe = new HostGlobe(
           this.get('#host-globe'),
           (host) => this.connectHost(host),

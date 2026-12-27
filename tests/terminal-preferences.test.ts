@@ -10,7 +10,7 @@ import {
   stepTerminalFontSize,
   TERMINAL_FONT_SIZE_STORAGE_KEY,
   type TerminalPreferenceStorage,
-} from '../frontend/src/terminal-preferences.ts';
+} from '../frontend/src/features/terminal/preferences.ts';
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));

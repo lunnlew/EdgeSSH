@@ -1,4 +1,4 @@
-import { getLanguage, type Language } from '../i18n';
+import { getLanguage, type Language } from '../shared/i18n';
 
 /** 把当前语言写到 `html` 与所有通用 `data-i18n-*` 节点；懒加载视图挂载后可重复调用。 */
 export function applyLanguageAttributes(language: Language = getLanguage()): void {

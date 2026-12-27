@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { WebSocketReconnectManager } from '../frontend/src/ws-reconnect.ts';
+import { WebSocketReconnectManager } from '../frontend/src/features/workspace/ws-reconnect.ts';
 
 class MockSocket extends EventTarget {
   readyState = WebSocket.CONNECTING;

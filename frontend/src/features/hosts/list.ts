@@ -1,13 +1,13 @@
-import { removeHost, refreshHostLocation } from '../../cloud-api';
+import { removeHost, refreshHostLocation } from '../../shared/cloud-api';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import type { HostPreferences } from '../../host-preferences';
+import type { HostPreferences } from '../../shared/host-preferences';
 import type { HostEditor } from './editor';
 import { hostStatusDescription, hostStatusLabel, type HostStatusEntry } from './status';
 import { icon, icons } from './view';
 import { jumpChainHops } from './jump';
 import { routePath } from '../../app/routes';
-import { countryFlag } from '../../flags';
-import { systemIcon } from '../../os-icons';
+import { countryFlag } from '../../shared/country-flag';
+import { systemIcon } from './os-icons';
 
 export interface HostListDependencies {
   root: HTMLElement;

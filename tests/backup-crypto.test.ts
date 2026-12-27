@@ -4,7 +4,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import {
   decryptBackupText, encryptBackupPayload, sanitizeBackupData, validateBackupPassphrase,
   type BackupHostData, type BackupKeychainEntry,
-} from '../frontend/src/backup-crypto.ts';
+} from '../frontend/src/features/hosts/backup/crypto.ts';
 
 const passphrase = 'correct horse battery staple';
 const sampleHost: BackupHostData = {

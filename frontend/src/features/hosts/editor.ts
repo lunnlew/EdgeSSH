@@ -1,12 +1,12 @@
 import {
   saveHost, hostCredentials, hostJumpCredentials, meshConfig, createMeshNode,
   getMeshNodeStatus, deleteMeshNode, type Credentials, type HostInput, type JumpHostInput,
-} from '../../cloud-api';
+} from '../../shared/cloud-api';
 import type { CloudHost, CloudHostJump } from '../../../../src/shared/host-contracts';
 import type { Keychain } from '../keychain/page';
-import { fillKeychainSelect } from '../../keychain-select';
-import { testConnection } from '../../connection-test';
-import { MAX_SSH_CONFIG_BYTES, parseSshConfig, type SshConfigHost } from '../../ssh-config';
+import { fillKeychainSelect } from '../keychain/select';
+import { testConnection } from './connection-test';
+import { MAX_SSH_CONFIG_BYTES, parseSshConfig, type SshConfigHost } from './ssh-config';
 import { jumpChainHops } from './jump';
 
 const MAX_JUMP_HOPS = 4;

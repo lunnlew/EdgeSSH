@@ -5,9 +5,9 @@
 import {
   decryptBackupText, encryptBackupPayload, MAX_BACKUP_HOSTS, MAX_BACKUP_KEYCHAIN, validateBackupPassphrase,
   type BackupHostData, type BackupJumpData, type BackupKeychainEntry,
-} from './backup-crypto';
-import { api, exportKeychainKey, hostCredentials, hostJumpCredentials, listHosts, type KeychainKey } from './cloud-api';
-import type { CloudHost, CloudHostJump } from '../../src/shared/host-contracts';
+} from './crypto';
+import { api, exportKeychainKey, hostCredentials, hostJumpCredentials, listHosts, type KeychainKey } from '../../../shared/cloud-api';
+import type { CloudHost, CloudHostJump } from '../../../../../src/shared/host-contracts';
 
 const MAX_JUMP_HOPS = 4;
 const SESSION_PLACEMENTS = new Set([
