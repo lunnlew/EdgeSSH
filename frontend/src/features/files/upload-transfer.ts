@@ -5,26 +5,34 @@ import {
   normalizePath, joinPath, numberValue,
   type JsonRecord, type LocalizedText,
 } from './model';
-import { planFolderUpload } from './folder-upload-plan';
-import type {
-  FileTransferDeps, FolderUploadEntry, FolderUploadState, TransferHost, UploadState,
-} from './transfer-types';
+import { FolderUploadController } from './folder-upload-controller';
+import type { FileTransferDeps, TransferHost, UploadState } from './transfer-types';
 
 /** 上传通道：单文件上传、目录上传与编辑器保存。 */
 export class UploadTransfer {
   private readonly deps: FileTransferDeps;
   private readonly host: TransferHost;
   private uploadState: UploadState | null = null;
-  private folderUpload: FolderUploadState | null = null;
+  private readonly folderUploader: FolderUploadController;
   private uploadConfirmationPending = false;
 
   constructor(deps: FileTransferDeps, host: TransferHost) {
     this.deps = deps;
     this.host = host;
+    this.folderUploader = new FolderUploadController({
+      deps,
+      transferHost: host,
+      isConfirmationPending: () => this.uploadConfirmationPending,
+      uploadState: () => this.uploadState,
+      setUploadState: (state) => { this.uploadState = state; },
+      createUploadId: () => this.createUploadId(),
+      sendUploadStart: (state, resume) => this.sendUploadStart(state, resume),
+      sendUploadCancel: (state) => this.sendUploadCancel(state),
+    });
   }
 
   hasWork(): boolean {
-    return this.uploadState !== null || this.folderUpload !== null;
+    return this.uploadState !== null || this.folderUploader.hasWork();
   }
 
   isUploadConfirmationPending(): boolean {
@@ -33,8 +41,7 @@ export class UploadTransfer {
 
   stateCancelling(): boolean | null {
     if (this.uploadState) return this.uploadState.cancelling;
-    if (this.folderUpload) return this.folderUpload.cancelling;
-    return null;
+    return this.folderUploader.cancelling();
   }
 
   isEndSent(): boolean {
@@ -139,20 +146,16 @@ export class UploadTransfer {
     const generation = this.deps.generation();
     // 新会话/新 SFTP 通道沿用同一传输状态，由 sftp_ready 后的续传流程重新协商偏移。
     if (this.uploadState) this.uploadState.generation = generation;
-    if (this.folderUpload) {
-      this.folderUpload.generation = generation;
-      this.folderUpload.pendingMkdirp = null;
-    }
+    this.folderUploader.onConnectionReset();
   }
 
   /** 清理上传状态；返回是否中断了编辑器保存。 */
   abort(): boolean {
-    if (this.folderUpload?.pendingMkdirp) this.deps.deletePending(this.folderUpload.pendingMkdirp);
+    this.folderUploader.abort();
     // 编辑器保存被中断（断开 / 取消 / 服务端拒绝）时，必须把编辑器从「正在保存」状态里放出来。
     const interrupted = this.uploadState;
     const interruptedSave = interrupted?.editorContent !== undefined;
     this.uploadState = null;
-    this.folderUpload = null;
     return interruptedSave;
   }
 
@@ -179,22 +182,7 @@ export class UploadTransfer {
   }
 
   resumeFolder(): boolean {
-    const folderUpload = this.folderUpload;
-    if (!folderUpload) return false;
-    folderUpload.generation = this.deps.generation();
-    folderUpload.pendingMkdirp = null;
-    if (folderUpload.cancelling) {
-      this.finishFolderUpload(true);
-      return true;
-    }
-    this.deps.showProgress('upload', folderUpload.rootName, 0);
-    this.deps.setStatus({
-      zh: `连接已恢复，继续准备上传目录 ${folderUpload.rootName}…`,
-      en: `Connection restored; continuing folder upload ${folderUpload.rootName}…`,
-    });
-    this.deps.updateProgressLanguage();
-    this.advanceFolderUpload();
-    return true;
+    return this.folderUploader.resume();
   }
 
   private sendUploadStart(state: UploadState, resume: boolean): void {
@@ -213,167 +201,11 @@ export class UploadTransfer {
   }
 
   async uploadFolder(files: File[]): Promise<void> {
-    if (!this.deps.isReady() || this.host.isBusy() || this.uploadConfirmationPending) return;
-    if (files.length === 0) {
-      this.deps.showError(this.deps.localize({ zh: '所选目录中没有可上传的文件。', en: 'The selected folder has no files to upload.' }));
-      return;
-    }
-    const generation = this.deps.generation();
-    let plan: ReturnType<typeof planFolderUpload>;
-    try {
-      plan = planFolderUpload(files, this.deps.cwd(), (copy) => this.deps.localize(copy));
-    } catch (error) {
-      this.deps.showError(error instanceof Error ? error.message : String(error));
-      return;
-    }
-    if (generation !== this.deps.generation() || !this.deps.isReady() || this.host.isBusy() || !this.deps.isSocketOpen()) return;
-    this.folderUpload = {
-      generation: this.deps.generation(), rootName: plan.rootName, remoteBase: plan.remoteBase,
-      directories: plan.directories, directoryIndex: 0,
-      files: plan.files, fileIndex: 0, overwrite: false, promptingConflict: false, cancelling: false,
-      pendingMkdirp: null, totalSize: plan.totalSize,
-    };
-    this.deps.showProgress('upload', plan.rootName, 0);
-    this.deps.setStatus({ zh: `正在准备上传目录 ${plan.rootName}…`, en: `Preparing to upload folder ${plan.rootName}…` });
-    this.deps.updateControls();
-    this.advanceFolderUpload();
-  }
-
-  private advanceFolderUpload(): void {
-    const folder = this.folderUpload;
-    if (!folder || folder.generation !== this.deps.generation()) return;
-    if (folder.cancelling) {
-      this.finishFolderUpload(true);
-      return;
-    }
-    if (!this.deps.isReady() || !this.deps.isSocketOpen()) return;
-    if (folder.promptingConflict || folder.pendingMkdirp || this.uploadState) return;
-    if (folder.directoryIndex < folder.directories.length) {
-      const path = folder.directories[folder.directoryIndex];
-      const requestId = this.deps.createRequest('mkdirp', path);
-      folder.pendingMkdirp = requestId;
-      this.deps.setStatus({
-        zh: `正在创建远端目录（${folder.directoryIndex + 1}/${folder.directories.length}）…`,
-        en: `Creating remote folders (${folder.directoryIndex + 1}/${folder.directories.length})…`,
-      });
-      this.deps.updateProgressLanguage();
-      this.deps.send({ type: 'sftp_mkdirp', requestId, path });
-      return;
-    }
-    if (folder.fileIndex >= folder.files.length) {
-      this.finishFolderUpload(false);
-      return;
-    }
-    this.startFolderFileUpload(folder, folder.files[folder.fileIndex]);
-  }
-
-  private startFolderFileUpload(folder: FolderUploadState, entry: FolderUploadEntry): void {
-    if (!this.deps.isReady() || !this.deps.isSocketOpen() || this.uploadState) return;
-    const requestId = this.deps.createRequest('upload', entry.remotePath);
-    const displayName = `${folder.rootName}/${entry.relative}`;
-    this.uploadState = {
-      generation: this.deps.generation(),
-      requestId,
-      uploadId: this.createUploadId(),
-      overwrite: folder.overwrite,
-      displayName,
-      source: {
-        name: entry.file.name,
-        size: entry.size,
-        slice: (start, end) => entry.file.slice(start, end).arrayBuffer(),
-      },
-      path: entry.remotePath,
-      sent: 0,
-      acknowledged: 0,
-      sending: false,
-      windowChunks: 1,
-      pendingEnds: [],
-      endSent: false,
-      readyForData: false,
-      cancelling: false,
-      cancelSent: false,
-    };
-    this.deps.showProgress('upload', displayName, 0);
-    this.deps.setStatus({
-      zh: `正在上传目录 ${folder.rootName}（${folder.fileIndex + 1}/${folder.files.length}）：${entry.relative}`,
-      en: `Uploading folder ${folder.rootName} (${folder.fileIndex + 1}/${folder.files.length}): ${entry.relative}`,
-    });
-    this.sendUploadStart(this.uploadState, false);
-    this.deps.updateControls();
-  }
-
-  private finishFolderUpload(cancelled: boolean, notice?: LocalizedText): void {
-    const folder = this.folderUpload;
-    if (!folder) return;
-    if (folder.pendingMkdirp) this.deps.deletePending(folder.pendingMkdirp);
-    this.folderUpload = null;
-    this.uploadState = null;
-    this.deps.hideProgress();
-    const copy = notice ?? (cancelled
-      ? { zh: `已取消上传目录 ${folder.rootName}`, en: `Upload of folder ${folder.rootName} cancelled` }
-      : {
-        zh: `已上传目录 ${folder.rootName}（${folder.files.length} 个文件）`,
-        en: `Uploaded folder ${folder.rootName} (${folder.files.length} files)`,
-      });
-    this.deps.setStatus(copy);
-    this.deps.updateControls();
-    if (this.deps.isReady() && this.deps.isSocketOpen()) {
-      this.deps.setListNotice(copy);
-      this.deps.refresh();
-    }
-  }
-
-  private failFolderUpload(message: string): void {
-    this.host.abort(true);
-    this.deps.showError(message);
-  }
-
-  private async handleFolderUploadConflict(message: JsonRecord): Promise<void> {
-    const folder = this.folderUpload;
-    if (!folder || folder.generation !== this.deps.generation()) return;
-    const detail = typeof message.message === 'string' ? message.message : '';
-    if (!/destination file already exists/i.test(detail) || folder.overwrite || folder.promptingConflict) {
-      this.failFolderUpload(detail || this.deps.localize({ zh: '上传目录失败。', en: 'The folder upload failed.' }));
-      return;
-    }
-    folder.promptingConflict = true;
-    this.deps.setStatus({ zh: '等待确认是否覆盖远端同名文件…', en: 'Waiting for confirmation to overwrite remote files…' });
-    this.deps.updateControls();
-    let overwrite = false;
-    try {
-      overwrite = await this.deps.confirmAction(this.deps.localize({
-        zh: `远端已存在同名文件。是否覆盖目录 ${folder.rootName} 中所有同名文件？此操作无法撤销。`,
-        en: `Files with the same name already exist remotely. Overwrite matching files in folder ${folder.rootName}? This cannot be undone.`,
-      }));
-    } catch {
-      overwrite = false;
-    }
-    if (this.folderUpload !== folder) return;
-    folder.promptingConflict = false;
-    if (folder.cancelling) {
-      this.finishFolderUpload(true);
-      return;
-    }
-    if (!overwrite) {
-      this.finishFolderUpload(true, {
-        zh: `已取消上传目录 ${folder.rootName}：远端存在同名文件。`,
-        en: `Upload of folder ${folder.rootName} cancelled: a remote file already exists.`,
-      });
-      return;
-    }
-    folder.overwrite = true;
-    this.advanceFolderUpload();
+    await this.folderUploader.upload(files);
   }
 
   handleFolderMkdirpResult(message: JsonRecord): boolean {
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    const folder = this.folderUpload;
-    if (!folder || folder.pendingMkdirp !== requestId) return false;
-    if (requestId) this.deps.deletePending(requestId);
-    folder.pendingMkdirp = null;
-    folder.directoryIndex++;
-    this.advanceFolderUpload();
-    return true;
+    return this.folderUploader.handleMkdirpResult(message);
   }
 
   async handleUploadReady(message: JsonRecord): Promise<void> {
@@ -455,11 +287,10 @@ export class UploadTransfer {
   handleUploadComplete(message: JsonRecord): void {
     const state = this.matchUpload(message);
     if (!state) return;
-    if (this.folderUpload && state.editorContent === undefined) {
+    if (this.folderUploader.hasWork() && state.editorContent === undefined) {
       this.deps.deletePending(state.requestId);
       this.uploadState = null;
-      this.folderUpload.fileIndex++;
-      this.advanceFolderUpload();
+      this.folderUploader.onFileUploaded();
       return;
     }
     this.deps.deletePending(state.requestId);
@@ -479,29 +310,21 @@ export class UploadTransfer {
 
   /** 目录上传 / 单文件上传在途请求失败时按上传流程收尾。 */
   handlePendingError(requestId: string, message: JsonRecord): boolean {
-    const folderUploadPending = this.folderUpload;
-    if (!requestId || !folderUploadPending || folderUploadPending.pendingMkdirp !== requestId) return false;
-    this.deps.deletePending(requestId);
-    folderUploadPending.pendingMkdirp = null;
-    const detail = typeof message.message === 'string' && message.message
-      ? message.message
-      : this.deps.localize({ zh: '无法创建远端目录。', en: 'Could not create the remote folder.' });
-    this.failFolderUpload(detail);
-    return true;
+    return this.folderUploader.handlePendingError(requestId, message);
   }
 
   /** 处理上传相关的服务端错误；返回 false 表示不属于上传请求。 */
   handleServerError(message: JsonRecord, requestId: string, serverMessage: string): boolean {
     const upload = requestId === this.uploadState?.requestId ? this.uploadState : null;
     if (!upload) return false;
-    if (this.folderUpload && upload.editorContent === undefined) {
+    if (this.folderUploader.hasWork() && upload.editorContent === undefined) {
       this.deps.deletePending(requestId);
       this.uploadState = null;
       if (message.conflict === true) {
-        void this.handleFolderUploadConflict(message);
+        void this.folderUploader.handleConflict(message);
         return true;
       }
-      this.failFolderUpload(serverMessage);
+      this.folderUploader.failCurrent(serverMessage);
       return true;
     }
     this.host.abort(true);
@@ -531,21 +354,18 @@ export class UploadTransfer {
   }
 
   failFolderTransfer(message: string): boolean {
-    if (!this.folderUpload || !this.uploadState) return false;
-    this.failFolderUpload(message);
+    if (!this.folderUploader.hasWork() || !this.uploadState) return false;
+    this.folderUploader.failCurrent(message);
     return true;
   }
 
   requestCancel(): boolean {
-    if (this.folderUpload && !this.uploadState) {
-      this.finishFolderUpload(true);
-      return true;
-    }
+    if (this.folderUploader.cancelWithoutFile()) return true;
     const upload = this.uploadState;
     if (!upload) return false;
     if (upload.cancelling || upload.endSent) return true;
     upload.cancelling = true;
-    if (this.folderUpload) this.folderUpload.cancelling = true;
+    this.folderUploader.markCancelling();
     this.deps.setStatus({ zh: '正在取消传输…', en: 'Cancelling transfer…' });
     this.deps.updateProgressLanguage();
     this.sendUploadCancel(upload);
@@ -554,11 +374,11 @@ export class UploadTransfer {
 
   private completeCancelledUpload(state: UploadState): void {
     if (state !== this.uploadState) return;
-    const cancelledFolderUpload = this.folderUpload;
+    const cancelledFolderRoot = this.folderUploader.hasWork() ? this.folderUploader.rootName() ?? '' : null;
     this.deps.deletePending(state.requestId);
     this.host.abort(true);
-    if (cancelledFolderUpload) {
-      this.deps.setStatus({ zh: `已取消上传目录 ${cancelledFolderUpload.rootName}`, en: `Upload of folder ${cancelledFolderUpload.rootName} cancelled` });
+    if (cancelledFolderRoot !== null) {
+      this.deps.setStatus({ zh: `已取消上传目录 ${cancelledFolderRoot}`, en: `Upload of folder ${cancelledFolderRoot} cancelled` });
     } else {
       this.deps.setStatus({ zh: '传输已取消', en: 'Transfer cancelled' });
     }
