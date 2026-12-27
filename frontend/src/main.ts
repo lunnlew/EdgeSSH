@@ -165,12 +165,9 @@ async function initialize(): Promise<void> {
   const navigate = (name: RouteName, params?: RouteParams): Promise<boolean> =>
     navigation ? navigation.navigate(name, params) : Promise.resolve(false);
   const loadHome = async () => {
-    const [{ HomePage }, keychainInstance] = await Promise.all([
-      import('./features/home/home-page'),
-      ensureKeychain(),
-    ]);
+    const { HomePage } = await import('./features/home/home-page');
     return new HomePage({
-      keychain: keychainInstance,
+      loadKeychain: ensureKeychain,
       navigate,
       refresh: async () => {
         const hosts = await hostStore.load();

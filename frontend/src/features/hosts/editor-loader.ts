@@ -1,9 +1,14 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
+import type { Keychain } from '../keychain/page';
 import type { HostEditor, HostEditorDependencies } from './editor';
 
 export type HostEditorHandle = Pick<HostEditor, 'open' | 'close' | 'isOpen' | 'isBusy'>;
 
-/** 首页主机编辑对话框按需加载：首次打开时才加载模板与控制器并挂载。 */
+interface HostEditorLoaderDependencies extends Omit<HostEditorDependencies, 'keychain'> {
+  keychain(): Promise<Keychain>;
+}
+
+/** 首页主机编辑对话框按需加载：首次打开时才加载模板、密钥链与控制器并挂载。 */
 export class LazyHostEditor implements HostEditorHandle {
   private instance: HostEditor | null = null;
   private loading: Promise<HostEditor> | null = null;
@@ -11,7 +16,7 @@ export class LazyHostEditor implements HostEditorHandle {
   private pendingHost?: CloudHost;
 
   constructor(
-    private readonly deps: HostEditorDependencies,
+    private readonly deps: HostEditorLoaderDependencies,
     private readonly onError: (message: string) => void,
   ) {}
 
@@ -47,14 +52,16 @@ export class LazyHostEditor implements HostEditorHandle {
   private load(): Promise<HostEditor> {
     if (this.loading) return this.loading;
     this.loading = (async () => {
-      const [{ HostEditor }, { hostEditorTemplate }] = await Promise.all([
+      const { keychain, ...deps } = this.deps;
+      const [{ HostEditor }, { hostEditorTemplate }, loadedKeychain] = await Promise.all([
         import('./editor'),
         import('./view'),
+        keychain(),
       ]);
-      if (!this.deps.root.querySelector('#host-editor-dialog')) {
-        this.deps.root.insertAdjacentHTML('beforeend', hostEditorTemplate());
+      if (!deps.root.querySelector('#host-editor-dialog')) {
+        deps.root.insertAdjacentHTML('beforeend', hostEditorTemplate());
       }
-      const editor = new HostEditor(this.deps);
+      const editor = new HostEditor({ ...deps, keychain: loadedKeychain });
       this.instance = editor;
       return editor;
     })().catch((error: unknown) => {

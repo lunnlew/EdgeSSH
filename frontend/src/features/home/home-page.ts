@@ -15,7 +15,7 @@ import type { SecurityDialog } from '../security/dialog';
 import type { RouteName, RouteParams } from '../../app/routes';
 
 interface HomePageActions {
-  keychain: Keychain;
+  loadKeychain(): Promise<Keychain>;
   navigate(name: RouteName, params?: RouteParams): Promise<boolean>;
   refresh(): Promise<CloudHost[]>;
   quickConnect(): void;
@@ -65,7 +65,7 @@ export class HomePage {
     this.palettePicker = new PalettePicker(this.root, () => this.globe?.refreshColors());
     this.editor = new LazyHostEditor({
       root: this.root,
-      keychain: this.actions.keychain,
+      keychain: () => this.actions.loadKeychain(),
       hosts: () => this.hosts,
       refresh: () => this.refresh(),
     }, (message) => this.notice(message));
@@ -339,11 +339,14 @@ export class HomePage {
   }
 
   private async loadSecurityDialog(): Promise<SecurityDialog> {
-    const { SecurityDialog } = await import('../security/dialog');
+    const [{ SecurityDialog }, keychain] = await Promise.all([
+      import('../security/dialog'),
+      this.actions.loadKeychain(),
+    ]);
     const dialog = new SecurityDialog((targetType, targetId) => {
       if (!targetId) return null;
       if (targetType === 'host') return this.hosts.find((host) => host.id === targetId)?.name ?? null;
-      if (targetType === 'keychain') return this.actions.keychain.keys.find((key) => key.id === targetId)?.name ?? null;
+      if (targetType === 'keychain') return keychain.keys.find((key) => key.id === targetId)?.name ?? null;
       return null;
     });
     this.root.append(dialog.root);

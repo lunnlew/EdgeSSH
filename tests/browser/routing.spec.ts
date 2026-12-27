@@ -65,6 +65,7 @@ test('首页主机编辑、备份与安全对话框仅在首次打开时加载',
   expect(lazyDialogRequested('hosts/editor.ts')).toBe(false);
   expect(lazyDialogRequested('hosts/backup/dialog.ts')).toBe(false);
   expect(lazyDialogRequested('security/dialog.ts')).toBe(false);
+  expect(lazyDialogRequested('keychain/page.ts')).toBe(false);
 
   await page.locator('#open-backup').click();
   await expect(page.locator('#backup-dialog')).toBeVisible();
@@ -75,6 +76,7 @@ test('首页主机编辑、备份与安全对话框仅在首次打开时加载',
   await page.locator('#open-security').click();
   await expect(page.locator('#security-dialog')).toBeVisible();
   expect(lazyDialogRequested('security/dialog.ts')).toBe(true);
+  expect(lazyDialogRequested('keychain/page.ts')).toBe(true);
   await page.locator('#close-security-dialog').click();
   await expect(page.locator('#security-dialog')).toBeHidden();
 

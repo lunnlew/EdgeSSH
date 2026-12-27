@@ -19,7 +19,6 @@ function pwaPrecacheManifest(): Plugin {
       const initialModules = [
         '/features/home/home-page.ts',
         '/features/home/globe.ts',
-        '/features/keychain/page.ts',
       ];
       const normalize = (id: string): string => id.replaceAll('\\', '/');
       const containsInitialModule = (item: { facadeModuleId: string | null; modules: Record<string, unknown> }): boolean =>
@@ -29,7 +28,7 @@ function pwaPrecacheManifest(): Plugin {
         if (item.type !== 'chunk') continue;
         if (item.isEntry || containsInitialModule(item)) visit(fileName);
       }
-      // 只预缓存入口与首页首屏依赖（首页、地球视图及首页同步加载的密钥链页）；
+      // 只预缓存入口与首页首屏依赖（首页与地球视图）；
       // 其余路由 chunk、终端的 xterm 与编辑器等由 Service Worker 在首次在线访问时
       // 按需写入 ASSET_CACHE，避免安装后在后台下载全部代码。
       const assets = [...critical]
