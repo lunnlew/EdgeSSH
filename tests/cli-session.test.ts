@@ -93,7 +93,7 @@ test('exec stdin enforces frame and total limits and stays disabled by default',
   await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
   await f.session.handleChannel(99, frame(99, [0]));
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(64 * 1024 + 1)), /exceeds 64 KiB/);
-  f.session.execInputBytes = 16 * 1024 * 1024;
+  f.session.inputFlow.execInputBytes = 16 * 1024 * 1024;
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /16 MiB/);
   f.session.close(true);
   const g = fixture('exec', { command: 'cat' });
@@ -113,7 +113,7 @@ test('exec uses no PTY/probe, separates streams, reads exit status, and closes T
   assert.ok(new TextDecoder().decode(f.sent[1]).includes('exec'));
   assert.ok(!new TextDecoder().decode(f.sent[1]).includes('pty-req'));
   await f.session.handleChannel(99, frame(99, [0]));
-  assert.equal(f.session.systemProbe, null);
+  assert.equal(f.session.systemProbe.current, null);
   assert.equal(f.sent.at(-1)![0], 96);
   await f.session.handleChannel(94, data(94, 'hello'));
   await f.session.handleChannel(95, data(95, 'error'));

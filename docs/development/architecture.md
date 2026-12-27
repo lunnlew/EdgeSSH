@@ -29,12 +29,15 @@ Worker（src/worker.ts）
   ├─ accounts/session-placement.ts：主机定位 → Cloudflare 区域提示
   ▼ RPC
 Durable Object（src/backend/durable-object.ts）
+  ├─ AuxiliaryAttachRegistry（src/backend/attach-registry.ts）：附着令牌与辅助 WebSocket 生命周期
   ▼
 SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
   ├─ SftpController（src/backend/sftp-controller.ts）：SFTP 附着与通道
   ├─ ProcessController（src/backend/process-controller.ts）：进程面板与 kill 通道
-  └─ 终端工作区、转发、系统探测、WebSocket 生命周期
+  ├─ SystemProbeController（src/backend/system-probe-controller.ts）：系统探测辅助通道
+  ├─ TerminalInputQueue（src/backend/input-queue.ts）：终端/exec 输入排队与背压
+  └─ 终端工作区、转发、WebSocket 生命周期
         ▼
 公网 SSH 目标 / Mesh / ProxyJump 链
 ```
@@ -58,9 +61,13 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/session.ts`：工作区编排
 
-`SSHSession` 保留与用户工作区相关的状态：shell/exec PTY、输入与命令队列、终端窗口、空闲/keepalive 定时器、端口转发、系统探测、浏览器 UI 提示的 Promise 与超时，以及 WebSocket 消息编排。
+`SSHSession` 保留与用户工作区相关的状态：shell/exec PTY、终端窗口、空闲/keepalive 定时器、端口转发、浏览器 UI 提示的 Promise 与超时，以及 WebSocket 消息编排。
 
-它不再直接实现 KEX、认证或数据包解析，也不提供与 `SSHClient` 阶段混用的桥接属性；工作区进度由独立的 `SessionPhase`（`pending`/`pty`/`shell`/`ready`/`closed`）字段表达，协议阶段只由 `SSHClient` 自己维护。加密发送、通道数据与辅助通道关闭直接调用 `SSHClient` 方法。新增辅助通道时，不要在会话中继续堆叠中继细节，应拆成类似 `SftpController` 的控制器。
+它不再直接实现 KEX、认证或数据包解析，也不提供与 `SSHClient` 阶段混用的桥接属性；工作区进度由独立的 `SessionPhase`（`pending`/`pty`/`shell`/`ready`/`closed`）字段表达，协议阶段只由 `SSHClient` 自己维护。加密发送、通道数据与辅助通道关闭直接调用 `SSHClient` 方法。系统探测辅助通道的打开、限长缓冲、超时与关闭由 `SystemProbeController` 管理；终端/exec 输入的内存队列、64 KiB 帧限制、16 MiB exec 上限、窗口背压与延迟 EOF 由 `TerminalInputQueue` 管理。新增辅助通道时，不要在会话中继续堆叠中继细节，应拆成类似 `SftpController` 的控制器。
+
+### `src/backend/durable-object.ts`：附着令牌与 WebSocket 生命周期
+
+`AuxiliaryAttachRegistry` 统一管理 SFTP 与进程面板的附着令牌、主 WebSocket 到会话的绑定、令牌过期、辅助 WebSocket 到主连接的归属关系，以及辅助连接关闭/主连接清理时的解绑回调。Durable Object 只保留协议消息分发与路由；`/connect`、`/api/sftp-download` 与两类附着入口都通过注册表校验令牌，主 WebSocket 关闭时由 `cleanupMain()` 一次性作废令牌并关闭全部辅助连接。
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 

@@ -28,25 +28,12 @@ import { SftpController } from './sftp-controller';
 import type { DownloadStreamResult } from './sftp-download';
 import { ProcessController } from './process-controller';
 import { base64Bytes, readSSHString, readUint32 } from '../ssh/utils';
-import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';
+import { SystemProbeController } from './system-probe-controller';
+import { TerminalInputQueue } from './input-queue';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
 
 type SessionPhase = 'pending' | 'pty' | 'shell' | 'ready' | 'closed';
-interface PendingSystemProbeChannel {
-  readonly channelID: number;
-  readonly channel: SSHChannel;
-  timeout: ReturnType<typeof setTimeout> | null;
-  cancelled: boolean;
-  decoder: TextDecoder;
-  output: string;
-  outputBytes: number;
-  reported: boolean;
-}
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
-const MAX_QUEUED_INPUT = 1024 * 1024;
-const MAX_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
-const SYSTEM_PROBE_TIMEOUT_MS = 10_000;
-const SYSTEM_PROBE_MAX_BUFFER_BYTES = 16 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
 // Workers Free 的 DO duration 按活跃会话全时长计费；交互终端无输入且无输出 30 分钟后自动断开，
 // 避免浏览器标签页长期挂着耗尽 13,000 GB-s/天配额。心跳 ping 不算活动。
@@ -85,11 +72,8 @@ export class SSHSession {
   private nextAgentSignId = 0;
   private pendingChannelRequest: 'pty' | 'shell' | 'exec' | null = null;
   private nextChannelID = 1;
-  private systemProbe: PendingSystemProbeChannel | null = null;
-  private inputQueue: Uint8Array[] = [];
-  private queueHeadOffset = 0;
-  private queuedBytes = 0;
-  private flushingInput = false;
+  private readonly systemProbe: SystemProbeController;
+  private readonly inputFlow: TerminalInputQueue;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private keepalivePending = 0;
   private shellTimer: ReturnType<typeof setTimeout> | null = null;
@@ -101,10 +85,6 @@ export class SSHSession {
   private execExitCode: number | null = null;
   private execSignal: string | null = null;
   private execOutputBytes = 0;
-  private execInputBytes = 0;
-  private execInputFlushedBytes = 0;
-  private execInputEofRequested = false;
-  private execInputEofSent = false;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
   constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks) {
@@ -149,6 +129,23 @@ export class SSHSession {
         this.status(event, message);
         this.close(true);
       },
+    });
+    this.systemProbe = new SystemProbeController({
+      isReady: () => this.state === 'ready',
+      allocateChannelID: () => this.nextChannelID++,
+      registerChannel: (id, channel) => { this.channels.set(id, channel); },
+      unregisterChannel: (id) => { this.channels.delete(id); },
+      sendEncrypted: (payload) => this.client.sendEncrypted(payload),
+      closeAuxiliaryChannel: (channel) => this.client.closeAuxiliaryChannel(channel),
+      sendSystemInfo: (system) => this.sendJson({ type: 'system_info', system }),
+    });
+    this.inputFlow = new TerminalInputQueue({
+      isReady: () => this.state === 'ready',
+      isExecStdin: () => this.config.mode === 'exec' && Boolean(this.config.stdin),
+      shellChannel: () => this.shellChannel,
+      sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
+      sendEncrypted: (payload) => this.client.sendEncrypted(payload),
+      reportExecInputFlushed: (bytes) => this.sendJson({ type: 'exec_input_ack', bytes }),
     });
   }
 
@@ -199,16 +196,11 @@ export class SSHSession {
     if (message instanceof ArrayBuffer) {
       if (this.config.mode === 'exec' && this.config.stdin) {
         if (this.state !== 'ready') throw new Error('Exec session is not ready');
-        if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec input is already closed');
-        if (message.byteLength > 64 * 1024) throw new Error('Binary exec input exceeds 64 KiB');
-        if (this.execInputBytes + message.byteLength > MAX_EXEC_STDIN_BYTES) throw new Error('Exec input exceeds 16 MiB');
-        this.execInputBytes += message.byteLength;
-        this.queueInput(new Uint8Array(message));
+        this.inputFlow.acceptExecBinary(new Uint8Array(message));
         return;
       }
       if (this.config.mode) throw new Error('Terminal input is disabled for this session');
-      if (message.byteLength > 64 * 1024) throw new Error('Binary terminal input exceeds 64 KiB');
-      this.queueInput(new Uint8Array(message));
+      this.inputFlow.acceptTerminalBinary(new Uint8Array(message));
       return;
     }
 
@@ -260,9 +252,7 @@ export class SSHSession {
     if (value.type === 'exec_eof') {
       if (this.config.mode !== 'exec' || !this.config.stdin) throw new Error('Exec stdin is disabled for this session');
       if (this.state !== 'ready') throw new Error('Exec session is not ready');
-      if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec EOF was already sent');
-      this.execInputEofRequested = true;
-      void this.flushInput();
+      this.inputFlow.requestExecEof();
       return;
     }
     if (this.config.mode) throw new Error('Terminal input is disabled for this session');
@@ -277,7 +267,7 @@ export class SSHSession {
     if (value.type === 'input' || (value.type === undefined && typeof value.data === 'string')) {
       if (typeof value.data !== 'string' || value.data.length > 256 * 1024) throw new Error('Invalid terminal input');
       this.touchActivity();
-      this.queueInput(this.encoder.encode(value.data));
+      this.inputFlow.queueInput(this.encoder.encode(value.data));
       return;
     }
     throw new Error('Unsupported WebSocket message');
@@ -304,16 +294,10 @@ export class SSHSession {
     this.lifetimeTimer = null;
     this.keepaliveTimer = null;
     this.shellTimer = null;
-    this.inputQueue = [];
-    this.queuedBytes = 0;
-    this.execInputBytes = 0;
-    this.execInputFlushedBytes = 0;
-    this.execInputEofRequested = false;
-    this.execInputEofSent = false;
+    this.inputFlow.reset();
     this.sftp.shutdown(normal);
     this.process.shutdown(normal);
-    if (this.systemProbe?.timeout) clearTimeout(this.systemProbe.timeout);
-    this.systemProbe = null;
+    this.systemProbe.dispose();
     this.channels.clear();
     this.pendingHostConfirmation?.resolve(false);
     this.pendingHostConfirmation = null;
@@ -441,20 +425,8 @@ export class SSHSession {
           this.pendingChannelRequest = 'pty';
           await this.client.sendEncrypted(channel.buildPTYRequest(this.config.cols, this.config.rows, this.config.term));
         }
-      } else if (channel === this.systemProbe?.channel) {
-        const probe = this.systemProbe;
-        if (probe.timeout) { clearTimeout(probe.timeout); probe.timeout = null; }
-        if (probe.cancelled) {
-          await this.client.closeAuxiliaryChannel(channel);
-        } else {
-          try {
-            await this.client.sendEncrypted(channel.buildExecRequest(SYSTEM_PROBE_COMMAND));
-            probe.timeout = setTimeout(() => this.expireSystemProbe(probe), SYSTEM_PROBE_TIMEOUT_MS);
-          } catch {
-            probe.cancelled = true;
-            await this.client.closeAuxiliaryChannel(channel);
-          }
-        }
+      } else if (await this.systemProbe.handleOpenConfirmation(channel)) {
+        // handled by system probe controller
       } else if (await this.process.handleOpenConfirmation(channel, channelID)) {
         // handled by process controller (kill channel or top monitor)
       } else if (await this.sftp.handleOpenConfirmation(channel)) {
@@ -475,8 +447,8 @@ export class SSHSession {
         // handled by SFTP controller
       } else if (this.process.handleOpenFailure(channel, channelID)) {
         // handled by process controller (monitor channel or kill channel)
-      } else if (channel === this.systemProbe?.channel) {
-        this.cleanupSystemProbe(this.systemProbe);
+      } else if (this.systemProbe.handleOpenFailure(channel)) {
+        // handled by system probe controller
       }
       return;
     }
@@ -498,11 +470,8 @@ export class SSHSession {
           await this.client.sendEncrypted(channel.buildShellRequest());
           this.shellTimer = setTimeout(() => this.markReady(), 3000);
         } else this.markReady();
-      } else if (channel === this.systemProbe?.channel) {
-        if (type === SSH_MSG_CHANNEL_FAILURE) {
-          this.systemProbe.cancelled = true;
-          await this.client.closeAuxiliaryChannel(channel);
-        }
+      } else if (await this.systemProbe.handleRequestResult(channel, type)) {
+        // handled by system probe controller
       } else if (this.sftp.handleRequestResult(channel, type)) {
         // handled by SFTP controller
       } else if (this.process.handleRequestResult(channel, type)) {
@@ -516,8 +485,8 @@ export class SSHSession {
         if (this.state === 'shell') this.markReady();
         if (this.config.mode === 'exec') this.sendExecOutput(output, false);
         else this.sendRaw(output);
-      } else if (channel === this.systemProbe?.channel) {
-        this.appendSystemProbeOutput(this.systemProbe, output);
+      } else if (this.systemProbe.handleData(channel, output)) {
+        // handled by system probe controller
       } else if (await this.sftp.handleData(channel, output)) {
         // handled by SFTP controller
       } else if (this.process.handleData(channel, channelID, output)) {
@@ -532,7 +501,7 @@ export class SSHSession {
         if (this.state === 'shell') this.markReady();
         if (this.config.mode === 'exec') this.sendExecOutput(output, true);
         else this.sendRaw(output);
-      } else if (channel === this.systemProbe?.channel) {
+      } else if (this.systemProbe.matches(channel)) {
         // 探测命令的 stderr 只代表该功能不可用，不应影响已经建立的终端会话。
       } else if (this.sftp.handleExtendedData(channel, output)) {
         // handled by SFTP controller
@@ -557,17 +526,14 @@ export class SSHSession {
     }
     if (type === SSH_MSG_CHANNEL_WINDOW_ADJUST) {
       channel.handleWindowAdjust(payload);
-      if (isShell) void this.flushInput();
+      if (isShell) void this.inputFlow.flush();
       else if (this.sftp.handleWindowAdjust(channel)) { /* handled */ }
       return;
     }
     if (type === SSH_MSG_CHANNEL_EOF) {
       channel.handleEof(payload);
       if (isShell) this.status('remote_eof', 'SSH server finished sending output');
-      else if (channel === this.systemProbe?.channel) {
-        this.reportSystemProbe(this.systemProbe);
-        await this.client.closeAuxiliaryChannel(channel);
-      }
+      else if (await this.systemProbe.handleEof(channel)) { /* handled */ }
       else if (this.sftp.handleEof(channel)) { /* handled */ }
       else if (this.process.handleEof(channel)) { /* handled */ }
       return;
@@ -581,9 +547,8 @@ export class SSHSession {
         this.close(true);
       } else {
         this.channels.delete(channelID);
-        if (channel === this.systemProbe?.channel) {
-          this.reportSystemProbe(this.systemProbe);
-          this.cleanupSystemProbe(this.systemProbe);
+        if (this.systemProbe.handleClose(channel)) {
+          // handled by system probe controller
         } else if (this.sftp.handleClose(channel)) {
           // handled by SFTP controller
         } else if (this.process.handleClose(channel, channelID)) {
@@ -616,74 +581,8 @@ export class SSHSession {
     this.touchActivity();
     if (this.sftp.attachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftp.attachUrl });
     if (this.process.attachUrl) this.sendJson({ type: 'process_attach', url: this.process.attachUrl });
-    void this.openSystemProbeChannel().catch(() => undefined);
-    void this.flushInput();
-  }
-
-  private async openSystemProbeChannel(): Promise<void> {
-    if (this.state !== 'ready' || this.systemProbe) return;
-    const channelID = this.nextChannelID++;
-    const channel = new SSHChannel();
-    const probe: PendingSystemProbeChannel = {
-      channelID,
-      channel,
-      timeout: null,
-      cancelled: false,
-      decoder: new TextDecoder(),
-      output: '',
-      outputBytes: 0,
-      reported: false,
-    };
-    this.channels.set(channelID, channel);
-    this.systemProbe = probe;
-    try {
-      await this.client.sendEncrypted(channel.buildOpenSession(channelID));
-      if (this.systemProbe === probe) {
-        probe.timeout = setTimeout(() => this.expireSystemProbe(probe), SYSTEM_PROBE_TIMEOUT_MS);
-      }
-    } catch (error) {
-      this.cleanupSystemProbe(probe);
-      throw error;
-    }
-  }
-
-  private appendSystemProbeOutput(probe: PendingSystemProbeChannel, output: Uint8Array): void {
-    if (probe.cancelled || probe.reported) return;
-    if (probe.outputBytes + output.length > SYSTEM_PROBE_MAX_BUFFER_BYTES) {
-      probe.cancelled = true;
-      void this.client.closeAuxiliaryChannel(probe.channel);
-      return;
-    }
-    probe.outputBytes += output.length;
-    probe.output += probe.decoder.decode(output, { stream: true });
-  }
-
-  private reportSystemProbe(probe: PendingSystemProbeChannel): void {
-    if (probe.cancelled || probe.reported) return;
-    probe.reported = true;
-    if (probe.timeout) { clearTimeout(probe.timeout); probe.timeout = null; }
-    probe.output += probe.decoder.decode();
-    const system = parseSystemProbe(probe.output);
-    if (system) this.sendJson({ type: 'system_info', system });
-  }
-
-  private expireSystemProbe(probe: PendingSystemProbeChannel): void {
-    if (this.systemProbe !== probe) return;
-    probe.timeout = null;
-    probe.cancelled = true;
-    if (probe.channel.isOpen()) {
-      void this.client.closeAuxiliaryChannel(probe.channel);
-    } else {
-      // 保留 channels 中的协议对象以接住迟到的 open 回复，但立即释放探测缓冲与状态。
-      this.systemProbe = null;
-    }
-  }
-
-  private cleanupSystemProbe(probe: PendingSystemProbeChannel): void {
-    if (probe.timeout) clearTimeout(probe.timeout);
-    probe.timeout = null;
-    this.channels.delete(probe.channelID);
-    if (this.systemProbe === probe) this.systemProbe = null;
+    void this.systemProbe.open().catch(() => undefined);
+    void this.inputFlow.flush();
   }
 
   setSFTPAttachUrl(url: string): void {
@@ -720,44 +619,6 @@ export class SSHSession {
 
   openDownloadStream(requestId: string, kind: 'file' | 'folder', path: string): Promise<DownloadStreamResult> {
     return this.sftp.openDownloadStream(requestId, kind, path);
-  }
-
-  private queueInput(data: Uint8Array): void {
-    if (data.length === 0) return;
-    if (this.state !== 'ready') throw new Error('Terminal is not ready');
-    if (this.queuedBytes + data.length > MAX_QUEUED_INPUT) throw new Error('Terminal input queue limit exceeded');
-    this.inputQueue.push(data);
-    this.queuedBytes += data.length;
-    void this.flushInput();
-  }
-
-  private async flushInput(): Promise<void> {
-    if (this.flushingInput || this.state !== 'ready') return;
-    this.flushingInput = true;
-    try {
-      while (this.inputQueue.length > 0 && this.state === 'ready') {
-        const first = this.inputQueue[0];
-        const chunk = this.shellChannel.takeChannelDataChunk(first, this.queueHeadOffset);
-        if (!chunk) break;
-        await this.client.sendChannelData(this.shellChannel, chunk);
-        this.queueHeadOffset += chunk.bytesConsumed;
-        this.queuedBytes -= chunk.bytesConsumed;
-        if (this.config.mode === 'exec' && this.config.stdin) {
-          this.execInputFlushedBytes += chunk.bytesConsumed;
-          this.sendJson({ type: 'exec_input_ack', bytes: this.execInputFlushedBytes });
-        }
-        if (this.queueHeadOffset === first.length) {
-          this.inputQueue.shift();
-          this.queueHeadOffset = 0;
-        }
-      }
-    } finally {
-      this.flushingInput = false;
-    }
-    if (this.config.mode !== 'exec' || !this.config.stdin || !this.execInputEofRequested
-      || this.execInputEofSent || this.state !== 'ready' || this.inputQueue.length > 0) return;
-    this.execInputEofSent = true;
-    await this.client.sendEncrypted(this.shellChannel.buildEof());
   }
 
   private async resize(cols: unknown, rows: unknown): Promise<void> {
