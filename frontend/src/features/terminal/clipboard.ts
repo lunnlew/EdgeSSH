@@ -1,4 +1,5 @@
 import type { Terminal } from '@xterm/xterm';
+import { installTerminalClipboardShortcuts } from './clipboard-shortcuts';
 
 interface ClipboardOptions {
   localize: (zh: string, en: string) => string;
@@ -67,8 +68,6 @@ export function installTerminalClipboard(terminal: Terminal, options: ClipboardO
 
   let selectedText = '';
   let cutTarget: CutTarget | null = null;
-  let nativePasteHandled = false;
-  let pasteFallbackTimer = 0;
 
   const enabledMenuItems = () => menuItems.filter((item) => !item.disabled);
 
@@ -209,17 +208,6 @@ export function installTerminalClipboard(terminal: Terminal, options: ClipboardO
     enabledMenuItems()[0]?.focus({ preventScroll: true });
   }, true);
 
-  // 捕获原生 paste 事件：已连接时清理旧选区并交给 xterm 处理（保留括号粘贴模式），未连接时拦截。
-  element.addEventListener('paste', (event) => {
-    nativePasteHandled = true;
-    if (!canPaste()) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      return;
-    }
-    terminal.clearSelection();
-  }, true);
-
   // 支持浏览器菜单栏或系统触发的原生 cut 事件。
   element.addEventListener('cut', (event) => {
     if (!terminal.hasSelection()) return;
@@ -288,71 +276,17 @@ export function installTerminalClipboard(terminal: Terminal, options: ClipboardO
   window.addEventListener('resize', () => close());
   document.addEventListener('scroll', () => close(), true);
 
-  terminal.attachCustomKeyEventHandler((event) => {
-    if (event.altKey) return true;
-    const key = event.key.toLowerCase();
-    const primary = event.ctrlKey || event.metaKey;
-    const ctrlShift = event.ctrlKey && event.shiftKey && !event.metaKey;
-
-    const copyKey = (primary && key === 'c')
-      || (event.ctrlKey && !event.shiftKey && !event.metaKey && event.key === 'Insert');
-    if (copyKey) {
-      if (!terminal.hasSelection()) {
-        // Ctrl+Shift+C 无选区时拦截，避免打开浏览器检查器；普通 Ctrl+C 保留中断信号。
-        if (ctrlShift) {
-          event.preventDefault();
-          return false;
-        }
-        return true;
-      }
-      event.preventDefault();
-      if (event.type === 'keydown') void copyText(terminal.getSelection());
-      return false;
-    }
-
-    const cutKey = (primary && key === 'x')
-      || (!event.ctrlKey && !event.metaKey && event.shiftKey && event.key === 'Delete');
-    if (cutKey) {
-      if (!terminal.hasSelection()) {
-        // 无选区时保留 Ctrl+X 给 nano/emacs/bash，仅拦截 Ctrl+Shift+X。
-        if (ctrlShift) {
-          event.preventDefault();
-          return false;
-        }
-        return true;
-      }
-      event.preventDefault();
-      if (event.type === 'keydown') {
+  installTerminalClipboardShortcuts({
+    terminal,
+    element,
+    actions: {
+      canPaste,
+      copyText,
+      cutSelection: () => {
         const text = terminal.getSelection();
-        void cutText(text, captureCutTarget(terminal, text));
-      }
-      return false;
-    }
-
-    const pasteKey = (primary && key === 'v')
-      || (!event.ctrlKey && !event.metaKey && event.shiftKey && event.key === 'Insert');
-    if (pasteKey) {
-      // 不调用 preventDefault，让浏览器优先触发原生 paste 事件（免读剪贴板授权弹窗）；
-      // 若浏览器未对该组合键触发原生 paste（如部分环境下的 Ctrl+Shift+V），再回退到 Clipboard API。
-      if (event.type === 'keydown' && canPaste()) {
-        nativePasteHandled = false;
-        window.clearTimeout(pasteFallbackTimer);
-        pasteFallbackTimer = window.setTimeout(() => {
-          pasteFallbackTimer = 0;
-          if (!nativePasteHandled && canPaste()) void pasteFromClipboard();
-        }, 0);
-      }
-      return false;
-    }
-
-    const selectAllKey = (ctrlShift && key === 'a')
-      || (event.metaKey && !event.ctrlKey && !event.shiftKey && key === 'a');
-    if (selectAllKey) {
-      event.preventDefault();
-      if (event.type === 'keydown') terminal.selectAll();
-      return false;
-    }
-
-    return true;
+        return cutText(text, captureCutTarget(terminal, text));
+      },
+      pasteFromClipboard,
+    },
   });
 }
