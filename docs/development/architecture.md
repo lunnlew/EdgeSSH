@@ -74,7 +74,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 
-负责 SFTP 附着 WebSocket 的接入与卸载、控制消息分派、SFTP 通道打开/关闭、待发送上传字节上限、以及 JSON/二进制响应。控制报文字段校验（请求 ID、路径、下载/上传启动参数、权限模式）拆在 `sftp-control-parser.ts`，变更请求串行排队与只读请求有界并发槽拆在 `sftp-task-scheduler.ts`；协议解析仍由 `src/ssh/sftp.ts` 完成。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道。`SFTPHandler` 负责初始化、列目录与发送队列；远端删除、递归删除、建目录、重命名、权限修改与目录存在缓存拆在 `sftp-directory-ops.ts`。下载流与在线文本读取的状态机在 `sftp-download.ts`，目录 ZIP 扫描、读块窗口与 HTTP 流适配在 `sftp-download-read.ts`，上传临时文件/并发写入/原子落位在 `sftp-upload.ts`，限额、传输回调类型与冲突错误分别位于 `sftp-limits.ts`、`sftp-types.ts`、`sftp-errors.ts`。
+负责 SFTP 附着 WebSocket 的接入与卸载、控制消息分派、SFTP 通道打开/关闭、待发送上传字节上限、以及 JSON/二进制响应。控制报文字段校验（请求 ID、路径、下载/上传启动参数、权限模式）拆在 `sftp-control-parser.ts`，变更请求串行排队与只读请求有界并发槽拆在 `sftp-task-scheduler.ts`；协议解析仍由 `src/ssh/sftp.ts` 完成。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道。`SFTPHandler` 负责初始化、列目录与发送队列；远端删除、递归删除、建目录、重命名、权限修改与目录存在缓存拆在 `sftp-directory-ops.ts`。下载流与在线文本读取的状态机在 `sftp-download.ts`，目录 ZIP 扫描、读块窗口与 HTTP 流适配在 `sftp-download-read.ts`，上传临时文件/并发写入/原子落位在 `sftp-upload.ts`，临时路径生成、覆盖目标权限/mtime 校验、续传偏移与目标不存在检查拆在 `sftp-upload-destination.ts`，限额、传输回调类型与冲突错误分别位于 `sftp-limits.ts`、`sftp-types.ts`、`sftp-errors.ts`。
 
 ### `src/backend/process-controller.ts`：进程面板附着通道
 
