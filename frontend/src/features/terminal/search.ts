@@ -1,5 +1,5 @@
 import type { Terminal } from '@xterm/xterm';
-import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
+import type { ISearchOptions, SearchAddon } from '@xterm/addon-search';
 
 interface TerminalSearchOptions {
   terminal: Terminal;
@@ -55,19 +55,42 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
   const next = root.querySelector<HTMLButtonElement>('#terminal-search-next')!;
   const closeButton = root.querySelector<HTMLButtonElement>('#terminal-search-close')!;
   const caseButton = root.querySelector<HTMLButtonElement>('#terminal-search-case')!;
-  const addon = new SearchAddon({ highlightLimit: 1000 });
-  terminal.loadAddon(addon);
-
   let caseSensitive = false;
   let resultCount = 0;
   let resultIndex = -1;
   let isComposing = false;
+  let addon: SearchAddon | null = null;
+  let addonLoading: Promise<SearchAddon | null> | null = null;
+  let resultDisposable: { dispose(): void } | null = null;
+  let disposed = false;
+  let searchRequest = 0;
 
-  const resultDisposable = addon.onDidChangeResults((event) => {
-    resultIndex = event.resultIndex;
-    resultCount = event.resultCount;
-    updateCount();
-  });
+  function ensureAddon(): Promise<SearchAddon | null> {
+    if (addon) return Promise.resolve(addon);
+    if (addonLoading) return addonLoading;
+    addonLoading = import('@xterm/addon-search').then(({ SearchAddon }) => {
+      if (disposed) return null;
+      const instance = new SearchAddon({ highlightLimit: 1000 });
+      terminal.loadAddon(instance);
+      resultDisposable = instance.onDidChangeResults((event) => {
+        resultIndex = event.resultIndex;
+        resultCount = event.resultCount;
+        updateCount();
+      });
+      addon = instance;
+      return instance;
+    }).catch(() => {
+      addonLoading = null;
+      if (!disposed) {
+        resultCount = 0;
+        resultIndex = -1;
+        count.textContent = localize('搜索组件加载失败', 'Search failed to load');
+        count.classList.add('empty');
+      }
+      return null;
+    });
+    return addonLoading;
+  }
 
   function updateCount(): void {
     if (!input.value) {
@@ -85,21 +108,34 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
     count.textContent = `${current} / ${resultCount}`;
   }
 
+  function applySearch(instance: SearchAddon, query: string, direction: 'next' | 'previous'): void {
+    const searchOptions: ISearchOptions = {
+      caseSensitive,
+      ...decorationOptions(),
+    };
+    if (direction === 'previous') instance.findPrevious(query, searchOptions);
+    else instance.findNext(query, searchOptions);
+  }
+
   function runSearch(direction: 'next' | 'previous' = 'next'): void {
     const query = input.value;
     if (!query) {
-      addon.clearDecorations();
+      searchRequest++;
+      addon?.clearDecorations();
       resultCount = 0;
       resultIndex = -1;
       updateCount();
       return;
     }
-    const searchOptions: ISearchOptions = {
-      caseSensitive,
-      ...decorationOptions(),
-    };
-    if (direction === 'previous') addon.findPrevious(query, searchOptions);
-    else addon.findNext(query, searchOptions);
+    if (addon) {
+      applySearch(addon, query, direction);
+      return;
+    }
+    const request = ++searchRequest;
+    void ensureAddon().then((instance) => {
+      if (!instance || disposed || request !== searchRequest || root.hidden) return;
+      applySearch(instance, input.value, direction);
+    });
   }
 
   function open(): void {
@@ -115,6 +151,7 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
     resultCount = 0;
     resultIndex = -1;
     updateCount();
+    void ensureAddon();
     input.focus();
     input.select();
   }
@@ -123,7 +160,7 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
     if (root.hidden) return;
     root.hidden = true;
     toggle.setAttribute('aria-pressed', 'false');
-    addon.clearDecorations();
+    addon?.clearDecorations();
     resultCount = 0;
     resultIndex = -1;
     updateCount();
@@ -156,7 +193,7 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
     caseButton.setAttribute('aria-pressed', String(caseSensitive));
     if (input.value) {
       // SearchAddon 仅在查询词变化时刷新全部高亮；切换大小写需先清空缓存再重跑查询。
-      addon.clearDecorations();
+      addon?.clearDecorations();
       runSearch('next');
     }
   });
@@ -215,8 +252,12 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
     close,
     refreshLanguage,
     dispose() {
-      resultDisposable.dispose();
-      addon.dispose();
+      disposed = true;
+      searchRequest++;
+      resultDisposable?.dispose();
+      resultDisposable = null;
+      addon?.dispose();
+      addon = null;
     },
   };
 }

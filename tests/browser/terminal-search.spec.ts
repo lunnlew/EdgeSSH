@@ -62,6 +62,26 @@ test('终端搜索支持匹配计数、上下跳转、大小写和快捷键', as
   await expect(page.locator('.xterm-helper-textarea')).toBeFocused();
 });
 
+test('终端搜索插件在首次打开搜索时才下载', async ({ page }) => {
+  const addonRequests: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('addon-search')) addonRequests.push(request.url());
+  });
+  const fixture = await openConnectedTerminal(page);
+  fixture.sshSockets.at(-1)!.send(Buffer.from('needle one\r\n'));
+  const rows = page.locator('#terminal .xterm-rows');
+  await expect(rows).toContainText('needle one');
+  expect(addonRequests).toHaveLength(0);
+
+  await page.locator('#terminal-search-toggle').click();
+  const search = page.locator('#terminal-search');
+  await expect(search).toBeVisible();
+  await expect.poll(() => addonRequests.length).toBeGreaterThan(0);
+  const input = search.locator('#terminal-search-input');
+  await input.fill('needle');
+  await expect(search.locator('#terminal-search-count')).toHaveText('1 / 1');
+});
+
 test('终端字号可增减、重置并在刷新后保留', async ({ page }) => {
   await openConnectedTerminal(page);
   const decrease = page.locator('#terminal-font-decrease');
