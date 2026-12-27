@@ -71,6 +71,8 @@ test('SSH 输出按语义着色，保留原文和 ANSI，并支持切换主题',
   await expect.poll(() => paintedText(error, 'rgb(198, 61, 75)')).toBe('ERRORHTTP/2 503');
   await toggle.click();
   await page.reload();
+  await page.locator('#quick-connect').click();
+  await expect(page.locator('#connection-panel')).toBeVisible();
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
 });
 

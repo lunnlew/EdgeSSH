@@ -31,9 +31,15 @@ test('首页只加载首页路由模块，管理页按路由加载', async ({ pa
   });
   await page.goto('/');
   await expect(page.locator('.home-brand')).toBeVisible();
+  await expect(page.locator('#connection-panel')).toHaveCount(0);
   await expect(page.locator('.forward-page')).toHaveCount(0);
   await expect(page.locator('.keychain-page')).toHaveCount(0);
   await expect(page.locator('#snippet-panel')).toHaveCount(0);
+
+  await page.goto('/workspace?host=192.0.2.10&port=2222&username=deploy');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'workspace');
+  await expect(page.locator('#connection-panel')).toBeVisible();
+  await expect(page.locator('#host')).toHaveValue('192.0.2.10');
 
   await page.goto('/forward');
   await expect(page.locator('body')).toHaveAttribute('data-route', 'forward');

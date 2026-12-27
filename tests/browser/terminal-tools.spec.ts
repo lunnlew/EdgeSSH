@@ -107,5 +107,7 @@ test('发送后自动清空仅作用于发送全部，偏好在刷新后保留',
   await editor.press('Control+Enter');
   await expect(editor).toHaveValue(draft);
   await page.reload();
+  await page.locator('#quick-connect').click();
+  await expect(page.locator('#connection-panel')).toBeVisible();
   await expect(toggle).toHaveAttribute('aria-checked', 'true');
 });

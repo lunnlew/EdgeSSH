@@ -36,7 +36,7 @@ export class AppNavigator {
     if (initial?.name === 'connect') {
       // 直达路由先展示工作台加载态，不等待首页主机列表、地球或状态探测。
       document.body.dataset.route = 'workspace';
-      this.deps.shell.showWorkspace(false);
+      await this.deps.shell.showWorkspace(false);
       this.deps.beginLinkLoading();
     } else {
       document.body.dataset.route = 'home';
@@ -100,7 +100,7 @@ export class AppNavigator {
         await this.deps.shell.enterHome();
         return;
       case 'workspace':
-        this.deps.shell.showWorkspace();
+        await this.deps.shell.showWorkspace();
         return;
       case 'files':
         await this.deps.shell.showFiles();
@@ -124,7 +124,7 @@ export class AppNavigator {
   }
 
   private async enterConnect(hostId: string, generation: number): Promise<void> {
-    this.deps.shell.showWorkspace(false);
+    await this.deps.shell.showWorkspace(false);
     this.deps.beginLinkLoading();
     let host: CloudHost | null;
     try {

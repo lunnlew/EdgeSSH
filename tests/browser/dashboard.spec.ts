@@ -198,6 +198,7 @@ test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快�
 test('连接过的主机在命令面板中优先显示为最近连接', async ({ page }) => {
   await dashboardFixture(page, { session: true });
   await page.locator('.connect-host').click();
+  await expect(page).toHaveURL(/\/workspace$/);
   await expect(page.locator('body')).toHaveAttribute('data-route', 'workspace');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]')))
     .toEqual([expect.objectContaining({ id: 'alpha', at: expect.any(Number) })]);

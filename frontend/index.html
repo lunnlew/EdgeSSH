@@ -87,10 +87,52 @@
 
       <!-- 工作台视图模板由 features/workspace/view.ts 挂载 -->
     </div>
+    <div id="toast-region" class="toast-region" aria-live="polite"></div>
     <div id="network-banner" class="network-banner" role="status" hidden>
       <span class="network-banner-dot" aria-hidden="true"></span>
       <span data-i18n-zh="离线模式：仅显示已缓存的界面外壳，SSH 与云端数据不可用。" data-i18n-en="Offline: only the cached app shell is available; SSH and cloud data are unavailable.">离线模式：仅显示已缓存的界面外壳，SSH 与云端数据不可用。</span>
     </div>
+    <dialog id="host-key-dialog" class="host-key-dialog" aria-labelledby="host-key-title">
+      <form method="dialog">
+        <span id="host-key-icon" class="dialog-icon" aria-hidden="true">密钥</span>
+        <div>
+          <p id="host-key-eyebrow" class="eyebrow">主机身份</p>
+          <h2 id="host-key-title">信任此 SSH 主机？</h2>
+          <p id="host-key-description">服务器提供了尚未为此目标固定的密钥。继续前，请通过可信渠道核验。</p>
+        </div>
+        <dl>
+          <div><dt data-i18n-zh="目标" data-i18n-en="Target">目标</dt><dd id="host-key-target">--</dd></div>
+          <div><dt data-i18n-zh="密钥类型" data-i18n-en="Key type">密钥类型</dt><dd id="host-key-type">--</dd></div>
+          <div id="host-key-expected-row" hidden><dt data-i18n-zh="之前的指纹" data-i18n-en="Previous fingerprint">之前的指纹</dt><dd id="host-key-expected-fingerprint">--</dd></div>
+          <div><dt data-i18n-zh="SHA-256 指纹" data-i18n-en="SHA-256 fingerprint">SHA-256 指纹</dt><dd id="host-key-fingerprint">--</dd></div>
+        </dl>
+        <label class="trust-check">
+          <input id="remember-host-key" type="checkbox" checked />
+          <span id="remember-host-key-label">下次记住并验证此指纹</span>
+        </label>
+        <div class="dialog-actions">
+          <button id="reject-host-key" class="secondary-button" value="reject" type="submit" data-i18n-zh="取消连接" data-i18n-en="Cancel">取消连接</button>
+          <button id="accept-host-key" class="primary-button" value="accept" type="submit">信任并继续</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="auth-prompt-dialog" class="auth-prompt-dialog" aria-labelledby="auth-prompt-title">
+      <form id="auth-prompt-form" autocomplete="off">
+        <span class="dialog-icon" aria-hidden="true">验证</span>
+        <div>
+          <p class="eyebrow" data-i18n-zh="SSH 身份验证" data-i18n-en="SSH AUTHENTICATION">SSH 身份验证</p>
+          <h2 id="auth-prompt-title">SSH 需要额外验证</h2>
+          <p id="auth-prompt-target" class="auth-prompt-target">--</p>
+          <p id="auth-prompt-description" hidden></p>
+        </div>
+        <div id="auth-prompt-fields" class="auth-prompt-fields"></div>
+        <div class="dialog-actions">
+          <button id="auth-prompt-cancel" class="secondary-button" type="button" data-auth-prompt-cancel data-i18n-zh="取消连接" data-i18n-en="Cancel">取消连接</button>
+          <button id="auth-prompt-submit" class="primary-button" type="submit" data-i18n-zh="提交" data-i18n-en="Submit">提交</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

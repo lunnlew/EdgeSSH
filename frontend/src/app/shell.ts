@@ -24,6 +24,7 @@ export type AppShellPageLoaders = { [Name in AppShellPageName]: () => Promise<Ap
 export interface AppShellActions {
   navigate(name: RouteName, params?: RouteParams): Promise<boolean>;
   leaveWorkspace(force?: boolean): Promise<boolean>;
+  ensureWorkspace(): Promise<void>;
   notify(message: string): void;
 }
 
@@ -147,8 +148,10 @@ export class AppShell {
     home.showHome();
   }
 
-  showWorkspace(loadSnippets = true): void {
+  async showWorkspace(loadSnippets = true): Promise<void> {
     const token = ++this.viewToken;
+    await this.actions.ensureWorkspace();
+    if (token !== this.viewToken) return;
     const home = this.loaded.home;
     home?.prepareWorkspace();
     this.hidePages();

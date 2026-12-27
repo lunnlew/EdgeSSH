@@ -3,6 +3,7 @@ import {
   type LocalizedMessage,
 } from '../../i18n';
 import { resolveConnectionPanel } from '../../ui-state';
+import { showToast } from '../../app/toast';
 
 export type WorkspaceTab = 'files' | 'processes' | 'log';
 
@@ -39,11 +40,7 @@ export class WorkspaceChrome {
   ) {}
 
 toast(message: string, kind: 'info' | 'error' = 'info'): void {
-  const item = document.createElement('div');
-  item.className = `toast${kind === 'error' ? ' error' : ''}`;
-  item.textContent = message;
-  this.elements.toastRegion.append(item);
-  window.setTimeout(() => item.remove(), 4_500);
+  showToast(message, kind, this.elements.toastRegion);
 }
 
 

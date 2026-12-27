@@ -91,9 +91,9 @@ test('终端字号可增减、重置并在刷新后保留', async ({ page }) => 
   await increase.click();
   await expect(reset).toHaveText('15');
   await page.reload();
-  await expect(reset).toHaveText('15');
   expect(await page.evaluate(() => localStorage.getItem('workers-webssh.terminalFontSize'))).toBe('15');
   await page.locator('#rail-files').click();
+  await expect(reset).toHaveText('15');
   await connectFiles(page);
   await page.locator('#files-terminal').click();
   await expect.poll(fontSize).toBe('15px');

@@ -1,3 +1,6 @@
+import { fileManagerPanelTemplate } from '../files/view';
+import { processManagerPanelTemplate, processKillDialogTemplate } from '../processes/view';
+
 export function workspaceTemplate(): string {
   return `<div id="app-shell" class="app-shell">
   <button
@@ -437,180 +440,14 @@ export function workspaceTemplate(): string {
           </div>
         </div>
 
-        <section id="file-manager-panel" class="file-manager" role="tabpanel" aria-labelledby="file-manager-tab" tabindex="0" hidden>
-          <aside id="file-tree" class="file-tree" aria-label="目录树" data-i18n-aria-label-zh="目录树" data-i18n-aria-label-en="Directory tree">
-            <div class="file-tree-header">
-              <span class="file-tree-title" data-i18n-zh="目录" data-i18n-en="Directories">目录</span>
-              <button id="file-tree-collapse" class="file-tree-collapse icon-button" type="button" aria-label="折叠侧栏" data-i18n-aria-label-zh="折叠侧栏" data-i18n-aria-label-en="Collapse sidebar" title="折叠侧栏" data-i18n-title-zh="折叠侧栏" data-i18n-title-en="Collapse sidebar">&#9776;</button>
-            </div>
-            <div id="file-tree-scroller" class="file-tree-scroller"></div>
-            <div class="file-tree-resize" aria-hidden="true"></div>
-          </aside>
-          <div class="file-toolbar">
-            <label class="file-path-field" for="file-manager-path">
-              <span class="sr-only" data-i18n-zh="当前路径" data-i18n-en="Current path">当前路径</span>
-              <input id="file-manager-path" type="text" value="/" autocomplete="off" spellcheck="false" aria-label="当前路径" data-i18n-aria-label-zh="当前路径" data-i18n-aria-label-en="Current path" />
-            </label>
-            <label class="file-filter-field" for="file-filter">
-              <span class="sr-only" data-i18n-zh="按名称筛选当前目录" data-i18n-en="Filter current folder by name">按名称筛选当前目录</span>
-              <input id="file-filter" type="search" autocomplete="off" spellcheck="false" placeholder="筛选当前目录…" data-i18n-placeholder-zh="筛选当前目录…" data-i18n-placeholder-en="Filter current folder…" aria-label="按名称筛选当前目录" data-i18n-aria-label-zh="按名称筛选当前目录" data-i18n-aria-label-en="Filter current folder by name" disabled />
-            </label>
-            <div class="file-actions" aria-label="文件操作" data-i18n-aria-label-zh="文件操作" data-i18n-aria-label-en="File actions">
-              <button id="file-back" class="file-action" type="button" disabled data-i18n-aria-label-zh="返回" data-i18n-aria-label-en="Back" aria-label="返回" title="返回" data-i18n-title-zh="返回" data-i18n-title-en="Back">&#8592;</button>
-              <button id="file-up" class="file-action" type="button" disabled data-i18n-aria-label-zh="上一级" data-i18n-aria-label-en="Up one level" aria-label="上一级" title="上一级" data-i18n-title-zh="上一级" data-i18n-title-en="Up one level">&#8593;</button>
-              <button id="file-home" class="file-action" type="button" disabled data-i18n-aria-label-zh="主目录" data-i18n-aria-label-en="Home" aria-label="主目录" title="主目录" data-i18n-title-zh="主目录" data-i18n-title-en="Home">&#8962;</button>
-              <button id="file-refresh" class="file-action" type="button" disabled data-i18n-aria-label-zh="刷新" data-i18n-aria-label-en="Refresh" aria-label="刷新" title="刷新" data-i18n-title-zh="刷新" data-i18n-title-en="Refresh">&#8635;</button>
-              <span class="file-action-separator" aria-hidden="true"></span>
-              <button id="file-upload" class="file-action file-action-wide" type="button" disabled data-i18n-zh="上传" data-i18n-en="Upload">上传</button>
-              <button id="file-upload-folder" class="file-action file-action-wide" type="button" disabled data-i18n-zh="上传目录" data-i18n-en="Upload folder">上传目录</button>
-              <button id="file-download" class="file-action file-action-wide" type="button" disabled data-i18n-zh="下载" data-i18n-en="Download">下载</button>
-              <button id="file-edit" class="file-action file-action-wide" type="button" disabled data-i18n-zh="编辑" data-i18n-en="Edit">编辑</button>
-              <button id="file-chmod" class="file-action file-action-wide" type="button" disabled data-i18n-zh="权限" data-i18n-en="Permissions">权限</button>
-              <button id="file-mkdir" class="file-action file-action-wide" type="button" disabled data-i18n-zh="新建文件夹" data-i18n-en="New folder">新建文件夹</button>
-              <button id="file-rename" class="file-action file-action-wide" type="button" disabled data-i18n-zh="重命名" data-i18n-en="Rename">重命名</button>
-              <button id="file-delete" class="file-action file-action-wide danger" type="button" disabled data-i18n-zh="删除" data-i18n-en="Delete">删除</button>
-              <input id="file-upload-input" class="sr-only" type="file" tabindex="-1" />
-              <input id="file-upload-folder-input" class="sr-only" type="file" webkitdirectory multiple tabindex="-1" />
-            </div>
-            <div class="file-view-controls">
-              <button id="fullscreen-files" class="file-action" type="button" disabled aria-label="放大文件管理" title="放大文件管理" data-i18n-aria-label-zh="放大文件管理" data-i18n-aria-label-en="Expand file manager" data-i18n-title-zh="放大文件管理" data-i18n-title-en="Expand file manager"></button>
-              <button id="exit-fullscreen-files" class="file-action" type="button" aria-label="退出全屏" title="退出全屏" data-i18n-aria-label-zh="退出全屏" data-i18n-aria-label-en="Exit fullscreen" data-i18n-title-zh="退出全屏" data-i18n-title-en="Exit fullscreen"></button>
-            </div>
-          </div>
-
-          <div id="file-table-wrap" class="file-table-wrap">
-            <table class="file-table" aria-describedby="file-manager-status">
-              <thead>
-                <tr>
-                  <th scope="col" class="file-sort-header" data-column="name"><button type="button" class="file-sort-button" data-sort-key="name"><span data-i18n-zh="名称" data-i18n-en="Name">名称</span></button></th>
-                  <th scope="col" class="file-sort-header" data-column="size"><button type="button" class="file-sort-button" data-sort-key="size"><span data-i18n-zh="大小" data-i18n-en="Size">大小</span></button></th>
-                  <th scope="col" class="file-sort-header" data-column="type"><button type="button" class="file-sort-button" data-sort-key="type"><span data-i18n-zh="类型" data-i18n-en="Type">类型</span></button></th>
-                  <th scope="col" class="file-sort-header" data-column="mtime"><button type="button" class="file-sort-button" data-sort-key="mtime"><span data-i18n-zh="修改时间" data-i18n-en="Modified">修改时间</span></button></th>
-                  <th scope="col" data-column="permissions" data-i18n-zh="权限" data-i18n-en="Permissions">权限</th>
-                  <th scope="col" data-column="owner" data-i18n-zh="用户" data-i18n-en="Owner">用户</th>
-                  <th scope="col" data-column="group" data-i18n-zh="组" data-i18n-en="Group">组</th>
-                </tr>
-              </thead>
-              <tbody id="file-table-body"></tbody>
-            </table>
-            <div id="file-manager-loading" class="file-manager-state" role="status" hidden>
-              <span class="file-spinner" aria-hidden="true"></span>
-              <span data-i18n-zh="正在读取目录…" data-i18n-en="Loading directory…">正在读取目录…</span>
-            </div>
-            <div id="file-manager-empty" class="file-manager-state" hidden data-i18n-zh="此目录为空" data-i18n-en="This folder is empty">此目录为空</div>
-            <div id="file-manager-error" class="file-manager-state error" role="alert" hidden></div>
-          </div>
-          <div class="file-statusbar">
-            <span id="file-manager-status" role="status" aria-live="polite" data-i18n-zh="连接 SSH 后即可管理文件" data-i18n-en="Connect to SSH to manage files">连接 SSH 后即可管理文件</span>
-            <div id="file-manager-progress" class="file-progress" hidden>
-              <span id="file-manager-progress-label"></span>
-              <progress id="file-manager-progress-bar" max="100" value="0" aria-labelledby="file-manager-progress-label"></progress>
-              <button
-                id="file-manager-progress-cancel"
-                class="file-progress-cancel"
-                type="button"
-                data-i18n-zh="取消"
-                data-i18n-en="Cancel"
-                data-i18n-aria-label-zh="取消文件传输"
-                data-i18n-aria-label-en="Cancel file transfer"
-                aria-label="取消文件传输"
-              >取消</button>
-            </div>
-          </div>
-        </section>
-        <section id="process-manager-panel" class="process-manager" role="tabpanel" aria-labelledby="process-manager-tab" tabindex="0" hidden>
-          <div class="process-table-wrap">
-            <table class="process-table" aria-describedby="process-manager-status">
-              <thead>
-                <tr>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="pid" data-i18n-zh="PID" data-i18n-en="PID">PID</button></th>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="user" data-i18n-zh="用户" data-i18n-en="User">用户</button></th>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="memoryBytes" data-i18n-zh="内存" data-i18n-en="Memory">内存</button></th>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="memoryPercent" data-i18n-zh="MEM%" data-i18n-en="MEM%">MEM%</button></th>
-                  <th scope="col" aria-sort="descending"><button class="process-sort" type="button" data-process-sort="cpuPercent" data-i18n-zh="CPU%" data-i18n-en="CPU%">CPU%</button></th>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="state" data-i18n-zh="状态" data-i18n-en="State">状态</button></th>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="time" data-i18n-zh="时间" data-i18n-en="Time">时间</button></th>
-                  <th scope="col" aria-sort="none"><button class="process-sort" type="button" data-process-sort="command" data-i18n-zh="名称/命令行" data-i18n-en="Name / command">名称/命令行</button></th>
-                  <th scope="col" class="process-kill-column" data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
-                </tr>
-              </thead>
-              <tbody id="process-table-body"></tbody>
-            </table>
-            <div id="process-manager-empty" class="process-manager-state" hidden data-i18n-zh="没有可显示的进程" data-i18n-en="No processes to display">没有可显示的进程</div>
-            <div id="process-manager-error" class="process-manager-state error" role="alert" hidden></div>
-          </div>
-          <div class="process-statusbar">
-            <span id="process-manager-status" role="status" aria-live="polite" data-i18n-zh="连接 SSH 后即可查看实时进程" data-i18n-en="Connect to SSH to view live processes">连接 SSH 后即可查看实时进程</span>
-            <span><span data-i18n-zh="最后更新" data-i18n-en="Last update">最后更新</span> <strong id="process-updated">--</strong></span>
-          </div>
-        </section>
+        ${fileManagerPanelTemplate()}
+        ${processManagerPanelTemplate()}
         <div id="event-log" class="event-log" role="tabpanel" aria-labelledby="event-toggle" tabindex="0" hidden aria-live="polite"></div>
       </div>
     </section>
   </main>
 </div>
 
-<div id="toast-region" class="toast-region" aria-live="polite"></div>
 
-<dialog id="host-key-dialog" class="host-key-dialog" aria-labelledby="host-key-title">
-  <form method="dialog">
-    <span id="host-key-icon" class="dialog-icon" aria-hidden="true">密钥</span>
-    <div>
-      <p id="host-key-eyebrow" class="eyebrow">主机身份</p>
-      <h2 id="host-key-title">信任此 SSH 主机？</h2>
-      <p id="host-key-description">服务器提供了尚未为此目标固定的密钥。继续前，请通过可信渠道核验。</p>
-    </div>
-    <dl>
-      <div><dt data-i18n-zh="目标" data-i18n-en="Target">目标</dt><dd id="host-key-target">--</dd></div>
-      <div><dt data-i18n-zh="密钥类型" data-i18n-en="Key type">密钥类型</dt><dd id="host-key-type">--</dd></div>
-      <div id="host-key-expected-row" hidden><dt data-i18n-zh="之前的指纹" data-i18n-en="Previous fingerprint">之前的指纹</dt><dd id="host-key-expected-fingerprint">--</dd></div>
-      <div><dt data-i18n-zh="SHA-256 指纹" data-i18n-en="SHA-256 fingerprint">SHA-256 指纹</dt><dd id="host-key-fingerprint">--</dd></div>
-    </dl>
-    <label class="trust-check">
-      <input id="remember-host-key" type="checkbox" checked />
-      <span id="remember-host-key-label">下次记住并验证此指纹</span>
-    </label>
-    <div class="dialog-actions">
-      <button id="reject-host-key" class="secondary-button" value="reject" type="submit" data-i18n-zh="取消连接" data-i18n-en="Cancel">取消连接</button>
-      <button id="accept-host-key" class="primary-button" value="accept" type="submit">信任并继续</button>
-    </div>
-  </form>
-</dialog>
-
-<dialog id="auth-prompt-dialog" class="auth-prompt-dialog" aria-labelledby="auth-prompt-title">
-  <form id="auth-prompt-form" autocomplete="off">
-    <span class="dialog-icon" aria-hidden="true">验证</span>
-    <div>
-      <p class="eyebrow" data-i18n-zh="SSH 身份验证" data-i18n-en="SSH AUTHENTICATION">SSH 身份验证</p>
-      <h2 id="auth-prompt-title">SSH 需要额外验证</h2>
-      <p id="auth-prompt-target" class="auth-prompt-target">--</p>
-      <p id="auth-prompt-description" hidden></p>
-    </div>
-    <div id="auth-prompt-fields" class="auth-prompt-fields"></div>
-    <div class="dialog-actions">
-      <button id="auth-prompt-cancel" class="secondary-button" type="button" data-auth-prompt-cancel data-i18n-zh="取消连接" data-i18n-en="Cancel">取消连接</button>
-      <button id="auth-prompt-submit" class="primary-button" type="submit" data-i18n-zh="提交" data-i18n-en="Submit">提交</button>
-    </div>
-  </form>
-</dialog>
-
-<dialog id="process-kill-dialog" class="process-kill-dialog" aria-labelledby="process-kill-title">
-  <form method="dialog">
-    <span class="dialog-icon" aria-hidden="true">!</span>
-    <div>
-      <p class="eyebrow" data-i18n-zh="危险操作" data-i18n-en="Destructive action">危险操作</p>
-      <h2 id="process-kill-title" data-i18n-zh="确认结束进程？" data-i18n-en="Terminate process?">确认结束进程？</h2>
-      <p id="process-kill-description" data-i18n-zh="将通过 SSH 向远端主机发送 SIGTERM 信号。该操作不可撤销。" data-i18n-en="This will send a SIGTERM signal to the remote process via SSH. This action cannot be undone.">将通过 SSH 向远端主机发送 SIGTERM 信号。该操作不可撤销。</p>
-    </div>
-    <dl>
-      <div><dt data-i18n-zh="PID" data-i18n-en="PID">PID</dt><dd id="process-kill-target-pid">--</dd></div>
-      <div><dt data-i18n-zh="命令" data-i18n-en="Command">命令</dt><dd id="process-kill-target-command" class="process-kill-command">--</dd></div>
-    </dl>
-    <div id="process-kill-result" class="process-kill-result" role="status" aria-live="polite" hidden></div>
-    <div class="dialog-actions">
-      <button id="reject-process-kill" class="secondary-button" value="reject" type="submit" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
-      <button id="confirm-process-kill" class="primary-button is-danger" value="confirm" type="submit" data-i18n-zh="确定结束" data-i18n-en="Terminate">确定结束</button>
-    </div>
-  </form>
-</dialog>`;
+${processKillDialogTemplate()}`;
 }
