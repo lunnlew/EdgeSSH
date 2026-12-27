@@ -23,6 +23,7 @@ import { initPwa } from './pwa';
 import './style.css';
 
 import { collectWorkspaceElements, element } from './features/workspace/elements';
+import { workspaceTemplate } from './features/workspace/view';
 import { readConnectionLink } from './features/workspace/connection-link';
 import { SshSession } from './features/workspace/session';
 import {
@@ -30,6 +31,7 @@ import {
 } from './i18n';
 const THEME_STORAGE_KEY = 'workers-webssh.theme';
 
+element('app').insertAdjacentHTML('beforeend', workspaceTemplate());
 const ui = collectWorkspaceElements();
 
 const hostStore = new HostStore();
