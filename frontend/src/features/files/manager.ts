@@ -9,9 +9,10 @@ import { DISCONNECTED_CHANNEL, FileFeedbackController } from './feedback-control
 import { FileControlsController } from './controls-controller';
 import type { FileManagerElements } from './elements';
 import { FileRequestTracker } from './request-tracker';
+import { FileMessageRouter } from './message-router';
 import { FileConnectionController, type FileConnectionData } from './connection-controller';
 import {
-  normalizePath, joinPath, isRecord,
+  normalizePath, joinPath,
   type LocalizedText, type SFTPEntry, type JsonRecord,
 } from './model';
 
@@ -35,6 +36,7 @@ export class FileManager {
   private readonly feedback: FileFeedbackController;
   private readonly connection: FileConnectionController;
   private readonly controls: FileControlsController;
+  private readonly messages: FileMessageRouter;
   private readonly browser: FileBrowserController;
   private readonly editorSession: FileEditorSession;
   private readonly transfer: FileTransferController;
@@ -73,7 +75,7 @@ export class FileManager {
       onResetControllers: (preserveEditor, preserveTransfer) => this.resetControllers(preserveEditor, preserveTransfer),
       onOpen: () => this.init(),
       onConnecting: () => this.feedback.setStatus({ zh: '正在连接文件服务…', en: 'Connecting to file service…' }),
-      onMessage: (data, generation) => this.handleSocketData(data, generation),
+      onMessage: (data, generation) => this.messages.handle(data, generation),
       onMessageError: (error) => this.feedback.showError(error instanceof Error ? error.message : String(error)),
       onSocketError: () => this.feedback.showError(this.feedback.localize({ zh: '文件服务连接失败。', en: 'The file service connection failed.' })),
       onInvalidAddress: () => this.feedback.showError(this.feedback.localize({ zh: '文件传输地址无效。', en: 'The file transfer address is invalid.' })),
@@ -109,7 +111,7 @@ export class FileManager {
       deletePending: (requestId) => { this.requests.delete(requestId); },
       allocateTreeRequestId: () => this.requests.allocateTreeId(this.connection.generation),
       send: (message) => this.connection.send(message),
-      reportServerError: (message) => this.handleServerError(message),
+      reportServerError: (message) => this.messages.handleServerError(message),
       confirmDiscard: () => this.editorSession.confirmDiscard(),
       cancelOpenEditorRequest: () => this.editorSession.cancelOpenRequest(),
       sortedEntries: (entries) => this.browser.sortedEntries(entries),
@@ -183,11 +185,21 @@ export class FileManager {
       createRequest: (operation, path) => this.requests.create(this.connection.generation, operation, path),
       deletePending: (requestId) => { this.requests.delete(requestId); },
       send: (message) => this.connection.send(message),
-      reportServerError: (message) => this.handleServerError(message),
+      reportServerError: (message) => this.messages.handleServerError(message),
       setStatus: (copy) => this.feedback.setStatus(copy),
       showError: (message) => this.feedback.showError(message),
       updateControls: () => this.controls.update(),
       beginEditorUpload: (request) => this.transfer.beginEditorUpload(request),
+    });
+    this.messages = new FileMessageRouter({
+      connection: this.connection,
+      requests: this.requests,
+      feedback: this.feedback,
+      directory: this.directory,
+      editorSession: this.editorSession,
+      transfer: this.transfer,
+      actions: this.actions,
+      onReady: (message) => this.handleReady(message),
     });
     this.controls = new FileControlsController({
       elements: this.elements,
@@ -329,91 +341,7 @@ export class FileManager {
   }
 
   async handle(data: FileConnectionData): Promise<void> {
-    await this.handleSocketData(data, this.connection.generation);
-  }
-
-  private async handleSocketData(data: FileConnectionData, generation: number): Promise<void> {
-    if (generation !== this.connection.generation) return;
-    if (typeof data !== 'string') {
-      await this.handleBinary(data, generation);
-      return;
-    }
-    let message: JsonRecord;
-    try {
-      const parsed: unknown = JSON.parse(data);
-      if (!isRecord(parsed)) throw new Error('Invalid SFTP response');
-      message = parsed;
-    } catch {
-      this.feedback.showError(this.feedback.localize({ zh: '文件服务返回了无效响应。', en: 'The file service returned an invalid response.' }));
-      return;
-    }
-    const type = typeof message.type === 'string' ? message.type : '';
-    if (type === 'pong') return;
-    if (type === 'sftp_ready') {
-      this.handleReady(message);
-      return;
-    }
-    if (type === 'sftp_list_result') {
-      if (this.transfer.handleFolderListResult(message)) return;
-      this.directory.handleListResult(message);
-      return;
-    }
-    if (type === 'sftp_read_text_start' && typeof message.requestId === 'string') {
-      this.editorSession.startTextRead(message.requestId);
-      return;
-    }
-    if (type === 'sftp_read_text_result') {
-      await this.editorSession.handleTextResult(message);
-      return;
-    }
-    if (type === 'sftp_upload_ready') {
-      await this.transfer.handleUploadReady(message);
-      return;
-    }
-    if (type === 'sftp_upload_progress') {
-      await this.transfer.handleUploadProgress(message);
-      return;
-    }
-    if (type === 'sftp_upload_complete') {
-      this.transfer.handleUploadComplete(message);
-      return;
-    }
-    if (type === 'sftp_download_start') {
-      this.transfer.handleDownloadStart(message);
-      return;
-    }
-    if (type === 'sftp_download_progress') {
-      this.transfer.handleDownloadProgress(message);
-      return;
-    }
-    if (type === 'sftp_download_done') {
-      this.transfer.handleDownloadDone(message);
-      return;
-    }
-    if (type === 'sftp_upload_cancelled' || type === 'sftp_download_cancelled') {
-      this.transfer.handleTransferCancelled(message, type === 'sftp_upload_cancelled' ? 'upload' : 'download');
-      return;
-    }
-    if (type === 'sftp_error') {
-      this.handleServerError(message);
-      return;
-    }
-    if (type === 'sftp_closed') {
-      if (this.transfer.hasActiveTransfers()) {
-        this.transfer.abort(true);
-        this.feedback.showError(this.feedback.localize({
-          zh: '文件服务已关闭，传输未能完成，请重新发起。',
-          en: 'The file service closed before the transfer finished; start it again.',
-        }));
-      }
-      this.connection.close(1000, 'SFTP service closed');
-      return;
-    }
-    if (type === 'sftp_mkdirp_result') {
-      if (!this.transfer.handleFolderMkdirpResult(message)) this.actions.handleMutationResult(message);
-      return;
-    }
-    if (type.endsWith('_result')) this.actions.handleMutationResult(message);
+    await this.messages.handle(data, this.connection.generation);
   }
 
   private handleReady(message: JsonRecord): void {
@@ -436,34 +364,6 @@ export class FileManager {
     } else {
       this.transfer.downloadSelected();
     }
-  }
-
-  private async handleBinary(data: Exclude<FileConnectionData, string>, generation: number): Promise<void> {
-    if (await this.editorSession.handleBinary(data, generation)) return;
-    await this.transfer.handleBinary(data, generation);
-  }
-
-  private handleServerError(message: JsonRecord): void {
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    this.editorSession.discardTextRead(requestId);
-    // === Tree-view fetch error: route to tree channel, never enter right-side error handling ===
-    if (requestId.startsWith('tree-')) {
-      this.directory.rejectTreeList(message, requestId);
-      return;
-    }
-    if (this.transfer.handlePendingError(requestId, message)) return;
-    const pending = requestId ? this.requests.get(requestId) : undefined;
-    // 打开编辑器失败不依赖 pending 是否还在（读取请求可能已被取消）。
-    if (this.editorSession.handleReadError(requestId, pending?.operation, message)) return;
-    // 冲突后「以远端为准」的重新读取失败：保留草稿与暂停状态，只报错。
-    if (this.editorSession.handleReloadError(requestId, message)) return;
-    if (requestId && (!pending || pending.generation !== this.connection.generation)) return;
-    if (requestId) this.requests.delete(requestId);
-    if (this.directory.handleListError(requestId, pending) !== 'continue') return;
-    const fallback = this.feedback.localize({ zh: '文件操作失败。', en: 'The file operation failed.' });
-    const serverMessage = typeof message.message === 'string' && message.message ? message.message : fallback;
-    if (this.transfer.handleServerError(message, requestId, serverMessage)) return;
-    this.feedback.showError(serverMessage);
   }
 
   private hasTransfer(): boolean {
