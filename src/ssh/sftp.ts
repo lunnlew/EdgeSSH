@@ -28,6 +28,7 @@ import {
   positiveInteger,
   uint32,
 } from './sftp-codec.ts';
+import { SFTPFrameReader } from './sftp-frame-reader.ts';
 
 export * from './sftp-types.ts';
 export { SFTPProtocolError, SFTPStatusError, SFTPTimeoutError } from './sftp-codec.ts';
@@ -52,7 +53,6 @@ type ClientState = 'new' | 'initializing' | 'ready' | 'disposed';
 export class SFTPClient {
   private readonly sendData: SendData;
   private readonly maxPacketLength: number;
-  private readonly maxBufferedBytes: number;
   private readonly maxNameEntries: number;
   private readonly maxExtendedAttributes: number;
   private readonly maxVersionExtensions: number;
@@ -61,10 +61,7 @@ export class SFTPClient {
   private state: ClientState = 'new';
   private supportsPosixRename = false;
   private nextRequestId: number;
-  private header = new Uint8Array(4);
-  private headerLength = 0;
-  private packetBuffer: Uint8Array | null = null;
-  private packetOffset = 0;
+  private readonly frames: SFTPFrameReader;
   private initializationPromise: Promise<SFTPVersionInfo> | null = null;
   private initializationResolve: ((info: SFTPVersionInfo) => void) | null = null;
   private initializationReject: ((reason: unknown) => void) | null = null;
@@ -73,11 +70,12 @@ export class SFTPClient {
   constructor(sendData: SendData, options: SFTPClientOptions = {}) {
     this.sendData = sendData;
     this.maxPacketLength = positiveInteger(options.maxPacketLength ?? DEFAULT_MAX_PACKET_LENGTH, 'maxPacketLength');
-    this.maxBufferedBytes = positiveInteger(
+    const maxBufferedBytes = positiveInteger(
       options.maxBufferedBytes ?? this.maxPacketLength + 4,
       'maxBufferedBytes',
     );
-    if (this.maxBufferedBytes < 5) throw new RangeError('maxBufferedBytes must hold an SFTP frame');
+    if (maxBufferedBytes < 5) throw new RangeError('maxBufferedBytes must hold an SFTP frame');
+    this.frames = new SFTPFrameReader(this.maxPacketLength, maxBufferedBytes, (packet) => this.dispatch(packet));
     this.maxNameEntries = positiveInteger(options.maxNameEntries ?? DEFAULT_MAX_NAME_ENTRIES, 'maxNameEntries');
     this.maxExtendedAttributes = positiveInteger(
       options.maxExtendedAttributes ?? DEFAULT_MAX_EXTENDED_ATTRIBUTES,
@@ -133,50 +131,7 @@ export class SFTPClient {
     if (!(chunk instanceof Uint8Array)) throw new TypeError('SFTP data must be a Uint8Array');
 
     try {
-      let offset = 0;
-      while (offset < chunk.length) {
-        if (this.packetBuffer) {
-          const count = Math.min(this.packetBuffer.length - this.packetOffset, chunk.length - offset);
-          this.packetBuffer.set(chunk.subarray(offset, offset + count), this.packetOffset);
-          this.packetOffset += count;
-          offset += count;
-          if (this.packetOffset === this.packetBuffer.length) {
-            const packet = this.packetBuffer;
-            this.packetBuffer = null;
-            this.packetOffset = 0;
-            this.dispatch(packet);
-          }
-          continue;
-        }
-
-        if (this.headerLength === 0 && chunk.length - offset >= 4) {
-          const length = new DataView(chunk.buffer, chunk.byteOffset + offset, 4).getUint32(0, false);
-          this.validatePacketLength(length);
-          offset += 4;
-          if (chunk.length - offset >= length) {
-            this.dispatch(chunk.subarray(offset, offset + length));
-            offset += length;
-          } else {
-            this.packetBuffer = new Uint8Array(length);
-            this.packetOffset = chunk.length - offset;
-            this.packetBuffer.set(chunk.subarray(offset), 0);
-            offset = chunk.length;
-          }
-          continue;
-        }
-
-        const headerBytes = Math.min(4 - this.headerLength, chunk.length - offset);
-        this.header.set(chunk.subarray(offset, offset + headerBytes), this.headerLength);
-        this.headerLength += headerBytes;
-        offset += headerBytes;
-        if (this.headerLength === 4) {
-          const length = new DataView(this.header.buffer).getUint32(0, false);
-          this.headerLength = 0;
-          this.validatePacketLength(length);
-          this.packetBuffer = new Uint8Array(length);
-          this.packetOffset = 0;
-        }
-      }
+      this.frames.feed(chunk);
     } catch (error) {
       const protocolError = error instanceof Error ? error : new SFTPProtocolError(String(error));
       this.dispose(protocolError);
@@ -187,9 +142,7 @@ export class SFTPClient {
   dispose(reason: Error = new Error('SFTP client was disposed')): void {
     if (this.state === 'disposed') return;
     this.state = 'disposed';
-    this.headerLength = 0;
-    this.packetBuffer = null;
-    this.packetOffset = 0;
+    this.frames.reset();
     this.failInitialization(reason);
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
@@ -436,13 +389,6 @@ export class SFTPClient {
     frame.set(body, 4);
     const result = this.sendData(frame);
     return result && typeof (result as Promise<void>).then === 'function' ? Promise.resolve(result) : null;
-  }
-
-  private validatePacketLength(length: number): void {
-    const bufferedPacketLimit = this.maxBufferedBytes - 4;
-    if (length < 1 || length > this.maxPacketLength || length > bufferedPacketLimit) {
-      throw new SFTPProtocolError(`Invalid or oversized SFTP packet length ${length}`);
-    }
   }
 
   private allocateRequestId(): number {

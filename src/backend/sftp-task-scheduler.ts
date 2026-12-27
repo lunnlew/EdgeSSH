@@ -9,8 +9,11 @@ export class SftpTaskScheduler {
   private taskChain: Promise<void> = Promise.resolve();
   private concurrentReads = 0;
   private readonly readWaiters: Array<() => void> = [];
+  private readonly host: SftpTaskSchedulerHost;
 
-  constructor(private readonly host: SftpTaskSchedulerHost) {}
+  constructor(host: SftpTaskSchedulerHost) {
+    this.host = host;
+  }
 
   async queue(operation: string, requestId: string | undefined, task: () => Promise<void>): Promise<void> {
     const run = this.taskChain.then(task);
