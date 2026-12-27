@@ -2,9 +2,10 @@ import type { SftpUploadStartMessage } from '../../../../src/shared/protocol';
 import type { EditorUploadRequest } from './editor-session';
 import {
   MAX_SFTP_UPLOAD_SIZE, SFTP_UPLOAD_CHUNK_SIZE,
-  normalizePath, joinPath, splitWebkitRelativePath, numberValue,
+  normalizePath, joinPath, numberValue,
   type JsonRecord, type LocalizedText,
 } from './model';
+import { planFolderUpload } from './folder-upload-plan';
 import type {
   FileTransferDeps, FolderUploadEntry, FolderUploadState, TransferHost, UploadState,
 } from './transfer-types';
@@ -218,68 +219,22 @@ export class UploadTransfer {
       return;
     }
     const generation = this.deps.generation();
-    let rootName = '';
-    let remoteBase = '';
-    let totalSize = 0;
-    const directoryDepths = new Map<string, number>();
-    const entries: FolderUploadEntry[] = [];
+    let plan: ReturnType<typeof planFolderUpload>;
     try {
-      for (const file of files) {
-        if (!file || typeof file.name !== 'string' || typeof file.size !== 'number' || typeof file.slice !== 'function') {
-          throw new Error('Invalid folder entry');
-        }
-        const segments = splitWebkitRelativePath(file.webkitRelativePath || '');
-        if (!rootName) {
-          rootName = segments[0];
-          remoteBase = joinPath(this.deps.cwd(), rootName);
-        } else if (segments[0] !== rootName) {
-          throw new Error('All files must belong to the same folder');
-        }
-        const size = numberValue(file.size);
-        if (size === null || size > MAX_SFTP_UPLOAD_SIZE) {
-          throw new Error(this.deps.localize({ zh: '上传文件不能超过 2 GiB。', en: 'Uploads cannot exceed 2 GiB.' }));
-        }
-        totalSize += size;
-        if (totalSize > MAX_SFTP_UPLOAD_SIZE) {
-          throw new Error(this.deps.localize({ zh: '目录上传总大小不能超过 2 GiB。', en: 'A folder upload cannot exceed 2 GiB in total.' }));
-        }
-        const directorySegments = segments.slice(1, -1);
-        if (directorySegments.length > 64) {
-          throw new Error(this.deps.localize({ zh: '目录层级超过 64 层，无法上传。', en: 'The folder tree is too deep to upload (maximum 64 levels).' }));
-        }
-        directoryDepths.set(remoteBase, 0);
-        let parent = remoteBase;
-        for (let depth = 1; depth <= directorySegments.length; depth++) {
-          parent = joinPath(parent, directorySegments[depth - 1]);
-          if (!directoryDepths.has(parent)) directoryDepths.set(parent, depth);
-        }
-        entries.push({
-          file,
-          relative: segments.slice(1).join('/'),
-          remotePath: joinPath(parent, segments[segments.length - 1]),
-          size,
-        });
-      }
-      const entryCount = entries.length + Math.max(0, directoryDepths.size - 1);
-      if (entryCount > 10_000) {
-        throw new Error(this.deps.localize({ zh: '目录项超过 10000 个，拒绝上传。', en: 'The folder contains more than 10000 entries; refusing to upload.' }));
-      }
+      plan = planFolderUpload(files, this.deps.cwd(), (copy) => this.deps.localize(copy));
     } catch (error) {
       this.deps.showError(error instanceof Error ? error.message : String(error));
       return;
     }
     if (generation !== this.deps.generation() || !this.deps.isReady() || this.host.isBusy() || !this.deps.isSocketOpen()) return;
-    const directories = [...directoryDepths.entries()]
-      .sort(([leftPath, leftDepth], [rightPath, rightDepth]) => leftDepth - rightDepth || (leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0))
-      .map(([path]) => path);
-    entries.sort((left, right) => (left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0));
     this.folderUpload = {
-      generation: this.deps.generation(), rootName, remoteBase, directories, directoryIndex: 0,
-      files: entries, fileIndex: 0, overwrite: false, promptingConflict: false, cancelling: false,
-      pendingMkdirp: null, totalSize,
+      generation: this.deps.generation(), rootName: plan.rootName, remoteBase: plan.remoteBase,
+      directories: plan.directories, directoryIndex: 0,
+      files: plan.files, fileIndex: 0, overwrite: false, promptingConflict: false, cancelling: false,
+      pendingMkdirp: null, totalSize: plan.totalSize,
     };
-    this.deps.showProgress('upload', rootName, 0);
-    this.deps.setStatus({ zh: `正在准备上传目录 ${rootName}…`, en: `Preparing to upload folder ${rootName}…` });
+    this.deps.showProgress('upload', plan.rootName, 0);
+    this.deps.setStatus({ zh: `正在准备上传目录 ${plan.rootName}…`, en: `Preparing to upload folder ${plan.rootName}…` });
     this.deps.updateControls();
     this.advanceFolderUpload();
   }
