@@ -321,7 +321,7 @@ export class FileManager {
 
   /** 由连接层告知当前主机 id；只有带 id 的连接才会记住路径。 */
   setHostId(hostId: string | null): void {
-    this.directory.setHostId(hostId);
+    this.directory.pathMemory.setHostId(hostId);
   }
 
   selectEntry(index: number): void {

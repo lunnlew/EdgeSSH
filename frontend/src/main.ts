@@ -133,7 +133,7 @@ async function initialize(): Promise<void> {
       },
     }, workspace.fileManager);
     filePage = page;
-    workspace.session.syncFilePage();
+    workspace.session.status.syncFilePage();
     return page;
   };
   const loadSnippets = async () => {
@@ -218,8 +218,8 @@ async function initialize(): Promise<void> {
       if (!isActive() || selectionGeneration !== workspace.connectionForm.historyPasswordLoadGeneration) return;
       await workspace.session.connect();
     },
-    beginLinkLoading: () => { runtime?.session.beginLinkLoading(); },
-    endLinkLoading: () => { runtime?.session.endLinkLoading(); },
+    beginLinkLoading: () => { runtime?.session.status.beginLinkLoading(); },
+    endLinkLoading: () => { runtime?.session.status.endLinkLoading(); },
     confirmLeaveFiles: () => runtime?.confirmLeave() ?? true,
     leaveWorkspace,
   });

@@ -49,7 +49,7 @@ export class FileDirectoryController {
   /** 按目录缓存最近列表，供面板导航、目录树展开与祖先预取共享。 */
   private readonly listings: DirectoryListingCache;
   /** 当前主机 id 与最后访问目录的本地记忆。 */
-  private readonly pathMemory = new DirectoryPathMemory();
+  readonly pathMemory = new DirectoryPathMemory();
   /** 恢复上次目录失败后，等回落列表返回时展示的提示。 */
   private listNotice: LocalizedText | null = null;
   /** Registered cwd-change listeners, notified on every successful cwd mutation. */
@@ -78,10 +78,6 @@ export class FileDirectoryController {
 
   get atHome(): boolean {
     return this.location.atHome;
-  }
-
-  setHostId(hostId: string | null): void {
-    this.pathMemory.setHostId(hostId);
   }
 
   hasActiveListRequest(): boolean {
@@ -272,7 +268,7 @@ export class FileDirectoryController {
     const directoryChanged = path !== this.location.currentPath || pending.historyMode !== 'none';
     this.location.commit(path, pending.historyMode, pending.historyIndex);
     this.emitCwdChange(path);
-    this.rememberDirectory(path);
+    this.pathMemory.remember(path);
     this.deps.elements.path.value = path;
     this.deps.elements.loading.hidden = true;
     this.deps.elements.error.hidden = true;
@@ -346,11 +342,6 @@ export class FileDirectoryController {
       const serverMessage = typeof message.message === 'string' && message.message ? message.message : fallback;
       return new Error(serverMessage);
     });
-  }
-
-  /** 记录该主机最后成功列出的目录（localStorage 只存主机 id、路径、时间戳）。 */
-  private rememberDirectory(directory: string): void {
-    this.pathMemory.remember(directory);
   }
 
   /** Notify all registered cwd-change listeners. Listener errors are swallowed. */

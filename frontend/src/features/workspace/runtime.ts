@@ -93,12 +93,12 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     currentTargetKey: () => session.currentTargetKey,
     currentRememberedFingerprint: () => session.currentRememberedFingerprint,
     setActiveJump: (jump) => { session.setActiveJump(jump); },
-    refreshState: () => session.setState(session.connectionState),
+    refreshState: () => session.status.setState(session.connectionState),
     setHosts: (profiles) => deps.setHosts(profiles),
     filePage: deps.filePage,
     toast: (message, kind) => workspaceChrome.toast(message, kind),
     handleSubmit: () => {
-      if (session.sessionOwnsFormTarget()) {
+      if (session.status.sessionOwnsFormTarget()) {
         void session.disconnect(session.connectionState === 'connecting'
           ? bilingual('连接已取消', 'Connection cancelled')
           : bilingual('已由用户断开连接', 'Disconnected by user'));
@@ -106,7 +106,7 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
         void session.connect();
       }
     },
-    renderConnectionControl: () => session.renderConnectControl(),
+    renderConnectionControl: () => session.status.renderConnectControl(),
   });
 
   fillKeychainSelect(ui.keychainId, deps.keychainKeys());
@@ -311,7 +311,7 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
   function applyLanguage(): void {
     connectionForm.updateRevealPasswordButton();
     if (!ui.keyFile.files?.length) ui.keyFileName.textContent = bilingual('未选择文件', 'No file selected');
-    session.refreshLanguage();
+    session.status.refreshLanguage();
     workspaceChrome.refreshLanguage();
     fileManager.setLanguage();
     fileTree.setLanguage();
@@ -322,7 +322,7 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
   connectionForm.renderProfiles();
   workspaceChrome.setPanelOpen(workspaceChrome.panelOpen);
   connectionForm.setAuthMethod('password');
-  session.setState('idle');
+  session.status.setState('idle');
   workspaceChrome.setWorkspaceTab(null);
   ui.sessionTitle.textContent = bilingual('无活动会话', 'No active session');
   ui.sessionSubtitle.textContent = bilingual('选择目标并连接', 'Choose a target and connect');
@@ -348,7 +348,7 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     onLanguageChange(): void {
       applyLanguage();
       connectionForm.renderProfiles();
-      session.setState(session.connectionState);
+      session.status.setState(session.connectionState);
       workspaceChrome.setPanelOpen(workspaceChrome.panelOpen);
       if (session.connectionState === 'idle' && !session.currentTargetLabel) ui.sessionTitle.textContent = bilingual('无活动会话', 'No active session');
     },

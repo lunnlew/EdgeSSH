@@ -31,7 +31,7 @@ export class SshSession {
   private readonly messageHost: SessionMessageHost;
   private readonly timers: SessionTimers;
   private readonly reconnect: SessionReconnectController;
-  private readonly status: SessionStatusView;
+  readonly status: SessionStatusView;
 
   constructor(private readonly ui: SessionElements, private readonly deps: SessionDeps) {
     this.prompts = new SessionPromptController({
@@ -45,7 +45,7 @@ export class SshSession {
       targetLabel: () => this.currentTargetLabel,
       expectedFingerprint: () => this.currentExpectedFingerprint,
       sessionTitle: () => this.ui.sessionTitle.textContent ?? '',
-      updateConnectionStatus: (message) => this.updateConnectionStatus(message),
+      updateConnectionStatus: (message) => this.status.updateConnectionStatus(message),
       closeProtocolError: (reason) => this.socket?.close(CLIENT_CLOSE_PROTOCOL_ERROR, reason),
       rememberHostKey: (fingerprint) => {
         this.currentRememberedFingerprint = fingerprint;
@@ -62,7 +62,7 @@ export class SshSession {
       processManager: this.deps.processManager,
       socket: () => this.socket,
       targetKey: () => this.currentTargetKey,
-      updateConnectionStatus: (message) => this.updateConnectionStatus(message),
+      updateConnectionStatus: (message) => this.status.updateConnectionStatus(message),
       markReady: (message) => this.markReady(message),
       failActiveConnection: (socket, closeReason, displayReason) => this.failActiveConnection(socket, closeReason, displayReason),
       resetReconnect: () => this.reconnect.reset(),
@@ -72,7 +72,7 @@ export class SshSession {
       this.socket.send(JSON.stringify({ type: 'ping' }));
     });
     this.reconnect = new SessionReconnectController({
-      issueTicket: (signal, hostId) => this.issueTicket(signal, hostId),
+      issueTicket: (signal, hostId) => issueSessionTicket(signal, hostId),
       setCurrentSessionId: (sessionId) => { this.currentSessionId = sessionId; },
       nextGeneration: () => ++this.connectGeneration,
       prepareSocket: (ws, params) => {
@@ -91,7 +91,7 @@ export class SshSession {
         this.fitTerminal(true);
         const config = buildConnectionConfig(params, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
         ws.send(JSON.stringify(config));
-        this.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
+        this.status.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
         this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).'), 'transport');
       },
       handleSocketData: (data, ws, generation) => this.handleSocketData(data, ws, generation),
@@ -111,15 +111,15 @@ export class SshSession {
         // Reconnect exhausted — perform full cleanup that was deferred.
         const reason = bilingual('SSH 重连失败，已达最大重试次数。', 'SSH reconnect failed; maximum retries reached.');
         this.deps.chrome.event(reason, 'disconnect', true);
-        this.updateConnectionStatus(messageTranslation(reason));
-        this.setState('error');
+        this.status.updateConnectionStatus(messageTranslation(reason));
+        this.status.setState('error');
         this.deps.chrome.toast(reason, 'error');
         this.deps.fileManager.reset();
         this.deps.fileTree.setReady(false);
         this.deps.processManager.reset();
       },
       onReconnectAttempt: (attempt, maxAttempts) => {
-        this.updateConnectionStatus(localized(
+        this.status.updateConnectionStatus(localized(
           `正在重连 SSH（${attempt}/${maxAttempts}）…`,
           `Reconnecting SSH (${attempt}/${maxAttempts})…`,
         ));
@@ -159,42 +159,6 @@ export class SshSession {
     this.socket?.close(1000, 'Page closed');
   }
 
-  refreshLanguage(): void {
-    this.status.refreshLanguage();
-  }
-
-  beginLinkLoading(): void {
-    this.status.beginLinkLoading();
-  }
-
-  endLinkLoading(): void {
-    this.status.endLinkLoading();
-  }
-
-  sessionOwnsFormTarget(): boolean {
-    return this.status.sessionOwnsFormTarget();
-  }
-
-  waitForIdle(timeoutMs = 2_000): Promise<void> {
-    return this.status.waitForIdle(timeoutMs);
-  }
-
-  renderConnectControl(): void {
-    this.status.renderConnectControl();
-  }
-
-  updateConnectionStatus(message: LocalizedMessage): void {
-    this.status.updateConnectionStatus(message);
-  }
-
-  setState(state: ConnectionState, label?: string): void {
-    this.status.setState(state, label);
-  }
-
-  syncFilePage(): void {
-    this.status.syncFilePage();
-  }
-
   fitTerminal(send = true): void {
     this.deps.terminal.fit(send);
   }
@@ -202,13 +166,13 @@ export class SshSession {
   markReady(message = bilingual('交互式 Shell 已就绪', 'Interactive shell ready')): void {
     if (this.connectionState === 'connected') return;
     this.deps.form.invalidateHistoryPasswordLoad();
-    this.setState('connected');
+    this.status.setState('connected');
     this.deps.chrome.setPanelOpen(false);
     this.deps.form.profileSaveTask = this.deps.form.saveConnectedProfile().catch(() => {
       this.deps.chrome.toast(bilingual('连接成功，但无法更新历史记录。', 'Connected, but the history could not be updated.'), 'error');
     });
     this.timers.start();
-    this.updateConnectionStatus(messageTranslation(message));
+    this.status.updateConnectionStatus(messageTranslation(message));
     this.deps.filePage()?.setMessage('');
     this.deps.chrome.event(message, 'ready');
     if (this.currentInitialCommand && !this.initialCommandSent) {
@@ -282,13 +246,9 @@ export class SshSession {
     this.deps.networkMetrics.reset();
     this.prompts.clearHostKeyPrompt();
     this.deps.form.invalidateHistoryPasswordLoad();
-    this.updateConnectionStatus(displayReason);
-    this.setState('error');
+    this.status.updateConnectionStatus(displayReason);
+    this.status.setState('error');
     if (activeSocket && activeSocket.readyState < WebSocket.CLOSING) activeSocket.close(CLIENT_CLOSE_SESSION_ERROR, closeReason);
-  }
-
-  async issueTicket(signal: AbortSignal, hostId?: string): Promise<{ ticket: string; sessionId: string }> {
-    return issueSessionTicket(signal, hostId);
   }
 
   async connect(): Promise<void> {
@@ -303,7 +263,7 @@ export class SshSession {
       // session, then retire it instead of silently doing nothing.
       if (this.deps.form.validateConnectForm()) return;
       if (!(await this.disconnect(bilingual('已切换到新的主机目标', 'Switched to a new host target')))) return;
-      await this.waitForIdle();
+      await this.status.waitForIdle();
       if (this.connectionState === 'connecting' || this.connectionState === 'connected' || this.connectionState === 'disconnecting') return;
     }
     if (this.socket || this.authorizationAbort) return;
@@ -338,7 +298,7 @@ export class SshSession {
     const username = this.ui.username.value.trim();
     this.currentTargetKey = this.deps.form.targetKey(host, port, username);
     this.currentTargetLabel = this.deps.form.targetLabel(host, port, username);
-    this.setState('connecting');
+    this.status.setState('connecting');
     const pinnedKey = this.ui.fingerprint.value.trim() || this.deps.hostStore.fingerprintForTarget(this.currentTargetKey) || '';
     this.currentExpectedFingerprint = pinnedKey;
     this.currentRememberedFingerprint = '';
@@ -349,7 +309,7 @@ export class SshSession {
     this.prompts.resetForConnect();
     this.decoder = this.createDecoder(this.ui.encoding.value);
     this.ui.sessionTitle.textContent = this.currentTargetLabel;
-    this.updateConnectionStatus(localized('正在授权 Worker 会话...', 'Authorizing Worker session...'));
+    this.status.updateConnectionStatus(localized('正在授权 Worker 会话...', 'Authorizing Worker session...'));
     this.ui.metricHostKey.textContent = '--';
     this.deps.chrome.event(bilingual(`正在连接 ${this.currentTargetLabel}`, `Starting ${this.currentTargetLabel}`), 'connect');
 
@@ -367,7 +327,7 @@ export class SshSession {
       void historyProfile.catch(() => undefined);
       this.deps.form.pendingHistory = { generation, target: this.currentTargetKey, profile: historyProfile };
       const savedHostId = this.deps.hostStore.find((item) => this.deps.form.targetKey(item.host, item.port, item.username) === this.currentTargetKey)?.id;
-      const ticketRequest = this.issueTicket(abortController.signal, savedHostId);
+      const ticketRequest = issueSessionTicket(abortController.signal, savedHostId);
       const { ticket, sessionId } = await ticketRequest;
       this.currentSessionId = sessionId;
       if (this.authorizationAbort === abortController) this.authorizationAbort = null;
@@ -397,7 +357,7 @@ export class SshSession {
         this.fitTerminal(false);
         const config = buildConnectionConfig(connectionParams, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
         activeSocket.send(JSON.stringify(config));
-        this.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
+        this.status.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
         this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输。', 'WebSocket established; opening SSH transport.'), 'transport');
       }, { once: true });
       activeSocket.addEventListener('message', (socketEvent) => {
@@ -431,8 +391,8 @@ export class SshSession {
           this.deps.form.invalidateHistoryPasswordLoad();
           const reason = bilingual('SSH 连接断开，正在重连…', 'SSH connection lost; reconnecting…');
           this.deps.chrome.event(reason, 'disconnect', true);
-          this.updateConnectionStatus(messageTranslation(reason));
-          this.setState('connecting');
+          this.status.updateConnectionStatus(messageTranslation(reason));
+          this.status.setState('connecting');
           if (wasActive) this.deps.chrome.toast(reason, 'error');
           return;
         }
@@ -451,8 +411,8 @@ export class SshSession {
             ? bilingual('会话已关闭。', 'Session closed.')
             : bilingual(`会话已关闭（${closeEvent.code}）。`, `Session closed (${closeEvent.code}).`);
         this.deps.chrome.event(reason, 'disconnect', isUnexpected);
-        this.updateConnectionStatus(messageTranslation(reason));
-        this.setState(isUnexpected ? 'error' : 'idle');
+        this.status.updateConnectionStatus(messageTranslation(reason));
+        this.status.setState(isUnexpected ? 'error' : 'idle');
         if (wasActive) this.deps.chrome.toast(reason, isUnexpected ? 'error' : 'info');
       });
     } catch (error) {
@@ -469,7 +429,7 @@ export class SshSession {
       this.deps.form.showFormError(message);
       this.deps.chrome.event(message, 'authorization', true);
       this.deps.chrome.toast(message, 'error');
-      this.setState('error');
+      this.status.setState('error');
     }
   }
 
@@ -482,7 +442,7 @@ export class SshSession {
     // prepareDisconnect 期间连接状态可能已经变化，再确认一次。
     if ((this.connectionState as ConnectionState) === 'disconnecting') return false;
     const generation = ++this.connectGeneration;
-    this.setState('disconnecting');
+    this.status.setState('disconnecting');
     this.deps.terminal.closeSearch();
     this.currentSessionId = '';
     this.deps.form.pendingHistory = null;
@@ -500,13 +460,13 @@ export class SshSession {
     this.deps.form.invalidateHistoryPasswordLoad();
     this.currentExpectedFingerprint = '';
     this.currentRememberedFingerprint = '';
-    this.updateConnectionStatus(messageTranslation(reason));
+    this.status.updateConnectionStatus(messageTranslation(reason));
     this.deps.chrome.event(reason, 'disconnect');
     let settled = false;
     const finish = (): void => {
       if (settled) return;
       settled = true;
-      if (generation === this.connectGeneration && this.connectionState === 'disconnecting') this.setState('idle');
+      if (generation === this.connectGeneration && this.connectionState === 'disconnecting') this.status.setState('idle');
     };
     if (activeSocket && activeSocket.readyState < WebSocket.CLOSED) {
       activeSocket.addEventListener('close', finish, { once: true });
