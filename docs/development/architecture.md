@@ -82,7 +82,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 
-`POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端 `/connect/:hostId` 新标签页直达路由使用 `GET /api/hosts/:id`（`hostsRoute`，`no-store`）只解密目标主机元数据，不拉取整张列表、位置回填或状态探测，再进入连接准备流程，并在连接开始后把地址替换为 `/workspace`；CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。
+`POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端 `/connect/:hostId` 新标签页直达路由使用 `GET /api/hosts/:id`（`hostsRoute`，`no-store`）只解密目标主机元数据，不拉取整张列表、位置回填或状态探测，再进入连接准备流程，并在连接开始后把地址替换为 `/workspace`；CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。主机资料的字段校验、跳板机链解析、连接信任快照、系统信息与安全元数据组装拆在 `src/accounts/host-payload.ts`，`src/accounts/hosts.ts` 的 `hostsRoute` 只负责 D1 持久化、定位回填、密钥链校验与响应编排。
 
 ### 前端路由与模块边界
 
