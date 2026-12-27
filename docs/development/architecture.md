@@ -98,7 +98,7 @@ SSHSession（src/backend/session.ts）
 
 ### 文件列表的两套渲染器
 
-独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口；`frontend/src/features/files/manager.ts` 只负责把目录条目和本地化后的 size/type/mtime 交给共享列模型。选中项、键盘语义、过滤与远端操作仍由 `FileManager` 统一处理。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
+独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 只负责 SFTP 会话、目录操作和把目录条目交给列表控制器。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
 
 ## 协议与资源硬边界
 

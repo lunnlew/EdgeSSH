@@ -1,6 +1,6 @@
 import type { FileListView } from './list-view';
-import { fileListColumns } from './list-model';
-import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './sort';
+import type { FileSortKey } from './sort';
+import { FileBrowserController } from './list-controller';
 import type { SftpClientMessage, SftpUploadStartMessage } from '../../../../src/shared/protocol';
 import { TextReadBuffer } from './text-buffer';
 import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './language';
@@ -17,12 +17,6 @@ import {
   type LocalizedText, type SFTPEntry, type JsonRecord, type NewDirectoryPath,
 } from './model';
 
-// 工作台原生表格超过阈值后只渲染视口附近的行（独立文件页使用 React Arborist）。
-const NATIVE_TABLE_ROW_HEIGHT = 24;
-const NATIVE_TABLE_VIRTUALIZE_THRESHOLD = 80;
-const NATIVE_TABLE_OVERSCAN = 8;
-// 筛选输入防抖：避免大目录下每次按键都重建整张表。
-const FILTER_DEBOUNCE_MS = 100;
 
 export interface FileManagerElements {
   panel: HTMLElement;
@@ -259,6 +253,7 @@ export class FileManager {
   private readonly onError?: FileManagerOptions['onError'];
   private readonly onStatus?: FileManagerOptions['onStatus'];
   private readonly bindings = new AbortController();
+  private readonly browser: FileBrowserController;
 
   private socket: WebSocket | null = null;
   private generation = 0;
@@ -270,22 +265,6 @@ export class FileManager {
   private historyIndex = 0;
   /** 用户主动切目录/刷新的序号；迟到的「恢复上次目录」不能覆盖它之后的操作。 */
   private navigationRevision = 0;
-  private entries: SFTPEntry[] = [];
-  private fileSort: FileSort = loadFileSort();
-  private selectedIndex = -1;
-  /** 当前目录的名称筛选条件（已去除首尾空白）；只过滤本地列表，不发起额外 SFTP 请求。 */
-  private filterQuery = '';
-  /** 当前筛选中可见条目在 entries 中的原始下标，顺序与展示一致。 */
-  private visibleIndices: number[] = [];
-  private listTruncated = false;
-  /** 新目录或刷新时递增，供虚拟列表重置滚动与焦点；筛选和语言切换不重置。 */
-  private listResetRevision = 0;
-  private listView: FileListView | null = null;
-  private filterTimer: ReturnType<typeof setTimeout> | null = null;
-  private tableScrollFrame: number | null = null;
-  private nativeSliceStart = 0;
-  private nativeSliceEnd = 0;
-  private nativeSliceTotal = 0;
   private pending = new Map<string, PendingRequest>();
   private activeListRequest: string | null = null;
   /** 按目录缓存最近列表，供面板导航、目录树展开与祖先预取共享。 */
@@ -345,6 +324,15 @@ export class FileManager {
     this.onError = options.onError;
     this.onStatus = options.onStatus;
     this.pathStorage = resolvePathStorage();
+    this.browser = new FileBrowserController({
+      elements: this.elements,
+      getLanguage: () => this.getLanguage(),
+      isReady: () => this.ready,
+      setStatus: (copy) => this.setStatus(copy),
+      updateStatusText: (copy) => this.updateStatusText(copy),
+      updateControls: () => this.updateControls(),
+      activate: (entry) => this.activateEntry(entry),
+    });
     this.bindControls();
     this.renderDisconnected();
   }
@@ -457,11 +445,7 @@ export class FileManager {
     this.uploadConfirmationPending = false;
     this.pending.clear();
     this.activeListRequest = null;
-    this.cancelFilterTimer();
-    if (this.tableScrollFrame !== null) {
-      window.cancelAnimationFrame(this.tableScrollFrame);
-      this.tableScrollFrame = null;
-    }
+    this.browser.cancelPending();
     this.clearDirectoryCache();
     this.rejectTreeLists(new Error('SFTP session reset'));
     if (preserveTransfer) {
@@ -490,8 +474,6 @@ export class FileManager {
     this.homePath = '/';
     this.history = ['/'];
     this.historyIndex = 0;
-    this.entries = [];
-    this.selectedIndex = -1;
     this.editorRequest = null;
     this.reloadRequest = null;
     this.textRead = null;
@@ -562,9 +544,7 @@ export class FileManager {
 
   setLanguage(): void {
     this.updateStatusText(this.statusCopy);
-    this.updateFilteredEntries();
-    this.updateEmptyState();
-    this.renderEntries();
+    this.browser.refreshLanguage();
     this.updateProgressLanguage();
     this.editor?.setLanguage();
     this.updateControls();
@@ -578,38 +558,12 @@ export class FileManager {
   }
 
   setListView(view: FileListView | null): void {
-    this.listView = view;
-    this.renderEntries();
+    this.browser.setListView(view);
   }
 
   /** 切换本地排序：只重排当前目录已加载条目，不发起 SFTP 请求。 */
   sortBy(key: FileSortKey): void {
-    if (!this.ready || !isFileSortKey(key)) return;
-    const next = nextFileSort(this.fileSort, key);
-    this.fileSort = next;
-    saveFileSort(next);
-    const selectedName = this.selectedEntry()?.name;
-    this.entries = sortFileEntries(this.entries, next, this.isChinese() ? 'zh-CN' : 'en');
-    this.updateFilteredEntries();
-    this.selectedIndex = selectedName === undefined
-      ? -1
-      : this.entries.findIndex((entry, index) => entry.name === selectedName && this.visibleIndices.includes(index));
-    this.elements.tableWrap.scrollTop = 0;
-    this.renderEntries();
-    this.updateSortHeaders();
-    this.updateControls();
-  }
-
-  private updateSortHeaders(): void {
-    const table = this.elements.tableWrap.querySelector('.file-table');
-    if (!table) return;
-    for (const header of table.querySelectorAll<HTMLTableCellElement>('thead th[data-column]')) {
-      const key = header.dataset.column;
-      if (!isFileSortKey(key) || !header.querySelector('button[data-sort-key]')) continue;
-      header.setAttribute('aria-sort', key === this.fileSort.key
-        ? (this.fileSort.direction === 'asc' ? 'ascending' : 'descending')
-        : 'none');
-    }
+    this.browser.sortBy(key);
   }
 
   /** 由连接层告知当前主机 id；只有带 id 的连接才会记住路径。 */
@@ -618,15 +572,11 @@ export class FileManager {
   }
 
   selectEntry(index: number): void {
-    const selectable = Number.isInteger(index) && this.entries[index] !== undefined
-      && (!this.filterQuery || this.visibleIndices.includes(index));
-    this.selectedIndex = selectable ? index : -1;
-    this.updateControls();
+    this.browser.selectEntry(index);
   }
 
   activateIndex(index: number): void {
-    this.selectEntry(index);
-    this.activateEntry(this.selectedEntry());
+    this.browser.activateIndex(index);
   }
 
   /**
@@ -647,7 +597,7 @@ export class FileManager {
     }
     return this.fetchDirectoryListing(normalized).then((listing) => ({
       path: listing.path,
-      entries: this.sortedEntries(listing.entries),
+      entries: this.browser.sortedEntries(listing.entries),
       isTruncated: listing.isTruncated,
     }));
   }
@@ -702,10 +652,6 @@ export class FileManager {
     this.directoryFetches.clear();
   }
 
-  private sortedEntries(entries: SFTPEntry[], sort: FileSort = this.fileSort): SFTPEntry[] {
-    return sortFileEntries(entries, sort, this.isChinese() ? 'zh-CN' : 'en');
-  }
-
   /**
    * Register a listener that fires whenever the current working directory
    * changes (after a successful list navigation or sftp_ready). Returns an
@@ -727,7 +673,7 @@ export class FileManager {
       this.showError(this.localize({ zh: '上传文件名无效。', en: 'The upload file name is invalid.' }));
       return;
     }
-    const existing = this.entries.find((entry) => joinPath(this.cwd, entry.name) === path);
+    const existing = this.browser.entries.find((entry) => joinPath(this.cwd, entry.name) === path);
     const generation = this.generation;
     let overwrite = false;
     if (existing) {
@@ -776,7 +722,7 @@ export class FileManager {
   }
 
   downloadSelected(): void {
-    const entry = this.selectedEntry();
+    const entry = this.browser.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer()) return;
     if (entry.type === 'directory') {
       this.downloadFolder(entry);
@@ -829,7 +775,7 @@ export class FileManager {
   }
 
   private editSelected(): void {
-    const entry = this.selectedEntry();
+    const entry = this.browser.selectedEntry();
     if (!entry) return;
     if (!this.canEdit(entry)) {
       this.showError(this.editHint(entry));
@@ -1206,30 +1152,6 @@ export class FileManager {
     this.elements.path.addEventListener('input', () => {
       this.navigationRevision++;
     }, { signal });
-    this.elements.filter.addEventListener('input', () => {
-      this.scheduleFilterApply();
-    }, { signal });
-    this.elements.filter.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || this.elements.filter.value === '') return;
-      event.preventDefault();
-      event.stopPropagation();
-      this.elements.filter.value = '';
-      this.cancelFilterTimer();
-      this.applyFilter('');
-    }, { signal });
-    this.elements.tableWrap.addEventListener('scroll', () => {
-      if (this.listView || this.visibleIndices.length <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
-      if (this.tableScrollFrame !== null) return;
-      this.tableScrollFrame = window.requestAnimationFrame(() => {
-        this.tableScrollFrame = null;
-        const total = this.visibleIndices.length;
-        if (total <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
-        const bounds = this.nativeVirtualSlice(total);
-        if (bounds.start === this.nativeSliceStart && bounds.end === this.nativeSliceEnd
-          && total === this.nativeSliceTotal) return;
-        this.renderEntries();
-      });
-    }, { signal, passive: true });
     this.elements.back.addEventListener('click', () => this.back(), { signal });
     this.elements.up.addEventListener('click', () => this.up(), { signal });
     this.elements.home.addEventListener('click', () => this.home(), { signal });
@@ -1254,48 +1176,7 @@ export class FileManager {
     this.elements.rename.addEventListener('click', () => void this.renameSelected(), { signal });
     this.elements.chmod.addEventListener('click', () => void this.chmodSelected(), { signal });
     this.elements.delete.addEventListener('click', () => void this.deleteSelected(), { signal });
-    this.elements.tableBody.addEventListener('click', (event) => {
-      const target = this.rowFromEvent(event);
-      if (target) this.selectRow(target, true);
-    }, { signal });
-    this.elements.tableBody.addEventListener('focusin', (event) => {
-      const target = this.rowFromEvent(event);
-      if (target) this.selectRow(target, false);
-    }, { signal });
-    this.elements.tableBody.addEventListener('dblclick', (event) => {
-      const target = this.rowFromEvent(event);
-      if (!target) return;
-      const entry = this.selectRow(target, true);
-      this.activateEntry(entry);
-    }, { signal });
-    this.elements.tableBody.addEventListener('keydown', (event) => {
-      const target = this.rowFromEvent(event);
-      if (!target) return;
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        this.activateEntry(this.selectRow(target, false));
-        return;
-      }
-      if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const current = Number(target.dataset.position);
-      const last = this.visibleIndices.length - 1;
-      if (last < 0) return;
-      const next = event.key === 'Home'
-        ? 0
-        : event.key === 'End'
-          ? last
-          : Math.max(0, Math.min(last, (Number.isInteger(current) ? current : 0) + (event.key === 'ArrowUp' ? -1 : 1)));
-      this.selectVisiblePosition(next);
-    }, { signal });
-    const table = this.elements.tableWrap.querySelector('.file-table');
-    table?.addEventListener('click', (event) => {
-      const button = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-sort-key]');
-      if (!button || !table.contains(button)) return;
-      const key = button.dataset.sortKey;
-      if (isFileSortKey(key)) this.sortBy(key);
-    }, { signal });
-    this.updateSortHeaders();
+    this.browser.bind(signal);
   }
 
   private async handleSocketData(data: SocketData, generation: number): Promise<void> {
@@ -2041,7 +1922,6 @@ export class FileManager {
     this.activeListRequest = null;
     const path = listing.path;
     const directoryChanged = path !== this.cwd || pending.historyMode !== 'none';
-    const entries = this.sortedEntries(listing.entries);
     this.cwd = path;
     this.emitCwdChange(path);
     this.rememberDirectory(path);
@@ -2052,23 +1932,13 @@ export class FileManager {
     } else if (pending.historyMode === 'index' && pending.historyIndex !== undefined) {
       this.historyIndex = pending.historyIndex;
     }
-    this.entries = entries;
-    if (directoryChanged) {
-      this.clearFilterInput();
-      this.elements.tableWrap.scrollTop = 0;
-    }
-    this.selectedIndex = -1;
-    this.listTruncated = listing.isTruncated;
-    this.listResetRevision++;
-    this.updateFilteredEntries();
     this.elements.path.value = path;
     this.elements.loading.hidden = true;
     this.elements.error.hidden = true;
-    this.updateEmptyState();
-    this.renderEntries();
+    const listStatus = this.browser.applyListing(listing.entries, listing.isTruncated, directoryChanged);
     const notice = this.listNotice;
     this.listNotice = null;
-    this.setStatus(notice ?? this.listCountStatus());
+    this.setStatus(notice ?? listStatus);
     this.updateControls();
   }
 
@@ -2078,252 +1948,6 @@ export class FileManager {
     if (requestId.startsWith('tree-')) {
       this.resolveTreeList(message, requestId);
     }
-  }
-
-  private clearFilterInput(): void {
-    this.cancelFilterTimer();
-    this.filterQuery = '';
-    this.elements.filter.value = '';
-  }
-
-  private cancelFilterTimer(): void {
-    if (this.filterTimer === null) return;
-    clearTimeout(this.filterTimer);
-    this.filterTimer = null;
-  }
-
-  private scheduleFilterApply(): void {
-    this.cancelFilterTimer();
-    this.filterTimer = setTimeout(() => {
-      this.filterTimer = null;
-      this.applyFilter(this.elements.filter.value);
-    }, FILTER_DEBOUNCE_MS);
-  }
-
-  private updateFilteredEntries(): void {
-    const query = this.filterQuery.toLocaleLowerCase();
-    const visible: number[] = [];
-    this.entries.forEach((entry, index) => {
-      if (!query || entry.name.toLocaleLowerCase().includes(query)) visible.push(index);
-    });
-    this.visibleIndices = visible;
-    if (this.selectedIndex >= 0 && !this.visibleIndices.includes(this.selectedIndex)) this.selectedIndex = -1;
-  }
-
-  private applyFilter(value: string): void {
-    this.filterQuery = value.trim();
-    this.updateFilteredEntries();
-    this.elements.tableWrap.scrollTop = 0;
-    this.updateEmptyState();
-    this.renderEntries();
-    if (this.ready && this.elements.loading.hidden && this.elements.error.hidden) {
-      this.updateStatusText(this.listCountStatus());
-    }
-    this.updateControls();
-  }
-
-  private listCountStatus(): LocalizedText {
-    const total = this.entries.length;
-    const visible = this.visibleIndices.length;
-    const truncated = this.listTruncated;
-    if (this.filterQuery) {
-      return {
-        zh: `匹配 ${visible} / ${total} 个项目${truncated ? '（列表已截断）' : ''}`,
-        en: `${visible} of ${total} item${total === 1 ? '' : 's'} match${truncated ? ' (list truncated)' : ''}`,
-      };
-    }
-    return {
-      zh: `${total} 个项目${truncated ? '（列表已截断）' : ''}`,
-      en: `${total} item${total === 1 ? '' : 's'}${truncated ? ' (list truncated)' : ''}`,
-    };
-  }
-
-  private updateEmptyState(): void {
-    if (!this.ready || !this.elements.loading.hidden || !this.elements.error.hidden) {
-      this.elements.empty.hidden = true;
-      return;
-    }
-    if (this.entries.length === 0) {
-      this.setEmptyCopy({ zh: '此目录为空', en: 'This folder is empty' });
-      this.elements.empty.hidden = false;
-      return;
-    }
-    if (this.filterQuery && this.visibleIndices.length === 0) {
-      this.setEmptyCopy({ zh: '没有匹配的项目', en: 'No matching items' });
-      this.elements.empty.hidden = false;
-      return;
-    }
-    this.elements.empty.hidden = true;
-  }
-
-  private setEmptyCopy(copy: LocalizedText): void {
-    this.elements.empty.dataset.i18nZh = copy.zh;
-    this.elements.empty.dataset.i18nEn = copy.en;
-    this.elements.empty.textContent = this.localize(copy);
-  }
-
-  private nativeVirtualSlice(total: number): { start: number; end: number } {
-    if (total <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return { start: 0, end: total };
-    const wrap = this.elements.tableWrap;
-    const scrollTop = Math.max(0, wrap.scrollTop);
-    const viewportHeight = wrap.clientHeight || window.innerHeight || 600;
-    const overscan = NATIVE_TABLE_OVERSCAN;
-    let start = Math.max(0, Math.floor(scrollTop / NATIVE_TABLE_ROW_HEIGHT) - overscan);
-    let end = Math.min(total, Math.ceil((scrollTop + viewportHeight) / NATIVE_TABLE_ROW_HEIGHT) + overscan);
-    if (start >= total) start = Math.max(0, total - 1);
-    if (end <= start) end = Math.min(total, start + 1);
-    return { start, end };
-  }
-
-  private renderEntries(): void {
-    const total = this.visibleIndices.length;
-    if (this.listView) {
-      this.elements.tableBody.replaceChildren();
-      this.nativeSliceStart = 0;
-      this.nativeSliceEnd = 0;
-      this.nativeSliceTotal = total;
-      this.listView.render({
-        chinese: this.isChinese(),
-        selectedId: this.selectedEntry()?.name,
-        sort: this.fileSort,
-        resetKey: String(this.listResetRevision),
-        items: this.visibleIndices.map((index) => {
-          const entry = this.entries[index];
-          return {
-            id: entry.name, name: entry.name, index, entry,
-            columns: this.fileListColumnValues(entry),
-          };
-        }),
-      });
-      return;
-    }
-    // 必须在清空 tbody 之前读取 scrollTop/切片：清空会让滚动容器瞬时坍缩并把 scrollTop 归零。
-    const previousScrollTop = this.elements.tableWrap.scrollTop;
-    const { start, end } = this.nativeVirtualSlice(total);
-    this.nativeSliceStart = start;
-    this.nativeSliceEnd = end;
-    this.nativeSliceTotal = total;
-    this.elements.tableBody.replaceChildren();
-    const fragment = document.createDocumentFragment();
-    const appendSpacer = (rows: number): void => {
-      if (rows <= 0) return;
-      const height = rows * NATIVE_TABLE_ROW_HEIGHT;
-      const spacer = document.createElement('tr');
-      spacer.className = 'file-table-spacer';
-      spacer.setAttribute('aria-hidden', 'true');
-      spacer.style.height = `${height}px`;
-      const cell = document.createElement('td');
-      cell.colSpan = 7;
-      cell.style.height = `${height}px`;
-      spacer.append(cell);
-      fragment.append(spacer);
-    };
-    appendSpacer(start);
-    let roving = this.rovingIndex();
-    if (total > 0 && (roving < 0 || !this.visibleIndices.slice(start, end).includes(roving))) {
-      roving = this.visibleIndices[start];
-    }
-    for (let position = start; position < end; position++) {
-      const index = this.visibleIndices[position];
-      const entry = this.entries[index];
-      const row = document.createElement('tr');
-      row.dataset.index = String(index);
-      row.dataset.position = String(position);
-      row.tabIndex = index === roving ? 0 : -1;
-      row.setAttribute('aria-selected', String(index === this.selectedIndex));
-
-      const nameCell = document.createElement('td');
-      const nameWrap = document.createElement('span');
-      nameWrap.className = 'file-name-cell';
-      const icon = document.createElement('span');
-      icon.className = `file-kind-icon ${entry.type}`;
-      icon.setAttribute('aria-hidden', 'true');
-      icon.textContent = entry.type === 'directory' ? '\u25a0' : entry.type === 'symlink' ? '\u2197' : '\u25a1';
-      const name = document.createElement('span');
-      name.textContent = entry.name;
-      nameWrap.append(icon, name);
-      nameCell.append(nameWrap);
-      const columns = this.fileListColumnValues(entry);
-      row.append(
-        nameCell,
-        this.cell(columns[0]),
-        this.cell(columns[1]),
-        this.cell(columns[2]),
-        this.cell(columns[3]),
-        this.cell(columns[4]),
-        this.cell(columns[5]),
-      );
-      fragment.append(row);
-    }
-    appendSpacer(total - end);
-    this.elements.tableBody.append(fragment);
-    if (this.elements.tableWrap.scrollTop !== previousScrollTop) {
-      this.elements.tableWrap.scrollTop = previousScrollTop;
-    }
-  }
-
-  /** 移动原生表格选择到可见位置（并保证目标行已渲染、可聚焦）。 */
-  private selectVisiblePosition(position: number): void {
-    const total = this.visibleIndices.length;
-    if (position < 0 || position >= total) return;
-    this.selectedIndex = this.visibleIndices[position];
-    this.ensureNativePositionVisible(position);
-    this.renderEntries();
-    const row = this.nativeRowAtPosition(position);
-    if (row) this.selectRow(row, true);
-    else this.updateControls();
-  }
-
-  private ensureNativePositionVisible(position: number): void {
-    if (this.visibleIndices.length <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
-    const wrap = this.elements.tableWrap;
-    const headerHeight = (this.elements.tableBody.parentElement as HTMLTableElement | null)?.tHead?.getBoundingClientRect().height ?? 25;
-    const viewport = Math.max(NATIVE_TABLE_ROW_HEIGHT, wrap.clientHeight - (headerHeight || 25));
-    const top = position * NATIVE_TABLE_ROW_HEIGHT;
-    const bottom = top + NATIVE_TABLE_ROW_HEIGHT;
-    if (top < wrap.scrollTop) wrap.scrollTop = top;
-    else if (bottom > wrap.scrollTop + viewport) wrap.scrollTop = bottom - viewport;
-  }
-
-  private nativeRowAtPosition(position: number): HTMLTableRowElement | null {
-    const rows = this.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-position]');
-    for (const row of rows) {
-      if (row.dataset.position === String(position)) return row;
-    }
-    return null;
-  }
-
-  private cell(text: string): HTMLTableCellElement {
-    const cell = document.createElement('td');
-    cell.textContent = text;
-    cell.title = text;
-    return cell;
-  }
-
-  private rowFromEvent(event: Event): HTMLTableRowElement | null {
-    const target = event.target instanceof Element ? event.target.closest<HTMLTableRowElement>('tr[data-index]') : null;
-    if (!target || !this.elements.tableBody.contains(target)) return null;
-    return target;
-  }
-
-  private selectRow(target: HTMLTableRowElement, focus: boolean): SFTPEntry | null {
-    const index = Number(target.dataset.index);
-    if (!Number.isInteger(index) || !this.entries[index]) return null;
-    this.selectedIndex = index;
-    for (const row of this.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-index]')) {
-      const selected = row === target;
-      row.setAttribute('aria-selected', String(selected));
-      row.tabIndex = selected ? 0 : -1;
-    }
-    if (focus) target.focus();
-    this.updateControls();
-    return this.entries[index];
-  }
-
-  private rovingIndex(): number {
-    if (this.visibleIndices.length === 0) return -1;
-    if (this.selectedIndex >= 0 && this.visibleIndices.includes(this.selectedIndex)) return this.selectedIndex;
-    return this.visibleIndices[0];
   }
 
   private activateEntry(entry: SFTPEntry | null): void {
@@ -2362,7 +1986,7 @@ export class FileManager {
   }
 
   private async renameSelected(): Promise<void> {
-    const entry = this.selectedEntry();
+    const entry = this.browser.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer()) return;
     const input = await this.promptAction(this.localize({ zh: '输入新名称', en: 'Enter a new name' }), entry.name);
     if (input === null || input === entry.name) return;
@@ -2378,7 +2002,7 @@ export class FileManager {
   }
 
   private async deleteSelected(): Promise<void> {
-    const entry = this.selectedEntry();
+    const entry = this.browser.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer()) return;
     const directory = entry.type === 'directory';
     const confirmed = await this.confirmAction(directory ? this.localize({
@@ -2399,7 +2023,7 @@ export class FileManager {
   }
 
   private async chmodSelected(): Promise<void> {
-    const entry = this.selectedEntry();
+    const entry = this.browser.selectedEntry();
     if (!this.ready || !entry || this.hasTransfer() || (entry.type !== 'file' && entry.type !== 'directory')) return;
     const raw = typeof entry.permissionsRaw === 'number'
       ? entry.permissionsRaw & 0o7777
@@ -2534,11 +2158,11 @@ export class FileManager {
       : { zh: `已上传 ${state.source.name}`, en: `Uploaded ${state.source.name}` });
     this.updateControls();
     if (savingEditor) {
-      const entry = this.entries.find((item) => joinPath(this.cwd, item.name) === state.path);
+      const entry = this.browser.entries.find((item) => joinPath(this.cwd, item.name) === state.path);
       if (entry) {
         entry.size = state.source.size;
         if (mtime !== null) entry.mtime = mtime;
-        this.renderEntries();
+        this.browser.render();
       }
     } else this.refresh();
   }
@@ -2960,10 +2584,6 @@ export class FileManager {
       || this.editorRequest !== null || this.reloadRequest !== null || this.textRead !== null;
   }
 
-  private selectedEntry(): SFTPEntry | null {
-    return this.selectedIndex >= 0 ? this.entries[this.selectedIndex] ?? null : null;
-  }
-
   private abortTransfers(updateControls: boolean): void {
     if (this.folderUpload?.pendingMkdirp) this.pending.delete(this.folderUpload.pendingMkdirp);
     if (this.folderDownload?.pendingList) this.pending.delete(this.folderDownload.pendingList);
@@ -2998,7 +2618,7 @@ export class FileManager {
   }
 
   private updateControls(): void {
-    const selected = this.selectedEntry();
+    const selected = this.browser.selectedEntry();
     const idle = this.ready && !this.hasTransfer() && !this.uploadConfirmationPending && this.editorRequest === null;
     this.elements.path.disabled = !this.ready;
     this.elements.filter.disabled = !this.ready;
@@ -3033,13 +2653,7 @@ export class FileManager {
   }
 
   private renderDisconnected(channelLost = false, detail?: LocalizedText): void {
-    this.entries = [];
-    this.selectedIndex = -1;
-    this.clearFilterInput();
-    this.visibleIndices = [];
-    this.listTruncated = false;
-    this.listResetRevision++;
-    this.renderEntries();
+    this.browser.resetListing();
     this.elements.loading.hidden = true;
     this.elements.empty.hidden = true;
     this.elements.error.hidden = true;
@@ -3190,41 +2804,6 @@ export class FileManager {
     this.elements.progressCancel.textContent = this.localize({ zh: '取消', en: 'Cancel' });
     delete this.elements.progress.dataset.operation;
     delete this.elements.progress.dataset.name;
-  }
-
-  private fileListColumnValues(entry: SFTPEntry): string[] {
-    return fileListColumns(entry, {
-      size: (item) => this.formatSize(item.size),
-      type: (item) => this.localize(this.typeLabel(item.type)),
-      mtime: (item) => this.formatDate(item.mtime),
-    });
-  }
-
-  private formatSize(bytes: number | string): string {
-    if (typeof bytes === 'string') return sizeExceedsLimit(bytes) ? '> 64 MiB' : this.formatSize(Number(bytes));
-    if (bytes < 1024) return `${bytes} B`;
-    const units = ['KiB', 'MiB', 'GiB'];
-    let value = bytes;
-    let unit = -1;
-    do { value /= 1024; unit++; } while (value >= 1024 && unit < units.length - 1);
-    return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
-  }
-
-  private formatDate(value: string | number): string {
-    if (value === '') return '';
-    const numeric = typeof value === 'number' ? (value < 10_000_000_000 ? value * 1000 : value) : value;
-    const date = new Date(numeric);
-    if (Number.isNaN(date.getTime())) return String(value);
-    return new Intl.DateTimeFormat(this.isChinese() ? 'zh-CN' : 'en', {
-      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-    }).format(date);
-  }
-
-  private typeLabel(type: SFTPEntry['type']): LocalizedText {
-    if (type === 'directory') return { zh: '文件夹', en: 'Folder' };
-    if (type === 'file') return { zh: '文件', en: 'File' };
-    if (type === 'symlink') return { zh: '链接', en: 'Link' };
-    return { zh: '其他', en: 'Other' };
   }
 
   private saveBlob(blob: Blob, name: string): void {
