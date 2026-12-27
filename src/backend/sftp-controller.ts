@@ -344,7 +344,7 @@ export class SftpController {
   }
 
   private sendBinary(data: Uint8Array): void {
-    if (this.webSocket?.readyState === WebSocket.OPEN) this.webSocket.send(data);
+    if (this.webSocket?.readyState === WebSocket.OPEN) this.webSocket.send(data.slice());
   }
 
   sendError(operation: string, message: string, requestId?: string): void {
