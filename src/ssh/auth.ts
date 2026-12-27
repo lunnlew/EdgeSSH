@@ -20,6 +20,7 @@ import {
   ECDSA_SHA2_NISTP521,
   ED25519_ALGO,
 } from './private-key.ts';
+import { ecdsaWebCryptoToSSH } from './key-der.ts';
 
 const AGENT_KEY_TYPES = new Set([
   SSH_ED25519,
@@ -151,7 +152,7 @@ export class SSHAuth {
         signingKey,
         toBufferSource(dataToSign)
       ));
-      const sshSignature = SSHPrivateKey.ecdsaWebCryptoToSSH(sigBytes, SSHPrivateKey.ecdsaCoordBytes(keyType));
+      const sshSignature = ecdsaWebCryptoToSSH(sigBytes, SSHPrivateKey.ecdsaCoordBytes(keyType));
       signatureBlob = concat(
         encodeString(keyType),
         encodeString(sshSignature),
