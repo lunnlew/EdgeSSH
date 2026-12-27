@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileKind, fileKindPaths } from '../frontend/src/file-kind.ts';
+import { fileKind, fileKindPaths } from '../frontend/src/features/files/kind.ts';
 
 test('文件夹和链接优先使用协议类型，不受扩展名影响', () => {
   assert.equal(fileKind({ name: 'backup.zip', type: 'directory' }), 'folder');

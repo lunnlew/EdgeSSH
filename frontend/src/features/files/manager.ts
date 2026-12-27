@@ -1,18 +1,21 @@
-import type { FileListView } from './file-list-view';
-import { fileListColumns } from './file-list-model';
-import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './file-sort';
-import type { SftpClientMessage, SftpUploadStartMessage } from '../../src/shared/protocol';
-import { TextReadBuffer } from './file-text-buffer';
-import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './file-language';
-import type { EditorDocument, EditorSaveResult, FileEditor } from './file-editor';
-import { expectedMtimeFor, nextMtimeBaseline } from './editor-mtime';
-import { ZipWriter } from './zip-store';
+import type { FileListView } from './list-view';
+import { fileListColumns } from './list-model';
+import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './sort';
+import type { SftpClientMessage, SftpUploadStartMessage } from '../../../../src/shared/protocol';
+import { TextReadBuffer } from './text-buffer';
+import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './language';
+import type { EditorDocument, EditorSaveResult, FileEditor } from './editor';
+import { expectedMtimeFor, nextMtimeBaseline } from './mtime';
+import { ZipWriter } from './zip';
 // 按主机记住路径的模块在连接成功后才按需加载，首屏不带这段逻辑。
-import type { StorageLike } from './file-paths';
-
-export const MAX_SFTP_FILE_SIZE = 64 * 1024 * 1024;
-export const MAX_SFTP_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
-export const SFTP_UPLOAD_CHUNK_SIZE = 64 * 1024;
+import type { StorageLike } from './paths';
+import {
+  MAX_SFTP_FILE_SIZE, MAX_SFTP_UPLOAD_SIZE, SFTP_UPLOAD_CHUNK_SIZE,
+  normalizePath, validateName, joinPath, parseNewDirectoryPath, splitWebkitRelativePath,
+  remoteListingMtime, parentPath, isRecord, numberValue, fileSizeValue,
+  sizeExceedsLimit, transferSize, parseSftpEntry,
+  type LocalizedText, type SFTPEntry, type JsonRecord, type NewDirectoryPath,
+} from './model';
 
 // 工作台原生表格超过阈值后只渲染视口附近的行（独立文件页使用 React Arborist）。
 const NATIVE_TABLE_ROW_HEIGHT = 24;
@@ -60,26 +63,8 @@ export interface FileManagerOptions {
   onStatus?: (message: string) => void;
 }
 
-export interface SFTPEntry {
-  name: string;
-  type: 'file' | 'directory' | 'symlink' | 'other';
-  size: number | string;
-  mtime: string | number;
-  permissions: string | number;
-  permissionsRaw?: string | number;
-  uid?: string | number;
-  gid?: string | number;
-  owner?: string;
-  group?: string;
-}
-
 /** Listener invoked whenever the FileManager's current working directory changes. */
 export type CwdChangeListener = (cwd: string) => void;
-
-interface LocalizedText {
-  zh: string;
-  en: string;
-}
 
 interface DirectoryListing {
   path: string;
@@ -197,8 +182,7 @@ interface FolderDownloadState {
 }
 
 type SocketData = string | ArrayBuffer | ArrayBufferView | Blob;
-type JsonRecord = Record<string, unknown>;
-type FilePathsModule = typeof import('./file-paths');
+type FilePathsModule = typeof import('./paths');
 
 const DISCONNECTED: LocalizedText = {
   zh: '连接 SSH 后即可管理文件',
@@ -258,82 +242,6 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
   };
 }
 
-function normalizePath(input: string): string {
-  if (typeof input !== 'string' || input.length === 0 || new TextEncoder().encode(input).length > 4096) throw new Error('Invalid path');
-  if (!input.startsWith('/') || /[\0-\x1f\x7f]/.test(input)) throw new Error('Invalid path');
-  return input;
-}
-
-function validateName(input: string): string {
-  const name = input;
-  if (!name || name === '.' || name === '..' || name.length > 255 || name.includes('/') || /[\0-\x1f\x7f]/.test(name)) {
-    throw new Error('Invalid file name');
-  }
-  return name;
-}
-
-function joinPath(parent: string, name: string): string {
-  return normalizePath(`${parent.endsWith('/') ? parent : `${parent}/`}${validateName(name)}`);
-}
-
-interface NewDirectoryPath {
-  path: string;
-  recursive: boolean;
-}
-
-/** 单级相对名称沿用 mkdir；多级、带 ./ 或绝对路径用 mkdirp 兼容已有目录。 */
-function parseNewDirectoryPath(cwd: string, input: string): NewDirectoryPath {
-  if (typeof input !== 'string' || input.length === 0) throw new Error('Invalid folder path');
-  const rawSegments = input.split('/');
-  const absolute = input.startsWith('/');
-  const segments: string[] = [];
-  let recursive = absolute || rawSegments.length > 1;
-  for (const raw of rawSegments) {
-    if (raw === '') continue;
-    if (raw === '.') {
-      recursive = true;
-      continue;
-    }
-    validateName(raw);
-    segments.push(raw);
-  }
-  if (segments.length === 0) throw new Error('Invalid folder path');
-  const base = absolute ? '/' : (cwd.endsWith('/') ? cwd : `${cwd}/`);
-  return { path: normalizePath(`${base}${segments.join('/')}`), recursive };
-}
-
-function splitWebkitRelativePath(path: string): string[] {
-  if (typeof path !== 'string' || path.length === 0) throw new Error('Invalid folder path');
-  const segments = path.split('/');
-  if (segments.length < 2) throw new Error('Invalid folder path');
-  for (const segment of segments) {
-    validateName(segment);
-    if (segment.includes('\\')) throw new Error('Invalid folder path');
-  }
-  return segments;
-}
-
-function remoteListingMtime(value: unknown): number | null {
-  const numeric = numberValue(value);
-  if (numeric !== null && numeric > 0) return numeric;
-  if (typeof value === 'string' && /^\d+$/.test(value)) {
-    const parsed = Number(value);
-    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
-  }
-  return null;
-}
-
-function parentPath(path: string): string {
-  let normalized = normalizePath(path);
-  while (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
-  if (normalized === '/') return '/';
-  return normalized.slice(0, normalized.lastIndexOf('/')) || '/';
-}
-
-function isRecord(value: unknown): value is JsonRecord {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 /** localStorage 在隐私模式 / 被禁用时可能直接抛错，这里统一降级为「不记录」。 */
 function resolvePathStorage(): Pick<StorageLike, 'getItem' | 'setItem'> | null {
   try {
@@ -341,29 +249,6 @@ function resolvePathStorage(): Pick<StorageLike, 'getItem' | 'setItem'> | null {
   } catch {
     return null;
   }
-}
-
-function numberValue(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
-function fileSizeValue(value: unknown): number | string | null {
-  const numeric = numberValue(value);
-  if (numeric !== null) return numeric;
-  if (typeof value !== 'string' || !/^\d+$/.test(value)) return null;
-  return value.replace(/^0+(?=\d)/, '');
-}
-
-function sizeExceedsLimit(value: number | string): boolean {
-  if (typeof value === 'number') return value > MAX_SFTP_FILE_SIZE;
-  const limit = String(MAX_SFTP_FILE_SIZE);
-  return value.length > limit.length || (value.length === limit.length && value > limit);
-}
-
-function transferSize(value: unknown): number | null {
-  const size = fileSizeValue(value);
-  if (size === null || sizeExceedsLimit(size)) return null;
-  return typeof size === 'number' ? size : Number(size);
 }
 
 export class FileManager {
@@ -997,9 +882,9 @@ export class FileManager {
         this.updateControls();
         return;
       }
-      let module: typeof import('./file-editor');
+      let module: typeof import('./editor');
       try {
-        module = await import('./file-editor');
+        module = await import('./editor');
       } catch {
         this.showError(this.localize({ zh: '编辑器组件加载失败，请刷新页面重试。', en: 'The editor failed to load. Refresh the page and try again.' }));
         this.updateControls();
@@ -1941,7 +1826,7 @@ export class FileManager {
       return leftName < rightName ? -1 : leftName > rightName ? 1 : 0;
     });
     for (const raw of rawEntries) {
-      const parsed = this.parseEntry(raw);
+      const parsed = parseSftpEntry(raw);
       if (!parsed || parsed.name.includes('\\')) {
         this.failFolderDownload(this.localize({ zh: '远端目录包含无效的文件名，无法打包下载。', en: 'The remote directory contains an invalid filename; it cannot be downloaded as a ZIP.' }));
         return;
@@ -2098,7 +1983,7 @@ export class FileManager {
   }
 
   private loadPathModule(): Promise<FilePathsModule | null> {
-    this.pathsLoading ??= import('./file-paths').then(
+    this.pathsLoading ??= import('./paths').then(
       (module) => {
         this.paths = module;
         return module;
@@ -2193,32 +2078,6 @@ export class FileManager {
     if (requestId.startsWith('tree-')) {
       this.resolveTreeList(message, requestId);
     }
-  }
-
-  private parseEntry(value: unknown): SFTPEntry | null {
-    if (!isRecord(value) || typeof value.name !== 'string') return null;
-    let name: string;
-    try { name = validateName(value.name); } catch { return null; }
-    const rawType = typeof value.type === 'string' ? value.type.toLowerCase() : 'other';
-    const type: SFTPEntry['type'] = rawType === 'dir' || rawType === 'directory'
-      ? 'directory'
-      : rawType === 'file' || rawType === 'regular'
-        ? 'file'
-        : rawType === 'link' || rawType === 'symlink'
-          ? 'symlink'
-          : 'other';
-    return {
-      name,
-      type,
-      size: fileSizeValue(value.size) ?? 0,
-      mtime: typeof value.mtime === 'string' || typeof value.mtime === 'number' ? value.mtime : '',
-      permissions: typeof value.permissions === 'string' || typeof value.permissions === 'number' ? value.permissions : '',
-      permissionsRaw: typeof value.permissionsRaw === 'string' || typeof value.permissionsRaw === 'number' ? value.permissionsRaw : undefined,
-      uid: typeof value.uid === 'string' || typeof value.uid === 'number' ? value.uid : undefined,
-      gid: typeof value.gid === 'string' || typeof value.gid === 'number' ? value.gid : undefined,
-      owner: typeof value.owner === 'string' ? value.owner : undefined,
-      group: typeof value.group === 'string' ? value.group : undefined,
-    };
   }
 
   private clearFilterInput(): void {
@@ -2969,7 +2828,7 @@ export class FileManager {
       return;
     }
     const entries = message.entries
-      .map((raw) => this.parseEntry(raw))
+      .map((raw) => parseSftpEntry(raw))
       .filter((item): item is SFTPEntry => item !== null);
     entries.sort((left, right) => {
       if (left.type === 'directory' && right.type !== 'directory') return -1;

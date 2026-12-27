@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { crc32, toDosDateTime, ZipWriter } from '../frontend/src/zip-store.ts';
+import { crc32, toDosDateTime, ZipWriter } from '../frontend/src/features/files/zip.ts';
 
 function concatParts(parts: Uint8Array[]): Buffer {
   return Buffer.concat(parts.map((part) => Buffer.from(part)));

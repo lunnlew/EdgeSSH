@@ -27,8 +27,8 @@ import {
 } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
 import { AutosaveController, editorAutosaveDelay, editorAutosaveInterval, type AutosavePhase } from './autosave';
-import { editorLanguageFor, isMarkdownFile } from './file-language';
-import './file-editor.css';
+import { editorLanguageFor, isMarkdownFile } from './language';
+import './editor.css';
 
 interface LocalizedText {
   zh: string;

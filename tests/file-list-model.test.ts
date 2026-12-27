@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fileListColumns, fileListHeaders } from '../frontend/src/file-list-model.ts';
-import type { SFTPEntry } from '../frontend/src/file-manager.ts';
+import { fileListColumns, fileListHeaders } from '../frontend/src/features/files/list-model.ts';
+import type { SFTPEntry } from '../frontend/src/features/files/model.ts';
 
 const format = {
   size: (entry: SFTPEntry) => `${entry.size} B`,

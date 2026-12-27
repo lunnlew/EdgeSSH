@@ -1,7 +1,7 @@
 import { AuthPromptDialog, cancelAuthPrompt, initAuthPromptDialog, promptAuth, readAuthPrompt } from '../../auth-prompt';
 import { jumpAtHop, toWireJump, type JumpHostInput } from '../../cloud-api';
-import type { FileManager } from '../../file-manager';
-import type { FileTree } from '../../file-tree';
+import type { FileManager } from '../files/manager';
+import type { FileTree } from '../files/tree';
 import type { ProcessManager } from '../../process-manager';
 import type { HostStore } from '../hosts/store';
 import { WebSocketReconnectManager, type ReconnectLogEntry } from '../../ws-reconnect';
@@ -14,7 +14,7 @@ import type { NetworkMetricsController } from './network-metrics';
 import type { WorkspaceTerminal } from './terminal-ui';
 import type { WorkspaceChrome } from './chrome';
 import type { ConnectionForm } from './connection-form';
-import type { FilePage } from '../../file-page';
+import type { FilePage } from '../files/page';
 
 const PING_INTERVAL_MS = 25_000;
 const CLIENT_CLOSE_SESSION_ERROR = 4000;

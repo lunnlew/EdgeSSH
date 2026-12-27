@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_FILE_SORT, FILE_SORT_STORAGE_KEY, loadFileSort, nextFileSort, parseFileSort, saveFileSort, sortFileEntries,
   type SortableFileEntry,
-} from '../frontend/src/file-sort.ts';
+} from '../frontend/src/features/files/sort.ts';
 
 function file(name: string, overrides: Partial<SortableFileEntry> = {}): SortableFileEntry {
   return { name, type: 'file', size: 10, mtime: 1700000000, ...overrides };

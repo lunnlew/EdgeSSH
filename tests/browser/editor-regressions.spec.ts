@@ -43,7 +43,7 @@ test('2 MiB editing never serializes the full document on keystrokes; in-flight 
   await fileFixture(page);
   const result = await page.evaluate(async () => {
     // Exercise the real lazy module, outside the file manager fixture.
-    const { FileEditor } = await import('/src/file-editor.ts');
+    const { FileEditor } = await import('/src/features/files/editor.ts');
     const editor = await FileEditor.create({ localize: (copy: { en: string }) => copy.en, requestClose: () => {}, requestSave: () => 'started' },
       { name: 'large.txt', path: '/large.txt', content: 'line\n'.repeat(400_000), mtime: 1 });
     document.body.append(editor.element);

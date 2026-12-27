@@ -1,11 +1,11 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Tree, type NodeRendererProps, type RowRendererProps, type TreeApi } from 'react-arborist';
-import { fileKind, fileKindLabels, fileKindPaths } from './file-kind';
-import { fileListHeaders } from './file-list-model';
-import type { FileSortKey } from './file-sort';
-import type { FileListItem, FileListSnapshot, FileListView } from './file-list-view';
-import './file-list.css';
+import { fileKind, fileKindLabels, fileKindPaths } from './kind';
+import { fileListHeaders } from './list-model';
+import type { FileSortKey } from './sort';
+import type { FileListItem, FileListSnapshot, FileListView } from './list-view';
+import './list.css';
 
 interface FileListActions {
   select(index: number): void;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { TextFileDecoder, MAX_TEXT_FILE_SIZE } from '../src/backend/text-file.ts';
-import { TextReadBuffer } from '../frontend/src/file-text-buffer.ts';
+import { TextReadBuffer } from '../frontend/src/features/files/text-buffer.ts';
 
 test('UTF-8 code points may cross SFTP chunk boundaries', () => {
   const bytes = new TextEncoder().encode('A中B');

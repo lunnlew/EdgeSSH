@@ -1,4 +1,4 @@
-import type { SFTPEntry } from './file-manager';
+import type { SFTPEntry } from './model';
 
 /**
  * Whether an entry should be shown in the left directory tree.

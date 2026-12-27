@@ -1,5 +1,5 @@
-import type { FileSort } from './file-sort';
-import type { SFTPEntry } from './file-manager';
+import type { FileSort } from './sort';
+import type { SFTPEntry } from './model';
 
 export interface FileListItem {
   id: string;

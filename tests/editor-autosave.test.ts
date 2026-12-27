@@ -6,7 +6,7 @@ import {
   AutosaveController,
   type AutosavePhase,
   type AutosaveTimerHost,
-} from '../frontend/src/autosave.ts';
+} from '../frontend/src/features/files/autosave.ts';
 
 /** 可控时钟：只跑已注册的定时器，按到期时间顺序推进。 */
 class FakeTimers {

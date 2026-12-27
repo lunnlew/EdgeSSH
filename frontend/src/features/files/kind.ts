@@ -1,4 +1,4 @@
-import type { SFTPEntry } from './file-manager';
+import type { SFTPEntry } from './model';
 
 export type FileKind = 'folder' | 'archive' | 'document' | 'script' | 'config' | 'link' | 'image' | 'file';
 

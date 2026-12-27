@@ -1,7 +1,7 @@
-import type { CloudHost } from '../../src/shared/host-contracts';
-import type { FileManager } from './file-manager';
-import type { ArboristFileList } from './file-list';
-import './file-page.css';
+import type { CloudHost } from '../../../../src/shared/host-contracts';
+import type { FileManager } from './manager';
+import type { ArboristFileList } from './list';
+import './page.css';
 
 export type FileConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnecting' | 'error';
 
@@ -78,7 +78,7 @@ export class FilePage {
   private async mountList(): Promise<void> {
     try {
       // 按需加载 React 和 Arborist，不增加总览及原终端首次打开的脚本负担。
-      const { ArboristFileList } = await import('./file-list');
+      const { ArboristFileList } = await import('./list');
       if (!this.mounted || this.list) return;
       const host = document.createElement('div');
       host.className = 'files-list';

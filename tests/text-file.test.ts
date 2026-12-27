@@ -14,7 +14,7 @@ import {
   extensionOf,
   isEditableTextFile,
   isMarkdownFile,
-} from '../frontend/src/file-language.ts';
+} from '../frontend/src/features/files/language.ts';
 
 test('扩展名映射到编辑器语言，未知扩展名按纯文本处理', () => {
   const cases: Record<string, string> = {

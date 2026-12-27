@@ -1,4 +1,4 @@
-import type { SFTPEntry } from './file-manager';
+import type { SFTPEntry } from './model';
 
 export interface FileListColumnFormat {
   size(entry: SFTPEntry): string;

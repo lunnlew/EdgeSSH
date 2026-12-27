@@ -1,7 +1,7 @@
 import { createElement, KeyRound, Bot } from 'lucide';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import type { HomePage } from '../features/home/home-page';
-import type { FilePage } from '../file-page';
+import type { FilePage } from '../features/files/page';
 import type { Snippets } from '../snippets';
 import type { Keychain } from '../keychain';
 import type { ForwardPage } from '../forward-page';

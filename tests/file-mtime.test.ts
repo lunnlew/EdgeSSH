@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { UNKNOWN_MTIME, expectedMtimeFor, nextMtimeBaseline } from '../frontend/src/editor-mtime.ts';
+import { UNKNOWN_MTIME, expectedMtimeFor, nextMtimeBaseline } from '../frontend/src/features/files/mtime.ts';
 
 const READ_MTIME = 1_790_100_000;
 

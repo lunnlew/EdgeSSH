@@ -8,7 +8,7 @@ import {
   readRememberedPath,
   writeRememberedPath,
   type StorageLike,
-} from '../frontend/src/file-paths.ts';
+} from '../frontend/src/features/files/paths.ts';
 
 class MemoryStorage implements StorageLike {
   readonly values = new Map<string, string>();
