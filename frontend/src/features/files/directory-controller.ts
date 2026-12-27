@@ -3,16 +3,14 @@ import {
   normalizePath, parentPath, parseSftpEntry,
   type JsonRecord, type LocalizedText, type SFTPEntry,
 } from './model';
-import type { StorageLike } from './paths';
 import type { FileManagerElements } from './elements';
 import type { PendingRequest } from './request-tracker';
 import { DirectoryListingCache, type DirectoryListing } from './directory-cache';
 import { PathHistory } from './path-history';
+import { DirectoryPathMemory } from './directory-path-memory';
 
 /** Listener invoked whenever the FileManager's current working directory changes. */
 export type CwdChangeListener = (cwd: string) => void;
-
-type FilePathsModule = typeof import('./paths');
 
 export interface FileDirectoryDeps {
   elements: Pick<FileManagerElements, 'path' | 'loading' | 'empty' | 'error'>;
@@ -41,15 +39,6 @@ export interface FileDirectoryDeps {
   updateControls(): void;
 }
 
-/** localStorage 在隐私模式 / 被禁用时可能直接抛错，这里统一降级为「不记录」。 */
-function resolvePathStorage(): Pick<StorageLike, 'getItem' | 'setItem'> | null {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 /** 目录导航、历史记录、目录缓存、目录树列表请求与路径记忆。 */
 export class FileDirectoryController {
   private readonly deps: FileDirectoryDeps;
@@ -59,11 +48,8 @@ export class FileDirectoryController {
   private activeListRequest: string | null = null;
   /** 按目录缓存最近列表，供面板导航、目录树展开与祖先预取共享。 */
   private readonly listings: DirectoryListingCache;
-  /** 当前主机 id；临时连接没有 id，不写 localStorage。 */
-  private hostId: string | null = null;
-  private readonly pathStorage: Pick<StorageLike, 'getItem' | 'setItem'> | null;
-  private paths: FilePathsModule | null = null;
-  private pathsLoading: Promise<FilePathsModule | null> | null = null;
+  /** 当前主机 id 与最后访问目录的本地记忆。 */
+  private readonly pathMemory = new DirectoryPathMemory();
   /** 恢复上次目录失败后，等回落列表返回时展示的提示。 */
   private listNotice: LocalizedText | null = null;
   /** Registered cwd-change listeners, notified on every successful cwd mutation. */
@@ -71,7 +57,6 @@ export class FileDirectoryController {
 
   constructor(deps: FileDirectoryDeps) {
     this.deps = deps;
-    this.pathStorage = resolvePathStorage();
     this.listings = new DirectoryListingCache({
       generation: () => deps.generation(),
       allocateTreeRequestId: () => deps.allocateTreeRequestId(),
@@ -96,7 +81,7 @@ export class FileDirectoryController {
   }
 
   setHostId(hostId: string | null): void {
-    this.hostId = hostId;
+    this.pathMemory.setHostId(hostId);
   }
 
   hasActiveListRequest(): boolean {
@@ -188,17 +173,16 @@ export class FileDirectoryController {
   async restoreRememberedDirectory(home: string): Promise<void> {
     const generation = this.deps.generation();
     const navigationRevision = this.navigationRevision;
-    const paths = await this.loadPathModule();
-    if (generation !== this.deps.generation() || !this.deps.isReady() || navigationRevision !== this.navigationRevision) return;
+    const rememberedResult = await this.pathMemory.readRememberedDirectory(
+      () => generation === this.deps.generation() && this.deps.isReady() && navigationRevision === this.navigationRevision,
+    );
+    if (!rememberedResult.valid) return;
     let remembered: string | null = null;
-    if (paths && this.hostId) {
-      const record = paths.readRememberedPath(this.pathStorage, this.hostId);
-      if (record) {
-        try {
-          remembered = normalizePath(record.directory);
-        } catch {
-          remembered = null;
-        }
+    if (rememberedResult.directory !== null) {
+      try {
+        remembered = normalizePath(rememberedResult.directory);
+      } catch {
+        remembered = null;
       }
     }
     const restore = remembered !== null && remembered !== home ? remembered : null;
@@ -239,17 +223,6 @@ export class FileDirectoryController {
     if (!(await this.deps.confirmDiscard())) return;
     if (!this.deps.isReady()) return;
     this.requestList(path, historyMode, historyIndex);
-  }
-
-  private loadPathModule(): Promise<FilePathsModule | null> {
-    this.pathsLoading ??= import('./paths').then(
-      (module) => {
-        this.paths = module;
-        return module;
-      },
-      () => null,
-    );
-    return this.pathsLoading;
   }
 
   private requestList(
@@ -377,8 +350,7 @@ export class FileDirectoryController {
 
   /** 记录该主机最后成功列出的目录（localStorage 只存主机 id、路径、时间戳）。 */
   private rememberDirectory(directory: string): void {
-    if (!this.hostId || !this.paths) return;
-    this.paths.writeRememberedPath(this.pathStorage, this.hostId, directory);
+    this.pathMemory.remember(directory);
   }
 
   /** Notify all registered cwd-change listeners. Listener errors are swallowed. */
