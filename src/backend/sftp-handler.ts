@@ -11,15 +11,12 @@ import { TextFileError } from './text-file';
 import { SFTPConflictError } from './sftp-errors';
 import { SftpDownloadManager, type DownloadStreamResult } from './sftp-download';
 import { SftpUploadManager, type UploadResumeOptions } from './sftp-upload';
+import { SftpDirectoryOperations } from './sftp-directory-ops';
 import {
   MAX_DIRECTORY_ENTRIES,
   MAX_DIRECTORY_RESPONSE_BYTES,
   MAX_FILENAME_BYTES,
-  MAX_KNOWN_DIRECTORIES,
   MAX_PATH_BYTES,
-  MAX_RMTREE_DEPTH,
-  MAX_RMTREE_ENTRIES,
-  RMTREE_CONCURRENCY,
 } from './sftp-limits';
 import type { SendBinary, SendChannelData, SendJSON } from './sftp-types';
 import type { SftpListEntry } from '../shared/protocol';
@@ -36,8 +33,7 @@ export class SFTPHandler {
   private disposed = false;
   private readonly downloads: SftpDownloadManager;
   private readonly uploads: SftpUploadManager;
-  /** 近期已确认存在的目录，避免批量建目录 / 上传目录时重复 mkdir+lstat。 */
-  private readonly knownDirectories = new Set<string>();
+  private readonly directories: SftpDirectoryOperations;
 
   constructor(channel: SSHChannel, sendChannelData: SendChannelData, sendJSON: SendJSON, sendBinary: SendBinary) {
     this.channel = channel;
@@ -59,6 +55,13 @@ export class SFTPHandler {
       assertReady: () => this.assertReady(),
       validatePath: (path) => this.validatePath(path),
       safeSize: (attrs) => this.safeSize(attrs),
+      reportError: (operation, error, requestId) => this.reportError(operation, error, requestId),
+      sendJSON: (message) => this.sendJSON(message),
+    });
+    this.directories = new SftpDirectoryOperations({
+      client: () => this.client,
+      assertReady: () => this.assertReady(),
+      validatePath: (path) => this.validatePath(path),
       reportError: (operation, error, requestId) => this.reportError(operation, error, requestId),
       sendJSON: (message) => this.sendJSON(message),
     });
@@ -108,7 +111,7 @@ export class SFTPHandler {
       this.validatePath(path);
       const resolvedPath = await this.client.realpath(path || '.');
       const handle = await this.client.openDir(resolvedPath);
-      this.rememberKnownDirectory(resolvedPath);
+      this.directories.remember(resolvedPath);
       const entries: SftpListEntry[] = [];
       let responseBytes = 0;
       let isTruncated = false;
@@ -193,197 +196,28 @@ export class SFTPHandler {
     return this.uploads.cancelUpload(requestId);
   }
 
-  async remove(requestId: string, path: string, directory: boolean): Promise<void> {
-    const operation = directory ? 'rmdir' : 'delete';
-    try {
-      this.assertReady();
-      this.validatePath(path);
-      if (directory) {
-        await this.client.rmdir(path);
-        this.forgetKnownDirectories(path);
-      } else {
-        await this.client.removeFile(path);
-      }
-      this.sendJSON(directory
-        ? { type: 'sftp_rmdir_result', requestId, path, success: true }
-        : { type: 'sftp_delete_result', requestId, path, success: true });
-    } catch (error) {
-      this.reportError(operation, error, requestId);
-    }
+  remove(requestId: string, path: string, directory: boolean): Promise<void> {
+    return this.directories.remove(requestId, path, directory);
   }
 
-  /**
-   * 递归删除目录。先遍历收集全部子项，超过上限时不删除任何内容；
-   * 删除阶段不跟随符号链接，目录按由深到浅的顺序移除。
-   */
-  async rmtree(requestId: string, path: string): Promise<void> {
-    try {
-      this.assertReady();
-      this.validatePath(path);
-      const target = path.replace(/\/+$/, '');
-      if (!target) throw new Error('Refusing to delete the remote root directory');
-      const segments = target.split('/');
-      if (segments.includes('.') || segments.includes('..')) throw new Error('Invalid remote path for recursive delete');
-      this.validatePath(target);
-      if (getSFTPFileKind(await this.client.lstat(target)) !== 'directory') {
-        throw new Error('Recursive delete requires a directory');
-      }
-      if (/^\/+$/.test(await this.client.realpath(target))) throw new Error('Refusing to delete the remote root directory');
-      const encoder = new TextEncoder();
-      const files: string[] = [];
-      const directories: Array<{ path: string; depth: number; order: number }> = [];
-      let count = 0;
-      const walk = async (directory: string, depth: number): Promise<void> => {
-        if (depth > MAX_RMTREE_DEPTH) throw new Error('Directory tree is too deep to delete recursively');
-        if (getSFTPFileKind(await this.client.lstat(directory)) !== 'directory') {
-          throw new Error('Remote directory changed during recursive delete');
-        }
-        const handle = await this.client.openDir(directory);
-        try {
-          for (;;) {
-            const batch = await this.client.readDir(handle);
-            if (batch === null || batch.length === 0) break;
-            for (const entry of batch) {
-              if (entry.filename === '.' || entry.filename === '..') continue;
-              const filenameBytes = encoder.encode(entry.filename).length;
-              if (filenameBytes < 1 || filenameBytes > MAX_FILENAME_BYTES || entry.filename.includes('\0') || entry.filename.includes('/')) {
-                throw new Error('SFTP server returned an invalid filename');
-              }
-              if (++count > MAX_RMTREE_ENTRIES) {
-                throw new Error(`Directory contains more than ${MAX_RMTREE_ENTRIES} entries; refusing to delete recursively`);
-              }
-              const child = directory.endsWith('/') ? `${directory}${entry.filename}` : `${directory}/${entry.filename}`;
-              this.validatePath(child);
-              let kind = getSFTPFileKind(entry.attrs);
-              if (kind === 'unknown') kind = getSFTPFileKind(await this.client.lstat(child));
-              if (kind === 'directory') {
-                directories.push({ path: child, depth: depth + 1, order: directories.length });
-                await walk(child, depth + 1);
-              } else {
-                files.push(child);
-              }
-            }
-          }
-        } finally {
-          await this.client.closeHandle(handle).catch(() => undefined);
-        }
-      };
-      await walk(target, 0);
-      // 同级条目可并发删除，但目录按深度从深到浅分波执行，保证子目录先于父目录移除。
-      await this.runBoundedTasks(files, RMTREE_CONCURRENCY, async (file) => {
-        await this.client.removeFile(file);
-      });
-      const orderedDirectories = [...directories].sort((left, right) => (
-        right.depth - left.depth || right.order - left.order
-      ));
-      for (let index = 0; index < orderedDirectories.length;) {
-        const depth = orderedDirectories[index].depth;
-        const level: string[] = [];
-        while (index < orderedDirectories.length && orderedDirectories[index].depth === depth) {
-          level.push(orderedDirectories[index].path);
-          index++;
-        }
-        await this.runBoundedTasks(level, RMTREE_CONCURRENCY, async (directory) => {
-          await this.client.rmdir(directory);
-        });
-      }
-      await this.client.rmdir(target);
-      this.forgetKnownDirectories(target);
-      this.sendJSON({ type: 'sftp_rmtree_result', requestId, path: target, success: true, deleted: count });
-    } catch (error) {
-      this.reportError('rmtree', error, requestId);
-    }
+  rmtree(requestId: string, path: string): Promise<void> {
+    return this.directories.rmtree(requestId, path);
   }
 
-  async mkdir(requestId: string, path: string): Promise<void> {
-    try {
-      this.assertReady();
-      this.validatePath(path);
-      await this.client.mkdir(path, { permissions: 0o755 });
-      this.rememberKnownDirectory(path);
-      this.sendJSON({ type: 'sftp_mkdir_result', requestId, path, success: true });
-    } catch (error) {
-      this.reportError('mkdir', error, requestId);
-    }
+  mkdir(requestId: string, path: string): Promise<void> {
+    return this.directories.mkdir(requestId, path);
   }
 
-  /** 递归创建目录；已存在的目录跳过，符号链接或普通文件占用路径时明确拒绝。 */
-  async mkdirp(requestId: string, path: string): Promise<void> {
-    try {
-      this.assertReady();
-      this.validatePath(path);
-      const absolute = path.startsWith('/');
-      const segments = path.split('/').filter((segment) => segment !== '' && segment !== '.');
-      if (segments.includes('..')) throw new Error('Invalid remote path for recursive directory creation');
-      // 复用本连接内已确认存在的目录：上传目录时后续每个子目录只需 1 次 mkdir。
-      // 若命中缓存但实际已被外部删除，清空缓存后从头按原始流程重试一次。
-      for (let attempt = 0; ; attempt++) {
-        let skippedKnown = false;
-        try {
-          let current = '';
-          for (const segment of segments) {
-            current = current === ''
-              ? (absolute ? `/${segment}` : segment)
-              : `${current}/${segment}`;
-            this.validatePath(current);
-            if (this.knownDirectories.has(current)) {
-              skippedKnown = true;
-              continue;
-            }
-            try {
-              await this.client.mkdir(current, { permissions: 0o755 });
-              this.rememberKnownDirectory(current);
-            } catch (error) {
-              if (!(error instanceof SFTPStatusError)) throw error;
-              let attrs: SFTPAttrs;
-              try {
-                attrs = await this.client.lstat(current);
-              } catch {
-                throw error;
-              }
-              if (getSFTPFileKind(attrs) !== 'directory') {
-                throw new SFTPConflictError('A remote path component exists and is not a directory');
-              }
-              this.rememberKnownDirectory(current);
-            }
-          }
-          break;
-        } catch (error) {
-          if (!skippedKnown || attempt > 0) throw error;
-          this.knownDirectories.clear();
-        }
-      }
-      this.sendJSON({ type: 'sftp_mkdirp_result', requestId, path, success: true });
-    } catch (error) {
-      this.reportError('mkdirp', error, requestId);
-    }
+  mkdirp(requestId: string, path: string): Promise<void> {
+    return this.directories.mkdirp(requestId, path);
   }
 
-  async rename(requestId: string, oldPath: string, newPath: string): Promise<void> {
-    try {
-      this.assertReady();
-      this.validatePath(oldPath);
-      this.validatePath(newPath);
-      await this.client.rename(oldPath, newPath);
-      this.forgetKnownDirectories(oldPath);
-      this.sendJSON({ type: 'sftp_rename_result', requestId, oldPath, newPath, success: true });
-    } catch (error) {
-      this.reportError('rename', error, requestId);
-    }
+  rename(requestId: string, oldPath: string, newPath: string): Promise<void> {
+    return this.directories.rename(requestId, oldPath, newPath);
   }
 
-  async chmod(requestId: string, path: string, mode: number): Promise<void> {
-    try {
-      this.assertReady();
-      this.validatePath(path);
-      if (typeof mode !== 'number' || !Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
-        throw new Error('Invalid permission mode');
-      }
-      await this.client.setstat(path, { permissions: mode });
-      this.sendJSON({ type: 'sftp_chmod_result', requestId, path, mode, success: true });
-    } catch (error) {
-      this.reportError('chmod', error, requestId);
-    }
+  chmod(requestId: string, path: string, mode: number): Promise<void> {
+    return this.directories.chmod(requestId, path, mode);
   }
 
   dispose(): void {
@@ -393,54 +227,9 @@ export class SFTPHandler {
     // 连接中断时保留远端半文件与临时文件，供重连后按偏移续传；显式取消/错误才清理。
     this.uploads.dispose();
     this.downloads.dispose();
-    this.knownDirectories.clear();
+    this.directories.clearKnownDirectories();
     this.sendQueue.length = 0;
     this.client.dispose();
-  }
-
-  private rememberKnownDirectory(path: string): void {
-    if (!path || path === '.') return;
-    if (this.knownDirectories.has(path)) this.knownDirectories.delete(path);
-    else if (this.knownDirectories.size >= MAX_KNOWN_DIRECTORIES) {
-      const oldest = this.knownDirectories.values().next().value;
-      if (oldest !== undefined) this.knownDirectories.delete(oldest);
-    }
-    this.knownDirectories.add(path);
-  }
-
-  private forgetKnownDirectories(path: string): void {
-    const prefix = path === '/' ? '/' : `${path.replace(/\/+$/, '')}/`;
-    const trimmed = path.replace(/\/+$/, '') || '/';
-    for (const known of this.knownDirectories) {
-      if (known === trimmed || known === path || known.startsWith(prefix)) this.knownDirectories.delete(known);
-    }
-  }
-
-  private async runBoundedTasks<T>(
-    items: readonly T[],
-    limit: number,
-    task: (item: T) => Promise<void>,
-  ): Promise<void> {
-    if (items.length === 0) return;
-    let cursor = 0;
-    let failure: unknown;
-    let failed = false;
-    const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
-      while (!failed) {
-        const index = cursor++;
-        if (index >= items.length) return;
-        try {
-          await task(items[index]);
-        } catch (error) {
-          if (!failed) {
-            failed = true;
-            failure = error;
-          }
-        }
-      }
-    });
-    await Promise.all(workers);
-    if (failed) throw failure;
   }
 
   private enqueue(data: Uint8Array): void {
