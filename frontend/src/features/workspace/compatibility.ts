@@ -1,5 +1,6 @@
 import { bilingual } from '../../i18n';
 import type { AuthMethod } from '../../connection-types';
+import { routePath } from '../../app/routes';
 
 export interface WSSHOptions {
   hostname?: string;
@@ -65,6 +66,15 @@ export interface CompatibilityDeps {
   send(data: string): boolean;
   fit(): void;
   setDecoder(encoding: string): void;
+}
+
+const CONNECTION_LINK_PARAMETERS = ['hostname', 'host', 'port', 'username', 'term', 'encoding', 'fingerprint', 'title'] as const;
+
+/** 连接链接只带非敏感预填参数；带这些参数打开的 `/workspace` 才允许保留工作台路由。 */
+export function hasConnectionLinkParameters(search: string, hash: string): boolean {
+  const query = new URLSearchParams(search);
+  const fragment = new URLSearchParams(hash.replace(/^#/, ''));
+  return CONNECTION_LINK_PARAMETERS.some((key) => query.has(key) || fragment.has(key));
 }
 
 export function setPortValue(portInput: HTMLInputElement, value: string | number, source: string): void {
@@ -145,7 +155,7 @@ export class CompatibilityBridge {
       this.deps.showFormError(error);
       return;
     }
-    const url = new URL(location.origin + location.pathname);
+    const url = new URL(routePath('workspace'), location.origin);
     url.searchParams.set('hostname', this.deps.normalizeHost(elements.host.value));
     url.searchParams.set('port', elements.port.value || '22');
     url.searchParams.set('username', elements.username.value.trim());

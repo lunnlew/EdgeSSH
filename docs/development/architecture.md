@@ -7,9 +7,10 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
 ```text
 浏览器前端（frontend/src）
   ├─ app/：路径路由表、History API 路由器与导航控制器（认证、守卫、直达连接）
-  ├─ features/hosts/store.ts：主机集合、密钥指纹与单主机直达读取
+  ├─ features/hosts/：主机集合、直达读取、列表、编辑、状态探测、提醒、命令面板与备份
+  ├─ features/workspace/：会话状态机、连接表单、终端、页签、兼容入口与元素索引
   ├─ cloud-api.ts：仅使用共享契约类型调用 Worker API
-  ├─ file-manager.ts / main.ts：终端、SFTP 与进程面板界面
+  ├─ file-manager.ts / file-page.ts / dashboard.ts：SFTP、文件页与首页视图编排
   ├─ pwa.ts：PWA 安装提示、离线横幅与 Service Worker 更新提示
   └─ public/sw.js / pwa-sw-policy.js：只缓存同源静态外壳，跳过所有 API/认证/转发请求
   ▼ HTTPS / WebSocket
@@ -68,14 +69,14 @@ SSHSession（src/backend/session.ts）
 
 `frontend/src/app/routes.ts` 定义路径与参数（`/`、`/connect/:hostId`、`/workspace`、`/files`、`/snippets`、`/forward`、`/keychain`、`/agent-cli`），`router.ts` 处理 History API 前进/后退、内部链接拦截和异步守卫（文件传输确认、离开工作台断开）；`navigation.ts` 负责认证启动、登录失效、路由到 `Dashboard` 视图的映射，以及直达连接的单主机读取与失败恢复。路由激活时由导航器写入 `body[data-route]`（`connect` 映射为工作台样式），页面 CSS 与快捷键只读取该路由状态，不再保留旧的 `data-view` 兼容壳。`features/hosts/store.ts` 集中管理主机列表、凭据保存后的刷新、主机密钥指纹以及 `GET /api/hosts/:id` 单主机查找，首页列表与直达路由共用同一份状态。
 
-`main.ts` 只保留 UI 元素映射、控制器装配与路由启动；工作台按职责拆在 `features/workspace/`：
+`main.ts` 只保留控制器装配、事件绑定与路由启动；工作台静态元素索引在 `features/workspace/elements.ts`，其余按职责拆在 `features/workspace/`：
 
 - `session.ts`：SSH 会话状态机（WebSocket、票据授权、重连、主机密钥/交互验证、终端输入输出、状态与计时器）。
 - `connection-form.ts`：连接表单校验、凭据隔离、会话历史、密钥文件与表单事件绑定。
 - `terminal-ui.ts`、`network-metrics.ts`、`chrome.ts`、`compatibility.ts`、`theme.ts`：终端实例、网络速率、工作台页签/事件流、`window.wssh`/URL 兼容入口与明暗配色。
 - `i18n.ts`：中英文文案表、消息翻译与服务端事件文本。
 
-首页 `dashboard.ts` 保留视图编排；主机编辑表单、主机状态探测队列、备份/恢复对话框、模板与图标分别位于 `features/hosts/editor.ts`、`status.ts`、`backup-dialog.ts`、`view.ts`。主机压力相关状态由 `HostStatusController` 管理探测队列与 TTL，首页只负责 DOM 展示与提醒。
+首页 `dashboard.ts` 只保留视图编排与事件装配；主机列表渲染、命令面板、配色选择器、离线提醒、主机编辑表单、状态探测队列、备份/恢复对话框、模板与图标分别位于 `features/hosts/list.ts`、`command-menu.ts`、`palette-picker.ts`、`alerts.ts`、`editor.ts`、`status.ts`、`backup-dialog.ts`、`view.ts`。`HostStatusController` 管理探测队列与 TTL，`HostListView` 负责行 DOM 与筛选，`HostAlertsController` 管理浏览器偏好和系统通知，`PalettePicker` 管理首页配色菜单，`HomeCommandMenu` 组装主机与快捷操作项。
 
 ### `src/backend/host-status.ts`：主机端口探测
 

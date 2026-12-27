@@ -311,7 +311,7 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     }
     previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
     if (!action && request.method === 'GET') {
-      // 新标签页 ?hostId= 直达只需解密目标主机，避免拉取并解密整个主机列表，
+      // 新标签页 /connect/:hostId 直达只需解密目标主机，避免拉取并解密整个主机列表，
       // 也不触发列表上的位置回填与在线状态探测。
       return json({ host: metadata(id, previous, previousRow.updated_at) });
     }

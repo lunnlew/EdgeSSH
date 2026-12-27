@@ -250,3 +250,40 @@ test('连接测试在认证前正常关闭时立即报告失败并恢复按钮',
   await expect(dialog.locator('#host-form-error')).toContainText('认证完成前被关闭');
   await expect(dialog.getByRole('button', { name: '测试连接', exact: true })).toBeEnabled();
 });
+
+test('复制连接链接只含预填参数，打开后停留在工作台表单且不自动连接', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (value: string) => { (window as any).__copiedConnectionLink = value; } },
+    });
+  });
+  const f = await fixture(page);
+  await page.locator('#quick-connect').click();
+  await page.locator('#host').fill('192.0.2.20');
+  await page.locator('#port').fill('2222');
+  await page.locator('#username').fill('deploy');
+  await page.locator('#password').fill('must-not-be-shared');
+  await page.locator('#share-link').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__copiedConnectionLink)).toContain('/workspace?');
+
+  const copied = await page.evaluate(() => (window as any).__copiedConnectionLink) as string;
+  const link = new URL(copied);
+  expect(link.pathname).toBe('/workspace');
+  expect(link.searchParams.get('hostname')).toBe('192.0.2.20');
+  expect(link.searchParams.get('port')).toBe('2222');
+  expect(link.searchParams.get('username')).toBe('deploy');
+  expect(link.searchParams.get('term')).toBe('xterm-256color');
+  expect(link.searchParams.has('password')).toBe(false);
+  expect(link.searchParams.has('command')).toBe(false);
+
+  const connectionsBefore = f.connections.length;
+  await page.goto(copied);
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'workspace');
+  await expect(page).toHaveURL(/\/workspace\?/);
+  await expect(page.locator('#host')).toHaveValue('192.0.2.20');
+  await expect(page.locator('#port')).toHaveValue('2222');
+  await expect(page.locator('#username')).toHaveValue('deploy');
+  await expect(page.locator('#password')).toHaveValue('');
+  expect(f.connections.length).toBe(connectionsBefore);
+});

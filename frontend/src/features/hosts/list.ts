@@ -1,0 +1,210 @@
+import { removeHost, refreshHostLocation } from '../../cloud-api';
+import type { CloudHost } from '../../../../src/shared/host-contracts';
+import type { HostPreferences } from '../../host-preferences';
+import type { HostEditor } from './editor';
+import { hostStatusDescription, hostStatusLabel, type HostStatusEntry } from './status';
+import { icon, icons } from './view';
+import { jumpChainHops } from './jump';
+import { routePath } from '../../app/routes';
+import { countryFlag } from '../../flags';
+import { systemIcon } from '../../os-icons';
+
+export interface HostListDependencies {
+  root: HTMLElement;
+  hosts(): CloudHost[];
+  preferences: HostPreferences;
+  editor: HostEditor;
+  entryFor(host: CloudHost): HostStatusEntry | undefined;
+  refreshStatus(): void;
+  setHosts(hosts: CloudHost[]): void;
+  refresh(): Promise<void>;
+  notice(message: string): void;
+  connect(host: CloudHost): void;
+}
+
+/** 首页主机列表：分组筛选、收藏、行操作与在线状态 DOM 展示。 */
+export class HostListView {
+  private group = '';
+
+  constructor(private readonly deps: HostListDependencies) {}
+
+  render(): void {
+    if (this.group && !this.deps.hosts().some((host) => host.group === this.group)) this.group = '';
+    this.renderFilters();
+    this.renderList();
+  }
+
+  updateStatusElement(hostId: string): void {
+    const host = this.deps.hosts().find((item) => item.id === hostId);
+    const entry = host ? this.deps.entryFor(host) : undefined;
+    for (const element of this.deps.root.querySelectorAll<HTMLElement>('.host-status[data-host-status]')) {
+      if (element.dataset.hostStatus === hostId) this.applyHostStatus(element, entry);
+    }
+  }
+
+  private get<T extends HTMLElement = HTMLElement>(selector: string): T {
+    return this.deps.root.querySelector<T>(selector)!;
+  }
+
+  private renderFilters(): void {
+    const hosts = this.deps.hosts();
+    const root = this.get('#host-filters');
+    root.replaceChildren();
+    for (const group of ['', ...new Set(hosts.map((host) => host.group))]) {
+      const button = document.createElement('button'); button.type = 'button';
+      button.className = this.group === group ? 'active' : '';
+      button.setAttribute('aria-pressed', String(this.group === group));
+      button.textContent = `${group || '全部主机'}  ${group ? hosts.filter((host) => host.group === group).length : hosts.length}`;
+      button.addEventListener('click', () => { this.group = group; this.renderFilters(); this.renderList(); });
+      root.append(button);
+    }
+  }
+
+  renderList(): void {
+    const hosts = this.deps.hosts();
+    const query = this.get<HTMLInputElement>('#host-search').value.trim().toLowerCase();
+    const filtered = hosts.filter((host) => (!this.group || host.group === this.group)
+      && [host.name, host.host, host.username, host.group, host.location?.city ?? '',
+        ...jumpChainHops(host.jump).map((hop) => `${hop.username}@${hop.host}:${hop.port}`)].join(' ').toLowerCase().includes(query));
+    const list = this.get('#host-list'); list.replaceChildren();
+    if (!filtered.length) {
+      const empty = document.createElement('div'); empty.className = 'home-empty';
+      empty.innerHTML = `${icon('server')}<strong></strong><p></p>`;
+      empty.querySelector('strong')!.textContent = hosts.length ? '没有匹配的主机' : '从你的第一台服务器开始';
+      empty.querySelector('p')!.textContent = hosts.length ? '试试其他名称、分组或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
+      list.append(empty); return;
+    }
+    const favoriteHosts = filtered.filter((host) => this.deps.preferences.isFavorite(host.id));
+    const sections: { label: string; hosts: CloudHost[] }[] = [];
+    if (favoriteHosts.length) sections.push({ label: `★ 收藏 · ${favoriteHosts.length}`, hosts: favoriteHosts });
+    for (const group of new Set(filtered.map((host) => host.group))) {
+      const groupHosts = filtered.filter((host) => host.group === group && !this.deps.preferences.isFavorite(host.id));
+      if (groupHosts.length) sections.push({ label: `${group} · ${groupHosts.length}`, hosts: groupHosts });
+    }
+    for (const section of sections) {
+      const heading = document.createElement('h3'); heading.className = 'host-group-heading';
+      heading.textContent = section.label; list.append(heading);
+      for (const host of section.hosts) list.append(this.createHostRow(host));
+    }
+    this.deps.refreshStatus();
+  }
+
+  private createHostRow(host: CloudHost): HTMLElement {
+    const row = document.createElement('article'); row.className = 'host-row'; row.dataset.hostId = host.id;
+    const symbol = document.createElement('span'); symbol.className = 'host-symbol';
+    symbol.innerHTML = systemIcon(host.system, icon('server'));
+    const systemLabel = host.system
+      ? [host.system.name, host.system.version, host.system.architecture].filter(Boolean).join(' · ')
+      : '连接主机后自动探测操作系统';
+    symbol.title = systemLabel;
+    symbol.setAttribute('role', 'img');
+    symbol.setAttribute('aria-label', systemLabel);
+    const copy = document.createElement('div'); copy.className = 'host-copy';
+    const nameLine = document.createElement('div'); nameLine.className = 'host-name-line';
+    const favorite = document.createElement('button'); favorite.type = 'button'; favorite.className = 'host-favorite';
+    favorite.dataset.favoriteHost = host.id;
+    const favorited = this.deps.preferences.isFavorite(host.id);
+    favorite.setAttribute('aria-pressed', String(favorited));
+    favorite.setAttribute('aria-label', `${favorited ? '取消收藏' : '收藏'} ${host.name}`);
+    favorite.title = `${favorited ? '取消收藏' : '收藏'}（仅保存在此浏览器）`;
+    favorite.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons.star}</svg>`;
+    favorite.addEventListener('click', () => {
+      this.deps.preferences.toggleFavorite(host.id);
+      this.renderList();
+      this.deps.root.querySelector<HTMLElement>(`.host-row[data-host-id="${CSS.escape(host.id)}"] .host-favorite`)?.focus();
+    });
+    const name = document.createElement('strong'); name.textContent = host.name;
+    const status = this.createHostStatusElement(host.id);
+    this.applyHostStatus(status, this.deps.entryFor(host));
+    const newTab = document.createElement('a'); newTab.className = 'host-new-tab';
+    newTab.href = new URL(routePath('connect', { hostId: host.id }), window.location.origin).toString();
+    newTab.target = '_blank'; newTab.rel = 'noopener';
+    newTab.title = '在新标签页打开（独立 SSH 会话）';
+    newTab.setAttribute('aria-label', `在新标签页打开 ${host.name}`);
+    newTab.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons.external}</svg>`;
+    nameLine.append(favorite, name, status, newTab);
+    const hops = jumpChainHops(host.jump);
+    if (hops.length) {
+      const badge = document.createElement('span'); badge.className = 'host-jump-badge';
+      badge.textContent = `经 ${hops.length} 跳`;
+      badge.title = `跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`;
+      nameLine.append(badge);
+    }
+    const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;
+    copy.append(nameLine, address);
+    const location = document.createElement('span'); location.className = 'host-location';
+    const locationText = document.createElement('span'); locationText.className = 'host-location-text';
+    if (host.location) {
+      const place = host.location.city || host.location.region || host.location.country;
+      locationText.textContent = place;
+      location.title = [place, host.location.region, host.location.ip].filter(Boolean).join(' · ');
+      location.append(countryFlag(host.location.countryCode), locationText);
+    } else {
+      location.classList.add('unknown');
+      locationText.textContent = '位置未知';
+      location.append(locationText);
+    }
+    const relocate = document.createElement('button'); relocate.type = 'button'; relocate.className = 'host-location-refresh';
+    relocate.innerHTML = icon('refresh'); relocate.title = '重新获取公网 IP 与位置';
+    relocate.setAttribute('aria-label', `重新获取 ${host.name} 的公网 IP 与位置`);
+    relocate.addEventListener('click', () => void this.refreshLocation(host, relocate));
+    location.append(relocate);
+    const connect = document.createElement('button'); connect.className = 'home-button connect-host'; connect.textContent = '连接'; connect.type = 'button';
+    connect.addEventListener('click', () => this.deps.connect(host));
+    const edit = document.createElement('button'); edit.className = 'host-row-action'; edit.textContent = '编辑'; edit.type = 'button'; edit.setAttribute('aria-label', `编辑 ${host.name}`);
+    edit.addEventListener('click', () => this.deps.editor.open(host));
+    const remove = document.createElement('button'); remove.className = 'host-row-action delete'; remove.textContent = '×'; remove.type = 'button'; remove.setAttribute('aria-label', `删除 ${host.name}`);
+    remove.addEventListener('click', async () => {
+      if (!confirm(`删除主机「${host.name}」及保存的凭据？此操作不会删除服务器。`)) return;
+      remove.disabled = true;
+      try {
+        await removeHost(host.id);
+        this.deps.preferences.prune(this.deps.hosts().filter((item) => item.id !== host.id).map((item) => item.id));
+        await this.deps.refresh();
+      }
+      catch (error) { this.deps.notice(error instanceof Error ? error.message : '删除失败。'); remove.disabled = false; }
+    });
+    row.append(symbol, copy, location, connect, edit, remove);
+    return row;
+  }
+
+  private createHostStatusElement(hostId: string): HTMLElement {
+    const element = document.createElement('span');
+    element.className = 'host-status checking';
+    element.dataset.hostStatus = hostId;
+    const dot = document.createElement('span');
+    dot.className = 'host-status-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.className = 'host-status-text';
+    element.append(dot, text);
+    return element;
+  }
+
+  private applyHostStatus(element: HTMLElement, entry?: HostStatusEntry): void {
+    const state = entry?.state ?? 'checking';
+    element.classList.remove('checking', 'online', 'offline', 'unknown');
+    element.classList.add(state);
+    const label = hostStatusLabel(entry);
+    const text = element.querySelector<HTMLElement>('.host-status-text');
+    if (text) text.textContent = label;
+    element.title = hostStatusDescription(entry);
+    element.setAttribute('aria-label', `在线状态：${label}${entry?.detail ? `，${entry.detail}` : ''}`);
+  }
+
+  private async refreshLocation(host: CloudHost, button: HTMLButtonElement): Promise<void> {
+    button.disabled = true;
+    this.deps.notice(`正在重新获取 ${host.name} 的公网 IP 与位置…`);
+    try {
+      const updated = await refreshHostLocation(host.id);
+      this.deps.setHosts(this.deps.hosts().map((item) => item.id === updated.id ? updated : item));
+      if (updated.location) {
+        const place = updated.location.city || updated.location.region || updated.location.country;
+        this.deps.notice(`已定位 ${host.name}：${place}${updated.location.ip ? ` · ${updated.location.ip}` : ''}`);
+      } else this.deps.notice(`仍无法获取 ${host.name} 的公网 IP 与位置，请检查主机地址或稍后重试。`);
+    } catch (error) {
+      this.deps.notice(error instanceof Error ? error.message : '重新定位失败，请稍后重试。');
+      button.disabled = false;
+    }
+  }
+}

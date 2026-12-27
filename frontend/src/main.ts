@@ -18,110 +18,14 @@ import { initPwa } from './pwa';
 import './style.css';
 
 import { CompatibilityBridge } from './features/workspace/compatibility';
+import { collectWorkspaceElements, element } from './features/workspace/elements';
 import { SshSession } from './features/workspace/session';
 import {
   bilingual, getLanguage, setLanguage, type Language,
 } from './i18n';
 const THEME_STORAGE_KEY = 'workers-webssh.theme';
 
-function element<T extends HTMLElement>(id: string): T {
-  const node = document.getElementById(id);
-  if (!node) throw new Error(`Missing UI element #${id}`);
-  return node as T;
-}
-
-const ui = {
-  panel: element<HTMLElement>('connection-panel'),
-  panelToggle: element<HTMLButtonElement>('panel-toggle'),
-  panelScrim: element<HTMLButtonElement>('panel-scrim'),
-  profileList: element<HTMLElement>('profile-list'),
-  profileCount: element<HTMLElement>('profile-count'),
-  form: element<HTMLFormElement>('connection-form'),
-  profileId: element<HTMLInputElement>('profile-id'),
-  host: element<HTMLInputElement>('host'),
-  port: element<HTMLInputElement>('port'),
-  username: element<HTMLInputElement>('username'),
-  password: element<HTMLInputElement>('password'),
-  passwordField: element<HTMLElement>('password-field'),
-  revealPassword: element<HTMLButtonElement>('reveal-password'),
-  keyField: element<HTMLElement>('key-field'),
-  keychainField: element<HTMLElement>('keychain-field'),
-  keychainId: element<HTMLSelectElement>('keychain-id'),
-  privateKey: element<HTMLTextAreaElement>('private-key'),
-  keyFile: element<HTMLInputElement>('key-file'),
-  certificateField: element<HTMLElement>('certificate-field'),
-  certificate: element<HTMLTextAreaElement>('certificate'),
-  keyPassphraseField: element<HTMLElement>('key-passphrase-field'),
-  keyPassphrase: element<HTMLInputElement>('key-passphrase'),
-  keyFileName: element<HTMLElement>('key-file-name'),
-  initialCommand: element<HTMLInputElement>('initial-command'),
-  termType: element<HTMLSelectElement>('term-type'),
-  encoding: element<HTMLSelectElement>('encoding'),
-  fingerprint: element<HTMLInputElement>('fingerprint'),
-  hostCaKey: element<HTMLTextAreaElement>('host-ca-key'),
-  formError: element<HTMLElement>('form-error'),
-  connect: element<HTMLButtonElement>('connect-button'),
-  shareLink: element<HTMLButtonElement>('share-link'),
-  languageToggle: element<HTMLButtonElement>('language-toggle'),
-  themeToggle: element<HTMLButtonElement>('theme-toggle'),
-  sessionTitle: element<HTMLElement>('session-title'),
-  sessionSubtitle: element<HTMLElement>('session-subtitle'),
-  liveOrb: element<HTMLElement>('live-orb'),
-  liveOrbLabel: element<HTMLElement>('live-orb-label'),
-  metricUptime: element<HTMLElement>('metric-uptime'),
-  metricHostKey: element<HTMLElement>('metric-host-key'),
-  resourceNetwork: element<HTMLElement>('resource-network'),
-  resourceNetworkIface: element<HTMLElement>('resource-network-iface'),
-  resourceNetworkSelect: element<HTMLSelectElement>('resource-network-select'),
-  resourceNetworkRateUp: element<HTMLElement>('resource-network-rate-up'),
-  resourceNetworkRateDown: element<HTMLElement>('resource-network-rate-down'),
-  resourceNetworkSparkline: element<HTMLCanvasElement>('resource-network-sparkline'),
-  terminalCard: element<HTMLElement>('terminal-card'),
-  terminalStage: element<HTMLElement>('terminal-stage'),
-  terminalElement: element<HTMLElement>('terminal'),
-  terminalEmpty: element<HTMLElement>('terminal-empty'),
-  emptyConnect: element<HTMLButtonElement>('empty-connect'),
-  clearTerminal: element<HTMLButtonElement>('clear-terminal'),
-  terminalHighlight: element<HTMLButtonElement>('terminal-highlight'),
-  terminalSearch: element<HTMLElement>('terminal-search'),
-  terminalSearchToggle: element<HTMLButtonElement>('terminal-search-toggle'),
-  terminalFontDecrease: element<HTMLButtonElement>('terminal-font-decrease'),
-  terminalFontIncrease: element<HTMLButtonElement>('terminal-font-increase'),
-  terminalFontReset: element<HTMLButtonElement>('terminal-font-reset'),
-  fullscreenTerminal: element<HTMLButtonElement>('fullscreen-terminal'),
-  eventMessage: element<HTMLElement>('event-message'),
-  fileManagerTab: element<HTMLButtonElement>('file-manager-tab'),
-  fileManagerPanel: element<HTMLElement>('file-manager-panel'),
-  fullscreenFiles: element<HTMLButtonElement>('fullscreen-files'),
-  exitFullscreenFiles: element<HTMLButtonElement>('exit-fullscreen-files'),
-  fileTree: element<HTMLElement>('file-tree'),
-  processManagerTab: element<HTMLButtonElement>('process-manager-tab'),
-  processManagerPanel: element<HTMLElement>('process-manager-panel'),
-  eventToggle: element<HTMLButtonElement>('event-toggle'),
-  eventLog: element<HTMLElement>('event-log'),
-  toastRegion: element<HTMLElement>('toast-region'),
-  networkBanner: element<HTMLElement>('network-banner'),
-  hostKeyDialog: element<HTMLDialogElement>('host-key-dialog'),
-  hostKeyIcon: element<HTMLElement>('host-key-icon'),
-  hostKeyEyebrow: element<HTMLElement>('host-key-eyebrow'),
-  hostKeyTitle: element<HTMLElement>('host-key-title'),
-  hostKeyDescription: element<HTMLElement>('host-key-description'),
-  hostKeyTarget: element<HTMLElement>('host-key-target'),
-  hostKeyType: element<HTMLElement>('host-key-type'),
-  hostKeyExpectedRow: element<HTMLElement>('host-key-expected-row'),
-  hostKeyExpectedFingerprint: element<HTMLElement>('host-key-expected-fingerprint'),
-  hostKeyFingerprint: element<HTMLElement>('host-key-fingerprint'),
-  rememberHostKey: element<HTMLInputElement>('remember-host-key'),
-  rememberHostKeyLabel: element<HTMLElement>('remember-host-key-label'),
-  rejectHostKey: element<HTMLButtonElement>('reject-host-key'),
-  acceptHostKey: element<HTMLButtonElement>('accept-host-key'),
-  authPromptDialog: element<HTMLDialogElement>('auth-prompt-dialog'),
-  authPromptForm: element<HTMLFormElement>('auth-prompt-form'),
-  authPromptTitle: element<HTMLElement>('auth-prompt-title'),
-  authPromptTarget: element<HTMLElement>('auth-prompt-target'),
-  authPromptDescription: element<HTMLElement>('auth-prompt-description'),
-  authPromptFields: element<HTMLElement>('auth-prompt-fields'),
-};
+const ui = collectWorkspaceElements();
 
 const hostStore = new HostStore();
 let session: SshSession;
@@ -377,6 +281,7 @@ function applyTerminalTheme(): void {
   networkMetrics.redraw();
 }
 
+ui.shareLink.addEventListener('click', () => compatibility.copySafeLink());
 ui.panelToggle.addEventListener('click', () => {
   const opening = !workspaceChrome.panelOpen;
   workspaceChrome.setPanelOpen(opening);

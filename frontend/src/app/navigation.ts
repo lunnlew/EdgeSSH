@@ -2,6 +2,7 @@ import { api } from '../cloud-api';
 import type { Dashboard } from '../dashboard';
 import type { HostStore } from '../features/hosts/store';
 import type { CloudHost } from '../../../src/shared/host-contracts';
+import { hasConnectionLinkParameters } from '../features/workspace/compatibility';
 import { Router, type NavigationContext } from './router';
 import { matchRoute, routePath, type RouteLocation, type RouteName, type RouteParams } from './routes';
 
@@ -54,8 +55,10 @@ export class AppNavigator {
     }
 
     const current = matchRoute(location.pathname);
-    // 未知地址、未登录的非首页地址以及新页面打开的 /workspace 都回到主机总览。
-    if (!current || (!this.authenticated && current.name !== 'home') || current.name === 'workspace') {
+    // 未知地址、未登录的非首页地址以及无预填参数的 /workspace 都回到主机总览；
+    // 连接链接携带安全参数时保留工作台路由，由 CompatibilityBridge 预填连接表单。
+    const workspaceLink = current?.name === 'workspace' && hasConnectionLinkParameters(location.search, location.hash);
+    if (!current || (!this.authenticated && current.name !== 'home') || (current.name === 'workspace' && !workspaceLink)) {
       history.replaceState(null, '', routePath('home'));
     }
     await this.router.start();
