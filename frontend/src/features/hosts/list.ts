@@ -13,7 +13,7 @@ export interface HostListDependencies {
   root: HTMLElement;
   hosts(): CloudHost[];
   preferences: HostPreferences;
-  editor: HostEditor;
+  editor: Pick<HostEditor, 'open'>;
   entryFor(host: CloudHost): HostStatusEntry | undefined;
   refreshStatus(): void;
   setHosts(hosts: CloudHost[]): void;

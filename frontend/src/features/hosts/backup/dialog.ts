@@ -8,7 +8,6 @@ export class BackupDialog {
     private readonly deps: { refresh(): Promise<void> },
   ) {
     this.dialog = this.get<HTMLDialogElement>('#backup-dialog');
-    this.get('#open-backup').addEventListener('click', () => this.open());
     this.get('#close-backup-dialog').addEventListener('click', () => this.close());
     this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
     this.dialog.addEventListener('close', () => this.reset());

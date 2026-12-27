@@ -3,17 +3,15 @@ import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { HostStatusController, HOST_STATUS_POLL_MS } from '../hosts/status';
 import type { HostGlobe } from './globe';
 import type { Keychain } from '../keychain/page';
-import { HostEditor } from '../hosts/editor';
-import { BackupDialog } from '../hosts/backup/dialog';
+import { LazyHostEditor, type HostEditorHandle } from '../hosts/editor-loader';
+import type { BackupDialog } from '../hosts/backup/dialog';
 import { HostAlertsController } from '../hosts/alerts';
 import { HostListView } from '../hosts/list';
 import { PalettePicker } from './palette-picker';
 import { HomeCommandMenu } from '../hosts/command-menu';
 import { dashboardTemplate } from './view';
-import { hostEditorTemplate } from '../hosts/view';
-import { backupDialogTemplate } from '../hosts/backup/view';
 import { HostPreferences } from '../../shared/host-preferences';
-import { SecurityDialog } from '../security/dialog';
+import type { SecurityDialog } from '../security/dialog';
 import type { RouteName, RouteParams } from '../../app/routes';
 
 interface HomePageActions {
@@ -34,9 +32,11 @@ export class HomePage {
   private rotation: 'initial' | 'paused' | 'resumed' | 'forced' = 'initial';
   private get paused(): boolean { return this.rotation === 'paused'; }
   private authenticated = false;
-  private readonly editor: HostEditor;
-  private readonly backup: BackupDialog;
-  private readonly securityDialog: SecurityDialog;
+  private readonly editor: HostEditorHandle;
+  private backup: BackupDialog | null = null;
+  private backupLoading: Promise<BackupDialog> | null = null;
+  private securityDialog: SecurityDialog | null = null;
+  private securityLoading: Promise<SecurityDialog> | null = null;
   private readonly statusController: HostStatusController;
   private readonly alerts: HostAlertsController;
   private readonly list: HostListView;
@@ -46,7 +46,7 @@ export class HomePage {
 
   constructor(private readonly actions: HomePageActions) {
     this.root.id = 'dashboard';
-    this.root.innerHTML = `${dashboardTemplate()}${hostEditorTemplate()}${backupDialogTemplate()}`;
+    this.root.innerHTML = dashboardTemplate();
     document.body.prepend(this.root);
 
     this.alerts = new HostAlertsController({
@@ -63,20 +63,12 @@ export class HomePage {
       onAlert: (host, signature, state, scope, detail) => this.alerts.observe(host, signature, state, scope, detail),
     });
     this.palettePicker = new PalettePicker(this.root, () => this.globe?.refreshColors());
-    this.editor = new HostEditor({
+    this.editor = new LazyHostEditor({
       root: this.root,
       keychain: this.actions.keychain,
       hosts: () => this.hosts,
       refresh: () => this.refresh(),
-    });
-    this.backup = new BackupDialog(this.root, { refresh: () => this.refresh() });
-    this.securityDialog = new SecurityDialog((targetType, targetId) => {
-      if (!targetId) return null;
-      if (targetType === 'host') return this.hosts.find((host) => host.id === targetId)?.name ?? null;
-      if (targetType === 'keychain') return this.actions.keychain.keys.find((key) => key.id === targetId)?.name ?? null;
-      return null;
-    });
-    this.root.append(this.securityDialog.root);
+    }, (message) => this.notice(message));
     this.list = new HostListView({
       root: this.root,
       hosts: () => this.hosts,
@@ -97,14 +89,15 @@ export class HomePage {
       connect: (host) => this.connectHost(host),
       navigate: (name, params) => { void this.actions.navigate(name, params); },
       openEditor: () => this.editor.open(),
-      openSecurity: () => this.openSecurityDialog(),
-      openBackup: () => this.openBackup(),
+      openSecurity: () => { void this.openSecurityDialog(); },
+      openBackup: () => { void this.openBackup(); },
       toggleStatusAlerts: () => { void this.alerts.toggle(); },
       quickConnect: () => { void this.quickConnect(); },
       refreshHosts: () => { void this.refresh(true); },
     });
 
-    this.get('#open-security').addEventListener('click', () => this.openSecurityDialog());
+    this.get('#open-security').addEventListener('click', () => { void this.openSecurityDialog(); });
+    this.get('#open-backup').addEventListener('click', () => { void this.openBackup(); });
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
       event.preventDefault();
@@ -244,8 +237,8 @@ export class HomePage {
   }
 
   prepareWorkspace(): void {
-    if (this.backup.isOpen && !this.backup.isBusy) this.backup.close();
-    if (this.securityDialog.open) this.securityDialog.close();
+    if (this.backup?.isOpen && !this.backup.isBusy) this.backup.close();
+    if (this.securityDialog?.open) this.securityDialog.close();
     this.commandMenu.close();
     this.palettePicker.close();
   }
@@ -270,7 +263,7 @@ export class HomePage {
     this.commandMenu.close();
     this.statusController.clear();
     this.alerts.reset();
-    if (this.securityDialog.open) this.securityDialog.close();
+    if (this.securityDialog?.open) this.securityDialog.close();
     this.authenticated = false;
     this.get('#account-label').textContent = '未登录';
     const action = this.get<HTMLAnchorElement>('#account-action');
@@ -292,15 +285,69 @@ export class HomePage {
     void this.actions.navigate('connect', { hostId: host.id });
   }
 
-  private openBackup(): void {
-    if (!this.authenticated || this.backup.isBusy || this.backup.isOpen || this.securityDialog.open) return;
+  private async openBackup(): Promise<void> {
+    if (!this.authenticated || this.backup?.isBusy || this.backup?.isOpen || this.securityDialog?.open) return;
     this.commandMenu.close();
-    this.backup.open();
+    let backup = this.backup;
+    if (!backup) {
+      if (this.backupLoading) return;
+      const loading = this.loadBackupDialog();
+      this.backupLoading = loading;
+      try {
+        backup = await loading;
+      } catch {
+        this.notice('备份对话框加载失败，请刷新页面重试。');
+        return;
+      } finally {
+        if (this.backupLoading === loading) this.backupLoading = null;
+      }
+    }
+    if (!this.authenticated || backup.isOpen || backup.isBusy || this.securityDialog?.open) return;
+    backup.open();
   }
 
-  private openSecurityDialog(): void {
-    if (!this.authenticated || this.securityDialog.open || this.editor.isOpen || this.backup.isOpen) return;
+  private async loadBackupDialog(): Promise<BackupDialog> {
+    const [{ BackupDialog }, { backupDialogTemplate }] = await Promise.all([
+      import('../hosts/backup/dialog'),
+      import('../hosts/backup/view'),
+    ]);
+    if (!this.root.querySelector('#backup-dialog')) this.root.insertAdjacentHTML('beforeend', backupDialogTemplate());
+    const backup = new BackupDialog(this.root, { refresh: () => this.refresh() });
+    this.backup = backup;
+    return backup;
+  }
+
+  private async openSecurityDialog(): Promise<void> {
+    if (!this.authenticated || this.securityDialog?.open || this.editor.isOpen || this.backup?.isOpen) return;
     this.commandMenu.close();
+    if (!this.securityDialog) {
+      if (this.securityLoading) return;
+      const loading = this.loadSecurityDialog();
+      this.securityLoading = loading;
+      try {
+        const dialog = await loading;
+        if (!this.authenticated || dialog.open || this.editor.isOpen || this.backup?.isOpen) return;
+        dialog.openDialog();
+      } catch {
+        this.notice('安全中心加载失败，请刷新页面重试。');
+      } finally {
+        if (this.securityLoading === loading) this.securityLoading = null;
+      }
+      return;
+    }
     this.securityDialog.openDialog();
+  }
+
+  private async loadSecurityDialog(): Promise<SecurityDialog> {
+    const { SecurityDialog } = await import('../security/dialog');
+    const dialog = new SecurityDialog((targetType, targetId) => {
+      if (!targetId) return null;
+      if (targetType === 'host') return this.hosts.find((host) => host.id === targetId)?.name ?? null;
+      if (targetType === 'keychain') return this.actions.keychain.keys.find((key) => key.id === targetId)?.name ?? null;
+      return null;
+    });
+    this.root.append(dialog.root);
+    this.securityDialog = dialog;
+    return dialog;
   }
 }

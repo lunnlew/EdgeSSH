@@ -16,15 +16,18 @@ function pwaPrecacheManifest(): Plugin {
         for (const css of metadata?.importedCss ?? []) critical.add(css);
         for (const imported of item.imports) visit(imported);
       };
-      const initialFacades = [
+      const initialModules = [
         '/features/home/home-page.ts',
         '/features/home/globe.ts',
         '/features/keychain/page.ts',
       ];
+      const normalize = (id: string): string => id.replaceAll('\\', '/');
+      const containsInitialModule = (item: { facadeModuleId: string | null; modules: Record<string, unknown> }): boolean =>
+        initialModules.some((suffix) => normalize(item.facadeModuleId ?? '').endsWith(suffix))
+        || Object.keys(item.modules).some((id) => initialModules.some((suffix) => normalize(id).endsWith(suffix)));
       for (const [fileName, item] of Object.entries(bundle)) {
         if (item.type !== 'chunk') continue;
-        const facade = item.facadeModuleId?.replaceAll('\\', '/');
-        if (item.isEntry || initialFacades.some((suffix) => facade?.endsWith(suffix))) visit(fileName);
+        if (item.isEntry || containsInitialModule(item)) visit(fileName);
       }
       // 只预缓存入口与首页首屏依赖（首页、地球视图及首页同步加载的密钥链页）；
       // 其余路由 chunk、终端的 xterm 与编辑器等由 Service Worker 在首次在线访问时
