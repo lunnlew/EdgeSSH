@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
-import { downloadResumable, downloadToStdoutResumable, uploadResumable } from '../lib/operations.mjs';
+import { downloadResumable, downloadToStdoutResumable, uploadResumable } from '../lib/transfer.mjs';
 
 const CHUNK = 64 * 1024;
 

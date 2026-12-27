@@ -2,7 +2,8 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, downloadResumable, downloadToStdoutResumable, execute, hostByName, sftp, terminal, uploadResumable } from './lib/operations.mjs';
+import { connect, execute, hostByName, sftp, terminal } from './lib/operations.mjs';
+import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';

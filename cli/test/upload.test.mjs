@@ -5,7 +5,7 @@ import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { upload } from '../lib/operations.mjs';
+import { upload } from '../lib/transfer.mjs';
 
 const chunkSize = 64 * 1024;
 
