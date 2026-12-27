@@ -1,6 +1,7 @@
-import type { SFTPEntry } from './model';
 import { FileTreeLayout } from './tree-layout';
 import { FileTreeNavigator } from './tree-navigation';
+import { createChildTreeNode, createRootTreeNode, createUnavailableTreeNode, isExpandableTreeNode } from './tree-nodes';
+import { expandTreeToPath } from './tree-path-expansion';
 import { EMPTY_TEXT, FileTreeRenderer, TRUNCATED_TEXT } from './tree-renderer';
 import { isDescendantPath, isTreeVisibleEntry, splitPathSegments, type FileTreeOptions, type LocalizedText, type TreeNode } from './tree-types';
 
@@ -75,14 +76,14 @@ export class FileTree {
     this.navigation = new FileTreeNavigator({
       scroller: () => this.scroller,
       root: () => this.root,
-      isExpandable: (node) => this.isExpandable(node),
+      isExpandable: isExpandableTreeNode,
       expand: (node) => this.expandNode(node),
       collapse: (node) => this.collapseNode(node),
       navigate: (path) => this.onNavigate(path),
     });
     this.renderer = new FileTreeRenderer({
       isSelected: (path) => this.navigation.isSelected(path),
-      isExpandable: (node) => this.isExpandable(node),
+      isExpandable: isExpandableTreeNode,
       localize: (copy) => this.localize(copy),
       isChinese: () => this.isChinese(),
     });
@@ -110,7 +111,7 @@ export class FileTree {
       return;
     }
     // Initialize with just the root node (collapsed)
-    this.root = this.createRootNode(this.rootPath);
+    this.root = createRootTreeNode(this.rootPath);
     this.navigation.reset(this.root);
     this.renderRoot();
   }
@@ -131,7 +132,16 @@ export class FileTree {
     }
     const token = this.setCwdToken;
     this.prefetchAncestors(cwd);
-    void this.expandToPath(cwd, token);
+    void expandTreeToPath({
+      isReady: () => this.ready,
+      currentRoot: () => this.root,
+      token: () => this.setCwdToken,
+      segments: splitPathSegments,
+      createUnavailableChild: createUnavailableTreeNode,
+      expandNode: (node, silent) => this.expandNode(node, silent),
+      renderChildren: (node) => this.renderChildren(node),
+      reveal: (node) => this.navigation.reveal(node),
+    }, cwd, token);
   }
 
   /**
@@ -160,71 +170,6 @@ export class FileTree {
     this.navigation.reset(null);
     this.ready = false;
     this.scroller.replaceChildren();
-  }
-
-  // ── Node creation ───────────────────────────────────────────────────
-
-  private createRootNode(path: string): TreeNode {
-    return {
-      path,
-      name: path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1),
-      type: 'directory',
-      parent: null,
-      children: null,
-      state: 'collapsed',
-      isTruncated: false,
-      loadToken: 0,
-      element: null,
-      depth: 0,
-      unavailable: false,
-    };
-  }
-
-  private createTreeNode(entry: SFTPEntry, parent: TreeNode): TreeNode {
-    const childPath = parent.path === '/'
-      ? `/${entry.name}`
-      : `${parent.path}/${entry.name}`;
-    return {
-      path: childPath,
-      name: entry.name,
-      type: entry.type,
-      parent,
-      children: null,
-      state: 'collapsed',
-      isTruncated: false,
-      loadToken: 0,
-      element: null,
-      depth: parent.depth + 1,
-      unavailable: false,
-    };
-  }
-
-  /**
-   * Create a synthetic "potentially available" child for the next path
-   * segment when the parent's list failed. The synthetic node starts
-   * without the unavailable flag — it will be marked unavailable on the
-   * next fetch attempt if that one also fails.
-   */
-  private createUnavailableChild(path: string, parent: TreeNode): TreeNode {
-    const name = path.slice(parent.path === '/' ? 1 : parent.path.length + 1);
-    return {
-      path,
-      name,
-      type: 'directory',
-      parent,
-      children: null,
-      state: 'collapsed',
-      isTruncated: false,
-      loadToken: 0,
-      element: null,
-      depth: parent.depth + 1,
-      unavailable: false,
-    };
-  }
-
-  /** Whether a node can be expanded (only directories, excludes unavailable). */
-  private isExpandable(node: TreeNode): boolean {
-    return node.type === 'directory' && !node.unavailable;
   }
 
   // ── Rendering ───────────────────────────────────────────────────────
@@ -290,7 +235,7 @@ export class FileTree {
    */
   private async expandNode(node: TreeNode, silent = false): Promise<void> {
     // Not expandable or already expanded → no-op.
-    if (!this.isExpandable(node) || node.state === 'expanded') return;
+    if (!isExpandableTreeNode(node) || node.state === 'expanded') return;
 
     // Node is currently loading — return the in-flight promise so callers
     // (e.g. a second expandToPath) can await the result rather than
@@ -329,7 +274,7 @@ export class FileTree {
 
       node.children = result.entries
         .filter(isTreeVisibleEntry)
-        .map((entry) => this.createTreeNode(entry, node));
+        .map((entry) => createChildTreeNode(entry, node));
       node.isTruncated = result.isTruncated;
       node.state = 'expanded';
       this.renderer.refreshNode(node);
@@ -382,7 +327,7 @@ export class FileTree {
 
   /** Collapse a node: cancel pending fetch, discard children, remove DOM. */
   private collapseNode(node: TreeNode): void {
-    if (!this.isExpandable(node) || node.state === 'collapsed') return;
+    if (!isExpandableTreeNode(node) || node.state === 'collapsed') return;
     node.loadToken++; // cancel any pending expand
     node.state = 'collapsed';
     node.children = null;
@@ -390,99 +335,6 @@ export class FileTree {
     this.removeDescendantRows(node);
     this.renderer.refreshNode(node);
     this.navigation.updateTabindex();
-  }
-
-  // ── setCwd path expansion (Risk 2: setCwdToken cancellation) ────────
-
-  /**
-   * Walk from root down to `cwd`, expanding ancestors along the way.
-   * The `token` parameter cancels the operation if setCwd is called again.
-   */
-  private async expandToPath(cwd: string, token: number): Promise<void> {
-    if (!this.ready || !this.root) return;
-
-    const segments = splitPathSegments(cwd);
-    let current = this.root;
-
-    for (const segment of segments) {
-      if (token !== this.setCwdToken) return;
-      if (segment === current.path) {
-        // Even when the segment matches the current node (e.g. root "/" on
-        // initial load or setCwd("/")), we must still expand it so its
-        // children are rendered in the tree. Without this, clicking the root
-        // loads the right panel but the left tree stays collapsed.
-        if (current.state !== 'expanded') {
-          await this.expandNode(current, true);
-          if (token !== this.setCwdToken) return;
-        }
-        continue;
-      }
-
-      // If current is unavailable, we can't see its real children.
-      // Create a synthetic child for the next segment so the walk can
-      // continue. The synthetic child starts as "potentially available"
-      // and will be tried on the next iteration.
-      if (current.unavailable) {
-        // Check if a synthetic child for this segment already exists
-        let synth = current.children?.find((c) => c.path === segment) ?? null;
-        if (!synth) {
-          synth = this.createUnavailableChild(segment, current);
-          if (!current.children) current.children = [];
-          current.children.push(synth);
-          this.renderChildren(current);
-        }
-        current = synth;
-        continue;
-      }
-
-      // Try to expand current (silent, no error UI on failure).
-      if (current.state !== 'expanded') {
-        await this.expandNode(current, true);
-        if (token !== this.setCwdToken) return;
-
-        // Expansion failed and marked current as unavailable: create
-        // a synthetic child for the next segment.
-        if (current.unavailable) {
-          let synth = current.children?.find((c) => c.path === segment) ?? null;
-          if (!synth) {
-            synth = this.createUnavailableChild(segment, current);
-            if (!current.children) current.children = [];
-            current.children.push(synth);
-            this.renderChildren(current);
-          }
-          current = synth;
-          continue;
-        }
-      }
-
-      // Find the real child matching the next segment.
-      const child = current.children?.find((c) => c.path === segment);
-      if (!child) break; // path segment not found in directory
-      current = child;
-    }
-
-    if (token !== this.setCwdToken) return;
-
-    // If the final node is a synthetic child of an unavailable parent,
-    // try expanding it (the loop's post-expansion check above may have
-    // created it and skipped to the next iteration, which then
-    // short-circuited because segment === current.path).
-    if (current.state === 'collapsed' && !current.unavailable && current.parent?.unavailable) {
-      await this.expandNode(current, true);
-      if (token !== this.setCwdToken) return;
-    }
-
-    // Expand the target directory itself (not just its ancestors) so its
-    // children are immediately rendered and aria-expanded is "true".
-    // This covers initial-connection setCwd where activateNode is never
-    // called — ancestors were expanded during the loop above; the target
-    // needs this extra step.
-    if (current.state === 'collapsed' && current.type === 'directory' && !current.unavailable) {
-      await this.expandNode(current, true);
-      if (token !== this.setCwdToken) return;
-    }
-
-    this.navigation.reveal(current);
   }
 
   // ── i18n helpers ────────────────────────────────────────────────────
