@@ -3,6 +3,11 @@ import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
 import type { DownloadStreamResult } from './sftp-download';
 import type { SftpServerMessage } from '../shared/protocol';
+import {
+  parseDownloadRequest, parsePermissionMode, parseSftpPath,
+  parseSftpRequestId, parseUploadStart,
+} from './sftp-control-parser';
+import { SftpTaskScheduler } from './sftp-task-scheduler';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -12,8 +17,6 @@ interface PendingChannelOpen {
 }
 
 const MAX_QUEUED_SFTP_UPLOAD = 1024 * 1024;
-// 只读 SFTP 请求（目录列表、下载、文本读取）可并发；写入/变更仍走串行链。
-const MAX_CONCURRENT_SFTP_READS = 8;
 const CHANNEL_OPEN_TIMEOUT_MS = 15_000;
 
 export interface SftpControllerHost {
@@ -37,14 +40,15 @@ export class SftpController {
   private webSocket: WebSocket | null = null;
   private channel: SSHChannel | null = null;
   handler: SFTPHandler | null = null;
-  private taskChain: Promise<void> = Promise.resolve();
-  private concurrentReads = 0;
-  private readWaiters: Array<() => void> = [];
+  private readonly tasks: SftpTaskScheduler;
   private queuedUploadBytes = 0;
   private pendingOpen: PendingChannelOpen | null = null;
 
   constructor(host: SftpControllerHost) {
     this.host = host;
+    this.tasks = new SftpTaskScheduler({
+      sendError: (operation, message, requestId) => this.sendError(operation, message, requestId),
+    });
   }
 
   get attachUrl(): string {
@@ -113,7 +117,7 @@ export class SftpController {
     if (value.type === 'ping') { this.sendJson({ type: 'pong' }); return; }
     if (value.type === 'sftp_download_cancel') {
       try {
-        const requestId = this.requestId(value.requestId);
+        const requestId = parseSftpRequestId(value.requestId);
         if (!this.handler) throw new Error('SFTP is not initialized');
         this.handler.cancelDownload(requestId);
       } catch (error) {
@@ -122,14 +126,14 @@ export class SftpController {
       return;
     }
     const operation = typeof value.type === 'string' ? value.type.replace(/^sftp_/, '') : 'protocol';
-    const requestId = this.requestId(value.requestId, false);
+    const requestId = parseSftpRequestId(value.requestId, false);
     if (operation === 'list' || operation === 'download' || operation === 'read_text') {
       // 只读请求直接调度，避免目录树预取 / 面板加载与传输互相阻塞；
       // 数量由有界并发槽控制，错误仍在会话内转换为 sftp_error。
-      this.runConcurrentTask(operation, requestId, () => this.handleControl(value));
+      this.tasks.concurrent(operation, requestId, () => this.handleControl(value));
       return;
     }
-    await this.queueTask(operation, requestId, () => this.handleControl(value));
+    await this.tasks.queue(operation, requestId, () => this.handleControl(value));
   }
 
   /** 浏览器原生下载：直接向 Durable Object 的 HTTP 处理器返回字节流。 */
@@ -154,50 +158,27 @@ export class SftpController {
       return;
     }
     if (!this.handler) throw new Error('SFTP is not initialized');
-    const requestId = this.requestId(value.requestId);
-    if (type === 'sftp_list') return this.handler.list(requestId, this.path(value.path));
-    if (type === 'sftp_read_text') return this.handler.readText(requestId, this.path(value.path));
+    const requestId = parseSftpRequestId(value.requestId);
+    if (type === 'sftp_list') return this.handler.list(requestId, parseSftpPath(value.path));
+    if (type === 'sftp_read_text') return this.handler.readText(requestId, parseSftpPath(value.path));
     if (type === 'sftp_download') {
-      const offset = value.offset === undefined ? 0 : value.offset;
-      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid download offset');
-      const expectedSize = this.optionalNonNegativeInteger(value.expectedSize, 'download size');
-      const expectedMtime = this.optionalNonNegativeInteger(value.expectedMtime, 'download modification time');
-      return this.handler.download(requestId, this.path(value.path), offset, expectedSize, expectedMtime);
+      const { offset, expectedSize, expectedMtime } = parseDownloadRequest(value);
+      return this.handler.download(requestId, parseSftpPath(value.path), offset, expectedSize, expectedMtime);
     }
     if (type === 'sftp_upload_start') {
-      if (typeof value.size !== 'number') throw new Error('Invalid upload size');
-      if (typeof value.overwrite !== 'boolean') throw new Error('Invalid upload overwrite option');
-      const expectedMtime = value.expectedMtime;
-      if (expectedMtime !== undefined && expectedMtime !== null
-        && (typeof expectedMtime !== 'number' || !Number.isSafeInteger(expectedMtime) || expectedMtime < 0)) {
-        throw new Error('Invalid expected modification time');
-      }
-      if (value.resume !== undefined && typeof value.resume !== 'boolean') throw new Error('Invalid upload resume option');
-      if (value.uploadId !== undefined && (typeof value.uploadId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(value.uploadId))) {
-        throw new Error('Invalid upload identifier');
-      }
-      const uploadPermissions = value.permissions;
-      if (uploadPermissions !== undefined
-        && (typeof uploadPermissions !== 'number' || !Number.isSafeInteger(uploadPermissions) || uploadPermissions < 0 || uploadPermissions > 0o777)) {
-        throw new Error('Invalid upload permissions');
-      }
-      return this.handler.startUpload(requestId, this.path(value.path), value.size, value.overwrite, expectedMtime, {
-        uploadId: value.uploadId as string | undefined,
-        resume: value.resume === true,
-        permissions: uploadPermissions as number | undefined,
-      });
+      const upload = parseUploadStart(value);
+      return this.handler.startUpload(requestId, parseSftpPath(value.path), upload.size, upload.overwrite, upload.expectedMtime, upload.options);
     }
     if (type === 'sftp_upload_end') return this.handler.finishUpload(requestId);
     if (type === 'sftp_upload_cancel') return this.handler.cancelUpload(requestId);
-    if (type === 'sftp_delete') return this.handler.remove(requestId, this.path(value.path), false);
-    if (type === 'sftp_rmdir') return this.handler.remove(requestId, this.path(value.path), true);
-    if (type === 'sftp_rmtree') return this.handler.rmtree(requestId, this.path(value.path));
-    if (type === 'sftp_mkdir') return this.handler.mkdir(requestId, this.path(value.path));
-    if (type === 'sftp_mkdirp') return this.handler.mkdirp(requestId, this.path(value.path));
-    if (type === 'sftp_rename') return this.handler.rename(requestId, this.path(value.oldPath), this.path(value.newPath));
+    if (type === 'sftp_delete') return this.handler.remove(requestId, parseSftpPath(value.path), false);
+    if (type === 'sftp_rmdir') return this.handler.remove(requestId, parseSftpPath(value.path), true);
+    if (type === 'sftp_rmtree') return this.handler.rmtree(requestId, parseSftpPath(value.path));
+    if (type === 'sftp_mkdir') return this.handler.mkdir(requestId, parseSftpPath(value.path));
+    if (type === 'sftp_mkdirp') return this.handler.mkdirp(requestId, parseSftpPath(value.path));
+    if (type === 'sftp_rename') return this.handler.rename(requestId, parseSftpPath(value.oldPath), parseSftpPath(value.newPath));
     if (type === 'sftp_chmod') {
-      if (typeof value.mode !== 'number') throw new Error('Invalid permission mode');
-      return this.handler.chmod(requestId, this.path(value.path), value.mode);
+      return this.handler.chmod(requestId, parseSftpPath(value.path), parsePermissionMode(value.mode));
     }
     throw new Error('Unsupported SFTP control message');
   }
@@ -256,37 +237,6 @@ export class SftpController {
     await this.sendChannelClose(channel);
   }
 
-  private async queueTask(operation: string, requestId: string | undefined, task: () => Promise<void>): Promise<void> {
-    const run = this.taskChain.then(task);
-    const handled = run.catch((error) => {
-      this.sendError(operation, error instanceof Error ? error.message : String(error), requestId);
-    });
-    this.taskChain = handled;
-    await handled;
-  }
-
-  private runConcurrentTask(operation: string, requestId: string | undefined, task: () => Promise<void>): void {
-    void (async () => {
-      await new Promise<void>((resolve) => {
-        if (this.concurrentReads < MAX_CONCURRENT_SFTP_READS) {
-          this.concurrentReads++;
-          resolve();
-        } else {
-          this.readWaiters.push(resolve);
-        }
-      });
-      try {
-        await task();
-      } catch (error) {
-        this.sendError(operation, error instanceof Error ? error.message : String(error), requestId);
-      } finally {
-        const next = this.readWaiters.shift();
-        if (next) next();
-        else this.concurrentReads = Math.max(0, this.concurrentReads - 1);
-      }
-    })();
-  }
-
   private expirePendingOpen(expected: PendingChannelOpen): void {
     if (this.pendingOpen !== expected) return;
     this.pendingOpen = null;
@@ -316,27 +266,6 @@ export class SftpController {
     if (pending.timeout) clearTimeout(pending.timeout);
     pending.timeout = null;
     this.pendingOpen = null;
-  }
-
-  private requestId(value: unknown): string;
-  private requestId(value: unknown, required: true): string;
-  private requestId(value: unknown, required: false): string | undefined;
-  private requestId(value: unknown, required = true): string | undefined {
-    if (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value)) return value;
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
-    if (!required) return undefined;
-    throw new Error('Invalid SFTP request identifier');
-  }
-
-  private path(value: unknown): string {
-    if (typeof value !== 'string') throw new Error('Invalid remote path');
-    return value;
-  }
-
-  private optionalNonNegativeInteger(value: unknown, label: string): number | undefined {
-    if (value === undefined || value === null) return undefined;
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid ${label}`);
-    return value;
   }
 
   private sendJson(value: SftpServerMessage): void {
