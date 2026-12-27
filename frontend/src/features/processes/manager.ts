@@ -1,14 +1,9 @@
-import type {
-  NetworkSample,
-  ProcessClientMessage,
-} from '../../../../src/shared/protocol';
+import type { NetworkSample, ProcessClientMessage } from '../../../../src/shared/protocol';
 import { isProcessSnapshot } from './model';
 import { ProcessKillDialog } from './kill-dialog';
+import { ProcessConnection } from './process-connection';
 import { ProcessView, type ProcessManagerElements, type ProcessSortKey } from './process-view';
 
-// Auto-reconnect for the process monitor after an unexpected drop.
-const RECONNECT_MAX_ATTEMPTS = 3;
-const RECONNECT_DELAYS: readonly number[] = [1000, 2000, 4000];
 interface ProcessManagerOptions {
   elements: ProcessManagerElements;
   getLanguage: () => 'zh-CN' | 'en';
@@ -30,14 +25,7 @@ export class ProcessManager {
   private readonly onReconnect: ((zh: string, en: string) => void) | undefined;
   private readonly onToast: ((zh: string, en: string, kind: 'info' | 'error') => void) | undefined;
   private readonly onNetworkSample: ((samples: NetworkSample[] | null, timestamp: number) => void) | undefined;
-  private socket: WebSocket | null = null;
-  private generation = 0;
-  // Whether the process monitor should stay connected for the current SSH session. Set false
-  // when the user tears the session down (reset) so an unexpected drop is not mistaken for one.
-  private wantConnection = false;
-  private url: string | null = null;
-  private reconnectTimer: number | null = null;
-  private reconnectAttempts = 0;
+  private readonly connection: ProcessConnection;
   private readonly killDialog: ProcessKillDialog;
   private readonly view: ProcessView;
 
@@ -48,6 +36,14 @@ export class ProcessManager {
     this.onReconnect = options.onReconnect;
     this.onToast = options.onToast;
     this.onNetworkSample = options.onNetworkSample;
+    this.connection = new ProcessConnection({
+      onOpen: () => this.send({ type: 'process_start' }),
+      onMessage: (serialized) => this.handleMessage(serialized),
+      onError: () => this.showError('进程监控连接错误。', 'Process monitor connection error.'),
+      onGiveUp: () => this.showError('进程监控已意外停止。', 'Process monitor stopped unexpectedly.'),
+      onReconnectNotice: () => this.onReconnect?.('进程监控已意外停止，正在尝试自动重连…', 'Process monitor stopped unexpectedly; attempting to reconnect automatically…'),
+      setStatus: (zh, en) => this.setStatus(zh, en),
+    });
     this.killDialog = new ProcessKillDialog({
       elements: {
         dialog: this.elements.killDialog,
@@ -57,7 +53,7 @@ export class ProcessManager {
         confirmButton: this.elements.killConfirmButton,
       },
       getLanguage: this.getLanguage,
-      canSend: () => this.socket?.readyState === WebSocket.OPEN,
+      canSend: () => this.connection.isOpen(),
       send: (message) => this.send(message),
       toast: (zh, en, kind) => this.bilingualToast(zh, en, kind),
       render: () => this.view.render(),
@@ -110,58 +106,11 @@ export class ProcessManager {
   }
 
   attach(url: string): void {
-    this.wantConnection = true;
-    this.url = url;
-    this.reconnectAttempts = 0;
-    this.resetSocket();
-    const target = new URL(url, window.location.href);
-    if (target.origin !== window.location.origin || target.pathname !== '/api/processes') {
-      throw new Error('Process WebSocket must use the current origin');
-    }
-    target.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const generation = ++this.generation;
-    const socket = new WebSocket(target);
-    this.socket = socket;
-    this.setStatus('正在启动进程监控…', 'Starting process monitor…');
-    socket.addEventListener('open', () => {
-      if (!this.isCurrent(socket, generation)) return;
-      if (this.reconnectAttempts > 0) {
-        console.log(
-          `[WS-Reconnect] ${new Date().toISOString()} | Process | reconnect_success | attempt=${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS}`,
-        );
-      }
-      this.reconnectAttempts = 0;
-      this.send({ type: 'process_start' });
-    });
-    socket.addEventListener('message', (event) => {
-      if (!this.isCurrent(socket, generation) || typeof event.data !== 'string') return;
-      this.handleMessage(event.data);
-    });
-    socket.addEventListener('error', () => {
-      if (!this.isCurrent(socket, generation)) return;
-      this.showError('进程监控连接错误。', 'Process monitor connection error.');
-    });
-    socket.addEventListener('close', (event) => {
-      if (!this.isCurrent(socket, generation)) return;
-      console.log(
-        `[WS-Reconnect] ${new Date().toISOString()} | Process | disconnect | code=${event.code} | reason="${event.reason}"`,
-      );
-      this.socket = null;
-      if (event.code !== 1000 && event.code !== 1005) {
-        // Unexpected drop. Auto-reconnect unless the user intentionally tore the session down.
-        if (this.wantConnection) {
-          this.scheduleReconnect();
-        } else {
-          this.showError('进程监控已意外停止。', 'Process monitor stopped unexpectedly.');
-        }
-      }
-    });
+    this.connection.attach(url);
   }
 
   reset(): void {
-    this.wantConnection = false;
-    this.clearReconnectTimer();
-    this.resetSocket();
+    this.connection.reset();
     this.killDialog.reset();
     this.view.setSnapshot(null);
   }
@@ -222,7 +171,7 @@ export class ProcessManager {
   }
 
   private send(message: ProcessClientMessage): void {
-    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
+    this.connection.send(message);
   }
 
   private setStatus(zh: string, en: string): void {
@@ -238,75 +187,6 @@ export class ProcessManager {
     this.onError(message);
   }
 
-  private resetSocket(): void {
-    const socket = this.socket;
-    this.socket = null;
-    this.generation++;
-    if (!socket) return;
-    const stop: ProcessClientMessage = { type: 'process_stop' };
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(stop));
-    if (socket.readyState < WebSocket.CLOSING) socket.close(1000, 'Process monitor reset');
-  }
-
-  private scheduleReconnect(): void {
-    if (!this.wantConnection || !this.url || this.reconnectTimer !== null) return;
-    this.reconnectAttempts++;
-    if (this.reconnectAttempts > RECONNECT_MAX_ATTEMPTS) {
-      console.log(
-        `[WS-Reconnect] ${new Date().toISOString()} | Process | give_up | attempt=${this.reconnectAttempts - 1}/${RECONNECT_MAX_ATTEMPTS}`,
-      );
-      this.reconnectAttempts = 0;
-      this.showError('进程监控已意外停止。', 'Process monitor stopped unexpectedly.');
-      return;
-    }
-    const delayIndex = this.reconnectAttempts - 1;
-    const delay = delayIndex < RECONNECT_DELAYS.length
-      ? RECONNECT_DELAYS[delayIndex]
-      : RECONNECT_DELAYS[RECONNECT_DELAYS.length - 1];
-    console.log(
-      `[WS-Reconnect] ${new Date().toISOString()} | Process | reconnect_attempt | attempt=${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS}`,
-    );
-    if (this.reconnectAttempts === 1 && this.onReconnect) {
-      this.onReconnect('进程监控已意外停止，正在尝试自动重连…', 'Process monitor stopped unexpectedly; attempting to reconnect automatically…');
-    }
-    this.setStatus('进程监控连接已断开，正在重连…', 'Process monitor disconnected; reconnecting…');
-    const attempts = this.reconnectAttempts;
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      if (!this.wantConnection || !this.url) return;
-      try {
-        this.attach(this.url);
-      } catch {
-        console.log(
-          `[WS-Reconnect] ${new Date().toISOString()} | Process | reconnect_failed | attempt=${attempts}/${RECONNECT_MAX_ATTEMPTS}`,
-        );
-        // attach() zeroed the counter; restore so the retry chain continues
-        // where it left off instead of restarting from attempt 1.
-        if (this.wantConnection) {
-          this.reconnectAttempts = attempts;
-        }
-        this.scheduleReconnect();
-        return;
-      }
-      // Successful attach() zeros reconnectAttempts; restore so the open
-      // handler can log reconnect_success and the back-off chain continues
-      // if close fires before open confirms.
-      if (this.wantConnection) {
-        this.reconnectAttempts = attempts;
-      }
-    }, delay);
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-  }
-
-  private isCurrent(socket: WebSocket, generation: number): boolean {
-    return this.socket === socket && this.generation === generation;
-  }
 }
 
 function getElement<T extends HTMLElement>(id: string): T {
