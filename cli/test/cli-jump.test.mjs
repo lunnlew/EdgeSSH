@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -245,6 +246,83 @@ test('CA-verified host certificates connect without accept-new and are not auto-
       assert.deepEqual(stored.knownHosts ?? {}, {});
     } finally { channel.close(); client.close(); }
   }, { certificate: true });
+});
+
+test('GitHub browser login exchanges a one-time code with a local PKCE verifier', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-login-'));
+  const configPath = join(directory, 'config.json');
+  const code = 'code.jwt.token';
+  const token = 'cli.jwt.token';
+  let challenge = '';
+  let exchanged = null;
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
+    if (url.pathname === '/api/health') return json({ status: 'ok', authProvider: 'github' });
+    if (url.pathname === '/cli-auth') {
+      challenge = url.searchParams.get('challenge') ?? '';
+      const target = new URL(url.searchParams.get('redirect'));
+      target.searchParams.set('state', url.searchParams.get('state'));
+      target.searchParams.set('code', code);
+      response.writeHead(302, { location: target.toString() });
+      response.end();
+      return;
+    }
+    if (url.pathname === '/api/cli-token' && request.method === 'POST') {
+      let body = '';
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        exchanged = JSON.parse(body);
+        assert.equal(exchanged.code, code);
+        assert.equal(exchanged.verifier.length, 43);
+        assert.equal(createHash('sha256').update(exchanged.verifier).digest('base64url'), challenge);
+        json({ token, username: 'lunnlew', expiresIn: 2592000 });
+      });
+      return;
+    }
+    if (url.pathname === '/api/auth/me') {
+      assert.equal(request.headers.authorization, `Bearer ${token}`);
+      return json({ provider: 'github', account: { id: 'admin', username: 'lunnlew' } });
+    }
+    response.writeHead(404); response.end();
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../bin.mjs', import.meta.url)), '--url', origin, 'login'], {
+    env: { ...process.env, EDGESSH_CONFIG: configPath },
+  });
+  let stdout = '', stderr = '';
+  let openUrl;
+  const opened = new Promise((resolve, reject) => {
+    openUrl = resolve;
+    const timer = setTimeout(() => reject(new Error('CLI did not print a login URL')), 10_000);
+    child.stderr.on('data', value => {
+      stderr += value;
+      const match = /https?:\/\/\S*\/cli-auth\?\S+/.exec(stderr);
+      if (match) { clearTimeout(timer); openUrl(match[0]); }
+    });
+  });
+  child.stdout.on('data', value => { stdout += value; });
+  try {
+    const authUrl = await opened;
+    const authorization = new URL(authUrl);
+    assert.equal(authorization.pathname, '/cli-auth');
+    assert.ok(/^[A-Za-z0-9_-]{43}$/.test(authorization.searchParams.get('challenge')));
+    const callback = await fetch(authUrl);
+    assert.equal(callback.status, 200);
+    const [exitCode] = await once(child, 'close');
+    assert.equal(exitCode, 0, stderr);
+    assert.equal(JSON.parse(stdout).account.username, 'lunnlew');
+    assert.equal(exchanged?.verifier.length, 43);
+    assert.ok(!stderr.includes(token));
+    const stored = JSON.parse(await readFile(configPath, 'utf8'));
+    assert.equal(stored.tokens[origin], token);
+  } finally {
+    child.kill();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('GitHub login --token persists the token and status reads it back', async () => {

@@ -18,7 +18,7 @@ edgessh hosts
 
 这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。
 
-GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...`；管理员在已登录的浏览器完成授权后，回环回调收到 CLI 专属 JWT（独立签名用途，30 天有效，退出登录即随工作区 `authRevision` 一并撤销）。令牌保存在 CLI 配置（0600），不会打印到标准输出。非交互环境可在浏览器打开 `${origin}/api/cli-token` 获取令牌后执行 `edgessh login --url <site> --token <JWT>`，或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向与随机 `state`，不开放任意跳转。
+GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换 CLI 专属 JWT（独立签名用途，30 天有效，退出登录即随工作区 `authRevision` 一并撤销）。令牌保存在 CLI 配置（0600），不会打印到标准输出。非交互环境可在浏览器打开 `${origin}/api/cli-token` 获取令牌后执行 `edgessh login --url <site> --token <JWT>`，或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌。
 
 令牌到期时命令直接报错，用户重新执行 `edgessh login`。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
 

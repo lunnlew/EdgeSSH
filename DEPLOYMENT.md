@@ -301,7 +301,7 @@ remote = true
 
 CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh 与多跳 ProxyJump 主机均可直接执行 `exec` / `connect` / `ls` / `get` / `put`。
 
-- **GitHub OAuth 模式**：`/api/health` 返回 `authProvider: "github"`；`GET /api/cli-token` 由已登录浏览器签发 30 天有效的 CLI 专属 JWT（与 Cookie 会话 audience 隔离，随退出提升 `authRevision` 一并撤销）。`edgessh login` 通过 `/cli-auth?redirect=http://127.0.0.1:<port>/callback&state=...` 在本机回环接收令牌，仅允许 `127.0.0.1` / `localhost` 回调与随机 state；非交互环境可用 `edgessh login --token <JWT>` 或 `EDGESSH_TOKEN`。
+- **GitHub OAuth 模式**：`/api/health` 返回 `authProvider: "github"`；`GET /api/cli-token` 由已登录浏览器签发 30 天有效的 CLI 专属 JWT（与 Cookie 会话 audience 隔离，随退出提升 `authRevision` 一并撤销）。`edgessh login` 通过 `/cli-auth?redirect=http://127.0.0.1:<port>/callback&state=...&challenge=...` 在本机回环接收 60 秒一次性授权码，再用本地 PKCE verifier `POST /api/cli-token` 兑换令牌；仅允许 `127.0.0.1` / `localhost` 回调与随机 state，避免长效令牌出现在 URL。非交互环境可用 `edgessh login --token <JWT>` 或 `EDGESSH_TOKEN`。
 - **Cloudflare Access 模式**：沿用 `cloudflared access login` / `token` 与既有 Access 请求头，CLI 不变。
 - **ProxyJump**：CLI 读取 `host.jump` 链并逐跳调用 `/api/hosts/{id}/jump-credentials?hop=N`（第一跳不带查询参数），在 connect 报文携带嵌套 `jump`；每跳与目标主机密钥按 `hop` / 1 起始 `hopIndex` 分别确认与固化，第一跳指纹写入 `${origin}|jump|${host}:${port}`，后续写入 `${origin}|jump2|...`、`jump3` 等（`--jump-fingerprint` 可显式固定第一跳指纹；后续跳使用已保存指纹、主机证书或 `--accept-new`）。
 

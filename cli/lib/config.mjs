@@ -1,10 +1,10 @@
 import { mkdir, readFile, writeFile, rename, rm, chmod } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cliError, usageError, withErrorKind } from './errors.mjs';
+import { cliError, hasErrorKind, usageError, withErrorKind } from './errors.mjs';
 
 export function siteOrigin(value) {
   let url;
@@ -95,38 +95,60 @@ export async function authFor(origin, signal) {
   if (authProvider === 'github') return { provider: 'github', mode: 'bearer', token: await cliToken(origin) };
   return { provider: 'cloudflare', mode: 'access', token: await accessToken(origin, signal) };
 }
-// GitHub OAuth 模式：在本机回环端口接收管理员浏览器授权后签发的 CLI 令牌，令牌不经过任何第三方服务。
+// GitHub OAuth 模式：在本机回环端口接收管理员浏览器授权下发的一次性授权码，
+// 再用本地 PKCE verifier 兑换 CLI 令牌；长效令牌不经过 URL 或第三方服务。
 export async function githubBrowserLogin(origin, signal, timeout = 300_000) {
   const state = randomBytes(24).toString('base64url');
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
   let settled = false;
   let resolveToken, rejectToken;
   const result = new Promise((resolve, reject) => { resolveToken = resolve; rejectToken = reject; });
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
     if (url.pathname !== '/callback' || url.searchParams.get('state') !== state) {
       response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       response.end('Invalid CLI login callback');
       return;
     }
+    const code = url.searchParams.get('code') ?? '';
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(code)) {
+      response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      response.end('Invalid CLI login callback');
+      finish(cliError('auth', 'CLI 登录未返回有效授权码'));
+      return;
+    }
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end('<h1>EdgeSSH CLI 登录完成</h1><p>可以关闭此页面，回到终端继续操作。</p>');
-    finish(url.searchParams.get('token') ?? '');
+    try {
+      const exchanged = await fetch(`${origin}/api/cli-token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, verifier }),
+        signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15_000)]),
+      });
+      if (!exchanged.ok) throw cliError('auth', 'CLI 登录换取令牌失败，请在终端重新运行 edgessh login');
+      const value = await exchanged.json();
+      finish(null, jwtToken(value?.token, 'CLI 登录未返回有效令牌'));
+    } catch (error) {
+      finish(hasErrorKind(error) ? error : cliError('auth', 'CLI 登录换取令牌失败，请在终端重新运行 edgessh login'));
+    }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const redirect = `http://127.0.0.1:${server.address().port}/callback`;
-  const authUrl = `${origin}/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${encodeURIComponent(state)}`;
-  const finish = (token) => {
+  const authUrl = `${origin}/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${encodeURIComponent(state)}&challenge=${encodeURIComponent(challenge)}`;
+  const finish = (error, token) => {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     server.closeAllConnections?.();
     server.close();
-    if (token) resolveToken(token);
-    else rejectToken(cliError('auth', 'CLI 登录已取消或超时'));
+    if (error) rejectToken(error);
+    else resolveToken(token);
   };
-  const onAbort = () => finish('');
-  const timer = setTimeout(() => finish(''), timeout);
+  const onAbort = () => finish(cliError('auth', 'CLI 登录已取消或超时'));
+  const timer = setTimeout(() => finish(cliError('auth', 'CLI 登录已取消或超时')), timeout);
   signal?.addEventListener('abort', onAbort, { once: true });
   process.stderr.write(`在已登录 ${origin} 的浏览器中打开：\n${authUrl}\n`);
   if (process.platform !== 'win32') {
@@ -135,5 +157,5 @@ export async function githubBrowserLogin(origin, signal, timeout = 300_000) {
     child.unref();
   }
   try { return jwtToken(await result, 'CLI 登录未返回有效令牌'); }
-  finally { finish(''); }
+  finally { finish(cliError('auth', 'CLI 登录已取消或超时')); }
 }

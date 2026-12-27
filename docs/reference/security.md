@@ -40,7 +40,7 @@ Cloudflare 模式不信任单独的邮箱请求头。Worker 使用 `jose` 验证
 
 GitHub 模式使用随机 state 与 PKCE S256，向 GitHub 核验当前用户，匹配部署时解析的管理员数字 ID，再签发 Secure/HttpOnly/SameSite=Lax Cookie（30 天）。会话校验签名、issuer、audience、有效期与管理员 ID；不信任 Access Cookie，也不保存 GitHub access token。Cloudflare 模式不接受 GitHub 会话。
 
-CLI 使用与浏览器 Cookie  audience 隔离的 `cli-session` JWT（30 天），同样绑定管理员 ID 与 `authRevision`。`GET /api/cli-token` 仅服务已登录浏览器；`GET /cli-auth` 仅允许随机 `state` 与 `127.0.0.1` / `localhost` 回环回调。网页退出会提升 `authRevision`，同时撤销浏览器与 CLI 会话。
+CLI 使用与浏览器 Cookie audience 隔离的 `cli-session` JWT（30 天），同样绑定管理员 ID 与 `authRevision`。`GET /api/cli-token` 仅服务已登录浏览器；`GET /cli-auth` 仅允许随机 `state`、S256 `challenge` 与 `127.0.0.1` / `localhost` 回环回调，回环地址只收到 60 秒有效的一次性授权码而非长效令牌。CLI 用本地 PKCE verifier `POST /api/cli-token` 兑换令牌，授权码哈希记入 D1 `cli_auth_codes` 防止重复兑换，因此浏览器历史、代理日志或 Referer 中的授权码不能单独换得令牌。网页退出会提升 `authRevision`，同时撤销浏览器与 CLI 会话。
 
 会话是无服务端存储的签名 Cookie。退出清除当前浏览器 Cookie；若 Cookie 被窃取，单次退出不会远程吊销副本，它会在到期后失效。请保护浏览器和部署凭据。
 

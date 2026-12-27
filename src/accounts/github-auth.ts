@@ -1,6 +1,6 @@
 import { base64url, jwtVerify, SignJWT, type JWTPayload } from 'jose';
 import type { Env } from '../types.ts';
-import { APIError, apiFailure, json } from './http.ts';
+import { APIError, apiFailure, json, readJSON } from './http.ts';
 import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { workspaceState } from './workspace.ts';
@@ -12,6 +12,8 @@ const flowCookie = '__Host-edgessh-oauth';
 // Cookie 与签名令牌共用 30 天期限，避免浏览器仍保留 Cookie 时服务端已判定过期。
 const sessionSeconds = 30 * 24 * 60 * 60;
 const flowSeconds = 10 * 60;
+// 回环回调只携带短时授权码，CLI 在本地用 verifier 兑换长效令牌，避免令牌进入浏览器历史与日志。
+const cliCodeSeconds = 60;
 const encoder = new TextEncoder();
 type GitHubConfig = Env & Required<Pick<Env, 'APP_ORIGIN' | 'GH_CLIENT_ID' | 'GH_CLIENT_SECRET' | 'GH_ADMIN_ID'>>;
 
@@ -50,6 +52,10 @@ async function sign(env: GitHubConfig, purpose: string, payload: JWTPayload, sec
   return new SignJWT(payload).setProtectedHeader({ alg: 'HS256' }).setIssuer(env.APP_ORIGIN)
     .setAudience(audience(env, purpose)).setIssuedAt().setExpirationTime(`${seconds}s`)
     .sign(await signingKey(env.ENCRYPTION_KEY));
+}
+
+async function sha256Base64url(value: string): Promise<string> {
+  return base64url.encode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))));
 }
 
 async function verify(env: GitHubConfig, purpose: string, token: string): Promise<JWTPayload> {
@@ -174,7 +180,7 @@ export async function cliTokenResponse(request: Request, env: Env): Promise<Resp
   return json({ token, username: identity.username, expiresIn: sessionSeconds });
 }
 
-// 浏览器授权页：只允许把一次性 CLI 令牌回传到本机回环回调地址，避免开放重定向。
+// 浏览器授权页：只允许把短时一次性 CLI 授权码回传到本机回环回调地址，避免开放重定向。
 export async function cliAuthPage(request: Request, env: Env): Promise<Response> {
   const settings = config(env);
   if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
@@ -184,23 +190,63 @@ export async function cliAuthPage(request: Request, env: Env): Promise<Response>
   const identity = await githubAccount(request, env, workspace.authRevision);
   const redirect = url.searchParams.get('redirect') ?? '';
   const state = url.searchParams.get('state') ?? '';
+  const challenge = url.searchParams.get('challenge') ?? '';
   const match = /^http:\/\/(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})\/callback$/.exec(redirect);
-  if (!match || Number(match[1]) > 65535 || !/^[A-Za-z0-9_-]{16,128}$/.test(state)) {
+  if (!match || Number(match[1]) > 65535 || !/^[A-Za-z0-9_-]{16,128}$/.test(state)
+    || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
     return secureResponse(new Response('<h1>CLI 授权链接无效</h1><p>请在终端重新运行 edgessh login 获取新链接。</p>', {
       status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
     }));
   }
-  const token = await sign(settings, 'cli-session', {
-    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision,
-  }, sessionSeconds);
-  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
+  const code = await sign(settings, 'cli-code', {
+    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision, challenge,
+  }, cliCodeSeconds);
   const target = new URL(redirect);
   target.searchParams.set('state', state);
-  target.searchParams.set('token', token);
+  target.searchParams.set('code', code);
   return secureResponse(new Response(null, {
     status: 302,
     headers: { Location: target.toString(), 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
   }));
+}
+
+// CLI 用回环回调收到的一次性授权码与本地 PKCE verifier 兑换 CLI 令牌。
+export async function cliTokenExchange(request: Request, env: Env): Promise<Response> {
+  const settings = config(env);
+  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
+  if (new URL(request.url).origin !== settings.APP_ORIGIN) throw new APIError('请从配置的正式入口登录。', 400);
+  const body = await readJSON(request, 4 * 1024);
+  const code = body.code;
+  const verifier = body.verifier;
+  if (typeof code !== 'string' || typeof verifier !== 'string'
+    || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(code)
+    || !/^[A-Za-z0-9_-]{43}$/.test(verifier)) {
+    throw new APIError('CLI 授权请求无效，请重新运行 edgessh login。', 400);
+  }
+  const workspace = await workspaceState(env);
+  if (workspace.authProvider !== 'github') throw new APIError('当前未启用 GitHub 登录。', 503);
+  let payload: JWTPayload;
+  try { payload = await verify(settings, 'cli-code', code); }
+  catch { throw new APIError('CLI 授权码无效或已过期，请重新运行 edgessh login。', 401); }
+  if (payload.sub !== settings.GH_ADMIN_ID || typeof payload.username !== 'string'
+    || payload.revision !== workspace.authRevision || typeof payload.challenge !== 'string') {
+    throw new APIError('CLI 授权已失效，请重新运行 edgessh login。', 401);
+  }
+  if (payload.challenge !== await sha256Base64url(verifier)) {
+    throw new APIError('CLI 授权校验失败，请重新运行 edgessh login。', 401);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const codeHash = await sha256Base64url(code);
+  await env.DB.prepare('DELETE FROM cli_auth_codes WHERE expires_at <= ?').bind(now).run();
+  const stored = await env.DB.prepare(
+    'INSERT OR IGNORE INTO cli_auth_codes (code_hash, account_id, expires_at) VALUES (?, ?, ?)',
+  ).bind(codeHash, workspace.accountId, now + cliCodeSeconds).run();
+  if (stored.meta.changes !== 1) throw new APIError('CLI 授权码已使用，请重新运行 edgessh login。', 401);
+  const token = await sign(settings, 'cli-session', {
+    sub: String(settings.GH_ADMIN_ID), username: payload.username, revision: workspace.authRevision,
+  }, sessionSeconds);
+  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
+  return json({ token, username: payload.username, expiresIn: sessionSeconds });
 }
 
 export function clearGithubCookies(response: Response): Response {

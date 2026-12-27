@@ -43,7 +43,7 @@ edgessh login --url https://ssh.example.com
 edgessh hosts
 ```
 
-- **GitHub OAuth 模式**：`login` 自动识别 `/api/health` 的 `authProvider: "github"`，打开本机浏览器完成 GitHub 授权，再经 `/cli-auth` 仅回调 `http://127.0.0.1:<随机端口>/callback`（带随机 `state`）签发 30 天有效的 CLI 专属 JWT，按站点 origin 保存在本地配置中。无需 Service Token、Access Bypass 或 cloudflared。非交互环境可由已登录浏览器访问 `/api/cli-token` 获取令牌，再执行 `edgessh login --url ... --token <JWT>` 或设置环境变量 `EDGESSH_TOKEN`。
+- **GitHub OAuth 模式**：`login` 自动识别 `/api/health` 的 `authProvider: "github"`，打开本机浏览器完成 GitHub 授权，再经 `/cli-auth` 仅回调 `http://127.0.0.1:<随机端口>/callback`（带随机 `state` 与 PKCE `challenge`）下发 60 秒有效的一次性授权码；CLI 用本地 verifier 通过 `POST /api/cli-token` 兑换 30 天有效的 CLI 专属 JWT，按站点 origin 保存在本地配置中。无需 Service Token、Access Bypass 或 cloudflared。非交互环境可由已登录浏览器访问 `/api/cli-token` 获取令牌，再执行 `edgessh login --url ... --token <JWT>` 或设置环境变量 `EDGESSH_TOKEN`。
 - **Cloudflare Access 模式**：`login` 调用 `cloudflared access login`，打开系统默认浏览器。用户完成与网页相同的 Access 验证后，cloudflared 接收并缓存应用令牌。浏览器已有登录状态不等于 CLI 已认证，仍需执行这一步。
 
 后续普通命令使用缓存令牌，不弹浏览器、不自动重新登录、不自动重试远端命令；`get/put` 的文件传输在连接中断时自动重连续传（见[大文件上传](#大文件上传)）。认证过期时由用户重新执行 `login`。不要把浏览器 Cookie、CLI 令牌或 Access 令牌贴进 Agent 对话。

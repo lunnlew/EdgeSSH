@@ -31,6 +31,7 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
     access_admin_email: 'admin@example.com',
     ...overrides,
   };
+  const cliCodes = new Map<string, number>();
   const DB = {
     prepare(sql: string) {
       let params: unknown[] = [];
@@ -39,7 +40,12 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
         async first<T>() { return { ...state } as T; },
         async run() {
           let changes = 0;
-          if (sql.includes('UPDATE workspace_state')
+          if (sql.startsWith('DELETE FROM cli_auth_codes')) {
+            for (const [hash, expires] of cliCodes) if (expires <= (params[0] as number)) cliCodes.delete(hash);
+          } else if (sql.startsWith('INSERT OR IGNORE INTO cli_auth_codes')) {
+            const hash = params[0] as string;
+            if (!cliCodes.has(hash)) { cliCodes.set(hash, params[2] as number); changes = 1; }
+          } else if (sql.includes('UPDATE workspace_state')
             && params[1] === state.auth_provider && params[2] === state.auth_revision) {
             state.auth_revision++;
             state.access_not_before = params[0] as number;
@@ -51,7 +57,7 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
       return statement;
     },
   } as unknown as D1Database;
-  return { env: { ...baseEnv, DB } as Env, state };
+  return { env: { ...baseEnv, DB } as Env, state, cliCodes };
 }
 
 const shared = environment();
@@ -360,22 +366,48 @@ test('CLI token authenticates Bearer requests and is revoked with workspace sess
   await assert.rejects(currentAccount(request('/api/auth/me', '', bearer), runtime.env), /CLI 登录已过期/);
 });
 
-test('CLI browser authorization only redirects to a loopback callback with valid state', async () => {
+test('CLI browser authorization only redirects a one-time code to a loopback callback', async () => {
   const runtime = environment();
   const { cookie } = await login(runtime.env);
   const state = 'a'.repeat(32);
+  const verifier = base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
+  const challenge = base64url.encode(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
   const redirect = 'http://127.0.0.1:54321/callback';
-  const response = await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${state}`, cookie), runtime.env);
+  const authLink = (linkState = state, codeChallenge = challenge) =>
+    `/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${linkState}&challenge=${encodeURIComponent(codeChallenge)}`;
+  const exchange = async (code: string, codeVerifier = verifier) => {
+    try {
+      return await authRoute(new Request(`${origin}/api/cli-token`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, verifier: codeVerifier }),
+      }), runtime.env);
+    } catch (error) { return apiFailure(error); }
+  };
+  const response = await authRoute(request(authLink(), cookie), runtime.env);
   assert.equal(response?.status, 302);
   const location = new URL(response!.headers.get('Location')!);
   assert.equal(location.origin, 'http://127.0.0.1:54321');
   assert.equal(location.pathname, '/callback');
   assert.equal(location.searchParams.get('state'), state);
-  assert.equal((await currentAccount(request('/api/auth/me', '', { Authorization: `Bearer ${location.searchParams.get('token')}` }), runtime.env)).username, 'administrator');
+  assert.equal(location.searchParams.get('token'), null);
+  const code = location.searchParams.get('code')!;
+  // 授权码先校验 PKCE verifier，再在 D1 记录一次性使用。
+  const wrongVerifier = base64url.encode(crypto.getRandomValues(new Uint8Array(32)));
+  assert.equal((await exchange(code, wrongVerifier))?.status, 401);
+  const exchanged = await exchange(code);
+  assert.equal(exchanged?.status, 200);
+  const { token, username } = await exchanged!.json();
+  assert.equal(username, 'administrator');
+  assert.equal((await currentAccount(request('/api/auth/me', '', { Authorization: `Bearer ${token}` }), runtime.env)).username, 'administrator');
+  assert.equal((await exchange(code))?.status, 401);
+  // 授权码与 CLI/浏览器会话用途隔离，不能当作 Bearer 令牌。
+  await assert.rejects(currentAccount(request('/api/auth/me', '', { Authorization: `Bearer ${code}` }), runtime.env), /CLI 登录已过期/);
   for (const bad of [`https://evil.example.com/callback`, `http://127.0.0.1:54321/other`, `http://127.0.0.1:70000/callback`]) {
-    const rejected = await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(bad)}&state=${state}`, cookie), runtime.env);
+    const rejected = await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(bad)}&state=${state}&challenge=${challenge}`, cookie), runtime.env);
     assert.equal(rejected?.status, 400);
   }
-  assert.equal((await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=short`, cookie), runtime.env))?.status, 400);
-  await assert.rejects(authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${state}`), runtime.env), /请先使用 GitHub 登录/);
+  assert.equal((await authRoute(request(authLink('short'), cookie), runtime.env))?.status, 400);
+  assert.equal((await authRoute(request(authLink(state, 'a'.repeat(42)), cookie), runtime.env))?.status, 400);
+  assert.equal((await authRoute(request(`/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${state}`, cookie), runtime.env))?.status, 400);
+  await assert.rejects(authRoute(request(authLink()), runtime.env), /请先使用 GitHub 登录/);
 });
