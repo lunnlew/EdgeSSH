@@ -3,19 +3,10 @@ import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
 import './page.css';
 import { forwardPageTemplate } from './view';
+import { ForwardRuleController, type ForwardRule } from './rules-controller';
 
 const FORWARD_SESSION_STORAGE_KEY = 'edgessh.forwarding-session';
-const FORWARD_RULE_SESSION_KEY = 'edgessh.forwarding-rule';
 const FORWARD_RETENTION_MS = 8 * 60 * 1000;
-
-interface ForwardRule {
-  id: string;
-  name: string;
-  hostId: string;
-  port: number;
-  mode: 'trusted' | 'isolated';
-  updatedAt: number;
-}
 
 interface ForwardingStatus {
   active: boolean;
@@ -47,14 +38,8 @@ export class ForwardPage {
   private readonly ruleDialog: HTMLDialogElement;
   private readonly ruleForm: HTMLFormElement;
   private readonly trust: HTMLInputElement;
-  private rules: ForwardRule[] = [];
-  private rulesLoading = false;
-  private rulesError = '';
-  private ruleGeneration = 0;
+  private readonly rulesController: ForwardRuleController;
   private activeMode: 'trusted' | 'isolated' = 'trusted';
-  private selectedRuleId?: string;
-  private editingRuleId?: string;
-  private savingRule = false;
   private previewAvailable = false;
   private pendingKey?: { socket: WebSocket; fingerprint: string };
 
@@ -67,6 +52,21 @@ export class ForwardPage {
     this.trust = this.get('[name="trusted"]');
     this.ruleDialog = this.get('.forward-rule-dialog');
     this.ruleForm = this.ruleDialog.querySelector('form')!;
+    this.rulesController = new ForwardRuleController({
+      root: this.root,
+      select: this.select,
+      port: this.port,
+      trust: this.trust,
+      dialog: this.ruleDialog,
+      form: this.ruleForm,
+      hosts: () => this.hosts,
+      activeMode: () => this.activeMode,
+      isLocked: () => this.busy || this.ready,
+      hasSession: () => Boolean(this.sessionId),
+      message: (text) => this.message(text),
+      render: () => this.render(),
+      revealConnection: () => this.get('[data-connection]').scrollIntoView({ behavior: 'smooth', block: 'nearest' }),
+    });
     this.startButton = this.get('[type="submit"]');
     this.stopButton = this.get('[data-stop]');
     this.openButton = this.get('[data-open]');
@@ -74,12 +74,9 @@ export class ForwardPage {
     this.root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((button) => button.addEventListener('click', () => {
       if (this.busy || this.ready) return;
       this.activeMode = button.dataset.mode as 'trusted' | 'isolated';
-      this.selectedRuleId = undefined; this.trust.checked = false; this.render();
+      this.rulesController.clearSelection(); this.trust.checked = false; this.render();
     }));
-    this.get('[data-new-rule]').addEventListener('click', () => this.openRuleEditor());
-    this.get('[data-cancel-rule]').addEventListener('click', () => this.ruleDialog.close());
-    this.ruleDialog.addEventListener('cancel', (event) => { if (this.savingRule) event.preventDefault(); });
-    this.ruleForm.addEventListener('submit', (event) => { event.preventDefault(); void this.saveRule(); });
+    this.rulesController.bind();
     this.trust.addEventListener('change', () => this.render());
     this.get('[data-key-accept]').addEventListener('click', () => {
       const pending = this.pendingKey;
@@ -98,8 +95,7 @@ export class ForwardPage {
     });
     window.addEventListener('pagehide', () => this.suspend());
     window.addEventListener('auth-required', () => {
-      this.ruleGeneration++; this.rules = []; this.rulesError = ''; this.selectedRuleId = undefined;
-      this.ruleDialog.close(); this.stop();
+      this.rulesController.reset(); this.stop();
     });
   }
 
@@ -124,7 +120,7 @@ export class ForwardPage {
 
   show(): void {
     this.root.hidden = false; this.get('h1').focus();
-    void this.loadRules();
+    void this.rulesController.load();
     void api<{ previewAvailable: boolean }>('/api/forwarding').then((config) => {
       this.previewAvailable = config.previewAvailable === true; this.render();
     }).catch(() => { this.previewAvailable = false; this.render(); });
@@ -139,7 +135,7 @@ export class ForwardPage {
 
   private render(): void {
     const isolated = this.activeMode === 'isolated';
-    const selected = this.rules.find((rule) => rule.id === this.selectedRuleId);
+    const selected = this.rulesController.selectedRule();
     const host = this.hosts.find((item) => item.id === selected?.hostId);
     const connection = this.get('[data-connection]');
     connection.hidden = !selected && !this.ready && !this.busy;
@@ -148,7 +144,7 @@ export class ForwardPage {
     this.get('[data-selected-target]').textContent = selected
       ? `${host?.name ?? '主机已删除'}${selectedHops ? `（经 ${selectedHops} 跳）` : ''} · ${host?.host ?? '无法连接'} → 127.0.0.1:${selected.port}`
       : `127.0.0.1:${this.port.value}`;
-    this.get('[data-new-rule]').toggleAttribute('disabled', this.busy || this.ready || this.rulesLoading);
+    this.get('[data-new-rule]').toggleAttribute('disabled', this.busy || this.ready || this.rulesController.loading);
     const switcher = this.get<HTMLElement>('.forward-switch');
     switcher.dataset.activeMode = this.activeMode;
     this.root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((button) => {
@@ -169,109 +165,7 @@ export class ForwardPage {
     this.stopButton.disabled = !this.busy && !this.ready;
     this.openButton.hidden = !this.ready;
     this.openButton.disabled = this.busy;
-    this.renderRules();
-  }
-
-  private renderRules(): void {
-    const list = this.get('[data-rules]');
-    list.replaceChildren();
-    const rules = this.rules.filter((rule) => rule.mode === this.activeMode);
-    this.get('[data-rule-count]').textContent = `${rules.length} 条规则 · 云端加密保存`;
-    this.get('[data-rule-message]').textContent = this.rulesLoading ? '正在加载规则…' : this.rulesError;
-    if (this.rulesLoading || this.rulesError) return;
-    if (!rules.length) {
-      const empty = document.createElement('div'); empty.className = 'forward-empty';
-      empty.innerHTML = '<strong>这里还没有转发规则</strong><p>点击右上角新建，选择主机并保存网站端口。</p>';
-      list.append(empty); return;
-    }
-    for (const rule of rules) {
-      const host = this.hosts.find((item) => item.id === rule.hostId);
-      const card = document.createElement('article');
-      card.className = `forward-rule${this.selectedRuleId === rule.id ? ' selected' : ''}`;
-      const choose = document.createElement('button'); choose.type = 'button'; choose.className = 'forward-rule-select';
-      choose.setAttribute('aria-label', `选择规则 ${rule.name}`);
-      choose.setAttribute('aria-pressed', String(this.selectedRuleId === rule.id));
-      choose.disabled = this.busy || this.ready || !host;
-      const symbol = document.createElement('span'); symbol.className = 'forward-rule-symbol'; symbol.textContent = rule.name.slice(0, 1).toUpperCase();
-      const copy = document.createElement('span'); copy.className = 'forward-rule-copy';
-      const name = document.createElement('strong'); name.textContent = rule.name;
-      const ruleHops = jumpHopCount(host?.jump);
-      const target = document.createElement('small'); target.textContent = host
-        ? `${host.name}${ruleHops ? `（经 ${ruleHops} 跳）` : ''} · ${host.host} → 127.0.0.1:${rule.port}` : '主机已删除 · 编辑规则以重新选择主机';
-      copy.append(name, target); choose.append(symbol, copy);
-      choose.addEventListener('click', () => {
-        this.selectedRuleId = rule.id; this.select.value = rule.hostId; this.port.value = String(rule.port);
-        this.trust.checked = false; this.message('未连接 · 核对规则后点击连接'); this.render();
-        this.get('[data-connection]').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      });
-      const actions = document.createElement('div'); actions.className = 'forward-rule-actions';
-      const edit = document.createElement('button'); edit.type = 'button'; edit.textContent = '编辑'; edit.setAttribute('aria-label', `编辑规则 ${rule.name}`);
-      edit.disabled = this.busy || this.ready; edit.addEventListener('click', () => this.openRuleEditor(rule));
-      const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '删除'; remove.setAttribute('aria-label', `删除规则 ${rule.name}`);
-      remove.disabled = this.busy || this.ready; remove.addEventListener('click', () => void this.removeRule(rule));
-      actions.append(edit, remove); card.append(choose, actions); list.append(card);
-    }
-  }
-
-  private async loadRules(): Promise<void> {
-    const generation = ++this.ruleGeneration;
-    this.rulesLoading = true; this.rulesError = ''; this.render();
-    try {
-      const { rules } = await api<{ rules: ForwardRule[] }>('/api/forward-rules');
-      if (generation !== this.ruleGeneration) return;
-      this.rules = rules;
-      if (!this.selectedRuleId && this.sessionId) this.selectedRuleId = localStorage.getItem(FORWARD_RULE_SESSION_KEY) ?? undefined;
-    } catch (error) {
-      if (generation === this.ruleGeneration) this.rulesError = error instanceof Error ? error.message : '规则加载失败，请重试。';
-    } finally {
-      if (generation === this.ruleGeneration) { this.rulesLoading = false; this.render(); }
-    }
-  }
-
-  private openRuleEditor(rule?: ForwardRule): void {
-    if (this.busy || this.ready || this.rulesLoading) return;
-    this.editingRuleId = rule?.id;
-    this.ruleForm.reset();
-    this.ruleForm.querySelector<HTMLInputElement>('[name="name"]')!.value = rule?.name ?? '';
-    this.select.value = rule?.hostId ?? '';
-    this.port.value = String(rule?.port ?? 8080);
-    this.get('#forward-rule-title').textContent = rule ? '编辑转发规则' : '新建转发规则';
-    this.get('[data-rule-error]').hidden = true;
-    this.ruleDialog.showModal();
-    this.ruleForm.querySelector<HTMLInputElement>('[name="name"]')!.focus();
-  }
-
-  private async saveRule(): Promise<void> {
-    if (this.savingRule || !this.ruleForm.reportValidity()) return;
-    this.savingRule = true;
-    const save = this.ruleForm.querySelector<HTMLButtonElement>('[type="submit"]')!;
-    save.disabled = true;
-    const error = this.get('[data-rule-error]'); error.hidden = true;
-    try {
-      const { rule } = await api<{ rule: ForwardRule }>(this.editingRuleId ? `/api/forward-rules/${this.editingRuleId}` : '/api/forward-rules',
-        this.editingRuleId ? 'PUT' : 'POST', {
-          name: this.ruleForm.querySelector<HTMLInputElement>('[name="name"]')!.value.trim(),
-          hostId: this.select.value, port: Number(this.port.value), mode: this.activeMode,
-        });
-      this.rules = [rule, ...this.rules.filter((item) => item.id !== rule.id)];
-      this.selectedRuleId = rule.id;
-      this.message('规则已保存 · 核对后点击连接');
-      this.ruleDialog.close(); this.render();
-    } catch (cause) {
-      error.textContent = cause instanceof Error ? cause.message : '规则保存失败，请重试。'; error.hidden = false;
-    } finally { this.savingRule = false; save.disabled = false; }
-  }
-
-  private async removeRule(rule: ForwardRule): Promise<void> {
-    if (!confirm(`删除转发规则「${rule.name}」？`)) return;
-    try {
-      await api(`/api/forward-rules/${rule.id}`, 'DELETE');
-      this.rules = this.rules.filter((item) => item.id !== rule.id);
-      if (this.selectedRuleId === rule.id) this.selectedRuleId = undefined;
-      this.render();
-    } catch (cause) {
-      this.rulesError = cause instanceof Error ? cause.message : '删除失败，请重试。'; this.render();
-    }
+    this.rulesController.renderList();
   }
 
   private reservePopup(): void {
@@ -287,7 +181,7 @@ export class ForwardPage {
   private async start(): Promise<void> {
     if (this.busy || this.ready) return;
     if (this.activeMode === 'trusted' ? !this.trust.checked : !this.previewAvailable) return;
-    const rule = this.rules.find((item) => item.id === this.selectedRuleId && item.mode === this.activeMode);
+    const rule = this.rulesController.selectedRuleForMode(this.activeMode);
     if (!rule) return;
     const host = this.hosts.find((item) => item.id === rule.hostId);
     if (!host) { this.message('请先选择一台已保存的主机。'); return; }
@@ -420,7 +314,7 @@ export class ForwardPage {
     this.socket?.close(); this.socket = undefined;
     this.sessionId = undefined; this.busy = false; this.ready = false;
     localStorage.removeItem(FORWARD_SESSION_STORAGE_KEY);
-    localStorage.removeItem(FORWARD_RULE_SESSION_KEY);
+    this.rulesController.forgetPersistedSelection();
     if (sessionId) void api(`/api/forwarding?session=${sessionId}`, 'DELETE').catch(() => undefined);
     this.trust.checked = false;
     this.get('[data-preview-link]').hidden = true;
@@ -450,7 +344,7 @@ export class ForwardPage {
     // 这里只保存无权访问 SSH 的 DO 标识；账户校验和 8 分钟期限仍由 Worker 决定。
     if (this.sessionId) {
       localStorage.setItem(FORWARD_SESSION_STORAGE_KEY, this.sessionId);
-      if (this.selectedRuleId) localStorage.setItem(FORWARD_RULE_SESSION_KEY, this.selectedRuleId);
+      this.rulesController.rememberSelection();
     }
   }
 
@@ -477,7 +371,7 @@ export class ForwardPage {
       this.sessionId = sessionId;
       this.port.value = String(status.port);
       this.activeMode = status.mode;
-      this.selectedRuleId = localStorage.getItem(FORWARD_RULE_SESSION_KEY) ?? undefined;
+      this.rulesController.restoreSelection();
       this.trust.checked = status.mode === 'trusted';
       this.ready = true;
       this.scheduleRetention(status.expiresAt);

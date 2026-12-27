@@ -15,7 +15,7 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ├─ features/workspace/：会话状态机、连接表单、终端装配、页签、连接链接、工作台模板、运行时装配、元素索引、UI 状态与 WebSocket 重连
   ├─ features/terminal/：终端剪贴板、搜索、高亮规则与内容、工具条、字号偏好、连接重置
   ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页与模板、目录树、共享列表、文件操作、传输控制器、在线编辑器与编辑器会话
-  ├─ features/forward/：端口转发页面与模板、规则管理、预览连接与短期会话恢复
+  ├─ features/forward/：端口转发页面与模板（page.ts / view.ts）、云端规则面板（rules-controller.ts：加载、卡片渲染、新建/编辑/删除与选择持久化）、预览连接与短期会话恢复
   ├─ features/snippets/：代码片段页面、视图模板、编辑器、列表、终端浮窗与存储
   ├─ features/keychain/：密钥链管理页、视图模板与密钥下拉选择工具
   ├─ features/agent-cli/：Agent CLI 接入说明页与视图模板
