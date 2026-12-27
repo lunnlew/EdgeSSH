@@ -1,12 +1,10 @@
 import type { FileListView } from './list-view';
-import { fileListColumns } from './list-model';
+import { fileListColumnValues, isChineseLanguage } from './file-list-format';
 import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './sort';
-import { sizeExceedsLimit, type LocalizedText, type SFTPEntry } from './model';
+import type { LocalizedText, SFTPEntry } from './model';
+import { NativeFileTable, NATIVE_TABLE_VIRTUALIZE_THRESHOLD } from './native-file-table';
 import type { FileManagerElements } from './elements';
 
-const NATIVE_TABLE_ROW_HEIGHT = 24;
-const NATIVE_TABLE_VIRTUALIZE_THRESHOLD = 80;
-const NATIVE_TABLE_OVERSCAN = 8;
 const FILTER_DEBOUNCE_MS = 100;
 
 interface FileBrowserDeps {
@@ -31,11 +29,14 @@ export class FileBrowserController {
   private listView: FileListView | null = null;
   private filterTimer: ReturnType<typeof setTimeout> | null = null;
   private tableScrollFrame: number | null = null;
-  private nativeSliceStart = 0;
-  private nativeSliceEnd = 0;
-  private nativeSliceTotal = 0;
+  private readonly table: NativeFileTable;
 
-  constructor(private readonly deps: FileBrowserDeps) {}
+  constructor(private readonly deps: FileBrowserDeps) {
+    this.table = new NativeFileTable({
+      elements: deps.elements,
+      columnValues: (entry) => fileListColumnValues(entry, deps.getLanguage()),
+    });
+  }
 
   get entries(): readonly SFTPEntry[] {
     return this.items;
@@ -60,28 +61,27 @@ export class FileBrowserController {
         this.tableScrollFrame = null;
         const total = this.visibleIndices.length;
         if (total <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
-        const bounds = this.nativeVirtualSlice(total);
-        if (bounds.start === this.nativeSliceStart && bounds.end === this.nativeSliceEnd
-          && total === this.nativeSliceTotal) return;
+        const bounds = this.table.virtualSlice(total);
+        if (this.table.sliceMatches(bounds.start, bounds.end, total)) return;
         this.renderEntries();
       });
     }, { signal, passive: true });
     this.deps.elements.tableBody.addEventListener('click', (event) => {
-      const target = this.rowFromEvent(event);
+      const target = this.table.rowFromEvent(event);
       if (target) this.selectRow(target, true);
     }, { signal });
     this.deps.elements.tableBody.addEventListener('focusin', (event) => {
-      const target = this.rowFromEvent(event);
+      const target = this.table.rowFromEvent(event);
       if (target) this.selectRow(target, false);
     }, { signal });
     this.deps.elements.tableBody.addEventListener('dblclick', (event) => {
-      const target = this.rowFromEvent(event);
+      const target = this.table.rowFromEvent(event);
       if (!target) return;
       const entry = this.selectRow(target, true);
       if (entry) this.deps.activate(entry);
     }, { signal });
     this.deps.elements.tableBody.addEventListener('keydown', (event) => {
-      const target = this.rowFromEvent(event);
+      const target = this.table.rowFromEvent(event);
       if (!target) return;
       if (event.key === 'Enter') {
         event.preventDefault();
@@ -131,7 +131,7 @@ export class FileBrowserController {
     this.fileSort = next;
     saveFileSort(next);
     const selectedName = this.selectedEntry()?.name;
-    this.items = sortFileEntries(this.items, next, this.isChinese() ? 'zh-CN' : 'en');
+    this.items = sortFileEntries(this.items, next, isChineseLanguage(this.deps.getLanguage()) ? 'zh-CN' : 'en');
     this.updateFilteredEntries();
     this.selectedIndex = selectedName === undefined
       ? -1
@@ -156,7 +156,7 @@ export class FileBrowserController {
   }
 
   sortedEntries(entries: SFTPEntry[], sort: FileSort = this.fileSort): SFTPEntry[] {
-    return sortFileEntries(entries, sort, this.isChinese() ? 'zh-CN' : 'en');
+    return sortFileEntries(entries, sort, isChineseLanguage(this.deps.getLanguage()) ? 'zh-CN' : 'en');
   }
 
   applyListing(entries: SFTPEntry[], isTruncated: boolean, directoryChanged: boolean): LocalizedText {
@@ -289,31 +289,15 @@ export class FileBrowserController {
   private setEmptyCopy(copy: LocalizedText): void {
     this.deps.elements.empty.dataset.i18nZh = copy.zh;
     this.deps.elements.empty.dataset.i18nEn = copy.en;
-    this.deps.elements.empty.textContent = this.localize(copy);
-  }
-
-  private nativeVirtualSlice(total: number): { start: number; end: number } {
-    if (total <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return { start: 0, end: total };
-    const wrap = this.deps.elements.tableWrap;
-    const scrollTop = Math.max(0, wrap.scrollTop);
-    const viewportHeight = wrap.clientHeight || window.innerHeight || 600;
-    const overscan = NATIVE_TABLE_OVERSCAN;
-    let start = Math.max(0, Math.floor(scrollTop / NATIVE_TABLE_ROW_HEIGHT) - overscan);
-    let end = Math.min(total, Math.ceil((scrollTop + viewportHeight) / NATIVE_TABLE_ROW_HEIGHT) + overscan);
-    if (start >= total) start = Math.max(0, total - 1);
-    if (end <= start) end = Math.min(total, start + 1);
-    return { start, end };
+    this.deps.elements.empty.textContent = isChineseLanguage(this.deps.getLanguage()) ? copy.zh : copy.en;
   }
 
   private renderEntries(): void {
     const total = this.visibleIndices.length;
     if (this.listView) {
-      this.deps.elements.tableBody.replaceChildren();
-      this.nativeSliceStart = 0;
-      this.nativeSliceEnd = 0;
-      this.nativeSliceTotal = total;
+      this.table.clear(total);
       this.listView.render({
-        chinese: this.isChinese(),
+        chinese: isChineseLanguage(this.deps.getLanguage()),
         selectedId: this.selectedEntry()?.name,
         sort: this.fileSort,
         resetKey: String(this.listResetRevision),
@@ -321,75 +305,13 @@ export class FileBrowserController {
           const entry = this.items[index];
           return {
             id: entry.name, name: entry.name, index, entry,
-            columns: this.fileListColumnValues(entry),
+            columns: fileListColumnValues(entry, this.deps.getLanguage()),
           };
         }),
       });
       return;
     }
-    // 必须在清空 tbody 之前读取 scrollTop/切片：清空会让滚动容器瞬时坍缩并把 scrollTop 归零。
-    const previousScrollTop = this.deps.elements.tableWrap.scrollTop;
-    const { start, end } = this.nativeVirtualSlice(total);
-    this.nativeSliceStart = start;
-    this.nativeSliceEnd = end;
-    this.nativeSliceTotal = total;
-    this.deps.elements.tableBody.replaceChildren();
-    const fragment = document.createDocumentFragment();
-    const appendSpacer = (rows: number): void => {
-      if (rows <= 0) return;
-      const height = rows * NATIVE_TABLE_ROW_HEIGHT;
-      const spacer = document.createElement('tr');
-      spacer.className = 'file-table-spacer';
-      spacer.setAttribute('aria-hidden', 'true');
-      spacer.style.height = `${height}px`;
-      const cell = document.createElement('td');
-      cell.colSpan = 7;
-      cell.style.height = `${height}px`;
-      spacer.append(cell);
-      fragment.append(spacer);
-    };
-    appendSpacer(start);
-    let roving = this.rovingIndex();
-    if (total > 0 && (roving < 0 || !this.visibleIndices.slice(start, end).includes(roving))) {
-      roving = this.visibleIndices[start];
-    }
-    for (let position = start; position < end; position++) {
-      const index = this.visibleIndices[position];
-      const entry = this.items[index];
-      const row = document.createElement('tr');
-      row.dataset.index = String(index);
-      row.dataset.position = String(position);
-      row.tabIndex = index === roving ? 0 : -1;
-      row.setAttribute('aria-selected', String(index === this.selectedIndex));
-
-      const nameCell = document.createElement('td');
-      const nameWrap = document.createElement('span');
-      nameWrap.className = 'file-name-cell';
-      const icon = document.createElement('span');
-      icon.className = `file-kind-icon ${entry.type}`;
-      icon.setAttribute('aria-hidden', 'true');
-      icon.textContent = entry.type === 'directory' ? '\u25a0' : entry.type === 'symlink' ? '\u2197' : '\u25a1';
-      const name = document.createElement('span');
-      name.textContent = entry.name;
-      nameWrap.append(icon, name);
-      nameCell.append(nameWrap);
-      const columns = this.fileListColumnValues(entry);
-      row.append(
-        nameCell,
-        this.cell(columns[0]),
-        this.cell(columns[1]),
-        this.cell(columns[2]),
-        this.cell(columns[3]),
-        this.cell(columns[4]),
-        this.cell(columns[5]),
-      );
-      fragment.append(row);
-    }
-    appendSpacer(total - end);
-    this.deps.elements.tableBody.append(fragment);
-    if (this.deps.elements.tableWrap.scrollTop !== previousScrollTop) {
-      this.deps.elements.tableWrap.scrollTop = previousScrollTop;
-    }
+    this.table.render(this.items, this.visibleIndices, this.selectedIndex, this.rovingIndex());
   }
 
   /** 移动原生表格选择到可见位置（并保证目标行已渲染、可聚焦）。 */
@@ -397,43 +319,11 @@ export class FileBrowserController {
     const total = this.visibleIndices.length;
     if (position < 0 || position >= total) return;
     this.selectedIndex = this.visibleIndices[position];
-    this.ensureNativePositionVisible(position);
+    this.table.ensureVisible(position);
     this.renderEntries();
-    const row = this.nativeRowAtPosition(position);
+    const row = this.table.rowAtPosition(position);
     if (row) this.selectRow(row, true);
     else this.deps.updateControls();
-  }
-
-  private ensureNativePositionVisible(position: number): void {
-    if (this.visibleIndices.length <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
-    const wrap = this.deps.elements.tableWrap;
-    const headerHeight = (this.deps.elements.tableBody.parentElement as HTMLTableElement | null)?.tHead?.getBoundingClientRect().height ?? 25;
-    const viewport = Math.max(NATIVE_TABLE_ROW_HEIGHT, wrap.clientHeight - (headerHeight || 25));
-    const top = position * NATIVE_TABLE_ROW_HEIGHT;
-    const bottom = top + NATIVE_TABLE_ROW_HEIGHT;
-    if (top < wrap.scrollTop) wrap.scrollTop = top;
-    else if (bottom > wrap.scrollTop + viewport) wrap.scrollTop = bottom - viewport;
-  }
-
-  private nativeRowAtPosition(position: number): HTMLTableRowElement | null {
-    const rows = this.deps.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-position]');
-    for (const row of rows) {
-      if (row.dataset.position === String(position)) return row;
-    }
-    return null;
-  }
-
-  private cell(text: string): HTMLTableCellElement {
-    const cell = document.createElement('td');
-    cell.textContent = text;
-    cell.title = text;
-    return cell;
-  }
-
-  private rowFromEvent(event: Event): HTMLTableRowElement | null {
-    const target = event.target instanceof Element ? event.target.closest<HTMLTableRowElement>('tr[data-index]') : null;
-    if (!target || !this.deps.elements.tableBody.contains(target)) return null;
-    return target;
   }
 
   private selectRow(target: HTMLTableRowElement, focus: boolean): SFTPEntry | null {
@@ -454,48 +344,5 @@ export class FileBrowserController {
     if (this.visibleIndices.length === 0) return -1;
     if (this.selectedIndex >= 0 && this.visibleIndices.includes(this.selectedIndex)) return this.selectedIndex;
     return this.visibleIndices[0];
-  }
-
-  private fileListColumnValues(entry: SFTPEntry): string[] {
-    return fileListColumns(entry, {
-      size: (item) => this.formatSize(item.size),
-      type: (item) => this.localize(this.typeLabel(item.type)),
-      mtime: (item) => this.formatDate(item.mtime),
-    });
-  }
-
-  private formatSize(bytes: number | string): string {
-    if (typeof bytes === 'string') return sizeExceedsLimit(bytes) ? '> 64 MiB' : this.formatSize(Number(bytes));
-    if (bytes < 1024) return `${bytes} B`;
-    const units = ['KiB', 'MiB', 'GiB'];
-    let value = bytes;
-    let unit = -1;
-    do { value /= 1024; unit++; } while (value >= 1024 && unit < units.length - 1);
-    return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
-  }
-
-  private formatDate(value: string | number): string {
-    if (value === '') return '';
-    const numeric = typeof value === 'number' ? (value < 10_000_000_000 ? value * 1000 : value) : value;
-    const date = new Date(numeric);
-    if (Number.isNaN(date.getTime())) return String(value);
-    return new Intl.DateTimeFormat(this.isChinese() ? 'zh-CN' : 'en', {
-      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-    }).format(date);
-  }
-
-  private typeLabel(type: SFTPEntry['type']): LocalizedText {
-    if (type === 'directory') return { zh: '文件夹', en: 'Folder' };
-    if (type === 'file') return { zh: '文件', en: 'File' };
-    if (type === 'symlink') return { zh: '链接', en: 'Link' };
-    return { zh: '其他', en: 'Other' };
-  }
-
-  private localize(copy: LocalizedText): string {
-    return this.isChinese() ? copy.zh : copy.en;
-  }
-
-  private isChinese(): boolean {
-    return this.deps.getLanguage().toLowerCase().startsWith('zh');
   }
 }
