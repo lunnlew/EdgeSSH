@@ -248,46 +248,47 @@ test('Actions asks for email, keeps Token private and uses the shared deploy ent
   assert.equal(workflow.includes('wrangler d1 migrations apply'), false);
 });
 
-test('Force Update selects a marked official commit and deploys the same SHA directly', async () => {
+test('no automatic upstream deployment workflow exists and third-party actions are pinned to commit SHAs', async () => {
+  await assert.rejects(
+    readFile(new URL('../.github/workflows/force-update.yml', import.meta.url), 'utf8'),
+    { code: 'ENOENT' },
+  );
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  const update = await readFile(new URL('../.github/workflows/force-update.yml', import.meta.url), 'utf8');
+  const preview = await readFile(new URL('../.github/workflows/deploy-preview.yml', import.meta.url), 'utf8');
+  const docs = await readFile(new URL('../.github/workflows/docs.yml', import.meta.url), 'utf8');
 
   assert.ok(deploy.includes('workflow_call:'));
   assert.ok(deploy.includes('deployment_ref:'));
   assert.ok(deploy.includes("ref: ${{ inputs.deployment_ref || github.sha }}"));
-
-  assert.ok(update.includes('OFFICIAL_REPOSITORY: aozorae/EdgeSSH'));
-  assert.ok(update.includes('fetch-depth: 0'));
-  assert.ok(update.includes("trailers:key=EdgeSSH-Auto-Update,valueonly,unfold"));
-  assert.ok(update.includes('--not "${current_sha}"'));
-  // 只允许快进，绝不覆盖本 Fork 的自定义提交。
-  assert.ok(update.includes('git rev-list --count "${current_sha}" --not "${target_sha}"'));
-  assert.ok(update.includes('git push origin "${target_sha}:refs/heads/main"'));
-  assert.equal(/git push[^\n]*--force-with-lease/.test(update), false);
-  assert.equal(update.includes('git push --force'), false);
-  assert.ok(update.includes('uses: ./.github/workflows/deploy.yml'));
-  assert.ok(update.includes('deployment_ref: ${{ needs.update.outputs.target_sha }}'));
-  assert.equal(update.includes('npm run deploy'), false);
+  assert.ok(preview.includes('uses: ./.github/workflows/deploy.yml'));
+  for (const [workflow, name] of [[deploy, 'deploy'], [preview, 'preview'], [docs, 'docs']] as const) {
+    assert.equal(workflow.includes('ENABLE_UPSTREAM_AUTO_UPDATE'), false, name);
+    const uses = [...workflow.matchAll(/^\s*uses: actions\/[^\s]+.*$/gm)].map((match) => match[0]);
+    for (const line of uses) {
+      assert.match(line, /uses: actions\/[^@\s]+@[0-9a-f]{40}(?: # v\d+)?$/, `${name} 未固定 Action 提交 SHA：${line}`);
+    }
+  }
 });
 
-test('workflows gate automatic updates and run only the required scopes on push', async () => {
+test('workflows gate deployments and run only the required scopes on push', async () => {
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  const update = await readFile(new URL('../.github/workflows/force-update.yml', import.meta.url), 'utf8');
   const preview = await readFile(new URL('../.github/workflows/deploy-preview.yml', import.meta.url), 'utf8');
   const docs = await readFile(new URL('../.github/workflows/docs.yml', import.meta.url), 'utf8');
 
-  // 条件隔离：自动跟进上游默认关闭；部署绑定 production 环境，可配置审核与分支保护。
-  assert.ok(update.includes("if: vars.ENABLE_UPSTREAM_AUTO_UPDATE == 'true'"));
+  // 部署绑定 production 环境，可配置审核与分支保护；未提供定时自动部署上游。
   assert.ok(deploy.includes('environment:\n      name: production'));
-  assert.equal(update.includes('secrets: inherit'), false);
+  assert.equal(deploy.includes('schedule:'), false);
+  assert.equal(preview.includes('schedule:'), false);
+  assert.equal(docs.includes('schedule:'), false);
+  assert.equal(deploy.includes('secrets: inherit'), false);
   assert.equal(preview.includes('secrets: inherit'), false);
 
   // 按需执行：纯文档推送不触发 Worker 部署，其余推送按变更范围跳过无关检查。
   assert.ok(deploy.includes("      - 'docs/**'"));
   assert.ok(deploy.includes("      - '**/*.md'"));
   assert.ok(deploy.includes('needs.changes.outputs.unit == \'true\''));
-  assert.ok(deploy.includes('if: needs.changes.outputs.browser == \'true\''));
-  assert.ok(deploy.includes('if: needs.changes.outputs.deploy == \'true\''));
+  assert.ok(deploy.includes("if: needs.changes.outputs.browser == 'true'"));
+  assert.ok(deploy.includes("if: needs.changes.outputs.deploy == 'true'"));
   assert.equal(deploy.includes('run: npm run check'), false);
   assert.ok(docs.includes('npm run test:docs'));
 });

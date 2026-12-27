@@ -193,15 +193,11 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 - **效率优化**：Playwright 浏览器按 `package-lock.json` 缓存，浏览器测试使用 `--workers=4 --retries=1` 降低高负载下的偶发失败；`npm run check` 只包含应用类型、单测与 Wrangler dry-run，文档校验由 `npm run test:docs` 在文档工作流中执行。
 - **条件隔离允许**：`Deploy` 的部署作业绑定 `production` 环境（可在 **Settings → Environments → production** 配置必需审核人、等待计时器或部署分支策略）；`Deploy docs` 使用 `github-pages` 环境且只拥有 `pages: write` / `id-token: write`。可复用工作流通过显式 `secrets:` 映射传递最小凭据，不使用 `secrets: inherit`。
 
-## 官方强制更新（默认关闭）
+## 上游更新（不自动跟进）
 
-`Force Update` 工作流每小时第 17 分钟运行，也支持从 Actions 页面手动运行，但**默认关闭**：只有显式设置 Actions Variable `ENABLE_UPSTREAM_AUTO_UPDATE=true` 时才允许执行，避免误覆盖本 Fork 的自定义功能。它会获取官方 `aozorae/EdgeSSH` 的 `main`，扫描 Fork 当前 `main` 到官方最新版本之间的提交，并查找以下完整 Git trailer：
+本仓库不包含自动拉取或自动部署上游 `aozorae/EdgeSSH` 提交的工作流。上游代码会接触你的 Cloudflare Secret 与 SSH 凭据，任何“按提交标记自动部署”的机制都等价于把生产部署权限授予上游提交者，因此默认不启用。
 
-```text
-EdgeSSH-Auto-Update: true
-```
-
-不存在标记时，工作流成功结束且不改代码、不部署。存在标记时，它选择拓扑顺序中最新的标记提交，且**只接受快进更新**：若当前 `main` 含有目标提交不包含的本地提交，则跳过并保护 Fork 改动；否则用普通 `git push`（不使用 `--force-with-lease` 覆盖历史）更新到该 SHA，再调用 `Deploy` 的可复用部署任务并检出同一 SHA。部署不依赖这次推送再次触发工作流，因此不会受 GitHub 防递归机制影响。仓库或组织策略还必须允许工作流使用 `contents: write`，否则无法更新分支。
+需要跟进上游时，在本地或 Fork 中人工 `git fetch` 上游 `main`、审查差异并合并到自己的 `main` 后再推送（或手动运行 `Deploy`）。`Deploy` 工作流中的第三方 Action 均固定到完整提交 SHA，避免标签被移动带来的供应链风险。
 
 ## 其他可选配置
 
