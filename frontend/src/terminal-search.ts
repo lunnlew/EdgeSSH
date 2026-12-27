@@ -181,7 +181,7 @@ export function createTerminalSearch(options: TerminalSearchOptions): TerminalSe
   });
 
   document.addEventListener('keydown', (event) => {
-    if (document.body.dataset.view !== 'workspace' || event.defaultPrevented) return;
+    if (document.body.dataset.route !== 'workspace' || event.defaultPrevented) return;
     const key = event.key.toLowerCase();
     const mac = isMacPlatform();
     const matchesShortcut = mac

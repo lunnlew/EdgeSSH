@@ -1,6 +1,6 @@
 /* 文件面板和指纹确认框也供终端使用，仅在文件页映射管理配色。 */
-body[data-view='files'] { height: auto; min-height: 100%; overflow-y: auto; background: var(--home-bg); }
-.files-page, body[data-view='files'] #host-key-dialog {
+body[data-route='files'] { height: auto; min-height: 100%; overflow-y: auto; background: var(--home-bg); }
+.files-page, body[data-route='files'] #host-key-dialog {
   --surface: var(--home-surface);
   --surface-2: var(--home-bg);
   --surface-3: var(--home-line);
@@ -19,9 +19,9 @@ body[data-view='files'] { height: auto; min-height: 100%; overflow-y: auto; back
   --sans: var(--home-font);
   --mono: var(--home-mono);
 }
-body[data-view='files'] #host-key-dialog { color-scheme: var(--home-scheme, light); box-shadow: 0 20px 80px var(--home-shadow); }
-body[data-view='files'] #host-key-dialog::backdrop { background: var(--home-overlay); }
-body[data-view='files'] #host-key-dialog .primary-button { color: var(--home-surface); }
+body[data-route='files'] #host-key-dialog { color-scheme: var(--home-scheme, light); box-shadow: 0 20px 80px var(--home-shadow); }
+body[data-route='files'] #host-key-dialog::backdrop { background: var(--home-overlay); }
+body[data-route='files'] #host-key-dialog .primary-button { color: var(--home-surface); }
 .files-page {
   min-width: 0; width: 100%; max-width: 1700px; margin-inline: auto;
   padding: 32px; display: flex; flex-direction: column; gap: 20px;
@@ -82,8 +82,8 @@ body[data-view='files'] #host-key-dialog .primary-button { color: var(--home-sur
 .files-page .file-manager:fullscreen .file-filter-field { flex: 0 1 190px; }
 #dashboard .files-page .file-progress-cancel { height: 30px; color: var(--home-ink); background: var(--home-bg); }
 .files-footer { display: flex; justify-content: space-between; gap: 12px; color: var(--home-muted); font-size: 12px; }
-body[data-view='files'] #dashboard .home-search, body[data-view='files'] #dashboard .header-add { display: none; }
-body[data-view='files'] .home-account { margin-left: auto; }
+body[data-route='files'] #dashboard .home-search, body[data-route='files'] #dashboard .header-add { display: none; }
+body[data-route='files'] .home-account { margin-left: auto; }
 @media (max-width: 1100px) {
   .files-page { padding: 24px; }
   .files-connection { flex-wrap: wrap; }

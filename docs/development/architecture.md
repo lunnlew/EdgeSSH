@@ -6,6 +6,8 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
 
 ```text
 浏览器前端（frontend/src）
+  ├─ app/：路径路由表、History API 路由器与导航控制器（认证、守卫、直达连接）
+  ├─ features/hosts/store.ts：主机集合、密钥指纹与单主机直达读取
   ├─ cloud-api.ts：仅使用共享契约类型调用 Worker API
   ├─ file-manager.ts / main.ts：终端、SFTP 与进程面板界面
   ├─ pwa.ts：PWA 安装提示、离线横幅与 Service Worker 更新提示
@@ -60,7 +62,20 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 
-`POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端与 CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。
+`POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端 `/connect/:hostId` 新标签页直达路由使用 `GET /api/hosts/:id`（`hostsRoute`，`no-store`）只解密目标主机元数据，不拉取整张列表、位置回填或状态探测，再进入连接准备流程，并在连接开始后把地址替换为 `/workspace`；CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。
+
+### 前端路由与模块边界
+
+`frontend/src/app/routes.ts` 定义路径与参数（`/`、`/connect/:hostId`、`/workspace`、`/files`、`/snippets`、`/forward`、`/keychain`、`/agent-cli`），`router.ts` 处理 History API 前进/后退、内部链接拦截和异步守卫（文件传输确认、离开工作台断开）；`navigation.ts` 负责认证启动、登录失效、路由到 `Dashboard` 视图的映射，以及直达连接的单主机读取与失败恢复。路由激活时由导航器写入 `body[data-route]`（`connect` 映射为工作台样式），页面 CSS 与快捷键只读取该路由状态，不再保留旧的 `data-view` 兼容壳。`features/hosts/store.ts` 集中管理主机列表、凭据保存后的刷新、主机密钥指纹以及 `GET /api/hosts/:id` 单主机查找，首页列表与直达路由共用同一份状态。
+
+`main.ts` 只保留 UI 元素映射、控制器装配与路由启动；工作台按职责拆在 `features/workspace/`：
+
+- `session.ts`：SSH 会话状态机（WebSocket、票据授权、重连、主机密钥/交互验证、终端输入输出、状态与计时器）。
+- `connection-form.ts`：连接表单校验、凭据隔离、会话历史、密钥文件与表单事件绑定。
+- `terminal-ui.ts`、`network-metrics.ts`、`chrome.ts`、`compatibility.ts`、`theme.ts`：终端实例、网络速率、工作台页签/事件流、`window.wssh`/URL 兼容入口与明暗配色。
+- `i18n.ts`：中英文文案表、消息翻译与服务端事件文本。
+
+首页 `dashboard.ts` 保留视图编排；主机编辑表单、主机状态探测队列、备份/恢复对话框、模板与图标分别位于 `features/hosts/editor.ts`、`status.ts`、`backup-dialog.ts`、`view.ts`。主机压力相关状态由 `HostStatusController` 管理探测队列与 TTL，首页只负责 DOM 展示与提醒。
 
 ### `src/backend/host-status.ts`：主机端口探测
 

@@ -383,6 +383,8 @@ export class FileManager {
   private homePath = '/';
   private history = ['/'];
   private historyIndex = 0;
+  /** 用户主动切目录/刷新的序号；迟到的「恢复上次目录」不能覆盖它之后的操作。 */
+  private navigationRevision = 0;
   private entries: SFTPEntry[] = [];
   private fileSort: FileSort = loadFileSort();
   private selectedIndex = -1;
@@ -620,6 +622,7 @@ export class FileManager {
   }
 
   list(path = this.cwd): string | null {
+    this.navigationRevision++;
     return this.requestList(path, 'push');
   }
 
@@ -653,6 +656,7 @@ export class FileManager {
     historyMode: PendingRequest['historyMode'],
     historyIndex?: number,
   ): Promise<void> {
+    this.navigationRevision++;
     if (!(await this.confirmEditorDiscard())) return;
     if (!this.ready) return;
     this.requestList(path, historyMode, historyIndex);
@@ -666,6 +670,7 @@ export class FileManager {
 
   refresh(): void {
     if (!this.ready) return;
+    this.navigationRevision++;
     this.clearDirectoryCache();
     this.requestList(this.cwd, 'none');
   }
@@ -1311,6 +1316,10 @@ export class FileManager {
       if (event.key !== 'Enter') return;
       event.preventDefault();
       this.navigate(this.elements.path.value);
+    }, { signal });
+    // 用户开始编辑路径时，迟到的「恢复上次目录」不得覆盖输入。
+    this.elements.path.addEventListener('input', () => {
+      this.navigationRevision++;
     }, { signal });
     this.elements.filter.addEventListener('input', () => {
       this.scheduleFilterApply();
@@ -2069,8 +2078,9 @@ export class FileManager {
   /** 连上后回到该主机上次访问的目录；目录已失效时由 handleServerError 回落 /。 */
   private async restoreRememberedDirectory(home: string): Promise<void> {
     const generation = this.generation;
+    const navigationRevision = this.navigationRevision;
     const paths = await this.loadPathModule();
-    if (generation !== this.generation || !this.ready) return;
+    if (generation !== this.generation || !this.ready || navigationRevision !== this.navigationRevision) return;
     let remembered: string | null = null;
     if (paths && this.hostId) {
       const record = paths.readRememberedPath(this.pathStorage, this.hostId);

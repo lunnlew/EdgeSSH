@@ -160,6 +160,30 @@ function fixture() {
   return { route, addHost, env };
 }
 
+test('hostsRoute returns a single host metadata for deep links without credentials or probes', async () => {
+  const { route, addHost } = fixture();
+  const id = '44444444-4444-4444-8444-444444444444';
+  const otherId = ['55555555', '5555', '4555', '8555', '555555555555'].join('-');
+  await addHost(id, { name: '直达主机', fingerprint: `SHA256:${'A'.repeat(43)}` });
+  await addHost(otherId, {}, 'someone-else');
+
+  const response = await route('GET', `/api/hosts/${id}`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  const result = await response.json() as any;
+  assert.equal(result.host.id, id);
+  assert.equal(result.host.name, '直达主机');
+  assert.equal(result.host.host, '8.8.8.8');
+  assert.equal(result.host.port, 22);
+  assert.equal(result.host.username, 'root');
+  assert.equal(result.host.hasCredential, true);
+  assert.equal(result.host.password, undefined);
+  assert.equal(result.host.privateKey, undefined);
+  assert.equal(result.hosts, undefined);
+  await assert.rejects(route('GET', `/api/hosts/${otherId}`), (error: any) => error.status === 404);
+  await assert.rejects(route('POST', `/api/hosts/${id}`), (error: any) => error.status === 405);
+});
+
 test('hostsRoute exposes authenticated status probe for a stored host', async (context) => {
   const calls: ConnectCall[] = [];
   const fake = useSockets(context, calls);

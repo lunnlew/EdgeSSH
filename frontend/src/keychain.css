@@ -1,6 +1,6 @@
-body[data-view='keychain'] { overflow-y: auto; background: var(--home-bg); }
-body[data-view='keychain'] #dashboard :is(.home-search, .header-add) { display: none; }
-body[data-view='keychain'] .home-account { margin-left: auto; }
+body[data-route='keychain'] { overflow-y: auto; background: var(--home-bg); }
+body[data-route='keychain'] #dashboard :is(.home-search, .header-add) { display: none; }
+body[data-route='keychain'] .home-account { margin-left: auto; }
 .keychain-page { min-width: 0; width: 100%; max-width: 1200px; margin-inline: auto; padding: 32px; }
 .keychain-heading, .keychain-toolbar { display: flex; align-items: center; gap: 12px; justify-content: space-between; margin-bottom: 24px; }
 .keychain-heading h1 { margin: 0; font-size: 26px; letter-spacing: 0; }

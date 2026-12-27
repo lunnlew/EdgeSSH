@@ -12,12 +12,12 @@ test('leaving waits for a save; a failed save keeps the connected workspace visi
   await page.keyboard.insertText('draft before navigation');
   await page.locator('#rail-overview').click();
   await expect(editor.locator('.file-editor-state')).toHaveText('Permission denied');
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'files');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'files');
   await expect(page.locator('#files-connection-state')).toHaveText('SSH 已连接');
   expect(fixture.calls.some((call) => call.type === 'sftp_close')).toBe(false);
   options.saveError = false;
   await page.locator('#rail-overview').click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'dashboard');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('draft before navigation');
   expect(fixture.calls.some((call) => call.type === 'sftp_close')).toBe(true);
 });

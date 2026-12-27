@@ -162,8 +162,8 @@ body[data-dashboard-palette='blue'] {
 #dashboard .host-row .connect-host:hover { border-color: currentColor; }
 
 html, body { overflow-x: clip; }
-body[data-view='dashboard'] { overflow-y: auto; background: var(--home-bg); }
-body[data-view]:not([data-view='workspace']) .toast-region {
+body[data-route='home'] { overflow-y: auto; background: var(--home-bg); }
+body[data-route]:not([data-route='workspace']) .toast-region {
   --surface-2: var(--home-surface);
   --border: var(--home-line);
   --text: var(--home-ink);

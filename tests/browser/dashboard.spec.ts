@@ -22,6 +22,11 @@ async function dashboardFixture(page: Page, options: {
       return route.fulfill({ json: { ticket: 'test-ticket', sessionId: 'test-session' } });
     }
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
+    const hostMatch = /^\/api\/hosts\/([^/]+)$/.exec(path);
+    if (hostMatch && route.request().method() === 'GET') {
+      if (hostMatch[1] === host.id) return route.fulfill({ json: { host } });
+      return route.fulfill({ status: 404, json: { error: '主机不存在。' } });
+    }
     const statusMatch = /^\/api\/hosts\/([^/]+)\/status$/.exec(path);
     if (statusMatch) {
       const result = typeof options.status === 'function'
@@ -93,9 +98,9 @@ test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机',
   await expect(overview).toHaveAttribute('aria-current', 'page');
 
   await navigation.getByRole('button', { name: '文件管理', exact: true }).click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'files');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'files');
   await overview.click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'dashboard');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
   await expect(overview).toHaveAttribute('aria-current', 'page');
   await expect(navigation.locator('[aria-current="page"]')).toHaveCount(1);
   await expect(page.locator('#host-list')).toContainText(host.name);
@@ -165,11 +170,11 @@ test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快�
   await expect(palette.getByRole('option')).toHaveCount(1);
   await expect(palette.getByRole('option')).toContainText('打开文件管理');
   await page.keyboard.press('Enter');
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'files');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'files');
   await expect(palette).toBeHidden();
 
   await page.locator('#rail-overview').click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'dashboard');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
   await page.keyboard.press('Control+k');
   await expect(palette).toBeVisible();
   await input.fill('新建');
@@ -193,7 +198,7 @@ test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快�
 test('连接过的主机在命令面板中优先显示为最近连接', async ({ page }) => {
   await dashboardFixture(page, { session: true });
   await page.locator('.connect-host').click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'workspace');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'workspace');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]')))
     .toEqual([expect.objectContaining({ id: 'alpha', at: expect.any(Number) })]);
 
@@ -339,7 +344,7 @@ for (const [palette, background, surface] of [
       ['agent-cli', '.agent-cli-command'],
     ]) {
       await page.locator(`#rail-${view}`).click();
-      await expect(page.locator('body')).toHaveAttribute('data-view', view);
+      await expect(page.locator('body')).toHaveAttribute('data-route', view);
       await expect(dashboard).toHaveCSS('background-color', background);
       await expect(toggle).toBeVisible();
       const card = page.locator(panel).first();
@@ -570,22 +575,58 @@ Host app
   expect(writes).toEqual([]);
 });
 
-test('主机可复制/打开独立标签页链接，并自动连接且清理 URL 参数', async ({ page }) => {
+test('主机可复制/打开独立标签页路径链接，并自动连接且进入工作台路由', async ({ page }) => {
   await dashboardFixture(page, { session: true });
   const link = page.getByRole('link', { name: `在新标签页打开 ${host.name}` });
   await expect(link).toHaveAttribute('target', '_blank');
   await expect(link).toHaveAttribute('rel', 'noopener');
   const href = await link.getAttribute('href');
-  expect(href).toBe('http://127.0.0.1:5173/?hostId=alpha');
+  expect(href).toBe('http://127.0.0.1:5173/connect/alpha');
   expect(href).not.toContain('password');
+  const directRequests: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith('/api/')) directRequests.push(`${request.method()} ${url.pathname}`);
+  });
   await page.goto(href!);
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'workspace');
-  await expect(page).toHaveURL(/\/$/);
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'workspace');
+  await expect(page).toHaveURL(/\/workspace$/);
+  expect(directRequests).toContain('GET /api/hosts/alpha');
+  expect(directRequests).not.toContain('GET /api/hosts');
+  expect(directRequests).not.toContain('GET /api/hosts/alpha/status');
   const recents = await page.evaluate(() => JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]'));
   expect(recents).toEqual([expect.objectContaining({ id: 'alpha', at: expect.any(Number) })]);
 
-  await page.goto('http://127.0.0.1:5173/?hostId=missing-host');
+  await page.goto('http://127.0.0.1:5173/connect/missing-host');
   await expect(page.locator('#host-list')).toContainText(host.name);
   await expect(page.locator('#home-notice')).toHaveText('链接中的主机不存在或已删除。');
   await expect(page).toHaveURL(/\/$/);
+
+  await page.goto('http://127.0.0.1:5173/?hostId=alpha');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
+  await expect(page.locator('#host-list')).toContainText(host.name);
+});
+
+test('功能页可通过地址直达，侧栏切换与浏览器前进后退同步视图', async ({ page }) => {
+  await dashboardFixture(page);
+  await page.goto('http://127.0.0.1:5173/forward');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'forward');
+  await expect(page.locator('.forward-page')).toBeVisible();
+
+  await page.goto('http://127.0.0.1:5173/files');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'files');
+  await expect(page.locator('.files-page')).toBeVisible();
+  await page.locator('#rail-overview').click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
+  await page.goBack();
+  await expect(page).toHaveURL(/\/files$/);
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'files');
+  await page.goForward();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
+
+  await page.goto('http://127.0.0.1:5173/unknown/path');
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
 });

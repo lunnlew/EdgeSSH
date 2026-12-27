@@ -4,15 +4,15 @@
   --snip-accent: var(--accent); --snip-accent-soft: var(--accent-dim); --snip-danger: var(--danger);
   color: var(--snip-text); background: var(--snip-bg);
 }
-.snippet-page, body[data-view='snippets'] .snippet-dialog {
+.snippet-page, body[data-route='snippets'] .snippet-dialog {
   --snip-bg: var(--home-bg); --snip-card: var(--home-surface); --snip-soft: var(--home-bg);
   --snip-text: var(--home-ink); --snip-muted: var(--home-muted); --snip-border: var(--home-line);
   --snip-accent: var(--home-accent-hover); --snip-accent-soft: var(--home-accent-soft); --snip-danger: var(--home-danger);
   color-scheme: var(--home-scheme, light);
 }
-body[data-view='snippets'] .snippet-dialog { box-shadow: 0 20px 80px var(--home-shadow); }
-body[data-view='snippets'] .snippet-dialog::backdrop { background: var(--home-overlay); }
-body[data-view='snippets'] { overflow-y: auto; background: var(--home-bg); }
+body[data-route='snippets'] .snippet-dialog { box-shadow: 0 20px 80px var(--home-shadow); }
+body[data-route='snippets'] .snippet-dialog::backdrop { background: var(--home-overlay); }
+body[data-route='snippets'] { overflow-y: auto; background: var(--home-bg); }
 .snippet-surface button {
   min-height: 36px; border: 1px solid var(--snip-border); border-radius: 7px;
   padding: 7px 10px; color: var(--snip-text); background: var(--snip-card); cursor: pointer;

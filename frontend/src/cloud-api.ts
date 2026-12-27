@@ -91,6 +91,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
 }
 
 export const listHosts = async (): Promise<CloudHost[]> => (await api<{ hosts: CloudHost[] }>('/api/hosts')).hosts;
+export const getHost = async (id: string): Promise<CloudHost> =>
+  (await api<{ host: CloudHost }>(`/api/hosts/${encodeURIComponent(id)}`)).host;
 export const hostCredentials = (id: string): Promise<Credentials> => api(`/api/hosts/${id}/credentials`, 'POST');
 export const hostJumpCredentials = (id: string, hop = 0): Promise<Credentials> => api(`/api/hosts/${id}/jump-credentials${hop > 0 ? `?hop=${hop}` : ''}`, 'POST');
 

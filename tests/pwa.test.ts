@@ -66,9 +66,9 @@ test('index.html 提供 PWA 元数据、安装/更新入口与离线横幅，主
   assert.match(html, /id="network-banner"[^>]*role="status"[^>]*hidden/);
   assert.match(html, /data-i18n-zh="离线模式[^"]+" data-i18n-en="Offline: only the cached app shell/);
   // 首页自带独立顶栏，也需要同样的安装/更新入口。
-  const dashboard = read('../frontend/src/dashboard.ts');
-  assert.match(dashboard, /data-pwa-install hidden/);
-  assert.match(dashboard, /data-pwa-update hidden/);
+  const dashboardTemplate = read('../frontend/src/features/hosts/view.ts');
+  assert.match(dashboardTemplate, /data-pwa-install hidden/);
+  assert.match(dashboardTemplate, /data-pwa-update hidden/);
 });
 
 test('Service Worker 策略只缓存同源静态资源，跳过 API、认证、转发与自身脚本', () => {

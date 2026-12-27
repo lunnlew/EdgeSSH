@@ -53,7 +53,7 @@ test('文件管理全屏在独立页与工作台保留目录、选择和共享�
     await expect(page.locator('#fullscreen-files')).toBeFocused();
     await expect(page.locator('#exit-fullscreen-files')).toBeHidden();
     await expect(panel).toBeVisible();
-    await expect(page.locator('body')).toHaveAttribute('data-view', view);
+    await expect(page.locator('body')).toHaveAttribute('data-route', view);
     if (view === 'files') {
       await expect(page.locator('#files-connection-state')).toHaveText('SSH 已连接');
       await page.locator('#files-terminal').click();
@@ -417,6 +417,8 @@ test('目录权限错误可恢复', async ({ page }) => {
   await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
+  await expect(page.locator('#file-manager-path')).toHaveValue('/root');
+  await expect(page.locator('.files-list')).toContainText('README.md');
   await page.locator('#file-manager-path').fill('/forbidden');
   await page.locator('#file-manager-path').press('Enter');
   await expect(page.locator('#file-manager-error')).toBeVisible();

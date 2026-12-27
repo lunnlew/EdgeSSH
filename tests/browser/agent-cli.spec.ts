@@ -11,7 +11,7 @@ test('Agent CLI 页面提供站点专属接入命令，可复制且不会读取�
   page.on('request', (request) => { if (request.url().includes('/credentials')) credentials.push(request.url()); });
   await fileFixture(page);
   await page.locator('#rail-agent-cli').click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'agent-cli');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'agent-cli');
   await expect(page.locator('#rail-agent-cli')).toHaveAttribute('aria-current', 'page');
   await expect(page.locator('#agent-cli-heading')).toBeFocused();
   await expect(page.locator('[data-command="install"]')).toHaveText('npm install --global @karoy/edgessh');
@@ -50,7 +50,7 @@ test('文件传输期间拒绝离页会保留当前视图', async ({ page }) => 
   await expect(page.locator('#file-manager-progress')).toBeVisible();
   page.once('dialog', (dialog) => dialog.dismiss());
   await page.locator('#rail-agent-cli').click();
-  await expect(page.locator('body')).toHaveAttribute('data-view', 'files');
+  await expect(page.locator('body')).toHaveAttribute('data-route', 'files');
   await expect(page.locator('.agent-cli-page')).toBeHidden();
 });
 
