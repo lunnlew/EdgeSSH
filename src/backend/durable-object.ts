@@ -3,8 +3,11 @@ import { MAX_JUMP_HOPS, parseConnectMessage, type Env, type JumpConnectionConfig
 import { assertPublicTarget, isInternalTarget, isMeshAddress, toSocketHostname } from './security';
 import { createTicket, verifyTicket } from './security';
 import { SSHSession } from './session';
-import { DOWNLOAD_REQUEST_ID_PATTERN, downloadContentDisposition } from './download-response';
 import { ATTACH_TOKEN_PATTERN, AuxiliaryAttachRegistry } from './attach-registry';
+import {
+  attachProcesses, attachSFTP, downloadSFTP, isProcessWebSocket, isSFTPWebSocket, isValidAttachUrl,
+  type Attachment, type MainAttachment,
+} from './attachment-routes';
 import { SSHAuthDefectError } from '../ssh/client';
 import { SSHAuth } from '../ssh/auth';
 import { parseKeyboardInteractiveResponse, type KeyboardInteractiveChallenge } from '../ssh/auth-password';
@@ -14,10 +17,6 @@ import { ForwardingState } from '../forwarding/state';
 import { ForwardChannel } from '../forwarding/channel';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 
-interface MainAttachment { role: 'main'; phase: 'waiting' | 'connecting' | 'connected' }
-interface SFTPAttachment { role: 'sftp'; phase: 'connected' }
-interface ProcessAttachment { role: 'process'; phase: 'connected' }
-type Attachment = MainAttachment | SFTPAttachment | ProcessAttachment;
 interface StoredTicket { secret: number[]; expiresAt: number; ip: string }
 interface PendingConnection {
   cancelled: boolean;
@@ -144,9 +143,9 @@ export class SSHSessionDO implements DurableObject {
       }
       catch { return previewError('远端端口不可达或 SSH 服务未允许 TCP 转发。', 502); }
     }
-    if (url.pathname === '/sftp') return this.attachSFTP(request);
-    if (url.pathname === '/sftp-download') return this.downloadSFTP(request);
-    if (url.pathname === '/processes') return this.attachProcesses(request);
+    if (url.pathname === '/sftp') return attachSFTP(request, this.sftpAttachments, this.state);
+    if (url.pathname === '/sftp-download') return downloadSFTP(request, this.sftpAttachments);
+    if (url.pathname === '/processes') return attachProcesses(request, this.processAttachments, this.state);
     if (url.pathname !== '/connect') return Response.json({ error: 'Not found' }, { status: 404 });
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
     const sftpAttachToken = request.headers.get('x-sftp-attach-token');
@@ -154,9 +153,9 @@ export class SSHSessionDO implements DurableObject {
     const processAttachToken = request.headers.get('x-process-attach-token');
     const processAttachUrl = request.headers.get('x-process-attach-url');
     if (!sftpAttachToken || !ATTACH_TOKEN_PATTERN.test(sftpAttachToken)
-      || !sftpAttachUrl || !this.isValidAttachUrl(sftpAttachUrl, sftpAttachToken, '/api/sftp')
+      || !sftpAttachUrl || !isValidAttachUrl(sftpAttachUrl, sftpAttachToken, '/api/sftp', this.state.id.toString())
       || !processAttachToken || !ATTACH_TOKEN_PATTERN.test(processAttachToken)
-      || !processAttachUrl || !this.isValidAttachUrl(processAttachUrl, processAttachToken, '/api/processes')) {
+      || !processAttachUrl || !isValidAttachUrl(processAttachUrl, processAttachToken, '/api/processes', this.state.id.toString())) {
       return Response.json({ error: 'Invalid attachment authorization' }, { status: 400 });
     }
     const ticket = request.headers.get('x-session-ticket');
@@ -178,7 +177,7 @@ export class SSHSessionDO implements DurableObject {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const processSession = this.processAttachments.sessionFor(ws);
-    if (processSession || this.isProcessWebSocket(ws)) {
+    if (processSession || isProcessWebSocket(ws, this.processAttachments)) {
       try {
         if (!processSession || ws.readyState !== WebSocket.OPEN) {
           this.processAttachments.cleanupWebSocket(ws);
@@ -192,7 +191,7 @@ export class SSHSessionDO implements DurableObject {
       return;
     }
     const sftpSession = this.sftpAttachments.sessionFor(ws);
-    if (sftpSession || this.isSFTPWebSocket(ws)) {
+    if (sftpSession || isSFTPWebSocket(ws, this.sftpAttachments)) {
       try {
         if (!sftpSession || ws.readyState !== WebSocket.OPEN) {
           this.sftpAttachments.cleanupWebSocket(ws);
@@ -365,14 +364,14 @@ export class SSHSessionDO implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    if (this.isProcessWebSocket(ws)) this.processAttachments.cleanupWebSocket(ws);
-    else if (this.isSFTPWebSocket(ws)) this.sftpAttachments.cleanupWebSocket(ws);
+    if (isProcessWebSocket(ws, this.processAttachments)) this.processAttachments.cleanupWebSocket(ws);
+    else if (isSFTPWebSocket(ws, this.sftpAttachments)) this.sftpAttachments.cleanupWebSocket(ws);
     else this.cleanup(ws);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    if (this.isProcessWebSocket(ws)) this.processAttachments.cleanupWebSocket(ws);
-    else if (this.isSFTPWebSocket(ws)) this.sftpAttachments.cleanupWebSocket(ws);
+    if (isProcessWebSocket(ws, this.processAttachments)) this.processAttachments.cleanupWebSocket(ws);
+    else if (isSFTPWebSocket(ws, this.sftpAttachments)) this.sftpAttachments.cleanupWebSocket(ws);
     else this.cleanup(ws);
   }
 
@@ -510,113 +509,6 @@ export class SSHSessionDO implements DurableObject {
     });
   }
 
-  /** 浏览器原生下载：校验附着令牌与账号后，把 SFTP 读取流直接作为 HTTP 响应返回。 */
-  private async downloadSFTP(request: Request): Promise<Response> {
-    if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405 });
-    const token = request.headers.get('x-sftp-attach-token');
-    if (!token || !ATTACH_TOKEN_PATTERN.test(token)) {
-      return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
-    }
-    const attach = this.sftpAttachments.getValid(token);
-    if (!attach) return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
-    if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
-    const url = new URL(request.url);
-    const path = url.searchParams.get('path') ?? '';
-    const requestId = url.searchParams.get('requestId') ?? '';
-    const kind = url.searchParams.get('kind');
-    if (!path || !DOWNLOAD_REQUEST_ID_PATTERN.test(requestId) || (kind !== 'file' && kind !== 'folder')) {
-      return Response.json({ error: 'Invalid download request' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
-    }
-    try {
-      const download = await attach.session.openDownloadStream(requestId, kind, path);
-      const headers = new Headers({
-        'Content-Type': kind === 'folder' ? 'application/zip' : 'application/octet-stream',
-        'Content-Disposition': downloadContentDisposition(download.filename),
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      if (download.size !== null) headers.set('Content-Length', String(download.size));
-      return new Response(download.stream, { status: 200, headers });
-    } catch (error) {
-      return Response.json(
-        { error: error instanceof Error ? error.message : 'Download failed' },
-        { status: 400, headers: { 'Cache-Control': 'no-store' } },
-      );
-    }
-  }
-
-  private attachSFTP(request: Request): Response {
-    if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405 });
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
-    }
-    const token = request.headers.get('x-sftp-attach-token');
-    if (!token || !ATTACH_TOKEN_PATTERN.test(token)) {
-      return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
-    }
-    const attach = this.sftpAttachments.getValid(token);
-    if (!attach) return Response.json({ error: 'Invalid SFTP attachment token' }, { status: 401 });
-    if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
-
-    // Keep the token valid after attach so the client can auto-reconnect
-    // the file manager after a transient connection drop (e.g. code 1006).
-    // It is deleted in cleanup() when the main SSH session closes.
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-    this.state.acceptWebSocket(server);
-    server.serializeAttachment({ role: 'sftp', phase: 'connected' } satisfies SFTPAttachment);
-    this.sftpAttachments.attachWebSocket(server, attach.session, attach.mainWebSocket);
-    try {
-      attach.session.attachSFTPWebSocket(server);
-    } catch (error) {
-      this.sftpAttachments.cleanupWebSocket(server);
-      try { server.close(1011, 'Unable to attach SFTP channel'); } catch { /* already closed */ }
-      console.error('Unable to attach SFTP WebSocket', error instanceof Error ? error.message : String(error));
-      return Response.json({ error: 'Unable to attach SFTP channel' }, { status: 500 });
-    }
-    return new Response(null, { status: 101, webSocket: client });
-  }
-
-  private attachProcesses(request: Request): Response {
-    if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405 });
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
-    }
-    const token = request.headers.get('x-process-attach-token');
-    if (!token || !ATTACH_TOKEN_PATTERN.test(token)) {
-      return Response.json({ error: 'Invalid process attachment token' }, { status: 401 });
-    }
-    const attach = this.processAttachments.getValid(token);
-    if (!attach) return Response.json({ error: 'Invalid process attachment token' }, { status: 401 });
-    if (!attach.session) return Response.json({ error: 'SSH session is still initializing' }, { status: 409 });
-    // Keep the token valid after attach so the client can auto-reconnect the process monitor.
-    // It is deleted in cleanup() when the main SSH session closes.
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-    this.state.acceptWebSocket(server);
-    server.serializeAttachment({ role: 'process', phase: 'connected' } satisfies ProcessAttachment);
-    this.processAttachments.attachWebSocket(server, attach.session, attach.mainWebSocket);
-    attach.session.attachProcessWebSocket(server);
-    return new Response(null, { status: 101, webSocket: client });
-  }
-
-  private isValidAttachUrl(value: string, token: string, pathname: '/api/sftp' | '/api/processes'): boolean {
-    if (value.length > 2048) return false;
-    try {
-      const url = new URL(value, 'https://session.invalid');
-      return value.startsWith(`${pathname}?`)
-        && url.origin === 'https://session.invalid'
-        && url.pathname === pathname
-        && !url.hash
-        && url.searchParams.get('token') === token
-        && url.searchParams.get('session') === this.state.id.toString();
-    } catch {
-      return false;
-    }
-  }
-
   private async openVerifiedAddress(addresses: string[], port: number, pending: PendingConnection, viaMesh = false): Promise<Socket> {
     let lastError: unknown = new Error('No verified target address is available');
     for (const address of addresses) {
@@ -738,18 +630,6 @@ export class SSHSessionDO implements DurableObject {
     for (const [ws, current] of this.sessions) {
       if (current === session) this.cleanup(ws, true);
     }
-  }
-
-  private isSFTPWebSocket(ws: WebSocket): boolean {
-    if (this.sftpAttachments.hasSession(ws)) return true;
-    const attachment = ws.deserializeAttachment() as Attachment | null;
-    return attachment?.role === 'sftp';
-  }
-
-  private isProcessWebSocket(ws: WebSocket): boolean {
-    if (this.processAttachments.hasSession(ws)) return true;
-    const attachment = ws.deserializeAttachment() as Attachment | null;
-    return attachment?.role === 'process';
   }
 
   private assertConnectionActive(ws: WebSocket, pending: PendingConnection, socket?: Socket): void {

@@ -30,6 +30,7 @@ Worker（src/worker.ts）
   ▼ RPC
 Durable Object（src/backend/durable-object.ts）
   ├─ AuxiliaryAttachRegistry（src/backend/attach-registry.ts）：附着令牌与辅助 WebSocket 生命周期
+  ├─ attachment-routes.ts：附着入口、下载响应与附着 URL/角色校验
   ▼
 SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
@@ -69,7 +70,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/durable-object.ts`：附着令牌与 WebSocket 生命周期
 
-`AuxiliaryAttachRegistry` 统一管理 SFTP 与进程面板的附着令牌、主 WebSocket 到会话的绑定、令牌过期、辅助 WebSocket 到主连接的归属关系，以及辅助连接关闭/主连接清理时的解绑回调。Durable Object 只保留协议消息分发与路由；`/connect`、`/api/sftp-download` 与两类附着入口都通过注册表校验令牌，主 WebSocket 关闭时由 `cleanupMain()` 一次性作废令牌并关闭全部辅助连接。
+`AuxiliaryAttachRegistry`（`src/backend/attach-registry.ts`）统一管理 SFTP 与进程面板的附着令牌、主 WebSocket 到会话的绑定、令牌过期、辅助 WebSocket 到主连接的归属关系，以及辅助连接关闭/主连接清理时的解绑回调。附着 HTTP/WebSocket 入口（`/sftp`、`/sftp-download`、`/processes`）、附着 URL 校验与附着类型判定拆在 `src/backend/attachment-routes.ts`；Durable Object 只保留协议消息分发与路由。`/connect`、`/api/sftp-download` 与两类附着入口都通过注册表校验令牌，主 WebSocket 关闭时由 `cleanupMain()` 一次性作废令牌并关闭全部辅助连接。
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 
