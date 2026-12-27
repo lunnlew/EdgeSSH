@@ -1,0 +1,218 @@
+import {
+  SSH_MSG_CHANNEL_CLOSE,
+  SSH_MSG_CHANNEL_REQUEST,
+  SSH_MSG_CHANNEL_DATA,
+  SSH_MSG_CHANNEL_EOF,
+  SSH_MSG_CHANNEL_EXTENDED_DATA,
+  SSH_MSG_CHANNEL_FAILURE,
+  SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
+  SSH_MSG_CHANNEL_OPEN_FAILURE,
+  SSH_MSG_CHANNEL_SUCCESS,
+  SSH_MSG_CHANNEL_WINDOW_ADJUST,
+  type SSHConnectionConfig,
+} from '../types';
+import type { SSHChannel } from '../ssh/channel';
+import type { ForwardChannel } from '../forwarding/channel';
+import type { SystemProbeController } from './system-probe-controller';
+import type { ProcessController } from './process-controller';
+import type { SftpController } from './sftp-controller';
+import type { TerminalInputQueue } from './input-queue';
+import { readSSHString, readUint32 } from '../ssh/utils';
+
+export type SessionPhase = 'pending' | 'pty' | 'shell' | 'ready' | 'closed';
+export type PendingChannelRequest = 'pty' | 'shell' | 'exec';
+
+export interface ChannelDispatchHost {
+  forwards: Map<number, ForwardChannel>;
+  channels: Map<number, SSHChannel>;
+  shellChannel: SSHChannel;
+  config: SSHConnectionConfig;
+  client: {
+    sendEncrypted(payload: Uint8Array): Promise<void>;
+    closeAuxiliaryChannel(channel: SSHChannel): Promise<void>;
+  };
+  systemProbe: SystemProbeController;
+  process: ProcessController;
+  sftp: SftpController;
+  inputFlow: TerminalInputQueue;
+  state(): SessionPhase;
+  setState(state: SessionPhase): void;
+  pendingChannelRequest(): PendingChannelRequest | null;
+  setPendingChannelRequest(request: PendingChannelRequest | null): void;
+  armShellTimer(): void;
+  markReady(): void;
+  sendExecOutput(output: Uint8Array, stderr: boolean): void;
+  sendRaw(output: Uint8Array): void;
+  sendJson(value: unknown): void;
+  status(event: string, message: string): void;
+  close(): void;
+  execExitCode(): number | null;
+  execSignal(): string | null;
+  setExecExitCode(exitCode: number | null): void;
+  setExecSignal(signal: string | null): void;
+  adjustLocalWindow(channel: SSHChannel): Promise<void>;
+}
+
+/** 将已认证阶段的 SSH 通道消息分派给 shell/exec、转发、系统探测、进程与 SFTP 控制器。 */
+export class ChannelMessageDispatcher {
+  private readonly host: ChannelDispatchHost;
+
+  constructor(host: ChannelDispatchHost) {
+    this.host = host;
+  }
+
+  async handle(type: number, payload: Uint8Array): Promise<void> {
+    if (payload.length < 5) throw new Error('Malformed SSH channel message');
+    const channelID = readUint32(payload, 1);
+    const forward = this.host.forwards.get(channelID);
+    if (forward) { await forward.handle(type, payload); return; }
+    const channel = this.host.channels.get(channelID);
+    if (!channel) throw new Error('SSH channel message has an unknown recipient');
+    const isShell = channel === this.host.shellChannel;
+    if (type === SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
+      channel.handleOpenConfirmation(payload);
+      if (isShell) {
+        if (this.host.state() !== 'pty') throw new Error('Unexpected shell channel open confirmation');
+        if (this.host.config.mode === 'exec') {
+          this.host.setPendingChannelRequest('exec');
+          await this.host.client.sendEncrypted(channel.buildExecRequest(this.host.config.command!));
+        } else {
+          this.host.setPendingChannelRequest('pty');
+          await this.host.client.sendEncrypted(channel.buildPTYRequest(this.host.config.cols, this.host.config.rows, this.host.config.term));
+        }
+      } else if (await this.host.systemProbe.handleOpenConfirmation(channel)) {
+        // handled by system probe controller
+      } else if (await this.host.process.handleOpenConfirmation(channel, channelID)) {
+        // handled by process controller (kill channel or top monitor)
+      } else if (await this.host.sftp.handleOpenConfirmation(channel)) {
+        // handled by SFTP controller
+      } else {
+        // An attachment WebSocket may close while its channel is opening.
+        this.host.sftp.clearPending(channel);
+        this.host.process.clearPending(channel);
+        await this.host.client.closeAuxiliaryChannel(channel);
+      }
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_OPEN_FAILURE) {
+      channel.handleOpenFailure(payload);
+      this.host.channels.delete(channelID);
+      if (isShell) throw new Error('SSH server rejected the session channel');
+      if (this.host.sftp.handleOpenFailure(channel)) {
+        // handled by SFTP controller
+      } else if (this.host.process.handleOpenFailure(channel, channelID)) {
+        // handled by process controller (monitor channel or kill channel)
+      } else if (this.host.systemProbe.handleOpenFailure(channel)) {
+        // handled by system probe controller
+      }
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_SUCCESS || type === SSH_MSG_CHANNEL_FAILURE) {
+      channel.handleRequestResult(payload);
+      if (isShell) {
+        const pending = this.host.pendingChannelRequest();
+        if (!pending || (pending === 'exec' ? this.host.state() !== 'pty' : pending !== this.host.state())) throw new Error('Unexpected SSH channel request result');
+        this.host.setPendingChannelRequest(null);
+        if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error(`SSH server rejected the ${pending === 'pty' ? 'PTY' : pending} request`);
+        if (pending === 'exec') {
+          this.host.setState('ready');
+          this.host.sendJson({ type: 'ready' });
+          // Commands without stdin receive EOF immediately, like ssh -n.
+          if (!this.host.config.stdin) await this.host.client.sendEncrypted(channel.buildEof());
+        } else if (pending === 'pty') {
+          this.host.setState('shell');
+          this.host.setPendingChannelRequest('shell');
+          await this.host.client.sendEncrypted(channel.buildShellRequest());
+          this.host.armShellTimer();
+        } else this.host.markReady();
+      } else if (await this.host.systemProbe.handleRequestResult(channel, type)) {
+        // handled by system probe controller
+      } else if (this.host.sftp.handleRequestResult(channel, type)) {
+        // handled by SFTP controller
+      } else if (this.host.process.handleRequestResult(channel, type)) {
+        // handled by process controller
+      }
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_DATA) {
+      const output = channel.handleChannelData(payload);
+      if (isShell) {
+        if (this.host.state() === 'shell') this.host.markReady();
+        if (this.host.config.mode === 'exec') this.host.sendExecOutput(output, false);
+        else this.host.sendRaw(output);
+      } else if (this.host.systemProbe.handleData(channel, output)) {
+        // handled by system probe controller
+      } else if (await this.host.sftp.handleData(channel, output)) {
+        // handled by SFTP controller
+      } else if (this.host.process.handleData(channel, channelID, output)) {
+        // handled by process controller
+      }
+      await this.host.adjustLocalWindow(channel);
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_EXTENDED_DATA) {
+      const output = channel.handleExtendedData(payload);
+      if (isShell) {
+        if (this.host.state() === 'shell') this.host.markReady();
+        if (this.host.config.mode === 'exec') this.host.sendExecOutput(output, true);
+        else this.host.sendRaw(output);
+      } else if (this.host.systemProbe.matches(channel)) {
+        // 探测命令的 stderr 只代表该功能不可用，不应影响已经建立的终端会话。
+      } else if (this.host.sftp.handleExtendedData(channel, output)) {
+        // handled by SFTP controller
+      } else if (this.host.process.handleExtendedData(channel, channelID, output)) {
+        // handled by process controller
+      }
+      await this.host.adjustLocalWindow(channel);
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_REQUEST && isShell && this.host.config.mode === 'exec') {
+      const request = readSSHString(payload, 5);
+      const offset = request.next;
+      if (offset >= payload.length || payload[offset] > 1) throw new Error('Malformed channel request');
+      if (request.value === 'exit-status') {
+        if (payload.length !== offset + 5) throw new Error('Malformed exit status');
+        this.host.setExecExitCode(readUint32(payload, offset + 1));
+      } else if (request.value === 'exit-signal') {
+        this.host.setExecSignal(readSSHString(payload, offset + 1).value);
+      }
+      if (payload[offset]) await this.host.client.sendEncrypted(channel.buildRequestFailure());
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_WINDOW_ADJUST) {
+      channel.handleWindowAdjust(payload);
+      if (isShell) void this.host.inputFlow.flush();
+      else if (this.host.sftp.handleWindowAdjust(channel)) { /* handled */ }
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_EOF) {
+      channel.handleEof(payload);
+      if (isShell) this.host.status('remote_eof', 'SSH server finished sending output');
+      else if (await this.host.systemProbe.handleEof(channel)) { /* handled */ }
+      else if (this.host.sftp.handleEof(channel)) { /* handled */ }
+      else if (this.host.process.handleEof(channel)) { /* handled */ }
+      return;
+    }
+    if (type === SSH_MSG_CHANNEL_CLOSE) {
+      channel.handleClose(payload);
+      if (!channel.hasSentClose()) await this.host.client.sendEncrypted(channel.buildClose());
+      if (isShell) {
+        if (this.host.config.mode === 'exec') {
+          this.host.sendJson({ type: 'exec_result', exitCode: this.host.execExitCode(), signal: this.host.execSignal() });
+        }
+        this.host.status('session_ended', 'SSH session ended');
+        this.host.close();
+      } else {
+        this.host.channels.delete(channelID);
+        if (this.host.systemProbe.handleClose(channel)) {
+          // handled by system probe controller
+        } else if (this.host.sftp.handleClose(channel)) {
+          // handled by SFTP controller
+        } else if (this.host.process.handleClose(channel, channelID)) {
+          // handled by process controller
+        }
+      }
+      return;
+    }
+  }
+}
