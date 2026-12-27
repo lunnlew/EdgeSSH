@@ -68,7 +68,7 @@ test('index.html 提供 PWA 元数据、安装/更新入口与离线横幅，主
   assert.match(html, /id="network-banner"[^>]*role="status"[^>]*hidden/);
   assert.match(html, /data-i18n-zh="离线模式[^"]+" data-i18n-en="Offline: only the cached app shell/);
   // 首页自带独立顶栏，也需要同样的安装/更新入口。
-  const dashboardTemplate = read('../frontend/src/features/hosts/view.ts');
+  const dashboardTemplate = read('../frontend/src/features/home/view.ts');
   assert.match(dashboardTemplate, /data-pwa-install hidden/);
   assert.match(dashboardTemplate, /data-pwa-update hidden/);
 });

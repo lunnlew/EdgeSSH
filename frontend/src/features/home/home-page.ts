@@ -7,9 +7,11 @@ import { HostEditor } from '../hosts/editor';
 import { BackupDialog } from '../hosts/backup/dialog';
 import { HostAlertsController } from '../hosts/alerts';
 import { HostListView } from '../hosts/list';
-import { PalettePicker } from '../hosts/palette-picker';
+import { PalettePicker } from './palette-picker';
 import { HomeCommandMenu } from '../hosts/command-menu';
-import { dashboardTemplate } from '../hosts/view';
+import { dashboardTemplate } from './view';
+import { hostEditorTemplate } from '../hosts/view';
+import { backupDialogTemplate } from '../hosts/backup/view';
 import { HostPreferences } from '../../shared/host-preferences';
 import { SecurityDialog } from '../security/dialog';
 import type { RouteName, RouteParams } from '../../app/routes';
@@ -44,7 +46,7 @@ export class HomePage {
 
   constructor(private readonly actions: HomePageActions) {
     this.root.id = 'dashboard';
-    this.root.innerHTML = dashboardTemplate();
+    this.root.innerHTML = `${dashboardTemplate()}${hostEditorTemplate()}${backupDialogTemplate()}`;
     document.body.prepend(this.root);
 
     this.alerts = new HostAlertsController({

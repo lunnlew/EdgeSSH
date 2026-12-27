@@ -3,7 +3,7 @@ import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { HostPreferences } from '../../shared/host-preferences';
 import type { HostEditor } from './editor';
 import { hostStatusDescription, hostStatusLabel, type HostStatusEntry } from './status';
-import { icon, icons } from './view';
+import { icon, icons } from '../../shared/icons';
 import { jumpChainHops } from './jump';
 import { routePath } from '../../app/routes';
 import { countryFlag } from '../../shared/country-flag';
