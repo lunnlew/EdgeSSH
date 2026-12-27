@@ -9,8 +9,13 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ├─ app/：路径路由表、History API 路由器、导航控制器（认证、守卫、直达连接）与页面外壳（切换首页/管理页/工作台）
   ├─ features/home/：首页视图编排、首页控制器装配与事件绑定
   ├─ features/hosts/：主机集合、直达读取、列表、编辑、状态探测、提醒、命令面板与备份
-  ├─ features/workspace/：会话状态机、连接表单、终端、页签、连接链接、工作台模板与元素索引
-  ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页、目录树、共享列表、文件操作、传输控制器、在线编辑器与编辑器会话
+  ├─ features/workspace/：会话状态机、连接表单、终端、页签、连接链接、工作台模板、运行时装配与元素索引
+  ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页与模板、目录树、共享列表、文件操作、传输控制器、在线编辑器与编辑器会话
+  ├─ features/forward/：端口转发页面与模板、规则管理、预览连接与短期会话恢复
+  ├─ features/snippets/：代码片段页面、编辑器、列表、终端浮窗与存储
+  ├─ features/keychain/：密钥链管理页
+  ├─ features/agent-cli/：Agent CLI 接入说明页
+  ├─ features/processes/：进程面板与确认结束对话框模板、进程快照校验、格式化与时间解析模型
   ├─ cloud-api.ts：仅使用共享契约类型调用 Worker API
   ├─ pwa.ts：PWA 安装提示、离线横幅与 Service Worker 更新提示
   └─ public/sw.js / pwa-sw-policy.js：只缓存同源静态外壳，跳过所有 API/认证/转发请求
@@ -70,7 +75,7 @@ SSHSession（src/backend/session.ts）
 
 `frontend/src/app/routes.ts` 定义路径与参数（`/`、`/connect/:hostId`、`/workspace`、`/files`、`/snippets`、`/forward`、`/keychain`、`/agent-cli`），`router.ts` 处理 History API 前进/后退、内部链接拦截和异步守卫（文件传输确认、离开工作台断开）；`navigation.ts` 负责认证启动、登录失效、路由到 `AppShell` 页面切换的映射，以及直达连接的单主机读取与失败恢复。路由激活时由导航器写入 `body[data-route]`（`connect` 映射为工作台样式），页面 CSS 与快捷键只读取该路由状态，不再保留旧的 `data-view` 兼容壳。`features/hosts/store.ts` 集中管理主机列表、凭据保存后的刷新、主机密钥指纹以及 `GET /api/hosts/:id` 单主机查找，首页列表与直达路由共用同一份状态。
 
-`main.ts` 只保留入口装配：主机存储、认证启动、导航、PWA、语言/主题全局按钮与共享认证提示对话框；`app/language.ts` 与 `app/toast.ts` 提供可重复应用的通用语言属性和全局提示工具，懒加载页面挂载后沿用同一套状态。首页、文件页、代码片段、端口转发、密钥链与 Agent CLI 通过 `AppShellPageLoaders` 在对应路由激活时动态 `import()`，所有管理页共用懒加载后的首页布局挂载点。工作台核心控制器（连接表单、SSH 会话、终端、文件/进程管理器与工作台外壳）聚合在 `features/workspace/runtime.ts`，只在 `/workspace`、`/connect/:hostId`、`/files`、`/snippets` 或首页快捷连接需要时按需加载；首页首屏不再下载终端、文件管理器与工作台模板。`AppShell` 缓存已加载页面、待应用的主机/账号/通知状态，并用激活序号避免慢加载页面覆盖新路由；`dashboard.css` 作为全局配色/共享弹窗主题在主入口静态引入，保持位于 `style.css` 之前，避免懒加载 CSS 反超共享样式顺序。`index.html` 仅保留通用外壳（顶栏、PWA 入口、网络横幅、全局提示区）与跨首页/工作台共用的主机密钥和交互验证对话框；工作台连接面板、终端与工作台页签模板位于 `features/workspace/view.ts`，文件面板模板归属 `features/files/view.ts`，进程面板与确认结束对话框模板归属 `features/processes/view.ts`，进程快照校验、格式化与 Time 解析等纯函数位于 `features/processes/model.ts`，静态元素索引在 `features/workspace/elements.ts`，其余按职责拆在 `features/workspace/`：
+`main.ts` 只保留入口装配：主机存储、认证启动、导航、PWA、语言/主题全局按钮与共享认证提示对话框；`app/language.ts` 与 `app/toast.ts` 提供可重复应用的通用语言属性和全局提示工具，懒加载页面挂载后沿用同一套状态。首页、文件页、代码片段、端口转发、密钥链与 Agent CLI 通过 `AppShellPageLoaders` 在对应路由激活时动态 `import()`，其页面分别归属 `features/home/`、`features/files/`、`features/snippets/`、`features/forward/`、`features/keychain/`、`features/agent-cli/`，所有管理页共用懒加载后的首页布局挂载点。工作台核心控制器（连接表单、SSH 会话、终端、文件/进程管理器与工作台外壳）聚合在 `features/workspace/runtime.ts`，只在 `/workspace`、`/connect/:hostId`、`/files`、`/snippets` 或首页快捷连接需要时按需加载；首页首屏不再下载终端、文件管理器与工作台模板。`AppShell` 缓存已加载页面、待应用的主机/账号/通知状态，并用激活序号避免慢加载页面覆盖新路由；`dashboard.css` 作为全局配色/共享弹窗主题在主入口静态引入，保持位于 `style.css` 之前，避免懒加载 CSS 反超共享样式顺序。`index.html` 仅保留通用外壳（顶栏、PWA 入口、网络横幅、全局提示区）与跨首页/工作台共用的主机密钥和交互验证对话框；工作台连接面板、终端与工作台页签模板位于 `features/workspace/view.ts`，文件面板模板归属 `features/files/view.ts`，进程面板与确认结束对话框模板归属 `features/processes/view.ts`，进程快照校验、格式化与 Time 解析等纯函数位于 `features/processes/model.ts`，静态元素索引在 `features/workspace/elements.ts`，其余按职责拆在 `features/workspace/`：
 
 - `session.ts`：SSH 会话状态机（WebSocket、票据授权、重连、主机密钥/交互验证、终端输入输出、状态与计时器）。
 - `connection-form.ts`：连接表单校验、凭据隔离、会话历史、密钥文件与表单事件绑定。

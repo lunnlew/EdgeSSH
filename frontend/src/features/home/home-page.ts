@@ -2,7 +2,7 @@ import { api } from '../../cloud-api';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { HostStatusController, HOST_STATUS_POLL_MS } from '../hosts/status';
 import type { HostGlobe } from '../../globe';
-import type { Keychain } from '../../keychain';
+import type { Keychain } from '../keychain/page';
 import { HostEditor } from '../hosts/editor';
 import { BackupDialog } from '../hosts/backup-dialog';
 import { HostAlertsController } from '../hosts/alerts';

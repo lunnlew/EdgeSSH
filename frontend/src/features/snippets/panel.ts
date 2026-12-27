@@ -1,7 +1,7 @@
-import { SnippetList } from './snippet-list';
-import { SnippetEditor } from './snippet-editor';
-import { SnippetStore } from './snippet-store';
-import type { Snippet } from '../../src/accounts/snippet-data';
+import { SnippetList } from './list';
+import { SnippetEditor } from './editor';
+import { SnippetStore } from './store';
+import type { Snippet } from '../../../../src/accounts/snippet-data';
 
 export class SnippetPanel {
   readonly root = document.createElement('aside');

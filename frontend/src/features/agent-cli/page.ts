@@ -1,5 +1,5 @@
 import { Copy, ExternalLink, createElement } from 'lucide';
-import './agent-cli-page.css';
+import './page.css';
 
 const docsUrl = 'https://lunnlew.github.io/EdgeSSH/usage/agent-cli';
 const text = (zh: string, en: string) => `<span data-i18n-zh="${zh}" data-i18n-en="${en}">${zh}</span>`;

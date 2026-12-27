@@ -3,10 +3,10 @@ import { HostPreferences } from '../host-preferences';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import type { HomePage } from '../features/home/home-page';
 import type { FilePage } from '../features/files/page';
-import type { Snippets } from '../snippets';
-import type { Keychain } from '../keychain';
-import type { ForwardPage } from '../forward-page';
-import type { AgentCliPage } from '../agent-cli-page';
+import type { Snippets } from '../features/snippets/page';
+import type { Keychain } from '../features/keychain/page';
+import type { ForwardPage } from '../features/forward/page';
+import type { AgentCliPage } from '../features/agent-cli/page';
 import type { RouteName, RouteParams } from './routes';
 
 export interface AppShellPages {

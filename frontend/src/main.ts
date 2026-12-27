@@ -6,7 +6,7 @@ import { AuthPromptDialog, initAuthPromptDialog } from './auth-prompt';
 import type { RouteName, RouteParams } from './app/routes';
 import type { FilePage } from './features/files/page';
 import type { WorkspaceRuntime } from './features/workspace/runtime';
-import type { Keychain } from './keychain';
+import type { Keychain } from './features/keychain/page';
 import { HostStore } from './features/hosts/store';
 import { fillKeychainSelect } from './keychain-select';
 import { initPwa } from './pwa';
@@ -67,7 +67,7 @@ function ensureRuntime(): Promise<WorkspaceRuntime> {
 }
 
 function ensureKeychain(): Promise<Keychain> {
-  keychainLoading ??= import('./keychain').then(({ Keychain: KeychainPage }) => {
+  keychainLoading ??= import('./features/keychain/page').then(({ Keychain: KeychainPage }) => {
     const instance = new KeychainPage(() => { void navigation?.navigate('workspace'); });
     instance.addEventListener('change', () => {
       if (runtime) fillKeychainSelect(runtime.ui.keychainId, instance.keys);
@@ -139,7 +139,7 @@ async function initialize(): Promise<void> {
   const loadSnippets = async () => {
     const [workspace, { Snippets }] = await Promise.all([
       ensureRuntime(),
-      import('./snippets'),
+      import('./features/snippets/page'),
     ]);
     return new Snippets(workspace.ui.terminalCard, (snippet) => {
       // 片段只进入草稿，尤其多行命令不能通过粘贴意外立即执行。
@@ -154,11 +154,11 @@ async function initialize(): Promise<void> {
     }, () => { void navigation?.navigate('workspace'); }, () => { void navigation?.navigate('snippets'); });
   };
   const loadForward = async () => {
-    const { ForwardPage } = await import('./forward-page');
+    const { ForwardPage } = await import('./features/forward/page');
     return new ForwardPage();
   };
   const loadAgentCli = async () => {
-    const { AgentCliPage } = await import('./agent-cli-page');
+    const { AgentCliPage } = await import('./features/agent-cli/page');
     return new AgentCliPage();
   };
   const navigate = (name: RouteName, params?: RouteParams): Promise<boolean> =>

@@ -3,7 +3,7 @@ import {
   getMeshNodeStatus, deleteMeshNode, type Credentials, type HostInput, type JumpHostInput,
 } from '../../cloud-api';
 import type { CloudHost, CloudHostJump } from '../../../../src/shared/host-contracts';
-import type { Keychain } from '../../keychain';
+import type { Keychain } from '../keychain/page';
 import { fillKeychainSelect } from '../../keychain-select';
 import { testConnection } from '../../connection-test';
 import { MAX_SSH_CONFIG_BYTES, parseSshConfig, type SshConfigHost } from '../../ssh-config';

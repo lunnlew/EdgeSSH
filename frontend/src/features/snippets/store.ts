@@ -1,5 +1,5 @@
-import { api } from './cloud-api';
-import type { Snippet, SnippetInput } from '../../src/accounts/snippet-data';
+import { api } from '../../cloud-api';
+import type { Snippet, SnippetInput } from '../../../../src/accounts/snippet-data';
 
 export class SnippetStore extends EventTarget {
   items: Snippet[] = [];

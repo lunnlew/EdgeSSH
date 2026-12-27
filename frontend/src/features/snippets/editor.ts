@@ -1,5 +1,5 @@
-import { SnippetStore } from './snippet-store';
-import type { Snippet } from '../../src/accounts/snippet-data';
+import { SnippetStore } from './store';
+import type { Snippet } from '../../../../src/accounts/snippet-data';
 
 export class SnippetEditor {
   private readonly dialog = document.createElement('dialog');

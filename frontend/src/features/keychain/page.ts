@@ -1,6 +1,6 @@
 import { createElement, KeyRound, Plus, RefreshCw, Copy, Download, Pencil, Trash2, X, Terminal } from 'lucide';
-import { listKeychain, saveKeychainKey, removeKeychainKey, exportKeychainKey, generateKeychainKey, type KeychainKey } from './cloud-api';
-import './keychain.css';
+import { listKeychain, saveKeychainKey, removeKeychainKey, exportKeychainKey, generateKeychainKey, type KeychainKey } from '../../cloud-api';
+import './page.css';
 
 export class Keychain extends EventTarget {
   readonly root = document.createElement('section');

@@ -1,9 +1,9 @@
-import { SnippetStore } from './snippet-store';
-import type { Snippet } from '../../src/accounts/snippet-data';
-import { SnippetEditor } from './snippet-editor';
-import { SnippetList } from './snippet-list';
-import { SnippetPanel } from './snippet-panel';
-import './snippets.css';
+import { SnippetStore } from './store';
+import type { Snippet } from '../../../../src/accounts/snippet-data';
+import { SnippetEditor } from './editor';
+import { SnippetList } from './list';
+import { SnippetPanel } from './panel';
+import './page.css';
 
 export class Snippets {
   readonly page = document.createElement('section');
