@@ -86,15 +86,40 @@ test('bootstrap creates OTP and a single application with email policy; rerun is
     throw Error(`Unexpected path ${path}`);
   });
   const result = await ensureAccess(api, settings, 'edgessh.example.workers.dev');
-  assert.deepEqual(result, { ACCESS_TEAM_DOMAIN: 'team.cloudflareaccess.com', ACCESS_AUD: 'aud' });
+  assert.deepEqual(result, {
+    ACCESS_TEAM_DOMAIN: 'team.cloudflareaccess.com', ACCESS_AUD: 'aud', adminEmail: 'admin@example.com',
+  });
   assert.deepEqual(app?.allowed_idps, ['otp']);
   assert.equal(app?.session_duration, '720h');
   assert.deepEqual(app?.policies, [{
     name: policy.name, decision: 'allow', include: policy.include, precedence: 1,
   }]);
   assert.equal(writes.length, 2);
-  await ensureAccess(api, settings, 'edgessh.example.workers.dev');
+  assert.deepEqual(await ensureAccess(api, settings, 'edgessh.example.workers.dev'), result);
   assert.equal(writes.length, 2);
+});
+
+test('existing Access application pins a single explicit administrator or requires ADMIN_EMAIL', async () => {
+  const accessApi = (policies: unknown[]) => new CloudflareApi('token', async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/organizations')) return json({ auth_domain: 'team.cloudflareaccess.com' });
+    if (path.endsWith('/policies')) return json(policies);
+    return json([{ id: 'app', aud: 'aud', domain: 'ssh.example.com', type: 'self_hosted' }]);
+  });
+  const derive = await ensureAccess(accessApi([
+    { name: 'Manual identities', decision: 'allow', include: [{ email: { email: 'Only@Example.com' } }] },
+  ]), { ...settings, adminEmail: undefined }, 'ssh.example.com');
+  assert.equal(derive.adminEmail, 'only@example.com');
+  await assert.rejects(ensureAccess(accessApi([
+    { name: 'Two admins', decision: 'allow', include: [{ email: { email: 'a@example.com' } }, { email: { email: 'b@example.com' } }] },
+  ]), { ...settings, adminEmail: undefined }, 'ssh.example.com'), /唯一管理员邮箱/);
+  await assert.rejects(ensureAccess(accessApi([
+    { name: 'Manual identities', decision: 'allow', include: [{ email: { email: 'old@example.com' } }] },
+  ]), settings, 'ssh.example.com'), /未包含 ADMIN_EMAIL/);
+  const manualAllowed = await ensureAccess(accessApi([
+    { name: 'GitHub group', decision: 'allow', include: [{ github: { name: 'team' } }] },
+  ]), settings, 'ssh.example.com');
+  assert.equal(manualAllowed.adminEmail, 'admin@example.com');
 });
 
 test('explicit IdPs support GitHub plus OTP without creating a provider or forcing redirect', async () => {

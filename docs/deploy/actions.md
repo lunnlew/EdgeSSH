@@ -21,7 +21,7 @@
 | `AUTH_PROVIDER` | Variable | `cloudflare`（不填也默认此模式） |
 | `CLOUDFLARE_API_TOKEN` | Secret | 含 Access/IdP 管理权限的 Cloudflare Token |
 | `CUSTOM_DOMAIN` | Variable | 推荐填写实际主机名，如 `ssh.example.com`；使用 `workers.dev` 时留空 |
-| `ADMIN_EMAIL` | Variable | 你的管理员邮箱；也可在 Run workflow 输入 |
+| `ADMIN_EMAIL` | Variable | 你的管理员邮箱；也可在 Run workflow 输入。Worker 会固定校验该邮箱，更换后需重新部署 |
 
 Action 自动创建/复用 Access 应用、明确邮箱 Allow 策略与 OTP，获取 Team Domain 和 AUD，并写入 Worker Secrets。不需要手工复制这些参数。
 

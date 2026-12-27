@@ -71,6 +71,7 @@ async function main(): Promise<void> {
   const authentication = await prepareAuthentication(api, settings, hostname, {
     existingSecrets,
     fixedGithubAdminId: deployedGitHubId,
+    fixedAccessAdminEmail: workspace.accessAdminEmail,
     previousProvider: deployedProvider,
   });
   const secrets = {
@@ -89,7 +90,10 @@ async function main(): Promise<void> {
   // Secret 只通过标准输入发送，不写临时文件或命令行参数；首次部署由 Wrangler 创建草稿 Worker。
   if (Object.keys(secrets).length) await runWrangler(['secret', 'bulk'], JSON.stringify(secrets));
   await runWrangler(['deploy']);
-  await updateWorkspaceState(api, settings, database, workspace, authentication.githubAdminId);
+  await updateWorkspaceState(api, settings, database, workspace, {
+    githubAdminId: authentication.githubAdminId,
+    accessAdminEmail: authentication.accessAdminEmail,
+  });
   // Wrangler 默认保留既有 Secret；部署后再次核对名称，避免把缺少认证的版本当作成功。
   const deployedSecrets = await readWorkerSecretNames(api, settings);
   for (const name of ['ENCRYPTION_KEY', ...requiredAuthSecrets(settings.authProvider)]) {

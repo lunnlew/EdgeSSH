@@ -7,6 +7,12 @@ export interface DeploymentWorkspaceState {
   authRevision: number;
   accessNotBefore: number;
   githubAdminId?: string;
+  accessAdminEmail?: string;
+}
+
+export interface DeploymentAdministrators {
+  githubAdminId?: string;
+  accessAdminEmail?: string;
 }
 
 interface StateRow {
@@ -15,6 +21,7 @@ interface StateRow {
   auth_revision: number;
   access_not_before: number;
   github_admin_id: string | null;
+  access_admin_email?: string | null;
 }
 
 interface QueryResult<T> { success: boolean; results: T[] }
@@ -35,6 +42,11 @@ async function query<T>(
   return result[0].results;
 }
 
+function normalizeEmail(value: string | null | undefined): string | undefined {
+  const normalized = value?.trim().toLowerCase();
+  return normalized || undefined;
+}
+
 export async function readWorkspaceState(
   api: CloudflareApi,
   settings: DeploymentSettings,
@@ -50,8 +62,8 @@ export async function readWorkspaceState(
   }
 
   if (names.has('workspace_state')) {
-    const rows = await query<StateRow>(api, settings, database,
-      'SELECT account_id, auth_provider, auth_revision, access_not_before, github_admin_id FROM workspace_state WHERE id = 1');
+    // 使用 SELECT * 以兼容尚未执行 0007 迁移（还没有 access_admin_email 列）的旧库。
+    const rows = await query<StateRow>(api, settings, database, 'SELECT * FROM workspace_state WHERE id = 1');
     const row = rows[0];
     if (row) {
       if (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github') {
@@ -60,12 +72,14 @@ export async function readWorkspaceState(
       if (owners[0] && owners[0].account_id !== row.account_id) {
         throw new Error('数据库资料所有者与固定管理员工作区不一致，停止自动部署。');
       }
+      const accessAdminEmail = normalizeEmail(row.access_admin_email);
       return {
         accountId: row.account_id,
         authProvider: row.auth_provider,
         authRevision: row.auth_revision,
         accessNotBefore: row.access_not_before,
         githubAdminId: row.github_admin_id ?? undefined,
+        ...(accessAdminEmail ? { accessAdminEmail } : {}),
       };
     }
   }
@@ -83,34 +97,48 @@ export async function updateWorkspaceState(
   settings: DeploymentSettings,
   database: Database,
   previous: DeploymentWorkspaceState,
-  githubAdminId?: string,
+  administrators: DeploymentAdministrators = {},
   now = Math.floor(Date.now() / 1000),
 ): Promise<DeploymentWorkspaceState> {
-  const rows = await query<StateRow>(api, settings, database,
-    'SELECT account_id, auth_provider, auth_revision, access_not_before, github_admin_id FROM workspace_state WHERE id = 1');
+  const rows = await query<StateRow>(api, settings, database, 'SELECT * FROM workspace_state WHERE id = 1');
   const current = rows[0];
   if (!current) throw new Error('数据库迁移未建立管理员工作区状态，停止部署。');
   if (current.account_id !== previous.accountId) throw new Error('管理员工作区在部署期间发生变化，停止部署。');
 
-  const retainedGitHubId = settings.authProvider === 'github' ? githubAdminId : (current.github_admin_id ?? undefined);
+  const retainedGitHubId = settings.authProvider === 'github'
+    ? administrators.githubAdminId : (current.github_admin_id ?? undefined);
   if (settings.authProvider === 'github' && !retainedGitHubId) {
     throw new Error('GitHub 管理员数字 ID 尚未固定，停止部署。');
   }
+  const currentAccessEmail = normalizeEmail(current.access_admin_email);
+  const retainedAccessEmail = normalizeEmail(
+    settings.authProvider === 'cloudflare'
+      ? administrators.accessAdminEmail ?? currentAccessEmail
+      : currentAccessEmail,
+  );
+  if (settings.authProvider === 'cloudflare' && !retainedAccessEmail) {
+    throw new Error('Cloudflare Access 管理员邮箱尚未固定，停止部署。');
+  }
   const providerChanged = current.auth_provider !== settings.authProvider;
-  const administratorChanged = settings.authProvider === 'github'
+  const githubAdminChanged = settings.authProvider === 'github'
     && current.github_admin_id !== null && current.github_admin_id !== retainedGitHubId;
-  const revision = current.auth_revision + (providerChanged || administratorChanged ? 1 : 0);
-  const accessNotBefore = providerChanged ? now + 1 : current.access_not_before;
+  // 固定邮箱的首次写入、修改或移除都会提升 revision，并让旧 Access JWT 不再通过 accessNotBefore。
+  const accessAdminChanged = settings.authProvider === 'cloudflare'
+    && currentAccessEmail !== retainedAccessEmail;
+  const revision = current.auth_revision + (providerChanged || githubAdminChanged || accessAdminChanged ? 1 : 0);
+  const accessNotBefore = providerChanged || accessAdminChanged ? now + 1 : current.access_not_before;
   await query(api, settings, database,
     `UPDATE workspace_state
-     SET auth_provider = ?, auth_revision = ?, access_not_before = ?, github_admin_id = ?
+     SET auth_provider = ?, auth_revision = ?, access_not_before = ?, github_admin_id = ?, access_admin_email = ?
      WHERE id = 1 AND account_id = ?`,
-    [settings.authProvider, revision, accessNotBefore, retainedGitHubId ?? null, previous.accountId]);
+    [settings.authProvider, revision, accessNotBefore, retainedGitHubId ?? null,
+      retainedAccessEmail ?? null, previous.accountId]);
   return {
     accountId: previous.accountId,
     authProvider: settings.authProvider,
     authRevision: revision,
     accessNotBefore,
-    githubAdminId: retainedGitHubId,
+    ...(retainedGitHubId ? { githubAdminId: retainedGitHubId } : {}),
+    ...(retainedAccessEmail ? { accessAdminEmail: retainedAccessEmail } : {}),
   };
 }

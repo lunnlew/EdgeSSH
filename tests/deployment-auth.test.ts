@@ -106,10 +106,55 @@ test('ordinary Cloudflare redeployment confirms the live Access gateway without 
   assert.deepEqual(await prepareAuthentication(api, cf, 'ssh.example.com', {
     previousProvider: 'cloudflare',
     existingSecrets: new Set(['ACCESS_TEAM_DOMAIN', 'ACCESS_AUD']),
+    fixedAccessAdminEmail: 'admin@example.com',
     fetcher: async () => new Response(null, {
       status: 302, headers: { Location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login' },
     }),
-  }), { secrets: {} });
+  }), { secrets: {}, accessAdminEmail: 'admin@example.com' });
+});
+
+test('Cloudflare deployments without a pinned administrator resolve the Access policy or stop', async () => {
+  const cf = readDeploymentSettings(template, { CLOUDFLARE_API_TOKEN: 'token' });
+  const calls: string[] = [];
+  const api = new CloudflareApi('token', async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.endsWith('/organizations')) return envelope({ auth_domain: 'team.cloudflareaccess.com' });
+    if (path.endsWith('/apps')) return envelope([{ id: 'app', aud: 'aud', type: 'self_hosted', domain: 'ssh.example.com' }]);
+    if (path.endsWith('/policies')) return envelope([{
+      id: 'managed', name: 'EdgeSSH edgessh administrator', decision: 'allow',
+      include: [{ email: { email: 'pinned@example.com' } }],
+    }]);
+    throw Error(`unexpected ${path}`);
+  });
+  const resolved = await prepareAuthentication(api, cf, 'ssh.example.com', {
+    previousProvider: 'cloudflare',
+    existingSecrets: new Set(['ACCESS_TEAM_DOMAIN', 'ACCESS_AUD']),
+    fetcher: async () => new Response(null, {
+      status: 302, headers: { Location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login' },
+    }),
+  });
+  assert.equal(resolved.accessAdminEmail, 'pinned@example.com');
+  assert.ok(calls.some((path) => path.endsWith('/policies')), '未固定邮箱时必须读取 Access 应用策略');
+  // 显式更换管理员邮箱时不能走“已确认入口”的短路分支，必须重新校验/更新策略。
+  const rotatedSettings = readDeploymentSettings(template, { CLOUDFLARE_API_TOKEN: 'token', ADMIN_EMAIL: 'new@example.com' });
+  const manualApi = new CloudflareApi('token', async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/organizations')) return envelope({ auth_domain: 'team.cloudflareaccess.com' });
+    if (path.endsWith('/apps')) return envelope([{ id: 'app', aud: 'aud', type: 'self_hosted', domain: 'ssh.example.com' }]);
+    if (path.endsWith('/policies')) return envelope([{
+      id: 'manual', name: 'Manual identities', decision: 'allow', include: [{ email: { email: 'pinned@example.com' } }],
+    }]);
+    throw Error(`unexpected ${path}`);
+  });
+  await assert.rejects(prepareAuthentication(manualApi, rotatedSettings, 'ssh.example.com', {
+    previousProvider: 'cloudflare',
+    existingSecrets: new Set(['ACCESS_TEAM_DOMAIN', 'ACCESS_AUD']),
+    fixedAccessAdminEmail: 'pinned@example.com',
+    fetcher: async () => new Response(null, {
+      status: 302, headers: { Location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login' },
+    }),
+  }), /未包含 ADMIN_EMAIL/);
 });
 
 test('switching to Cloudflare validates the real Access app instead of trusting old secret names', async () => {
@@ -129,6 +174,7 @@ test('switching to Cloudflare validates the real Access app instead of trusting 
     previousProvider: 'github', existingSecrets: new Set(['ACCESS_TEAM_DOMAIN', 'ACCESS_AUD']),
   }), {
     secrets: { ACCESS_TEAM_DOMAIN: 'team.cloudflareaccess.com', ACCESS_AUD: 'current-aud' },
+    accessAdminEmail: 'one@example.com',
   });
   assert.ok(paths.some((path) => path.endsWith('/organizations')));
   assert.ok(paths.some((path) => path.endsWith('/apps')));
@@ -142,6 +188,7 @@ function workspaceApi(options: { owners?: string[]; state?: DeploymentWorkspaceS
     auth_revision: options.state.authRevision,
     access_not_before: options.state.accessNotBefore,
     github_admin_id: options.state.githubAdminId ?? null,
+    access_admin_email: options.state.accessAdminEmail ?? null,
   } : undefined;
   const api = new CloudflareApi('token', async (_url, init) => {
     const { sql, params = [] } = JSON.parse(String(init?.body)) as { sql: string; params?: unknown[] };
@@ -149,12 +196,13 @@ function workspaceApi(options: { owners?: string[]; state?: DeploymentWorkspaceS
       return queryEnvelope(memory ? [{ name: 'hosts' }, { name: 'workspace_state' }] : [{ name: 'hosts' }]);
     }
     if (sql.includes('SELECT DISTINCT account_id')) return queryEnvelope((options.owners ?? []).map((account_id) => ({ account_id })));
-    if (sql.startsWith('SELECT account_id')) return queryEnvelope(memory ? [{ ...memory }] : []);
+    if (sql.includes('FROM workspace_state')) return queryEnvelope(memory ? [{ ...memory }] : []);
     if (sql.startsWith('UPDATE workspace_state')) {
       memory!.auth_provider = params[0] as 'cloudflare' | 'github';
       memory!.auth_revision = params[1] as number;
       memory!.access_not_before = params[2] as number;
       memory!.github_admin_id = params[3] as string | null;
+      memory!.access_admin_email = params[4] as string | null;
       return queryEnvelope([]);
     }
     throw Error(`unexpected SQL: ${sql}`);
@@ -178,13 +226,44 @@ test('persisted workspace survives an empty host table and provider changes revo
   const { api } = workspaceApi({ owners: [], state: initial });
   const loaded = await readWorkspaceState(api, settings, database);
   assert.equal(loaded.accountId, 'legacy-owner');
-  const switched = await updateWorkspaceState(api, settings, database, loaded, '123', 100);
+  const switched = await updateWorkspaceState(api, settings, database, loaded, { githubAdminId: '123' }, 100);
   assert.deepEqual(switched, {
     accountId: 'legacy-owner', authProvider: 'github', authRevision: 5,
     accessNotBefore: 101, githubAdminId: '123',
   });
-  const renamed = await updateWorkspaceState(api, { ...settings, githubAdminId: '456' }, database, switched, '456', 200);
+  const renamed = await updateWorkspaceState(api, { ...settings, githubAdminId: '456' }, database, switched, { githubAdminId: '456' }, 200);
   assert.equal(renamed.accountId, 'legacy-owner');
   assert.equal(renamed.authRevision, 6);
   assert.equal(renamed.githubAdminId, '456');
+});
+
+test('Cloudflare administrator email is pinned in D1 and rotation revokes old Access sessions', async () => {
+  const cfSettings = readDeploymentSettings(template, { CLOUDFLARE_API_TOKEN: 'token' });
+  const initial: DeploymentWorkspaceState = {
+    accountId: 'legacy-owner', authProvider: 'cloudflare', authRevision: 4, accessNotBefore: 10,
+    accessAdminEmail: 'old@example.com',
+  };
+  const { api } = workspaceApi({ owners: [], state: initial });
+  const loaded = await readWorkspaceState(api, cfSettings, database);
+  assert.equal(loaded.accessAdminEmail, 'old@example.com');
+  const unchanged = await updateWorkspaceState(api, cfSettings, database, loaded, {}, 50);
+  assert.equal(unchanged.authRevision, 4);
+  assert.equal(unchanged.accessNotBefore, 10);
+  assert.equal(unchanged.accessAdminEmail, 'old@example.com');
+  const rotated = await updateWorkspaceState(api, cfSettings, database, loaded, { accessAdminEmail: 'New@Example.com' }, 100);
+  assert.equal(rotated.authRevision, 5);
+  assert.equal(rotated.accessNotBefore, 101);
+  assert.equal(rotated.accessAdminEmail, 'new@example.com');
+  const legacy = workspaceApi({ owners: [], state: {
+    accountId: 'legacy-owner', authProvider: 'cloudflare', authRevision: 2, accessNotBefore: 0,
+  } });
+  await assert.rejects(updateWorkspaceState(legacy.api, cfSettings, database, {
+    accountId: 'legacy-owner', authRevision: 2, accessNotBefore: 0,
+  }, {}, 100), /管理员邮箱尚未固定/);
+  const firstPin = await updateWorkspaceState(legacy.api, cfSettings, database, {
+    accountId: 'legacy-owner', authRevision: 2, accessNotBefore: 0,
+  }, { accessAdminEmail: 'Admin@Example.com' }, 100);
+  assert.equal(firstPin.authRevision, 3);
+  assert.equal(firstPin.accessNotBefore, 101);
+  assert.equal(firstPin.accessAdminEmail, 'admin@example.com');
 });

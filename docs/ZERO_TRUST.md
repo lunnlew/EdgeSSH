@@ -68,7 +68,7 @@ https://developers.cloudflare.com/workers/configuration/cloudflare-access/
 | 选择器（Selector） | `电子邮件（Emails）` |
 | 值（Value） | 你的完整邮箱，例如 `you@example.com` |
 
-如果需要使用多个邮箱登录，请逐个添加明确邮箱。它们都是同一管理员工作区的获准身份，共用完整权限与同一份主机资料，不是独立用户。
+Worker 只接受部署时固定的 `ADMIN_EMAIL` 管理员邮箱（写入 D1 `workspace_state`）；即使 Access 策略里添加了多个邮箱，其他邮箱通过 Access 后也会被 Worker 以 `403` 拒绝。需要更换管理员时修改 `ADMIN_EMAIL` 并重新部署，部署脚本会同步更新受管策略并提升会话版本。
 
 > [!WARNING]
 > 不要使用**包括（Include）> 所有人（Everyone）**。如果使用一次性 PIN（One-time PIN），也不要只写**包括（Include）> 登录方式（Login Methods）> 一次性 PIN（One-time PIN）**，否则任何能接收邮件验证码的人都可能符合策略。

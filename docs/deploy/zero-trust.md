@@ -48,7 +48,7 @@
 | 选择器（Selector） | 电子邮件（Emails） |
 | 值（Value） | 你的完整管理员邮箱 |
 
-本项目只有一个管理员资料库，请只允许明确管理员。不要使用整域授权、Everyone 或 Bypass；增加可登录身份相当于授予其整个管理员资料库权限。
+本项目只有一个管理员资料库，请只允许明确管理员。不要使用整域授权、Everyone 或 Bypass；Worker 虽会额外固定校验部署时的 `ADMIN_EMAIL`（其他身份被 `403` 拒绝），Access 策略本身仍应只保留管理员邮箱。
 
 <ScreenshotPlaceholder
   title="仅允许管理员邮箱的 Access 策略"

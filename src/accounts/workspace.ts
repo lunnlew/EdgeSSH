@@ -6,6 +6,7 @@ export interface WorkspaceState {
   authProvider: 'cloudflare' | 'github';
   authRevision: number;
   accessNotBefore: number;
+  accessAdminEmail?: string;
 }
 
 interface WorkspaceRow {
@@ -13,11 +14,12 @@ interface WorkspaceRow {
   auth_provider: string;
   auth_revision: number;
   access_not_before: number;
+  access_admin_email: string | null;
 }
 
 export async function workspaceState(env: Pick<Env, 'DB'>): Promise<WorkspaceState> {
   const row = await env.DB.prepare(
-    'SELECT account_id, auth_provider, auth_revision, access_not_before FROM workspace_state WHERE id = 1',
+    'SELECT account_id, auth_provider, auth_revision, access_not_before, access_admin_email FROM workspace_state WHERE id = 1',
   ).first<WorkspaceRow>();
   if (!row || (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github')) {
     throw new APIError('管理员工作区尚未完成部署初始化。', 503);
@@ -27,6 +29,7 @@ export async function workspaceState(env: Pick<Env, 'DB'>): Promise<WorkspaceSta
     authProvider: row.auth_provider,
     authRevision: row.auth_revision,
     accessNotBefore: row.access_not_before,
+    ...(row.access_admin_email ? { accessAdminEmail: row.access_admin_email.trim().toLowerCase() } : {}),
   };
 }
 

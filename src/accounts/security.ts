@@ -118,6 +118,10 @@ async function verifyOtpOrRecordFailure(
     await writeSecurityPayload(env, accountId, payload, now);
     throw new APIError('二次验证码无效。', 400);
   }
+  // 每个 TOTP 时间步的验证码只能成功使用一次，防止被截获的验证码在 ±1 时间窗内重放。
+  if (payload.lastUsedStep !== undefined && matched.step <= payload.lastUsedStep) {
+    throw new APIError('验证码已使用，请等待下一个验证码。', 400);
+  }
   return matched.step;
 }
 

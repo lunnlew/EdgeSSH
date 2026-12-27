@@ -42,11 +42,36 @@ export async function resolveWorkersDevSubdomain(api: CloudflareApi, settings: D
   return subdomain;
 }
 
+export interface AccessProvisioning {
+  ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD: string;
+  adminEmail: string;
+}
+
+// 仅当所有 Allow 策略都只使用明确邮箱且无 exclude/require 时才能枚举出授权邮箱集合；
+// 任何无法确定的选择器都返回 null，交给要求显式 ADMIN_EMAIL 的分支处理。
+function explicitPolicyEmails(policies: AccessPolicy[]): Set<string> | null {
+  const emails = new Set<string>();
+  if (!policies.length) return null;
+  for (const entry of policies) {
+    if (entry.decision !== 'allow' || entry.exclude?.length || entry.require?.length || !entry.include.length) return null;
+    for (const raw of entry.include) {
+      const rule = raw as Record<string, unknown>;
+      const keys = Object.keys(rule);
+      if (keys.length !== 1 || keys[0] !== 'email') return null;
+      const email = (rule.email as { email?: unknown } | undefined)?.email;
+      if (typeof email !== 'string' || !email.trim()) return null;
+      emails.add(email.trim().toLowerCase());
+    }
+  }
+  return emails;
+}
+
 export async function ensureAccess(
   api: CloudflareApi,
   settings: DeploymentSettings,
   hostname: string,
-): Promise<{ ACCESS_TEAM_DOMAIN: string; ACCESS_AUD: string }> {
+): Promise<AccessProvisioning> {
   const base = `/accounts/${settings.accountId}/access`;
   const organization = await api.request<{ auth_domain: string }>(`${base}/organizations`);
   if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(organization.auth_domain ?? '')) {
@@ -62,6 +87,7 @@ export async function ensureAccess(
     decision: 'allow',
     include: [{ email: { email: settings.adminEmail } }],
   };
+  let adminEmail: string;
 
   if (!app) {
     if (!settings.adminEmail) throw new Error('首次创建 Access 应用需要 ADMIN_EMAIL，请在 Run workflow 输入管理员邮箱。');
@@ -91,9 +117,10 @@ export async function ensureAccess(
       auto_redirect_to_identity: providerIds.length === 1,
       policies: [{ ...policy, precedence: 1 }],
     });
+    adminEmail = settings.adminEmail.trim().toLowerCase();
   } else {
     if (app.type !== 'self_hosted') throw new Error('现有入口不是自托管 Access 应用，停止部署以免覆盖其他用途的配置。');
-    const policies = await api.list<AccessPolicy>(`${base}/apps/${app.id}/policies`);
+    let policies = await api.list<AccessPolicy>(`${base}/apps/${app.id}/policies`);
     if (!policies.length) throw new Error('现有 Access 应用没有策略，请先添加明确身份的 Allow 策略。');
     if (policies.some((entry) => entry.decision === 'bypass'
       || (entry.decision === 'allow' && entry.include.some((rule) => {
@@ -110,13 +137,27 @@ export async function ensureAccess(
         throw new Error('自动邮箱策略已被人工修改，请在控制台管理它，或将其改名后重跑以保留人工配置。');
       }
       const email = (managed.include[0] as { email: { email: string } }).email.email;
-      if (email !== settings.adminEmail) {
+      if (email.trim().toLowerCase() !== settings.adminEmail.trim().toLowerCase()) {
         await api.request(`${base}/apps/${app.id}/policies/${managed.id}`, 'PUT', {
           ...policy, precedence: managed.precedence,
         });
+        policies = policies.map((entry) => entry === managed
+          ? { ...managed, include: [{ email: { email: settings.adminEmail } }] } : entry);
       }
+    }
+    const explicitEmails = explicitPolicyEmails(policies);
+    if (settings.adminEmail) {
+      adminEmail = settings.adminEmail.trim().toLowerCase();
+      if (explicitEmails && !explicitEmails.has(adminEmail)) {
+        throw new Error('现有 Access 策略未包含 ADMIN_EMAIL；脚本不会修改人工策略，请先在控制台授权该管理员邮箱或恢复原邮箱。');
+      }
+    } else {
+      if (!explicitEmails || explicitEmails.size !== 1) {
+        throw new Error('无法从现有 Access 策略确定唯一管理员邮箱，请设置 ADMIN_EMAIL 后重新部署。');
+      }
+      adminEmail = [...explicitEmails][0];
     }
   }
   if (!app.aud) throw new Error('Access 应用没有返回 AUD，停止部署。');
-  return { ACCESS_TEAM_DOMAIN: organization.auth_domain, ACCESS_AUD: app.aud };
+  return { ACCESS_TEAM_DOMAIN: organization.auth_domain, ACCESS_AUD: app.aud, adminEmail };
 }

@@ -160,6 +160,17 @@ function parseJumpChain(j: Record<string, unknown>, depth = 0): JumpConnectionCo
   };
 }
 
+function connectionTrustSnapshot(payload: HostPayload | JumpPayload): string {
+  return JSON.stringify({
+    host: payload.host, port: payload.port, username: payload.username, authMethod: payload.authMethod,
+    password: payload.password ?? null, privateKey: payload.privateKey ?? null,
+    certificate: payload.certificate ?? null, keychainId: payload.keychainId ?? null,
+    keyPassphrase: payload.keyPassphrase ?? null, fingerprint: payload.fingerprint ?? '',
+    hostCaKey: payload.hostCaKey ?? null,
+    jump: payload.jump ? JSON.parse(connectionTrustSnapshot(payload.jump)) : null,
+  });
+}
+
 function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new APIError('跳板机配置无效。');
@@ -341,6 +352,11 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
   }
   if (action || (id ? request.method !== 'PUT' : request.method !== 'POST')) throw new APIError('不支持此请求方法。', 405);
   const payload = validate(await readJSON(request), previous);
+  // 修改既有主机的目标、身份、凭据、指纹、主机 CA 或跳板机链可能让 Worker 把已保存凭据发往新目标，
+  // 与读取凭据同属敏感操作，启用二次验证后必须携带短期令牌；只改名称/分组等展示字段不拦截。
+  if (previous && connectionTrustSnapshot(previous) !== connectionTrustSnapshot(payload)) {
+    await requireStepUp(request, env, accountId);
+  }
   if (payload.keychainId) await readKeychainKey(env, accountId, payload.keychainId);
   for (let hop = payload.jump; hop; hop = hop.jump) {
     if (hop.keychainId) await readKeychainKey(env, accountId, hop.keychainId);

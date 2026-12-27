@@ -22,11 +22,13 @@ interface MemoryWorkspace {
   auth_provider: 'cloudflare' | 'github';
   auth_revision: number;
   access_not_before: number;
+  access_admin_email: string | null;
 }
 
 function environment(overrides: Partial<MemoryWorkspace> = {}) {
   const state: MemoryWorkspace = {
     account_id: 'legacy-access-owner', auth_provider: 'github', auth_revision: 1, access_not_before: 0,
+    access_admin_email: 'admin@example.com',
     ...overrides,
   };
   const DB = {
@@ -275,18 +277,20 @@ test('Cloudflare logout revokes the old Access JWT and delegates the upstream lo
   });
 });
 
-test('multiple Access identities share one workspace while invalid application tokens are rejected', async () => {
+test('only the pinned Access administrator is accepted while invalid application tokens are rejected', async () => {
   await withAccessKeys(async () => {
     const runtime = environment({ auth_provider: 'cloudflare' });
     const cloudflare = { ...runtime.env, AUTH_PROVIDER: 'cloudflare' };
-    const first = await accessToken({ sub: 'first-subject', email: 'first@example.com' });
-    const second = await accessToken({ sub: 'second-subject', email: 'second@example.com' });
-    assert.deepEqual(await currentAccount(request('/api/auth/me', `CF_Authorization=${first}`), cloudflare), {
-      id: runtime.state.account_id, username: 'first@example.com',
+    const pinned = await accessToken({ sub: 'subject', email: 'Admin@Example.com' });
+    const other = await accessToken({ sub: 'other-subject', email: 'other@example.com' });
+    assert.deepEqual(await currentAccount(request('/api/auth/me', `CF_Authorization=${pinned}`), cloudflare), {
+      id: runtime.state.account_id, username: 'Admin@Example.com',
     });
-    assert.deepEqual(await currentAccount(request('/api/auth/me', `CF_Authorization=${second}`), cloudflare), {
-      id: runtime.state.account_id, username: 'second@example.com',
-    });
+    await assert.rejects(currentAccount(request('/api/auth/me', `CF_Authorization=${other}`), cloudflare),
+      (error: Error & { status: number }) => error.status === 403);
+    const unpinned = environment({ auth_provider: 'cloudflare', access_admin_email: null }).env;
+    await assert.rejects(currentAccount(request('/api/auth/me', `CF_Authorization=${pinned}`), { ...unpinned, AUTH_PROVIDER: 'cloudflare' }),
+      (error: Error & { status: number }) => error.status === 503);
 
     const wrongKeys = await generateKeyPair('RS256');
     for (const token of [
@@ -311,7 +315,7 @@ test('provider round trips preserve encrypted data but never revive an old sessi
     runtime.state.auth_provider = 'cloudflare';
     runtime.state.auth_revision++;
     runtime.state.access_not_before = Math.floor(Date.now() / 1000) - 1;
-    const token = await accessToken({ sub: 'another-access-identity', email: 'second@example.com' });
+    const token = await accessToken({ sub: 'another-access-identity', email: 'admin@example.com' });
     const cloudflareEnv = { ...runtime.env, AUTH_PROVIDER: 'cloudflare' };
     const cloudflare = await currentAccount(request('/api/auth/me', `CF_Authorization=${token}`), cloudflareEnv);
     assert.equal(cloudflare.id, github.id);

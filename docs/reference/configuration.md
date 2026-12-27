@@ -9,7 +9,7 @@
 | `AUTH_PROVIDER` | Variable | `cloudflare` 或 `github`，默认 `cloudflare` |
 | `CLOUDFLARE_API_TOKEN` | Secret | 两种模式都需要的云资源部署凭据 |
 | `CUSTOM_DOMAIN` | Variable，兼容 Secret | 两种模式都推荐填写，如 `ssh.example.com`；使用 `workers.dev` 时留空 |
-| `ADMIN_EMAIL` | Variable，兼容 Secret | Cloudflare 模式管理员邮箱；Run workflow 输入优先 |
+| `ADMIN_EMAIL` | Variable，兼容 Secret | Cloudflare 模式管理员邮箱；Run workflow 输入优先；部署时固定写入 D1 并用于更新受管 Access 策略，未设置时从现有明确邮箱策略解析（无法唯一确定则停止部署） |
 | `GH_CLIENT_ID` | Variable | 仅 GitHub 模式，OAuth App 的 Client ID |
 | `GH_CLIENT_SECRET` | Secret | 仅 GitHub 模式，同一 OAuth App 的 Client Secret |
 | `GH_ADMIN` | Variable | 仅 GitHub 模式，唯一管理员的个人 GitHub 用户名 |

@@ -22,7 +22,7 @@ const bundle = await build({
 const {
   base32Decode, base32Encode, generateTotpSecret, totpCode, totpUri, verifyTotpCode,
   securityRoute, enableOtp, disableOtp, issueStepUpToken, requireStepUp, otpStatus,
-  auditRoute, recordAudit, listAudit, AUDIT_LIMIT, hostsRoute, keychainRoute, encryptHost, apiFailure,
+  auditRoute, recordAudit, listAudit, AUDIT_LIMIT, hostsRoute, keychainRoute, encryptHost, decryptHost, apiFailure,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 function fixture() {
@@ -71,39 +71,69 @@ test('TOTP 实现符合 RFC 6238 SHA-1 向量、Base32 往返并校验时间窗�
 
 test('安全接口支持启用、二次验证签发、敏感路由拦截与关闭 OTP', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
-  const now = Date.now();
+  // 每个时间步只使用一次验证码：启用、签发 step-up、关闭各用下一个 30 秒窗口。
+  const base = Date.now() - 120_000;
   const status = await (await securityRoute(jsonRequest('https://example.com/api/security/otp', 'GET'), f.env, 'owner', '/api/security/otp')).json();
   assert.deepEqual(status, { enabled: false });
 
   const setup = await (await securityRoute(jsonRequest('https://example.com/api/security/otp/setup', 'POST', {}), f.env, 'owner', '/api/security/otp/setup')).json();
   assert.match(setup.uri, /^otpauth:\/\/totp\//);
   assert.deepEqual(base32Decode(setup.secret).length, 20);
-  await assert.rejects(enableOtp(f.env, 'owner', setup.secret, '000000', now), /二次验证码无效/);
+  await assert.rejects(enableOtp(f.env, 'owner', setup.secret, '000000', base), /二次验证码无效/);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM workspace_security').get().count, 0);
 
-  const code = await totpCode(setup.secret, now);
-  const enabled = await enableOtp(f.env, 'owner', setup.secret, code, now);
+  const code = await totpCode(setup.secret, base);
+  const enabled = await enableOtp(f.env, 'owner', setup.secret, code, base);
   assert.equal(enabled.enabled, true);
-  assert.deepEqual(await otpStatus(f.env, 'owner'), { enabled: true, enabledAt: now });
+  assert.deepEqual(await otpStatus(f.env, 'owner'), { enabled: true, enabledAt: base });
   const stored = f.sqlite.prepare('SELECT encrypted_payload FROM workspace_security WHERE account_id = ?').get('owner');
   assert.equal(String(stored.encrypted_payload).includes(setup.secret), false);
   assert.equal(JSON.stringify(await listAudit(f.env, 'owner')).includes(setup.secret), false);
 
   await assert.rejects(requireStepUp(jsonRequest('https://example.com/api/hosts/x/credentials'), f.env, 'owner'),
     (error: any) => error.status === 403 && error.code === 'step_up_required');
-  const issued = await issueStepUpToken(f.env, 'owner', code, now);
+  const issueAt = base + 30_000;
+  const issued = await issueStepUpToken(f.env, 'owner', await totpCode(setup.secret, issueAt), issueAt);
   assert.equal(issued.expiresIn, 300);
   await requireStepUp(jsonRequest('https://example.com/api/hosts/x/credentials', 'POST', undefined, { 'X-Step-Up-Token': issued.token }), f.env, 'owner');
   await assert.rejects(requireStepUp(jsonRequest('https://example.com/api/hosts/x/credentials', 'POST', undefined, { 'X-Step-Up-Token': `${issued.token}x` }), f.env, 'owner'),
     (error: any) => error.status === 403 && error.code === 'step_up_required');
 
-  const disabled = await disableOtp(f.env, 'owner', code, now);
+  const disableAt = base + 60_000;
+  const disabled = await disableOtp(f.env, 'owner', await totpCode(setup.secret, disableAt), disableAt);
   assert.deepEqual(disabled, { enabled: false });
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM workspace_security').get().count, 0);
   await requireStepUp(jsonRequest('https://example.com/api/hosts/x/credentials'), f.env, 'owner');
 
   const actions = (await listAudit(f.env, 'owner')).map((entry: { action: string }) => entry.action);
   assert.deepEqual(actions, ['security.otp.disable', 'security.otp.enable']);
+});
+
+test('同一 TOTP 验证码不能重复使用，重放不会增加失败锁定计数', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const base = Date.now() - 150_000;
+  const secret = generateTotpSecret();
+  await enableOtp(f.env, 'owner', secret, await totpCode(secret, base), base);
+  const firstAt = base + 30_000;
+  const firstCode = await totpCode(secret, firstAt);
+  const issued = await issueStepUpToken(f.env, 'owner', firstCode, firstAt);
+  assert.ok(issued.token);
+  // 同一时间窗内重放。
+  await assert.rejects(issueStepUpToken(f.env, 'owner', firstCode, firstAt), /已使用/);
+  // 进入下一时间窗后，旧验证码仍在 ±1 容差内但也不能再次兑换。
+  await assert.rejects(issueStepUpToken(f.env, 'owner', firstCode, firstAt + 30_000), /已使用/);
+  // 连续重放不应触发失败锁定；下一个验证码仍可正常使用。
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await assert.rejects(issueStepUpToken(f.env, 'owner', firstCode, firstAt + 30_000), /已使用/);
+  }
+  const nextAt = firstAt + 60_000;
+  const nextCode = await totpCode(secret, nextAt);
+  assert.ok((await issueStepUpToken(f.env, 'owner', nextCode, nextAt)).token);
+  // 已消费的验证码也不能用于关闭二次验证。
+  await assert.rejects(disableOtp(f.env, 'owner', nextCode, nextAt), /已使用/);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM workspace_security').get().count, 1);
+  const disableAt = nextAt + 30_000;
+  assert.deepEqual(await disableOtp(f.env, 'owner', await totpCode(secret, disableAt), disableAt), { enabled: false });
 });
 
 test('连续错误验证码触发临时锁定且不无限累计尝试', async (context) => {
@@ -159,7 +189,8 @@ test('敏感主机与密钥链路由需要二次验证令牌并记录不含凭�
   const now = Date.now();
   const secret = generateTotpSecret();
   await enableOtp(f.env, 'owner', secret, await totpCode(secret, now), now);
-  const token = (await issueStepUpToken(f.env, 'owner', await totpCode(secret, now), now)).token;
+  const tokenAt = now + 30_000;
+  const token = (await issueStepUpToken(f.env, 'owner', await totpCode(secret, tokenAt), tokenAt)).token;
 
   for (const [method, path] of [
     ['POST', `/api/hosts/${hostId}/credentials`],
@@ -212,19 +243,88 @@ test('审计日志按账户隔离并截断为最近 200 条', async (context) =>
 
 test('已启用时禁止覆盖 TOTP，重新启用会使旧二次验证令牌失效', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
-  const now = Date.now();
+  const base = Date.now() - 150_000;
   const firstSecret = generateTotpSecret();
-  await enableOtp(f.env, 'owner', firstSecret, await totpCode(firstSecret, now), now);
+  await enableOtp(f.env, 'owner', firstSecret, await totpCode(firstSecret, base), base);
   const secondSecret = generateTotpSecret();
-  await assert.rejects(enableOtp(f.env, 'owner', secondSecret, await totpCode(secondSecret, now), now), /请先关闭/);
-  const oldToken = (await issueStepUpToken(f.env, 'owner', await totpCode(firstSecret, now), now)).token;
-  await disableOtp(f.env, 'owner', await totpCode(firstSecret, now), now);
-  await enableOtp(f.env, 'owner', secondSecret, await totpCode(secondSecret, now), now);
+  await assert.rejects(enableOtp(f.env, 'owner', secondSecret, await totpCode(secondSecret, base), base), /请先关闭/);
+  const oldTokenAt = base + 30_000;
+  const oldToken = (await issueStepUpToken(f.env, 'owner', await totpCode(firstSecret, oldTokenAt), oldTokenAt)).token;
+  const disableAt = base + 60_000;
+  await disableOtp(f.env, 'owner', await totpCode(firstSecret, disableAt), disableAt);
+  const enableAt = base + 90_000;
+  await enableOtp(f.env, 'owner', secondSecret, await totpCode(secondSecret, enableAt), enableAt);
   await assert.rejects(
     requireStepUp(jsonRequest('https://example.com/api/hosts/x/credentials', 'POST', undefined, { 'X-Step-Up-Token': oldToken }), f.env, 'owner'),
     (error: any) => error.status === 403 && error.code === 'step_up_required',
   );
-  const newToken = (await issueStepUpToken(f.env, 'owner', await totpCode(secondSecret, now), now)).token;
+  const newTokenAt = base + 120_000;
+  const newToken = (await issueStepUpToken(f.env, 'owner', await totpCode(secondSecret, newTokenAt), newTokenAt)).token;
   await requireStepUp(jsonRequest('https://example.com/api/hosts/x/credentials', 'POST', undefined, { 'X-Step-Up-Token': newToken }), f.env, 'owner');
-  await assert.rejects(enableOtp(f.env, 'owner', 'not-base32!!', '123456', now), /二次验证密钥无效/);
+  await assert.rejects(enableOtp(f.env, 'owner', 'not-base32!!', '123456', base), /二次验证密钥无效/);
+});
+
+test('启用二次验证后修改主机连接目标或凭据需要新的二次验证', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const hostId = '33333333-3333-4333-8333-333333333333';
+  const original = {
+    name: '办公主机', group: '测试', host: '10.0.0.8', port: 22, username: 'ops', authMethod: 'password',
+    password: 'secret-host-password', initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8',
+    fingerprint: `SHA256:${'A'.repeat(43)}`, location: null, sessionPlacement: 'auto',
+  };
+  f.sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
+    .run(hostId, 'owner', await encryptHost(original, f.env.ENCRYPTION_KEY, 'owner', hostId), 1);
+  const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const pathname = new URL(`https://example.com${path}`).pathname;
+    try {
+      return await hostsRoute(jsonRequest(`https://example.com${path}`, method, body, headers), f.env, 'owner', pathname);
+    } catch (error) { return apiFailure(error); }
+  };
+  const stored = async () => {
+    const encrypted = f.sqlite.prepare('SELECT encrypted_payload FROM hosts WHERE id = ?').get(hostId).encrypted_payload;
+    return await decryptHost(encrypted, f.env.ENCRYPTION_KEY, 'owner', hostId);
+  };
+
+  const base = Date.now() - 120_000;
+  const secret = generateTotpSecret();
+  await enableOtp(f.env, 'owner', secret, await totpCode(secret, base), base);
+
+  // 仅修改展示字段（名称/分组）不需要二次验证，且保留已保存密码。
+  const rename = await call('PUT', `/api/hosts/${hostId}`, {
+    ...original, name: '重命名主机', group: '新分组',
+  });
+  assert.equal(rename.status, 200);
+  assert.equal((await stored()).name, '重命名主机');
+
+  // 把目标地址改到攻击者服务器并省略 password：旧密码会被沿用，必须拦截（防止已保存密码被发往新目标）。
+  const hijack = await call('PUT', `/api/hosts/${hostId}`, {
+    ...original, host: '198.51.100.9',
+  });
+  assert.equal(hijack.status, 403);
+  assert.deepEqual(await hijack.json(), { error: '此操作需要二次验证码。', code: 'step_up_required', stepUp: 'otp' });
+  assert.equal((await stored()).host, '10.0.0.8');
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM hosts').get().count, 1);
+
+  // 清空固定指纹同样属于信任配置变更，必须二次验证。
+  const unpin = await call('PUT', `/api/hosts/${hostId}`, { ...original, fingerprint: '' });
+  assert.equal(unpin.status, 403);
+  assert.equal((await stored()).fingerprint, original.fingerprint);
+
+  // 添加跳板机链（包括跳板机密码）也是连接目标变更。
+  const addJump = await call('PUT', `/api/hosts/${hostId}`, {
+    ...original,
+    jump: { host: '93.184.216.34', port: 22, username: 'jump', authMethod: 'password', password: 'jump-secret', fingerprint: '' },
+  });
+  assert.equal(addJump.status, 403);
+
+  const tokenAt = base + 30_000;
+  const token = (await issueStepUpToken(f.env, 'owner', await totpCode(secret, tokenAt), tokenAt)).token;
+  const allowed = await call('PUT', `/api/hosts/${hostId}`, { ...original, host: '198.51.100.9' }, { 'X-Step-Up-Token': token });
+  assert.equal(allowed.status, 200);
+  const updated = await stored();
+  assert.equal(updated.host, '198.51.100.9');
+  assert.equal(updated.password, 'secret-host-password');
+  // 凭据字段本身被修改同样要求二次验证（此处没有令牌）。
+  const credentialChange = await call('PUT', `/api/hosts/${hostId}`, { ...original, host: '198.51.100.9', password: 'another' });
+  assert.equal(credentialChange.status, 403);
 });

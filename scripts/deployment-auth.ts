@@ -5,6 +5,7 @@ import type { DeploymentSettings, RuntimeSecrets } from './deployment-config.ts'
 interface AuthenticationOptions {
   existingSecrets?: Set<string>;
   fixedGithubAdminId?: string;
+  fixedAccessAdminEmail?: string;
   previousProvider?: DeploymentSettings['authProvider'];
   fetcher?: typeof fetch;
 }
@@ -18,12 +19,17 @@ export async function prepareAuthentication(
   settings: DeploymentSettings,
   hostname: string,
   options: AuthenticationOptions = {},
-): Promise<{ secrets: Partial<RuntimeSecrets>; githubAdminId?: string }> {
+): Promise<{ secrets: Partial<RuntimeSecrets>; githubAdminId?: string; accessAdminEmail?: string }> {
   const fetcher = options.fetcher ?? fetch;
   if (settings.authProvider === 'cloudflare') {
+    const fixedEmail = options.fixedAccessAdminEmail?.trim().toLowerCase();
+    const configuredEmail = settings.adminEmail?.trim().toLowerCase();
     const canRetain = options.previousProvider === 'cloudflare'
       && requiredAuthSecrets('cloudflare').every((name) => options.existingSecrets?.has(name));
-    if (canRetain) {
+    // 只有已经固定了管理员邮箱、且本次没有要求更换时，才能跳过 Zero Trust API；
+    // 首次固定或更换邮箱都需要读取/更新 Access 策略，并把新邮箱写入 D1。
+    const mayShortcut = canRetain && Boolean(fixedEmail) && (!configuredEmail || configuredEmail === fixedEmail);
+    if (mayShortcut) {
       try {
         const response = await fetcher(`https://${hostname}/api/auth/me`, {
           redirect: 'manual', signal: AbortSignal.timeout(30_000),
@@ -33,14 +39,18 @@ export async function prepareAuthentication(
         if (target && (target.hostname.endsWith('.cloudflareaccess.com')
           || target.pathname.startsWith('/cdn-cgi/access/'))) {
           console.log('已确认当前入口仍由 Cloudflare Access 保护，保留现有认证 Secret。');
-          return { secrets: {} };
+          return { secrets: {}, accessAdminEmail: configuredEmail ?? fixedEmail };
         }
       } catch {
         throw new Error('无法确认当前入口的 Cloudflare Access 登录是否可用，请检查域名后重试。');
       }
     }
-    // 首次启用、切回 Access 或现有配置不完整时，必须从对应应用刷新配置。
-    return { secrets: await ensureAccess(api, settings, hostname) };
+    // 首次启用、切回 Access、固定/更换管理员邮箱或现有配置不完整时，必须从对应应用刷新配置。
+    const access = await ensureAccess(api, settings, hostname);
+    return {
+      secrets: { ACCESS_TEAM_DOMAIN: access.ACCESS_TEAM_DOMAIN, ACCESS_AUD: access.ACCESS_AUD },
+      accessAdminEmail: access.adminEmail,
+    };
   }
   // GitHub 新部署完全不调用 Zero Trust API。旧域名若仍在 Access 后面，明确停止，
   // 不擅自删除用户的安全配置，也不把“双重登录”误报为部署成功。

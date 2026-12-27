@@ -42,7 +42,7 @@
 
 无需手动创建 Access 应用、OTP、D1，也无需抄录 Account ID、Team Domain 或 AUD。填写 `CUSTOM_DOMAIN` 时使用自定义域名；留空才使用 `https://edgessh.<账户子域>.workers.dev`。
 
-Access 应用的策略是唯一授权名单。可以在控制台添加多个明确邮箱，也可以启用多个 IdP；通过这些策略的身份都拥有同一管理员工作区的完整权限，共用一份主机资料。Worker 不再维护第二份邮箱白名单。
+Access 应用策略决定哪些身份能完成登录，但 Worker 还会在服务端固定校验 `ADMIN_EMAIL` 对应的管理员邮箱（首次部署从策略或输入解析并写入 D1）。控制台里额外加入的邮箱或其他 IdP 身份即使通过 Access，也会被 Worker 以 `403` 拒绝，因此不构成第二管理员。要更换管理员，请修改 `ADMIN_EMAIL`（或 Run workflow 输入）后重新部署，以同步更新 Access 策略和 D1 固定值；更换会使旧会话失效。
 
 ## GitHub 模式准备
 
