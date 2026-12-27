@@ -1,5 +1,6 @@
 import type { SFTPEntry } from './model';
 import { FileTreeLayout } from './tree-layout';
+import { FileTreeNavigator } from './tree-navigation';
 import { EMPTY_TEXT, FileTreeRenderer, TRUNCATED_TEXT } from './tree-renderer';
 import { isDescendantPath, isTreeVisibleEntry, splitPathSegments, type FileTreeOptions, type LocalizedText, type TreeNode } from './tree-types';
 
@@ -26,8 +27,7 @@ export class FileTree {
   private readonly renderer: FileTreeRenderer;
 
   private root: TreeNode | null = null;
-  private selectedPath: string | null = null;
-  private focusedNode: TreeNode | null = null;
+  private readonly navigation: FileTreeNavigator;
   private rootPath = '/';
   private ready = false;
   /** Token to cancel a previous in-progress setCwd expansion (Risk 2). */
@@ -72,8 +72,16 @@ export class FileTree {
     }
     this.scroller = scroller;
     this.layout = new FileTreeLayout(this.container, resize);
+    this.navigation = new FileTreeNavigator({
+      scroller: () => this.scroller,
+      root: () => this.root,
+      isExpandable: (node) => this.isExpandable(node),
+      expand: (node) => this.expandNode(node),
+      collapse: (node) => this.collapseNode(node),
+      navigate: (path) => this.onNavigate(path),
+    });
     this.renderer = new FileTreeRenderer({
-      isSelected: (path) => this.selectedPath === path,
+      isSelected: (path) => this.navigation.isSelected(path),
       isExpandable: (node) => this.isExpandable(node),
       localize: (copy) => this.localize(copy),
       isChinese: () => this.isChinese(),
@@ -83,8 +91,8 @@ export class FileTree {
 
     // Bind events
     const signal = this.bindings.signal;
-    this.scroller.addEventListener('keydown', (event) => this.handleKeydown(event), { signal });
-    this.scroller.addEventListener('click', (event) => this.handleClick(event), { signal });
+    this.scroller.addEventListener('keydown', (event) => this.navigation.handleKeydown(event), { signal });
+    this.scroller.addEventListener('click', (event) => this.navigation.handleClick(event), { signal });
     collapseBtn.addEventListener('click', () => this.layout.toggleCollapsed(), { signal });
     this.layout.bind(signal);
   }
@@ -97,15 +105,13 @@ export class FileTree {
     if (!ready) {
       this.treeEpoch++;
       this.root = null;
-      this.selectedPath = null;
-      this.focusedNode = null;
+      this.navigation.reset(null);
       this.scroller.replaceChildren();
       return;
     }
     // Initialize with just the root node (collapsed)
     this.root = this.createRootNode(this.rootPath);
-    this.focusedNode = this.root;
-    this.selectedPath = null;
+    this.navigation.reset(this.root);
     this.renderRoot();
   }
 
@@ -114,7 +120,7 @@ export class FileTree {
    * Uses setCwdToken to cancel a previous in-progress expansion (Risk 2).
    */
   setCwd(cwd: string): void {
-    this.selectedPath = cwd;
+    this.navigation.setSelectedPath(cwd);
     this.setCwdToken++;
     // Kick off root expansion immediately for visual feedback so aria-expanded
     // changes to "true" (or shows a spinner) without waiting for the async
@@ -151,8 +157,7 @@ export class FileTree {
     this.bindings.abort();
     this.treeEpoch++;
     this.root = null;
-    this.selectedPath = null;
-    this.focusedNode = null;
+    this.navigation.reset(null);
     this.ready = false;
     this.scroller.replaceChildren();
   }
@@ -230,7 +235,7 @@ export class FileTree {
     this.scroller.replaceChildren();
     const el = this.renderer.renderNode(this.root);
     this.scroller.append(el);
-    this.updateTabindex();
+    this.navigation.updateTabindex();
   }
 
   /** Render child rows (and status indicators) after an expanded node's row. */
@@ -255,7 +260,7 @@ export class FileTree {
       fragment.append(this.renderer.createStatusRow(TRUNCATED_TEXT, node.depth + 1));
     }
     row.after(fragment);
-    this.updateTabindex();
+    this.navigation.updateTabindex();
   }
 
   /** Remove all descendant rows (and status rows) of `node` from the DOM. */
@@ -345,7 +350,7 @@ export class FileTree {
       // Manual expand (user click/keyboard) does NOT pass silent=true, so
       // those errors still surface via the error path below.
       if (silent) {
-        const cwd = this.selectedPath;
+        const cwd = this.navigation.selectedPath;
         if (cwd && isDescendantPath(node.path, cwd)) {
           node.unavailable = true;
           node.state = 'collapsed';
@@ -384,7 +389,7 @@ export class FileTree {
     node.isTruncated = false;
     this.removeDescendantRows(node);
     this.renderer.refreshNode(node);
-    this.updateTabindex();
+    this.navigation.updateTabindex();
   }
 
   // ── setCwd path expansion (Risk 2: setCwdToken cancellation) ────────
@@ -477,201 +482,7 @@ export class FileTree {
       if (token !== this.setCwdToken) return;
     }
 
-    this.highlightNode(current);
-    this.focusedNode = current;
-    this.updateTabindex();
-    current.element?.scrollIntoView({ block: 'nearest' });
-  }
-
-  /** Set is-selected on the target node, removing it from all others. */
-  private highlightNode(node: TreeNode): void {
-    this.selectedPath = node.path;
-    const rows = this.scroller.querySelectorAll('.file-tree-row.is-selected');
-    rows.forEach((row) => row.classList.remove('is-selected'));
-    if (node.element) {
-      node.element.classList.add('is-selected');
-    }
-  }
-
-  // ── Keyboard navigation (ARIA tree + roving tabindex) ───────────────
-
-  /** Depth-first list of all visible (rendered) nodes. */
-  private getVisibleNodes(): TreeNode[] {
-    const result: TreeNode[] = [];
-    const walk = (node: TreeNode): void => {
-      result.push(node);
-      if (node.state === 'expanded' && node.children) {
-        for (const child of node.children) {
-          walk(child);
-        }
-      }
-    };
-    if (this.root) walk(this.root);
-    return result;
-  }
-
-  /** Find a TreeNode by path (searches the entire loaded tree). */
-  private findNodeByPath(path: string): TreeNode | null {
-    if (!this.root) return null;
-    const walk = (node: TreeNode): TreeNode | null => {
-      if (node.path === path) return node;
-      if (node.children) {
-        for (const child of node.children) {
-          const found = walk(child);
-          if (found) return found;
-        }
-      }
-      return null;
-    };
-    return walk(this.root);
-  }
-
-  /** Update roving tabindex: only the focused node gets tabIndex=0. */
-  private updateTabindex(): void {
-    const rows = this.scroller.querySelectorAll<HTMLElement>('.file-tree-row');
-    rows.forEach((row) => { row.tabIndex = -1; });
-    const focusTarget = this.focusedNode ?? this.root;
-    if (focusTarget?.element) {
-      focusTarget.element.tabIndex = 0;
-    }
-  }
-
-  /** Move focus to a node and update roving tabindex. */
-  private focusNode(node: TreeNode): void {
-    this.focusedNode = node;
-    this.updateTabindex();
-    node.element?.focus();
-  }
-
-  /** Activate a node (Enter key or click on folder): select + navigate. */
-  private activateNode(node: TreeNode): void {
-    this.highlightNode(node);
-    this.focusedNode = node;
-    this.updateTabindex();
-    if ((node.type === 'directory' || node.type === 'symlink') && !node.unavailable) {
-      this.onNavigate(node.path);
-      // Expand the node in the tree immediately so aria-expanded flips to
-      // "true" (or shows a loading spinner) without waiting for the async
-      // setCwd → expandToPath round-trip that follows onNavigate.
-      // Only real directories are expandable; symlinks navigate the right
-      // panel but are not expanded in the tree (isExpandable returns false).
-      if (node.type === 'directory') {
-        void this.expandNode(node);
-      }
-    }
-    // Symlinks: navigate the right panel but are not expandable in the
-    // tree (isExpandable returns false). Files: select only, no navigation.
-    // Unavailable directories: highlight but don't navigate (SFTP would
-    // refuse and surface an error to the user).
-  }
-
-  private handleKeydown(event: KeyboardEvent): void {
-    if (!this.focusedNode) return;
-    const node = this.focusedNode;
-    const visible = this.getVisibleNodes();
-    const index = visible.indexOf(node);
-    if (index < 0) return;
-
-    switch (event.key) {
-      case 'ArrowDown': {
-        event.preventDefault();
-        const next = visible[index + 1];
-        if (next) this.focusNode(next);
-        break;
-      }
-      case 'ArrowUp': {
-        event.preventDefault();
-        const prev = visible[index - 1];
-        if (prev) this.focusNode(prev);
-        break;
-      }
-      case 'ArrowRight': {
-        event.preventDefault();
-        if (this.isExpandable(node)) {
-          if (node.state === 'collapsed' || node.state === 'error') {
-            void this.expandNode(node);
-          } else if (node.state === 'expanded' && node.children && node.children.length > 0) {
-            this.focusNode(node.children[0]);
-          }
-        }
-        break;
-      }
-      case 'ArrowLeft': {
-        event.preventDefault();
-        if (this.isExpandable(node) && node.state === 'expanded') {
-          this.collapseNode(node);
-        } else if (node.parent) {
-          this.focusNode(node.parent);
-        }
-        break;
-      }
-      case 'Enter': {
-        event.preventDefault();
-        this.activateNode(node);
-        break;
-      }
-      case ' ': {
-        event.preventDefault();
-        if (this.isExpandable(node)) {
-          if (node.state === 'expanded') {
-            this.collapseNode(node);
-          } else {
-            void this.expandNode(node);
-          }
-        }
-        break;
-      }
-      case 'Home': {
-        event.preventDefault();
-        if (visible[0]) this.focusNode(visible[0]);
-        break;
-      }
-      case 'End': {
-        event.preventDefault();
-        const last = visible[visible.length - 1];
-        if (last) this.focusNode(last);
-        break;
-      }
-    }
-  }
-
-  // ── Click handling ──────────────────────────────────────────────────
-
-  private handleClick(event: MouseEvent): void {
-    const row = event.target instanceof Element
-      ? event.target.closest<HTMLElement>('.file-tree-row')
-      : null;
-    if (!row) return;
-    const path = row.dataset.path;
-    if (!path) return;
-    const node = this.findNodeByPath(path);
-    if (!node) return;
-
-    // Toggle arrow click → expand/collapse
-    if (event.target instanceof Element && event.target.closest('.file-tree-toggle')) {
-      if (this.isExpandable(node)) {
-        if (node.state === 'expanded') {
-          this.collapseNode(node);
-        } else {
-          void this.expandNode(node);
-        }
-      }
-      return;
-    }
-
-    // Retry button click → re-expand
-    if (event.target instanceof Element && event.target.closest('.file-tree-retry')) {
-      // expandNode calls refreshNode (destroys this button); and the
-      // button is tabIndex=-1 so focus would fall back to <body>. Move focus
-      // onto the owning row first (no scrollIntoView, no scroll jump).
-      this.focusNode(node);
-      void this.expandNode(node);
-      return;
-    }
-
-    // Row click → focus + activate
-    this.focusNode(node);
-    this.activateNode(node);
+    this.navigation.reveal(current);
   }
 
   // ── i18n helpers ────────────────────────────────────────────────────
