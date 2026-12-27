@@ -1,6 +1,8 @@
 import type { JumpHostInput } from '../../shared/cloud-api';
 import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
 import { WebSocketReconnectManager, type ReconnectLogEntry } from './ws-reconnect';
+import { SessionTimers } from './session-timers';
+import { issueSessionTicket } from './session-ticket';
 import { resolveConnectionControl } from './ui-state';
 import type { ConnectionState } from './connection-types';
 import { buildConnectionConfig, createSshReconnectFactory as createReconnectFactory, createSshSocketUrl } from './session-connection';
@@ -8,7 +10,6 @@ import { handleSessionMessage, type SessionMessageHost } from './session-message
 import { SessionPromptController } from './session-prompts';
 import type { ReconnectParams, SessionDeps, SessionElements, SessionMessage } from './session-types';
 
-const PING_INTERVAL_MS = 25_000;
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
 const SERVER_CLOSE_AUTH_DEFECT = 4001;
 const CLIENT_CLOSE_PROTOCOL_ERROR = 4002;
@@ -16,9 +17,6 @@ const CLIENT_CLOSE_PROTOCOL_ERROR = 4002;
 export class SshSession {
   socket: WebSocket | null = null;
   connectionState: ConnectionState = 'idle';
-  sessionStartedAt = 0;
-  uptimeTimer: number | null = null;
-  pingTimer: number | null = null;
   activeJump: JumpHostInput | undefined;
   currentTargetKey = '';
   currentTargetLabel = '';
@@ -36,6 +34,7 @@ export class SshSession {
   private linkLoading = false;
   private readonly prompts: SessionPromptController;
   private readonly messageHost: SessionMessageHost;
+  private readonly timers: SessionTimers;
 
   constructor(private readonly ui: SessionElements, private readonly deps: SessionDeps) {
     this.prompts = new SessionPromptController({
@@ -71,6 +70,10 @@ export class SshSession {
       failActiveConnection: (socket, closeReason, displayReason) => this.failActiveConnection(socket, closeReason, displayReason),
       resetReconnect: () => this.resetReconnect(),
     };
+    this.timers = new SessionTimers(this.ui.metricUptime, () => {
+      if (this.socket?.readyState !== WebSocket.OPEN) return;
+      this.socket.send(JSON.stringify({ type: 'ping' }));
+    });
   }
 
   isActive(): boolean {
@@ -216,39 +219,6 @@ export class SshSession {
     this.deps.terminal.fit(send);
   }
 
-  updateUptime(): void {
-    if (!this.sessionStartedAt) {
-      this.ui.metricUptime.textContent = '00:00';
-      return;
-    }
-    const seconds = Math.max(0, Math.floor((Date.now() - this.sessionStartedAt) / 1000));
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const remainder = seconds % 60;
-    this.ui.metricUptime.textContent = hours > 0
-      ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
-      : `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
-  }
-
-  startTimers(): void {
-    this.stopTimers();
-    this.sessionStartedAt = Date.now();
-    this.updateUptime();
-    this.uptimeTimer = window.setInterval(() => this.updateUptime(), 1_000);
-    this.pingTimer = window.setInterval(() => {
-      if (this.socket?.readyState !== WebSocket.OPEN) return;
-      this.socket.send(JSON.stringify({ type: 'ping' }));
-    }, PING_INTERVAL_MS);
-  }
-
-  stopTimers(): void {
-    if (this.uptimeTimer !== null) window.clearInterval(this.uptimeTimer);
-    if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
-    this.uptimeTimer = null;
-    this.pingTimer = null;
-    this.sessionStartedAt = 0;
-  }
-
   markReady(message = bilingual('交互式 Shell 已就绪', 'Interactive shell ready')): void {
     if (this.connectionState === 'connected') return;
     this.deps.form.invalidateHistoryPasswordLoad();
@@ -257,7 +227,7 @@ export class SshSession {
     this.deps.form.profileSaveTask = this.deps.form.saveConnectedProfile().catch(() => {
       this.deps.chrome.toast(bilingual('连接成功，但无法更新历史记录。', 'Connected, but the history could not be updated.'), 'error');
     });
-    this.startTimers();
+    this.timers.start();
     this.updateConnectionStatus(messageTranslation(message));
     this.deps.filePage()?.setMessage('');
     this.deps.chrome.event(message, 'ready');
@@ -325,7 +295,7 @@ export class SshSession {
     this.authorizationAbort = null;
     this.currentExpectedFingerprint = '';
     this.currentRememberedFingerprint = '';
-    this.stopTimers();
+    this.timers.stop();
     this.deps.fileManager.reset();
     this.deps.fileTree.setReady(false);
     this.deps.processManager.reset();
@@ -338,24 +308,7 @@ export class SshSession {
   }
 
   async issueTicket(signal: AbortSignal, hostId?: string): Promise<{ ticket: string; sessionId: string }> {
-    const response = await fetch('/api/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(hostId ? { hostId } : {}),
-      signal,
-    });
-    let payload: { ticket?: string; sessionId?: string; error?: string } = {};
-    try {
-      payload = await response.json() as { ticket?: string; sessionId?: string; error?: string };
-    } catch {
-      // The HTTP status still gives a useful error message below.
-    }
-    if (!response.ok || !payload.ticket || !payload.sessionId) {
-      throw new Error(payload.error
-        ? bilingualServerMessage(payload.error, undefined, undefined, '请求失败')
-        : bilingual(`会话授权失败（HTTP ${response.status}）。`, `Session authorization failed (HTTP ${response.status}).`));
-    }
-    return { ticket: payload.ticket, sessionId: payload.sessionId };
+    return issueSessionTicket(signal, hostId);
   }
 
   createSshReconnectFactory(): () => Promise<WebSocket> {
@@ -566,7 +519,7 @@ export class SshSession {
           // The reconnect manager will attempt reconnection autonomously.
           // Skip tearing down child connections — they each have their own
           // reconnect logic that fires independently.
-          this.stopTimers();
+          this.timers.stop();
           this.deps.networkMetrics.reset();
           this.prompts.clearHostKeyPrompt();
           this.deps.form.invalidateHistoryPasswordLoad();
@@ -579,7 +532,7 @@ export class SshSession {
         }
 
         // Normal close or reconnect not available — full cleanup.
-        this.stopTimers();
+        this.timers.stop();
         this.deps.fileManager.reset();
         this.deps.fileTree.setReady(false);
         this.deps.processManager.reset();
@@ -632,7 +585,7 @@ export class SshSession {
     const activeSocket = this.socket;
     this.socket = null;
     this.resetReconnect();
-    this.stopTimers();
+    this.timers.stop();
     this.deps.fileManager.reset();
     this.deps.fileTree.setReady(false);
     this.deps.processManager.reset();
