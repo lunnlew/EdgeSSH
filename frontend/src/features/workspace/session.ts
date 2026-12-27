@@ -1,17 +1,16 @@
 import type { JumpHostInput } from '../../shared/cloud-api';
 import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
-import { WebSocketReconnectManager, type ReconnectLogEntry } from './ws-reconnect';
 import { SessionTimers } from './session-timers';
+import { SessionReconnectController } from './session-reconnect';
 import { issueSessionTicket } from './session-ticket';
 import { resolveConnectionControl } from './ui-state';
 import type { ConnectionState } from './connection-types';
-import { buildConnectionConfig, createSshReconnectFactory as createReconnectFactory, createSshSocketUrl } from './session-connection';
+import { buildConnectionConfig, createSshSocketUrl } from './session-connection';
 import { handleSessionMessage, type SessionMessageHost } from './session-messages';
 import { SessionPromptController } from './session-prompts';
 import type { ReconnectParams, SessionDeps, SessionElements, SessionMessage } from './session-types';
 
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
-const SERVER_CLOSE_AUTH_DEFECT = 4001;
 const CLIENT_CLOSE_PROTOCOL_ERROR = 4002;
 
 export class SshSession {
@@ -29,12 +28,11 @@ export class SshSession {
   currentRememberedFingerprint = '';
   currentSessionSubtitle: LocalizedMessage = { zh: '选择目标并连接', en: 'Choose a target and connect' };
   currentSessionId = '';
-  private sshReconnectManager: WebSocketReconnectManager | null = null;
-  private reconnectParams: ReconnectParams | null = null;
   private linkLoading = false;
   private readonly prompts: SessionPromptController;
   private readonly messageHost: SessionMessageHost;
   private readonly timers: SessionTimers;
+  private readonly reconnect: SessionReconnectController;
 
   constructor(private readonly ui: SessionElements, private readonly deps: SessionDeps) {
     this.prompts = new SessionPromptController({
@@ -68,11 +66,68 @@ export class SshSession {
       updateConnectionStatus: (message) => this.updateConnectionStatus(message),
       markReady: (message) => this.markReady(message),
       failActiveConnection: (socket, closeReason, displayReason) => this.failActiveConnection(socket, closeReason, displayReason),
-      resetReconnect: () => this.resetReconnect(),
+      resetReconnect: () => this.reconnect.reset(),
     };
     this.timers = new SessionTimers(this.ui.metricUptime, () => {
       if (this.socket?.readyState !== WebSocket.OPEN) return;
       this.socket.send(JSON.stringify({ type: 'ping' }));
+    });
+    this.reconnect = new SessionReconnectController({
+      issueTicket: (signal, hostId) => this.issueTicket(signal, hostId),
+      setCurrentSessionId: (sessionId) => { this.currentSessionId = sessionId; },
+      nextGeneration: () => ++this.connectGeneration,
+      prepareSocket: (ws, params) => {
+        this.socket = ws;
+        this.currentExpectedFingerprint = params.expectedFingerprint ?? '';
+        this.decoder = this.createDecoder(params.encoding);
+      },
+      onOpen: (ws, params, generation) => {
+        if (generation !== this.connectGeneration) {
+          ws.close(1000, 'Connection superseded');
+          return;
+        }
+        // Reset terminal for the new session.
+        this.deps.terminal.closeSearch();
+        this.deps.terminal.resetForConnection();
+        this.fitTerminal(true);
+        const config = buildConnectionConfig(params, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
+        ws.send(JSON.stringify(config));
+        this.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
+        this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).'), 'transport');
+      },
+      handleSocketData: (data, ws, generation) => this.handleSocketData(data, ws, generation),
+      onSocketError: (ws) => {
+        if (this.socket !== ws) return;
+        const message = localized('WebSocket 传输错误。', 'WebSocket transport error.');
+        this.deps.chrome.event(localize(message), 'transport', true);
+      },
+      onAuthDefect: () => {
+        const reason = bilingual('SSH 认证或主机密钥确认失败，请检查后重试。', 'SSH authentication or host key approval failed; check the settings and try again.');
+        this.deps.form.showFormError(reason);
+        this.deps.chrome.event(reason, 'disconnect', true);
+        this.deps.chrome.toast(reason, 'error');
+        this.failActiveConnection(this.socket, 'SSH authentication failed', messageTranslation(reason));
+      },
+      onReconnectGiveUp: () => {
+        // Reconnect exhausted — perform full cleanup that was deferred.
+        const reason = bilingual('SSH 重连失败，已达最大重试次数。', 'SSH reconnect failed; maximum retries reached.');
+        this.deps.chrome.event(reason, 'disconnect', true);
+        this.updateConnectionStatus(messageTranslation(reason));
+        this.setState('error');
+        this.deps.chrome.toast(reason, 'error');
+        this.deps.fileManager.reset();
+        this.deps.fileTree.setReady(false);
+        this.deps.processManager.reset();
+      },
+      onReconnectAttempt: (attempt, maxAttempts) => {
+        this.updateConnectionStatus(localized(
+          `正在重连 SSH（${attempt}/${maxAttempts}）…`,
+          `Reconnecting SSH (${attempt}/${maxAttempts})…`,
+        ));
+      },
+      onReconnectSuccess: () => {
+        this.deps.chrome.event(bilingual('SSH 重连成功。', 'SSH reconnected successfully.'), 'connect');
+      },
     });
   }
 
@@ -311,70 +366,6 @@ export class SshSession {
     return issueSessionTicket(signal, hostId);
   }
 
-  createSshReconnectFactory(): () => Promise<WebSocket> {
-    return createReconnectFactory({
-      params: () => this.reconnectParams,
-      issueTicket: (signal, hostId) => this.issueTicket(signal, hostId),
-      setCurrentSessionId: (sessionId) => { this.currentSessionId = sessionId; },
-      nextGeneration: () => ++this.connectGeneration,
-      prepareSocket: (ws, params) => {
-        this.socket = ws;
-        this.currentExpectedFingerprint = params.expectedFingerprint ?? '';
-        this.decoder = this.createDecoder(params.encoding);
-      },
-      onOpen: (ws, params, generation) => {
-        if (generation !== this.connectGeneration) {
-          ws.close(1000, 'Connection superseded');
-          return;
-        }
-        // Reset terminal for the new session.
-        this.deps.terminal.closeSearch();
-        this.deps.terminal.resetForConnection();
-        this.fitTerminal(true);
-        const config = buildConnectionConfig(params, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
-        ws.send(JSON.stringify(config));
-        this.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
-        this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).'), 'transport');
-      },
-      handleSocketData: (data, ws, generation) => this.handleSocketData(data, ws, generation),
-      onSocketError: (ws) => {
-        if (this.socket !== ws) return;
-        const message = localized('WebSocket 传输错误。', 'WebSocket transport error.');
-        this.deps.chrome.event(localize(message), 'transport', true);
-      },
-    });
-  }
-
-  /** Handles reconnect lifecycle events and updates the SSH UI accordingly. */
-  handleSshReconnectLog(entry: ReconnectLogEntry): void {
-    if (entry.event === 'disconnect' && entry.code === SERVER_CLOSE_AUTH_DEFECT) {
-      // 控制帧丢失时以关闭码兜底；统一覆盖首次连接和重连工厂创建的 this.socket。
-      this.resetReconnect();
-      const reason = bilingual('SSH 认证或主机密钥确认失败，请检查后重试。', 'SSH authentication or host key approval failed; check the settings and try again.');
-      this.deps.form.showFormError(reason);
-      this.deps.chrome.event(reason, 'disconnect', true);
-      this.deps.chrome.toast(reason, 'error');
-      this.failActiveConnection(this.socket, 'SSH authentication failed', messageTranslation(reason));
-    } else if (entry.event === 'give_up') {
-      // Reconnect exhausted — perform full cleanup that was deferred.
-      const reason = bilingual('SSH 重连失败，已达最大重试次数。', 'SSH reconnect failed; maximum retries reached.');
-      this.deps.chrome.event(reason, 'disconnect', true);
-      this.updateConnectionStatus(messageTranslation(reason));
-      this.setState('error');
-      this.deps.chrome.toast(reason, 'error');
-      this.deps.fileManager.reset();
-      this.deps.fileTree.setReady(false);
-      this.deps.processManager.reset();
-    } else if (entry.event === 'reconnect_attempt') {
-      this.updateConnectionStatus(localized(
-        `正在重连 SSH（${entry.attempt}/${entry.maxAttempts}）…`,
-        `Reconnecting SSH (${entry.attempt}/${entry.maxAttempts})…`,
-      ));
-    } else if (entry.event === 'reconnect_success') {
-      this.deps.chrome.event(bilingual('SSH 重连成功。', 'SSH reconnected successfully.'), 'connect');
-    }
-  }
-
   async connect(): Promise<void> {
     if (this.deps.form.historyPasswordLoading) return;
     this.deps.form.applyFormDefaults();
@@ -471,17 +462,7 @@ export class SshSession {
       if (pinnedKey) connectionParams.expectedFingerprint = pinnedKey;
       if (hostCaKey) connectionParams.hostCaKey = hostCaKey;
       if (this.activeJump) connectionParams.jump = this.activeJump;
-      this.reconnectParams = connectionParams;
-
-      // Set up (or replace) the SSH reconnect manager.
-      this.sshReconnectManager?.reset();
-      this.sshReconnectManager = new WebSocketReconnectManager({
-        id: 'SSH',
-        onConnect: this.createSshReconnectFactory(),
-        onLog: (entry) => this.handleSshReconnectLog(entry),
-        nonRetryableCloseCodes: [SERVER_CLOSE_AUTH_DEFECT],
-      });
-      this.sshReconnectManager.attach(activeSocket);
+      this.reconnect.start(connectionParams, activeSocket);
 
       activeSocket.addEventListener('open', () => {
         if (this.socket !== activeSocket || generation !== this.connectGeneration) {
@@ -515,7 +496,7 @@ export class SshSession {
         const wasActive = this.connectionState === 'connected';
         const isUnexpected = closeEvent.code !== 1000 && closeEvent.code !== 1005;
 
-        if (isUnexpected && this.sshReconnectManager) {
+        if (isUnexpected && this.reconnect.isActive()) {
           // The reconnect manager will attempt reconnection autonomously.
           // Skip tearing down child connections — they each have their own
           // reconnect logic that fires independently.
@@ -584,7 +565,7 @@ export class SshSession {
     this.authorizationAbort = null;
     const activeSocket = this.socket;
     this.socket = null;
-    this.resetReconnect();
+    this.reconnect.reset();
     this.timers.stop();
     this.deps.fileManager.reset();
     this.deps.fileTree.setReady(false);
@@ -622,9 +603,4 @@ export class SshSession {
     }
   }
 
-  private resetReconnect(): void {
-    this.sshReconnectManager?.reset();
-    this.sshReconnectManager = null;
-    this.reconnectParams = null;
-  }
 }
