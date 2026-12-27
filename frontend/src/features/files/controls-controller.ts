@@ -1,0 +1,123 @@
+import type { FileManagerElements } from './elements';
+import { sizeExceedsLimit, type LocalizedText, type SFTPEntry } from './model';
+
+export interface FileControlsDeps {
+  elements: FileManagerElements;
+  isReady: () => boolean;
+  hasTransfer: () => boolean;
+  selectedEntry: () => SFTPEntry | null;
+  canGoBack: () => boolean;
+  canGoUp: () => boolean;
+  atHome: () => boolean;
+  canEdit: (entry: SFTPEntry) => boolean;
+  editHint: (entry: SFTPEntry | null) => string;
+  hasEditorSession: () => boolean;
+  isUploadConfirmationPending: () => boolean;
+  localize: (copy: LocalizedText) => string;
+  showError: (message: string) => void;
+  navigate: (path: string) => void;
+  markPathInput: () => void;
+  goBack: () => void;
+  goUp: () => void;
+  goHome: () => void;
+  refresh: () => void;
+  upload: (file: File) => void;
+  uploadFolder: (files: File[]) => void;
+  downloadSelected: () => void;
+  editSelected: () => void;
+  cancelTransfer: () => void;
+  createDirectory: () => void;
+  renameSelected: () => void;
+  chmodSelected: () => void;
+  deleteSelected: () => void;
+  bindBrowser: (signal: AbortSignal) => void;
+}
+
+/** 文件管理工具栏的事件绑定与按钮启用状态。 */
+export class FileControlsController {
+  private readonly deps: FileControlsDeps;
+  private readonly elements: FileManagerElements;
+
+  constructor(deps: FileControlsDeps) {
+    this.deps = deps;
+    this.elements = deps.elements;
+  }
+
+  bind(signal: AbortSignal): void {
+    const elements = this.elements;
+    elements.path.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      this.deps.navigate(elements.path.value);
+    }, { signal });
+    // 用户开始编辑路径时，迟到的「恢复上次目录」不得覆盖输入。
+    elements.path.addEventListener('input', () => {
+      this.deps.markPathInput();
+    }, { signal });
+    elements.back.addEventListener('click', () => this.deps.goBack(), { signal });
+    elements.up.addEventListener('click', () => this.deps.goUp(), { signal });
+    elements.home.addEventListener('click', () => this.deps.goHome(), { signal });
+    elements.refresh.addEventListener('click', () => this.deps.refresh(), { signal });
+    elements.upload.addEventListener('click', () => elements.uploadInput.click(), { signal });
+    elements.uploadInput.addEventListener('change', () => {
+      const file = elements.uploadInput.files?.[0];
+      elements.uploadInput.value = '';
+      if (file) this.deps.upload(file);
+    }, { signal });
+    elements.uploadFolder.addEventListener('click', () => elements.uploadFolderInput.click(), { signal });
+    elements.uploadFolderInput.addEventListener('change', () => {
+      const files = Array.from(elements.uploadFolderInput.files ?? []);
+      elements.uploadFolderInput.value = '';
+      if (files.length > 0) this.deps.uploadFolder(files);
+      else this.deps.showError(this.deps.localize({
+        zh: '所选目录中没有可上传的文件（空目录请使用 CLI `put -r`）。',
+        en: 'The selected folder has no files to upload (use CLI `put -r` for empty folders).',
+      }));
+    }, { signal });
+    elements.download.addEventListener('click', () => this.deps.downloadSelected(), { signal });
+    elements.edit.addEventListener('click', () => this.deps.editSelected(), { signal });
+    elements.progressCancel.addEventListener('click', () => this.deps.cancelTransfer(), { signal });
+    elements.mkdir.addEventListener('click', () => this.deps.createDirectory(), { signal });
+    elements.rename.addEventListener('click', () => this.deps.renameSelected(), { signal });
+    elements.chmod.addEventListener('click', () => this.deps.chmodSelected(), { signal });
+    elements.delete.addEventListener('click', () => this.deps.deleteSelected(), { signal });
+    this.deps.bindBrowser(signal);
+  }
+
+  update(): void {
+    const elements = this.elements;
+    const ready = this.deps.isReady();
+    const selected = this.deps.selectedEntry();
+    const idle = ready && !this.deps.hasTransfer() && !this.deps.isUploadConfirmationPending();
+    elements.path.disabled = !ready;
+    elements.filter.disabled = !ready;
+    elements.tableWrap.querySelectorAll<HTMLButtonElement>('.file-table button[data-sort-key]')
+      .forEach((button) => { button.disabled = !ready; });
+    elements.back.disabled = !ready || !this.deps.canGoBack();
+    elements.up.disabled = !ready || !this.deps.canGoUp();
+    // 列目录失败时 cwd 仍是上次成功路径，允许用主目录按钮恢复，而不把错误页锁在原处。
+    elements.home.disabled = !ready || (this.deps.atHome() && elements.error.hidden);
+    elements.refresh.disabled = !ready;
+    elements.upload.disabled = !idle;
+    elements.uploadFolder.disabled = !idle;
+    elements.mkdir.disabled = !idle;
+    elements.chmod.disabled = !idle || !selected || (selected.type !== 'file' && selected.type !== 'directory');
+    const downloadable = selected && (selected.type === 'file' || selected.type === 'directory');
+    elements.download.disabled = !idle || !downloadable
+      || (selected?.type === 'file' && sizeExceedsLimit(selected.size));
+    const downloadHint = selected?.type === 'directory'
+      ? this.deps.localize({ zh: '下载目录（打包为 ZIP）', en: 'Download folder (as ZIP)' })
+      : this.deps.localize({ zh: '下载', en: 'Download' });
+    elements.download.title = downloadHint;
+    elements.download.setAttribute('aria-label', downloadHint);
+    const editable = selected !== null && this.deps.canEdit(selected);
+    elements.edit.disabled = !idle || this.deps.hasEditorSession() || !editable;
+    const editLabel = editable || !selected
+      ? this.deps.localize({ zh: '编辑', en: 'Edit' })
+      : this.deps.editHint(selected);
+    elements.edit.title = editLabel;
+    elements.edit.setAttribute('aria-label', editLabel);
+    elements.rename.disabled = !idle || !selected;
+    elements.delete.disabled = !idle || !selected;
+  }
+}

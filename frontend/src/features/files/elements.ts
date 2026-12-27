@@ -1,0 +1,67 @@
+export interface FileManagerElements {
+  panel: HTMLElement;
+  path: HTMLInputElement;
+  filter: HTMLInputElement;
+  back: HTMLButtonElement;
+  up: HTMLButtonElement;
+  home: HTMLButtonElement;
+  refresh: HTMLButtonElement;
+  upload: HTMLButtonElement;
+  uploadFolder: HTMLButtonElement;
+  download: HTMLButtonElement;
+  edit: HTMLButtonElement;
+  chmod: HTMLButtonElement;
+  mkdir: HTMLButtonElement;
+  rename: HTMLButtonElement;
+  delete: HTMLButtonElement;
+  uploadInput: HTMLInputElement;
+  uploadFolderInput: HTMLInputElement;
+  tableWrap: HTMLElement;
+  tableBody: HTMLTableSectionElement;
+  loading: HTMLElement;
+  empty: HTMLElement;
+  error: HTMLElement;
+  status: HTMLElement;
+  progress: HTMLElement;
+  progressLabel: HTMLElement;
+  progressBar: HTMLProgressElement;
+  progressCancel: HTMLButtonElement;
+}
+
+function requiredElement<T extends Element>(root: ParentNode, id: string): T {
+  const node = root.querySelector<T>(`#${id}`);
+  if (!node) throw new Error(`Missing file manager element #${id}`);
+  return node;
+}
+
+export function collectFileManagerElements(root: ParentNode = document): FileManagerElements {
+  return {
+    panel: requiredElement(root, 'file-manager-panel'),
+    path: requiredElement(root, 'file-manager-path'),
+    filter: requiredElement(root, 'file-filter'),
+    back: requiredElement(root, 'file-back'),
+    up: requiredElement(root, 'file-up'),
+    home: requiredElement(root, 'file-home'),
+    refresh: requiredElement(root, 'file-refresh'),
+    upload: requiredElement(root, 'file-upload'),
+    uploadFolder: requiredElement(root, 'file-upload-folder'),
+    download: requiredElement(root, 'file-download'),
+    edit: requiredElement(root, 'file-edit'),
+    chmod: requiredElement(root, 'file-chmod'),
+    mkdir: requiredElement(root, 'file-mkdir'),
+    rename: requiredElement(root, 'file-rename'),
+    delete: requiredElement(root, 'file-delete'),
+    uploadInput: requiredElement(root, 'file-upload-input'),
+    uploadFolderInput: requiredElement(root, 'file-upload-folder-input'),
+    tableWrap: requiredElement(root, 'file-table-wrap'),
+    tableBody: requiredElement(root, 'file-table-body'),
+    loading: requiredElement(root, 'file-manager-loading'),
+    empty: requiredElement(root, 'file-manager-empty'),
+    error: requiredElement(root, 'file-manager-error'),
+    status: requiredElement(root, 'file-manager-status'),
+    progress: requiredElement(root, 'file-manager-progress'),
+    progressLabel: requiredElement(root, 'file-manager-progress-label'),
+    progressBar: requiredElement(root, 'file-manager-progress-bar'),
+    progressCancel: requiredElement(root, 'file-manager-progress-cancel'),
+  };
+}

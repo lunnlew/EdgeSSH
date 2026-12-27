@@ -10,7 +10,7 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ├─ features/home/：首页视图编排、首页控制器装配与事件绑定
   ├─ features/hosts/：主机集合、直达读取、列表、编辑、状态探测、提醒、命令面板与备份
   ├─ features/workspace/：会话状态机、连接表单、终端、页签、连接链接与元素索引
-  ├─ features/files/：SFTP 管理器、目录控制器、文件模型与路径校验、文件页、目录树、共享列表、文件操作、传输控制器、在线编辑器与编辑器会话
+  ├─ features/files/：SFTP 管理器、连接控制器、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页、目录树、共享列表、文件操作、传输控制器、在线编辑器与编辑器会话
   ├─ cloud-api.ts：仅使用共享契约类型调用 Worker API
   ├─ pwa.ts：PWA 安装提示、离线横幅与 Service Worker 更新提示
   └─ public/sw.js / pwa-sw-policy.js：只缓存同源静态外壳，跳过所有 API/认证/转发请求
@@ -98,7 +98,7 @@ SSHSession（src/backend/session.ts）
 
 ### 文件列表的两套渲染器
 
-独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 负责 SFTP 会话与事件编排，`directory-controller.ts` 管理目录导航、历史、缓存与路径记忆，`actions.ts` 执行新建 / 重命名 / 删除 / 权限修改，`transfer-controller.ts` 管理单文件 / 目录上传下载、续传与取消，`editor-session.ts` 管理在线编辑器的打开、保存、冲突处理与断开前自动保存。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
+独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 负责 SFTP 会话与事件编排，`connection-controller.ts` 管理 WebSocket 连接、请求代际与断线自动重连，`controls-controller.ts` 绑定工具栏事件并维护按钮启用状态，`elements.ts` 收集页面元素引用，`request-tracker.ts` 分配带连接代际的请求 ID 并维护待处理请求表，`directory-controller.ts` 管理目录导航、历史、缓存与路径记忆，`feedback-controller.ts` 负责状态文案、错误提示、传输进度与下载保存，`actions.ts` 执行新建 / 重命名 / 删除 / 权限修改，`transfer-controller.ts` 管理单文件 / 目录上传下载、续传与取消，`editor-session.ts` 管理在线编辑器的打开、保存、冲突处理与断开前自动保存。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
 
 ## 协议与资源硬边界
 

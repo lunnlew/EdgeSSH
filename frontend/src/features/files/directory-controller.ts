@@ -4,7 +4,8 @@ import {
   type JsonRecord, type LocalizedText, type SFTPEntry,
 } from './model';
 import type { StorageLike } from './paths';
-import type { FileManagerElements, PendingRequest } from './manager';
+import type { FileManagerElements } from './elements';
+import type { PendingRequest } from './request-tracker';
 
 /** Listener invoked whenever the FileManager's current working directory changes. */
 export type CwdChangeListener = (cwd: string) => void;

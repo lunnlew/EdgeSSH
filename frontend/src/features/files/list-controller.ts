@@ -2,7 +2,7 @@ import type { FileListView } from './list-view';
 import { fileListColumns } from './list-model';
 import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './sort';
 import { sizeExceedsLimit, type LocalizedText, type SFTPEntry } from './model';
-import type { FileManagerElements } from './manager';
+import type { FileManagerElements } from './elements';
 
 const NATIVE_TABLE_ROW_HEIGHT = 24;
 const NATIVE_TABLE_VIRTUALIZE_THRESHOLD = 80;

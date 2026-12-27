@@ -7,7 +7,7 @@ import {
   joinPath, normalizePath, numberValue, transferSize,
   type JsonRecord, type LocalizedText, type SFTPEntry,
 } from './model';
-import type { FileManagerElements } from './manager';
+import type { FileManagerElements } from './elements';
 
 const EDITOR_LEAVE_COPY: LocalizedText = {
   zh: '编辑器中有未保存的修改，继续将丢失这些修改。仍要继续吗？',
