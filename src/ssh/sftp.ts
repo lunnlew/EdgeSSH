@@ -218,16 +218,41 @@ export class SFTPClient {
       if (type !== SFTP_PACKET_TYPES.DATA) this.unexpected(type, SFTP_PACKET_TYPES.DATA);
       const data = reader.readStringBytes('file data');
       if (data.length > length) throw new SFTPProtocolError('Malformed SFTP DATA response: exceeds requested length');
-      return data.slice();
+      return data;
     });
   }
 
   writeFile(handle: SFTPHandle, offset: SFTPUint64Input, data: Uint8Array): Promise<void> {
-    return this.statusRequest(SFTP_PACKET_TYPES.WRITE, [
-      encodeString(handle, 'handle'),
-      encodeUint64(offset, 'file offset'),
-      encodeString(data, 'file data'),
-    ]);
+    this.assertState('ready');
+    const encodedOffset = encodeUint64(offset, 'file offset');
+    const id = this.allocateRequestId();
+    const bodyLength = 1 + 4 + 4 + handle.length + 8 + 4 + data.length;
+    if (bodyLength > this.maxPacketLength || bodyLength > UINT32_MAX) {
+      throw new RangeError(`SFTP packet length ${bodyLength} exceeds the configured limit`);
+    }
+    // 大块上传直接写入最终分帧缓冲，避免 encodeString/join/sendFramed 的多次整块复制。
+    const frame = new Uint8Array(4 + bodyLength);
+    const view = new DataView(frame.buffer);
+    view.setUint32(0, bodyLength, false);
+    frame[4] = SFTP_PACKET_TYPES.WRITE;
+    view.setUint32(5, id, false);
+    let position = 9;
+    view.setUint32(position, handle.length, false);
+    position += 4;
+    frame.set(handle, position);
+    position += handle.length;
+    frame.set(encodedOffset, position);
+    position += 8;
+    view.setUint32(position, data.length, false);
+    position += 4;
+    frame.set(data, position);
+    return this.sendRequest(id, () => this.sendFrame(frame), (responseType, reader, requestId) => {
+      if (responseType !== SFTP_PACKET_TYPES.STATUS) this.unexpected(responseType, SFTP_PACKET_TYPES.STATUS);
+      const status = parseStatus(reader);
+      if (status.code !== SFTP_STATUS.OK) {
+        throw new SFTPStatusError(status.code, requestId, status.description, status.language);
+      }
+    });
   }
 
   removeFile(path: string): Promise<void> {
@@ -270,7 +295,14 @@ export class SFTPClient {
     this.assertState('ready');
     const id = this.allocateRequestId();
     const body = join([new Uint8Array([type]), encodeUint32(id, 'request ID'), ...fields]);
+    return this.sendRequest(id, () => this.sendFramed(body), parse);
+  }
 
+  private sendRequest<T>(
+    id: number,
+    send: () => Promise<void> | null,
+    parse: (type: number, reader: Reader, requestId: number) => T,
+  ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) reject(new SFTPTimeoutError(id));
@@ -278,7 +310,7 @@ export class SFTPClient {
       const pending: PendingRequest<T> = { id, timer, parse: (responseType, reader) => parse(responseType, reader, id), resolve, reject };
       this.pending.set(id, pending as PendingRequest<unknown>);
       try {
-        const sent = this.sendFramed(body);
+        const sent = send();
         if (sent) sent.catch((error: unknown) => this.failPending(id, error));
       } catch (error) {
         this.failPending(id, error);
@@ -387,6 +419,10 @@ export class SFTPClient {
     const frame = new Uint8Array(4 + body.length);
     new DataView(frame.buffer).setUint32(0, body.length, false);
     frame.set(body, 4);
+    return this.sendFrame(frame);
+  }
+
+  private sendFrame(frame: Uint8Array): Promise<void> | null {
     const result = this.sendData(frame);
     return result && typeof (result as Promise<void>).then === 'function' ? Promise.resolve(result) : null;
   }
