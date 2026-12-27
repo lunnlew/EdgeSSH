@@ -5,79 +5,15 @@
  * 因此不会进入首屏 / 终端首屏 chunk。语言包与 markdown 预览依赖（marked、
  * DOMPurify）同样在真正打开对应文件时才加载。
  */
-import { EditorState, type Extension, type Text } from '@codemirror/state';
-import {
-  EditorView,
-  drawSelection,
-  dropCursor,
-  highlightActiveLine,
-  highlightActiveLineGutter,
-  highlightSpecialChars,
-  keymap,
-  lineNumbers,
-} from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
-import {
-  HighlightStyle,
-  StreamLanguage,
-  bracketMatching,
-  indentOnInput,
-  syntaxHighlighting,
-} from '@codemirror/language';
-import { tags } from '@lezer/highlight';
+import { EditorState, type Text } from '@codemirror/state';
+import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { AutosaveController, editorAutosaveDelay, editorAutosaveInterval, type AutosavePhase } from './autosave';
-import { editorLanguageFor, isMarkdownFile } from './language';
+import { localizeEditorCopy, type EditorCopy } from './editor-copy';
+import { editorBaseExtensions, editorLineSeparator, languageSupport } from './editor-code-mirror';
+import { renderMarkdownPreview } from './editor-preview';
+import type { EditorDocument, FileEditorOptions } from './editor-types';
+import { isMarkdownFile } from './language';
 import './editor.css';
-
-interface LocalizedText {
-  zh: string;
-  en: string;
-}
-
-interface EditorCopy {
-  save: string;
-  saveShortcut: string;
-  preview: string;
-  source: string;
-  close: string;
-  dialog: string;
-  dirty: string;
-  clean: string;
-  saved: string;
-  saving: string;
-  previewing: string;
-  empty: string;
-  fullscreen: string;
-  exitFullscreen: string;
-  autosavePending: string;
-  autosaveSaving: string;
-  autosavePaused: string;
-}
-
-export interface EditorDocument {
-  path: string;
-  name: string;
-  content: string;
-  /** 打开时的远端修改时间（秒级），保存时作为冲突校验基准。 */
-  mtime: number;
-}
-
-export type EditorSaveResult = 'started' | 'retry' | 'failed';
-
-export interface FileEditorOptions {
-  localize: (copy: LocalizedText) => string;
-  /** 关闭请求（按钮 / Esc），由 FileManager 统一做未保存确认。 */
-  requestClose: () => void;
-  /**
-   * Ctrl/Cmd+S、「保存」按钮或自动保存到点。`retry` 表示通道被占用、稍后再试；
-   * `failed` 表示这次没启动（FileManager 已经通过 markSaveFailed 给出原因）。
-   */
-  requestSave: (content: string, origin: 'manual' | 'auto') => EditorSaveResult;
-}
-
-const LIGHT_TEXT = '#e9f0f3';
-const ACCENT = '#69e6b4';
 
 /**
  * 只在文本真的变化时写 DOM。状态标签是 `aria-live` 区域，每敲一个字都重写
@@ -86,129 +22,6 @@ const ACCENT = '#69e6b4';
 function setLiveText(node: HTMLElement, text: string): void {
   if (node.textContent !== text) node.textContent = text;
 }
-
-const theme = EditorView.theme({
-  '&': {
-    height: '100%',
-    color: LIGHT_TEXT,
-    backgroundColor: '#0d1219',
-    fontSize: '12px',
-  },
-  '&.cm-focused': { outline: 'none' },
-  '.cm-scroller': {
-    fontFamily: 'Cascadia Code, SFMono-Regular, Consolas, Liberation Mono, monospace',
-    lineHeight: '1.55',
-  },
-  '.cm-content': { caretColor: ACCENT, padding: '6px 0' },
-  '.cm-cursor, .cm-dropCursor': { borderLeftColor: ACCENT },
-  '.cm-gutters': { backgroundColor: '#0a0f15', color: '#5b6b78', border: 'none' },
-  '.cm-activeLine': { backgroundColor: 'rgba(105, 230, 180, 0.06)' },
-  '.cm-activeLineGutter': { backgroundColor: 'rgba(105, 230, 180, 0.08)', color: '#9fb3c0' },
-  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground, .cm-content ::selection': {
-    backgroundColor: 'rgba(105, 230, 180, 0.24)',
-  },
-  '.cm-panels': { backgroundColor: '#0d1219', color: LIGHT_TEXT },
-  '.cm-panels.cm-panels-top': { borderBottom: '1px solid #253341' },
-  '.cm-panels.cm-panels-bottom': { borderTop: '1px solid #253341' },
-  '.cm-textfield': { backgroundColor: '#080b10', color: LIGHT_TEXT, border: '1px solid #253341' },
-  '.cm-button': { backgroundImage: 'none', backgroundColor: '#151d26', color: LIGHT_TEXT, border: '1px solid #253341' },
-  '.cm-searchMatch': { backgroundColor: 'rgba(240, 200, 105, 0.25)' },
-  '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'rgba(240, 200, 105, 0.45)' },
-  '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': {
-    backgroundColor: 'rgba(105, 230, 180, 0.18)',
-    outline: '1px solid rgba(105, 230, 180, 0.5)',
-  },
-}, { dark: true });
-
-const highlightStyle = HighlightStyle.define([
-  { tag: tags.comment, color: '#5b7585', fontStyle: 'italic' },
-  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: '#c792ea' },
-  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: '#a5d6a7' },
-  { tag: [tags.number, tags.bool, tags.null], color: '#f0c869' },
-  { tag: [tags.function(tags.variableName), tags.definition(tags.variableName)], color: ACCENT },
-  { tag: [tags.propertyName, tags.attributeName, tags.variableName], color: '#8fd3ff' },
-  { tag: [tags.typeName, tags.className, tags.namespace, tags.tagName], color: '#ffd580' },
-  { tag: [tags.heading, tags.strong], color: ACCENT, fontWeight: '600' },
-  { tag: [tags.link, tags.url], color: '#8fd3ff', textDecoration: 'underline' },
-  { tag: tags.emphasis, fontStyle: 'italic' },
-  { tag: tags.strikethrough, textDecoration: 'line-through' },
-  { tag: tags.invalid, color: '#ff7575' },
-  { tag: [tags.punctuation, tags.bracket], color: '#8b9aa6' },
-]);
-
-const hookedSanitizers = new WeakSet<object>();
-
-async function languageSupport(name: string): Promise<Extension> {
-  const lower = name.toLowerCase();
-  switch (editorLanguageFor(name)) {
-    case 'javascript': {
-      const { javascript } = await import('@codemirror/lang-javascript');
-      return javascript({ jsx: lower.endsWith('.jsx') });
-    }
-    case 'typescript': {
-      const { javascript } = await import('@codemirror/lang-javascript');
-      return javascript({ typescript: true, jsx: lower.endsWith('.tsx') });
-    }
-    case 'css': {
-      const { css } = await import('@codemirror/lang-css');
-      return css();
-    }
-    case 'html': {
-      const { html } = await import('@codemirror/lang-html');
-      return html();
-    }
-    case 'json': {
-      const { json } = await import('@codemirror/lang-json');
-      return json();
-    }
-    case 'markdown': {
-      const { markdown } = await import('@codemirror/lang-markdown');
-      return markdown();
-    }
-    case 'yaml': {
-      const { yaml } = await import('@codemirror/lang-yaml');
-      return yaml();
-    }
-    case 'python': {
-      const { python } = await import('@codemirror/lang-python');
-      return python();
-    }
-    case 'sql': {
-      const { sql } = await import('@codemirror/lang-sql');
-      return sql();
-    }
-    case 'xml': {
-      const { xml } = await import('@codemirror/lang-xml');
-      return xml();
-    }
-    case 'shell': {
-      const { shell } = await import('@codemirror/legacy-modes/mode/shell');
-      return StreamLanguage.define(shell);
-    }
-    default:
-      return [];
-  }
-}
-
-const COPY: Record<keyof EditorCopy, LocalizedText> = {
-  save: { zh: '保存', en: 'Save' },
-  saveShortcut: { zh: '保存（Ctrl+S）', en: 'Save (Ctrl+S)' },
-  preview: { zh: '预览', en: 'Preview' },
-  source: { zh: '源码', en: 'Source' },
-  close: { zh: '关闭编辑器', en: 'Close editor' },
-  dialog: { zh: '文件编辑器', en: 'File editor' },
-  dirty: { zh: '未保存', en: 'Unsaved changes' },
-  clean: { zh: '无修改', en: 'No changes' },
-  saved: { zh: '已保存', en: 'Saved' },
-  saving: { zh: '正在保存…', en: 'Saving…' },
-  previewing: { zh: '预览中', en: 'Preview' },
-  empty: { zh: '文件为空', en: 'Empty file' },
-  fullscreen: { zh: '全屏', en: 'Fullscreen' },
-  exitFullscreen: { zh: '还原', en: 'Exit fullscreen' },
-  autosavePending: { zh: '等待自动保存', en: 'Auto-save pending' },
-  autosaveSaving: { zh: '自动保存中…', en: 'Auto-saving…' },
-  autosavePaused: { zh: '自动保存已暂停 · 请确认远端版本', en: 'Auto-save paused · verify remote version' },
-};
 
 export class FileEditor {
   static async create(options: FileEditorOptions, file: EditorDocument): Promise<FileEditor> {
@@ -314,45 +127,11 @@ export class FileEditor {
   }
 
   private async mount(): Promise<void> {
-    // 保留远端文件原本的换行风格，避免「打开再保存」把 CRLF 改成 LF。
-    const separator = this.file.content.includes('\r\n')
-      ? '\r\n'
-      : this.file.content.includes('\r')
-        ? '\r'
-        : null;
-    const extensions: Extension[] = [
-      lineNumbers(),
-      highlightActiveLineGutter(),
-      highlightSpecialChars(),
-      history(),
-      drawSelection(),
-      dropCursor(),
-      EditorState.allowMultipleSelections.of(true),
-      indentOnInput(),
-      bracketMatching(),
-      highlightActiveLine(),
-      highlightSelectionMatches(),
-      syntaxHighlighting(highlightStyle),
-      keymap.of([
-        { key: 'Mod-s', preventDefault: true, run: () => { this.requestSave(); return true; } },
-        ...defaultKeymap,
-        ...historyKeymap,
-        ...searchKeymap,
-        indentWithTab,
-      ]),
-      theme,
-      EditorView.updateListener.of((update) => {
-        if (!update.docChanged || this.applyingRemote) return;
-        this.dirty = update.state.doc !== this.savedDocument;
-        if (update.transactions.some((transaction) => transaction.isUserEvent('undo') || transaction.isUserEvent('redo'))) {
-          this.dirty = !this.savedDocument?.eq(update.state.doc);
-        }
-        this.statusOverride = null;
-        // 停止输入 3 秒后自动保存；保存期间的输入由状态机合并。
-        this.autosave.schedule();
-        this.renderState();
-      }),
-    ];
+    const extensions = editorBaseExtensions({
+      requestSave: () => this.requestSave(),
+      onDocumentUpdate: (update) => this.handleDocumentUpdate(update),
+    });
+    const separator = editorLineSeparator(this.file.content);
     if (separator) extensions.push(EditorState.lineSeparator.of(separator));
     try {
       extensions.push(await languageSupport(this.file.name));
@@ -366,6 +145,18 @@ export class FileEditor {
       parent: this.host,
     });
     this.savedDocument = this.view.state.doc;
+    this.renderState();
+  }
+
+  private handleDocumentUpdate(update: ViewUpdate): void {
+    if (!update.docChanged || this.applyingRemote) return;
+    this.dirty = update.state.doc !== this.savedDocument;
+    if (update.transactions.some((transaction) => transaction.isUserEvent('undo') || transaction.isUserEvent('redo'))) {
+      this.dirty = !this.savedDocument?.eq(update.state.doc);
+    }
+    this.statusOverride = null;
+    // 停止输入 3 秒后自动保存；保存期间的输入由状态机合并。
+    this.autosave.schedule();
     this.renderState();
   }
 
@@ -506,11 +297,7 @@ export class FileEditor {
   }
 
   private copy(): EditorCopy {
-    const localized = {} as EditorCopy;
-    for (const key of Object.keys(COPY) as Array<keyof EditorCopy>) {
-      localized[key] = this.options.localize(COPY[key]);
-    }
-    return localized;
+    return localizeEditorCopy(this.options.localize);
   }
 
   private renderState(): void {
@@ -593,29 +380,7 @@ export class FileEditor {
     this.setLanguage();
     this.preview.textContent = this.options.localize({ zh: '正在渲染预览…', en: 'Rendering preview…' });
     try {
-      const [{ marked }, purifyModule] = await Promise.all([import('marked'), import('dompurify')]);
-      const DOMPurify = purifyModule.default;
-      if (!hookedSanitizers.has(DOMPurify)) {
-        hookedSanitizers.add(DOMPurify);
-        DOMPurify.addHook('afterSanitizeAttributes', (node: Node) => {
-          if (!(node instanceof Element)) return;
-          if (node.tagName === 'A') {
-            node.setAttribute('target', '_blank');
-            node.setAttribute('rel', 'noopener noreferrer');
-          }
-          if (node.tagName === 'IMG') {
-            node.setAttribute('loading', 'lazy');
-            node.setAttribute('referrerpolicy', 'no-referrer');
-          }
-        });
-      }
-      const raw = await marked.parse(this.content());
-      const clean = DOMPurify.sanitize(raw, {
-        USE_PROFILES: { html: true },
-        FORBID_TAGS: ['style', 'form', 'input', 'button', 'select', 'textarea', 'iframe', 'object', 'embed', 'link', 'meta', 'base'],
-        FORBID_ATTR: ['style'],
-        ALLOW_DATA_ATTR: false,
-      });
+      const clean = await renderMarkdownPreview(this.content());
       if (this.disposed || !this.previewing) return;
       this.preview.innerHTML = clean;
       if (!clean.trim()) this.preview.textContent = this.copy().empty;

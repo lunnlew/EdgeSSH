@@ -1,7 +1,8 @@
 import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import { TextReadBuffer } from './text-buffer';
 import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './language';
-import type { EditorDocument, EditorSaveResult, FileEditor } from './editor';
+import type { FileEditor } from './editor';
+import type { EditorDocument, EditorSaveResult } from './editor-types';
 import { expectedMtimeFor, nextMtimeBaseline } from './mtime';
 import {
   joinPath, normalizePath, numberValue, transferSize,
