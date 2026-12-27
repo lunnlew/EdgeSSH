@@ -18,6 +18,7 @@ export class SSHPacketParser {
   private readOffset: number = 0;
   private bufferedLength: number = 0;
   private seqNum: number = 0;
+  private pendingStandardHeader: { seqNum: number; packetLength: number; totalSize: number } | null = null;
 
   feed(data: Uint8Array): void {
     if (data.length === 0) {
@@ -177,23 +178,34 @@ export class SSHPacketParser {
       };
     }
 
-    const encryptedHeader = this.peekBytes(blockSize);
-    if (!encryptedHeader) return null;
+    let packetLength: number;
+    let totalSize: number;
+    const cachedHeader = this.pendingStandardHeader?.seqNum === this.seqNum
+      ? this.pendingStandardHeader
+      : null;
+    if (cachedHeader) {
+      ({ packetLength, totalSize } = cachedHeader);
+    } else {
+      const encryptedHeader = this.peekBytes(blockSize);
+      if (!encryptedHeader) return null;
 
-    const header = await decrypt(
-      encryptedHeader, this.seqNum, undefined, false
-    );
-    if (!header) throw new Error('Packet header decryption failed');
+      const header = await decrypt(
+        encryptedHeader, this.seqNum, undefined, false
+      );
+      if (!header) throw new Error('Packet header decryption failed');
 
-    const packetLength = readUint32(header, 0);
-    if (packetLength < MIN_PACKET_LENGTH) throw new Error(`Packet length ${packetLength} is below the SSH minimum`);
-    if (packetLength > MAX_PACKET_SIZE) {
-      throw new Error(`Packet length ${packetLength} exceeds maximum allowed size ${MAX_PACKET_SIZE}`);
-    }
+      packetLength = readUint32(header, 0);
+      if (packetLength < MIN_PACKET_LENGTH) throw new Error(`Packet length ${packetLength} is below the SSH minimum`);
+      if (packetLength > MAX_PACKET_SIZE) {
+        throw new Error(`Packet length ${packetLength} exceeds maximum allowed size ${MAX_PACKET_SIZE}`);
+      }
 
-    const totalSize = 4 + packetLength;
-    if (totalSize % blockSize !== 0) {
-      throw new Error(`Packet size ${totalSize} is not aligned to block size ${blockSize}`);
+      totalSize = 4 + packetLength;
+      if (totalSize % blockSize !== 0) {
+        throw new Error(`Packet size ${totalSize} is not aligned to block size ${blockSize}`);
+      }
+      // 大包会跨多个 TCP 分片到达：缓存包头长度，避免每次轮询都重复解密首块。
+      this.pendingStandardHeader = { seqNum: this.seqNum, packetLength, totalSize };
     }
 
     if (this.bufferedLength < totalSize + macLength) return null;
@@ -201,6 +213,7 @@ export class SSHPacketParser {
     const encryptedPacket = this.readBytes(totalSize);
     const mac = this.readBytes(macLength);
     if (!encryptedPacket || !mac) return null;
+    this.pendingStandardHeader = null;
 
     const decrypted = await decrypt(encryptedPacket, this.seqNum, undefined, true);
     if (!decrypted) throw new Error('Packet decryption failed');
@@ -237,6 +250,7 @@ export class SSHPacketParser {
 
   resetSequence(): void {
     this.seqNum = 0;
+    this.pendingStandardHeader = null;
   }
 
   getBufferLength(): number {

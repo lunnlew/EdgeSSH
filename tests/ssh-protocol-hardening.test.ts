@@ -78,6 +78,31 @@ test('standard SSH framing rejects bad padding, failed decryption and invalid MA
   assert.equal(badMac.getSeqNum(), 0);
 });
 
+test('standard SSH framing reuses the decrypted header while a packet body is fragmented', async () => {
+  const raw = frame(12, (packet) => {
+    packet[0] = 4;
+    packet.fill(0x51, 1, 8);
+  });
+  let calls = 0;
+  const decrypt = (data: Uint8Array, _seq: number, _aad: Uint8Array | undefined, commit: boolean) => {
+    calls++;
+    assert.equal(commit, data.length === raw.length);
+    return data;
+  };
+  const parser = new SSHPacketParser();
+  parser.feed(raw.subarray(0, 8));
+  assert.equal(await parser.nextPacket(8, decrypt), null);
+  assert.equal(calls, 1);
+  parser.feed(raw.subarray(8, 15));
+  assert.equal(await parser.nextPacket(8, decrypt), null);
+  assert.equal(calls, 1);
+  parser.feed(raw.subarray(15));
+  const packet = await parser.nextPacket(8, decrypt);
+  assert.deepEqual(packet?.payload, raw.subarray(5, 12));
+  assert.equal(calls, 2);
+  assert.equal(parser.getSeqNum(), 1);
+});
+
 test('standard SSH framing reassembles fragmented packets and survives empty chunk boundaries', async () => {
   const payloads = [new Uint8Array([90, 1, 2]), new Uint8Array(200).fill(0x5a)];
   const frames = payloads.map((payload, seq) => {
