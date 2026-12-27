@@ -1,114 +1,7 @@
 import type { SFTPEntry } from './model';
-
-/**
- * Whether an entry should be shown in the left directory tree.
- *
- * The tree only displays folders ('directory') and links ('symlink');
- * regular files ('file') and other types ('other') are hidden because
- * listing files in the tree has no practical value. The right-hand file
- * detail panel still renders every entry.
- *
- * Kept as a pure, DOM-free function for testability and clarity.
- */
-export function isTreeVisibleEntry(entry: { type: string }): boolean {
-  return entry.type === 'directory' || entry.type === 'symlink';
-}
-
-/** Result returned by FileManager.fetchDirectoryEntries. */
-export interface TreeListResult {
-  path: string;
-  entries: SFTPEntry[];
-  isTruncated: boolean;
-}
-
-/** Options for constructing a FileTree instance. */
-export interface FileTreeOptions {
-  /** The <aside id="file-tree"> container element. */
-  container: HTMLElement;
-  /** Callback to fetch directory entries (provided by FileManager.fetchDirectoryEntries). */
-  fetchEntries: (path: string) => Promise<TreeListResult>;
-  /** Returns the current UI language code. */
-  getLanguage: () => string;
-  /** Called when the user activates a folder node (navigates the right panel). */
-  onNavigate: (path: string) => void;
-  /** Optional error reporting callback. */
-  onError?: (message: string) => void;
-  /** Initial root path; defaults to "/". */
-  initialRoot?: string;
-}
-
-/** A node in the directory tree. */
-interface TreeNode {
-  /** Absolute path, e.g. "/etc/nginx"; root is "/". */
-  path: string;
-  /** Display name; root is "/". */
-  name: string;
-  /** Entry type (symlink treated as non-expandable, same as file). */
-  type: 'directory' | 'file' | 'symlink' | 'other';
-  /** Parent node, null for root. */
-  parent: TreeNode | null;
-  /**
-   * Children:
-   * - null: not yet loaded (collapsed)
-   * - []: loaded and empty
-   * - [...]: loaded child nodes
-   */
-  children: TreeNode[] | null;
-  /** State machine driving UI rendering. */
-  state: 'collapsed' | 'loading' | 'expanded' | 'error';
-  /** Backend truncation flag. */
-  isTruncated: boolean;
-  /** Load token: incremented on each fetch to cancel stale results. */
-  loadToken: number;
-  /** Cached DOM row element (.file-tree-row), null if not yet rendered. */
-  element: HTMLElement | null;
-  /** Depth in the tree (root = 0). */
-  depth: number;
-  /**
-   * True if the node is on the path to cwd but its SFTP list failed
-   * (e.g. Permission denied). The node is rendered as a "locked" leaf —
-   * still visible to preserve the full path, but not expandable.
-   */
-  unavailable: boolean;
-}
-
-interface LocalizedText {
-  zh: string;
-  en: string;
-}
-
-const EMPTY_TEXT: LocalizedText = { zh: '— 空 —', en: '— Empty —' };
-const TRUNCATED_TEXT: LocalizedText = { zh: '(已截断)', en: '(truncated)' };
-const RETRY_TEXT: LocalizedText = { zh: '重试', en: 'Retry' };
-
-const WIDTH_STORAGE_KEY = 'cf-webssh.file-tree.width';
-const COLLAPSED_STORAGE_KEY = 'cf-webssh.file-tree.collapsed';
-const DEFAULT_WIDTH = 240;
-const MIN_WIDTH = 160;
-const MAX_WIDTH = 480;
-
-/**
- * Split an absolute path into ancestor segments, root-first.
- * e.g. "/var/log/nginx" -> ["/", "/var", "/var/log", "/var/log/nginx"]
- */
-function splitPathSegments(path: string): string[] {
-  if (path === '/') return ['/'];
-  const segments: string[] = ['/'];
-  const parts = path.split('/').filter(Boolean);
-  let accumulated = '';
-  for (const part of parts) {
-    accumulated += `/${part}`;
-    segments.push(accumulated);
-  }
-  return segments;
-}
-
-/** Check whether `child` is the same as or a descendant of `parent`. */
-function isDescendantPath(parent: string, child: string): boolean {
-  if (parent === child) return true;
-  if (parent === '/') return child.startsWith('/');
-  return child.startsWith(parent + '/');
-}
+import { FileTreeLayout } from './tree-layout';
+import { EMPTY_TEXT, FileTreeRenderer, TRUNCATED_TEXT } from './tree-renderer';
+import { isDescendantPath, isTreeVisibleEntry, splitPathSegments, type FileTreeOptions, type LocalizedText, type TreeNode } from './tree-types';
 
 /**
  * FileTree implements a lazy-loading directory tree view using pure DOM.
@@ -117,9 +10,8 @@ function isDescendantPath(parent: string, child: string): boolean {
  * - Lazy expand/collapse with loadToken race-condition cancellation
  * - setCwd path expansion with setCwdToken cancellation
  * - ARIA tree / roving tabindex keyboard navigation
- * - Width drag-to-resize with localStorage persistence
- * - Collapsible sidebar with localStorage persistence
- * - Full i18n support (zh/en)
+ * - Width drag-to-resize and collapsible sidebar persistence (FileTreeLayout)
+ * - Full i18n support (zh/en) through FileTreeRenderer
  */
 export class FileTree {
   private readonly container: HTMLElement;
@@ -130,16 +22,14 @@ export class FileTree {
   private readonly bindings = new AbortController();
 
   private readonly scroller: HTMLElement;
-  private readonly collapseButton: HTMLButtonElement;
-  private readonly resizeHandle: HTMLElement;
+  private readonly layout: FileTreeLayout;
+  private readonly renderer: FileTreeRenderer;
 
   private root: TreeNode | null = null;
   private selectedPath: string | null = null;
   private focusedNode: TreeNode | null = null;
   private rootPath = '/';
   private ready = false;
-  private collapsed = false;
-  private width = DEFAULT_WIDTH;
   /** Token to cancel a previous in-progress setCwd expansion (Risk 2). */
   private setCwdToken = 0;
   /**
@@ -181,21 +71,22 @@ export class FileTree {
       throw new Error('FileTree: container must contain .file-tree-scroller, .file-tree-collapse, .file-tree-resize');
     }
     this.scroller = scroller;
-    this.collapseButton = collapseBtn;
-    this.resizeHandle = resize;
+    this.layout = new FileTreeLayout(this.container, resize);
+    this.renderer = new FileTreeRenderer({
+      isSelected: (path) => this.selectedPath === path,
+      isExpandable: (node) => this.isExpandable(node),
+      localize: (copy) => this.localize(copy),
+      isChinese: () => this.isChinese(),
+    });
 
     this.container.setAttribute('role', 'tree');
-
-    // Load persisted state
-    this.loadWidth();
-    this.loadCollapsed();
 
     // Bind events
     const signal = this.bindings.signal;
     this.scroller.addEventListener('keydown', (event) => this.handleKeydown(event), { signal });
     this.scroller.addEventListener('click', (event) => this.handleClick(event), { signal });
-    this.collapseButton.addEventListener('click', () => this.toggleCollapsed(), { signal });
-    this.initResize(signal);
+    collapseBtn.addEventListener('click', () => this.layout.toggleCollapsed(), { signal });
+    this.layout.bind(signal);
   }
 
   // ── Public API ──────────────────────────────────────────────────────
@@ -251,7 +142,7 @@ export class FileTree {
   /** Re-render i18n text after a language switch. */
   setLanguage(): void {
     if (this.root) {
-      this.rerenderVisible(this.root);
+      this.renderer.rerenderVisible(this.root);
     }
   }
 
@@ -337,126 +228,9 @@ export class FileTree {
   private renderRoot(): void {
     if (!this.root) return;
     this.scroller.replaceChildren();
-    const el = this.renderNode(this.root);
+    const el = this.renderer.renderNode(this.root);
     this.scroller.append(el);
     this.updateTabindex();
-  }
-
-  /**
-   * Create (or refresh) the DOM row for a node.
-   * If the node already has an element, its inner content is updated in-place.
-   */
-  private renderNode(node: TreeNode): HTMLElement {
-    if (node.element) {
-      this.refreshRowContent(node);
-      return node.element;
-    }
-    const row = document.createElement('div');
-    row.className = 'file-tree-row';
-    row.setAttribute('role', 'treeitem');
-    row.style.setProperty('--file-tree-depth', String(node.depth));
-    row.dataset.path = node.path;
-    row.tabIndex = -1;
-    node.element = row;
-    this.refreshRowContent(node);
-    return row;
-  }
-
-  /** Update the inner content and state classes of a node's existing row. */
-  private refreshRowContent(node: TreeNode): void {
-    const row = node.element;
-    if (!row) return;
-
-    // Reset classes, keeping is-selected if applicable
-    const isSelected = this.selectedPath === node.path;
-    row.className = 'file-tree-row';
-    if (isSelected) row.classList.add('is-selected');
-    if (node.state === 'loading') row.classList.add('is-loading');
-    if (node.state === 'error') row.classList.add('is-error');
-    if (node.unavailable) row.classList.add('is-unavailable');
-
-    row.style.setProperty('--file-tree-depth', String(node.depth));
-    row.dataset.path = node.path;
-    row.replaceChildren();
-
-    const expandable = this.isExpandable(node);
-
-    // Toggle / spinner / lock / spacer
-    if (node.state === 'loading') {
-      const spinner = document.createElement('span');
-      spinner.className = 'file-tree-spinner';
-      spinner.setAttribute('aria-hidden', 'true');
-      row.append(spinner);
-    } else if (node.unavailable) {
-      // Lock icon for nodes whose SFTP list failed (e.g. Permission denied
-      // on an ancestor). Not expandable; preserves full path in the tree.
-      const lock = document.createElement('span');
-      lock.className = 'file-tree-lock';
-      lock.setAttribute('aria-hidden', 'true');
-      lock.textContent = '\u{1F512}'; // 🔒
-      row.append(lock);
-    } else if (expandable) {
-      const toggle = document.createElement('span');
-      toggle.className = 'file-tree-toggle';
-      toggle.setAttribute('aria-hidden', 'true');
-      toggle.textContent = node.state === 'expanded' ? '\u25BE' : '\u25B8';
-      row.append(toggle);
-    } else {
-      const spacer = document.createElement('span');
-      spacer.className = 'file-tree-toggle';
-      spacer.setAttribute('aria-hidden', 'true');
-      row.append(spacer);
-    }
-
-    // Icon
-    const icon = document.createElement('span');
-    icon.className = `file-tree-icon ${node.type}`;
-    icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = node.type === 'directory' ? '\u25A0' : node.type === 'symlink' ? '\u2197' : '\u25A1';
-    row.append(icon);
-
-    // Name
-    const name = document.createElement('span');
-    name.className = 'file-tree-name';
-    name.textContent = node.name;
-    row.append(name);
-
-    // Retry button for error state
-    if (node.state === 'error') {
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'file-tree-retry';
-      retry.textContent = this.localize(RETRY_TEXT);
-      // Keep retry out of the Tab sequence. The tree uses a roving-tabindex
-      // model (only the focused row has tabIndex=0); a natively tabbable
-      // control inside role="treeitem" would break ARIA tree navigation.
-      retry.tabIndex = -1;
-      // Give assistive tech a node-scoped label instead of context-free "Retry".
-      retry.setAttribute('aria-label', this.localize({
-        zh: `重试加载 ${node.name}`,
-        en: `Retry loading ${node.name}`,
-      }));
-      row.append(retry);
-    }
-
-    // ARIA expanded: treat "loading" as expanded since the expand is in progress.
-    if (expandable) {
-      row.setAttribute('aria-expanded', String(node.state === 'expanded' || node.state === 'loading'));
-    } else {
-      row.removeAttribute('aria-expanded');
-    }
-  }
-
-  /** Create a non-interactive status row (empty / truncated indicator). */
-  private createStatusRow(copy: LocalizedText, depth: number): HTMLElement {
-    const row = document.createElement('div');
-    row.className = 'file-tree-status';
-    row.setAttribute('aria-hidden', 'true');
-    row.style.setProperty('--file-tree-depth', String(depth));
-    row.dataset.i18nZh = copy.zh;
-    row.dataset.i18nEn = copy.en;
-    row.textContent = this.localize(copy);
-    return row;
   }
 
   /** Render child rows (and status indicators) after an expanded node's row. */
@@ -469,16 +243,16 @@ export class FileTree {
 
     const fragment = document.createDocumentFragment();
     for (const child of node.children) {
-      const childRow = this.renderNode(child);
+      const childRow = this.renderer.renderNode(child);
       fragment.append(childRow);
     }
     // Empty directory indicator
     if (node.children.length === 0) {
-      fragment.append(this.createStatusRow(EMPTY_TEXT, node.depth + 1));
+      fragment.append(this.renderer.createStatusRow(EMPTY_TEXT, node.depth + 1));
     }
     // Truncated sentinel
     if (node.isTruncated) {
-      fragment.append(this.createStatusRow(TRUNCATED_TEXT, node.depth + 1));
+      fragment.append(this.renderer.createStatusRow(TRUNCATED_TEXT, node.depth + 1));
     }
     row.after(fragment);
     this.updateTabindex();
@@ -531,7 +305,7 @@ export class FileTree {
     node.loadToken++;
     const token = node.loadToken;
     node.state = 'loading';
-    this.refreshRowContent(node);
+    this.renderer.refreshNode(node);
 
     // Create the in-flight promise and register it so concurrent callers
     // can await it instead of creating a duplicate fetch.
@@ -553,7 +327,7 @@ export class FileTree {
         .map((entry) => this.createTreeNode(entry, node));
       node.isTruncated = result.isTruncated;
       node.state = 'expanded';
-      this.refreshRowContent(node);
+      this.renderer.refreshNode(node);
       this.renderChildren(node);
       resolve();
     } catch (error) {
@@ -577,7 +351,7 @@ export class FileTree {
           node.state = 'collapsed';
           node.children = null;
           this.removeDescendantRows(node);
-          this.refreshRowContent(node);
+          this.renderer.refreshNode(node);
           resolve();
           return;
         }
@@ -587,7 +361,7 @@ export class FileTree {
       node.state = 'error';
       node.children = null;
       this.removeDescendantRows(node);
-      this.refreshRowContent(node);
+      this.renderer.refreshNode(node);
       const message = error instanceof Error ? error.message : String(error);
       this.onError?.(message);
       resolve();
@@ -609,7 +383,7 @@ export class FileTree {
     node.children = null;
     node.isTruncated = false;
     this.removeDescendantRows(node);
-    this.refreshRowContent(node);
+    this.renderer.refreshNode(node);
     this.updateTabindex();
   }
 
@@ -887,7 +661,7 @@ export class FileTree {
 
     // Retry button click → re-expand
     if (event.target instanceof Element && event.target.closest('.file-tree-retry')) {
-      // expandNode calls refreshRowContent (destroys this button); and the
+      // expandNode calls refreshNode (destroys this button); and the
       // button is tabIndex=-1 so focus would fall back to <body>. Move focus
       // onto the owning row first (no scrollIntoView, no scroll jump).
       this.focusNode(node);
@@ -900,114 +674,7 @@ export class FileTree {
     this.activateNode(node);
   }
 
-  // ── Width persistence + drag ────────────────────────────────────────
-
-  private get managerElement(): HTMLElement | null {
-    return this.container.parentElement;
-  }
-
-  private loadWidth(): void {
-    let width = DEFAULT_WIDTH;
-    try {
-      const stored = localStorage.getItem(WIDTH_STORAGE_KEY);
-      if (stored) {
-        const parsed = Number(stored);
-        if (Number.isFinite(parsed) && parsed >= MIN_WIDTH && parsed <= MAX_WIDTH) {
-          width = parsed;
-        }
-      }
-    } catch { /* localStorage unavailable */ }
-    this.width = width;
-    this.applyWidth();
-  }
-
-  private applyWidth(): void {
-    this.managerElement?.style.setProperty('--file-tree-width', `${this.width}px`);
-  }
-
-  private saveWidth(width: number): void {
-    this.width = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(width)));
-    this.applyWidth();
-    try { localStorage.setItem(WIDTH_STORAGE_KEY, String(this.width)); } catch { /* ignore */ }
-  }
-
-  private initResize(signal: AbortSignal): void {
-    let dragging = false;
-    let startX = 0;
-    let startWidth = 0;
-
-    this.resizeHandle.addEventListener('mousedown', (event: MouseEvent) => {
-      dragging = true;
-      startX = event.clientX;
-      startWidth = this.width;
-      event.preventDefault();
-      document.body.style.cursor = 'col-resize';
-      document.body.style.userSelect = 'none';
-    }, { signal });
-
-    document.addEventListener('mousemove', (event: MouseEvent) => {
-      if (!dragging) return;
-      const delta = event.clientX - startX;
-      this.saveWidth(startWidth + delta);
-    }, { signal });
-
-    document.addEventListener('mouseup', () => {
-      if (!dragging) return;
-      dragging = false;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-    }, { signal });
-  }
-
-  // ── Collapsed sidebar ───────────────────────────────────────────────
-
-  private loadCollapsed(): void {
-    let stored: string | null = null;
-    try {
-      stored = localStorage.getItem(COLLAPSED_STORAGE_KEY);
-    } catch { /* localStorage unavailable */ }
-
-    if (stored === null) {
-      // No saved preference: default to collapsed on narrow screens.
-      this.collapsed = typeof window.matchMedia === 'function'
-        && window.matchMedia('(max-width: 760px)').matches;
-    } else {
-      this.collapsed = stored === 'true';
-    }
-
-    if (this.collapsed) this.container.classList.add('is-collapsed');
-  }
-
-  private toggleCollapsed(): void {
-    this.collapsed = !this.collapsed;
-    this.container.classList.toggle('is-collapsed', this.collapsed);
-    try { localStorage.setItem(COLLAPSED_STORAGE_KEY, String(this.collapsed)); } catch { /* ignore */ }
-  }
-
   // ── i18n helpers ────────────────────────────────────────────────────
-
-  /** Re-render all visible rows and status text after a language switch. */
-  private rerenderVisible(node: TreeNode): void {
-    this.refreshRowContent(node);
-
-    // Update status rows immediately following this node
-    const row = node.element;
-    if (row) {
-      let next = row.nextElementSibling as HTMLElement | null;
-      while (next && next.classList.contains('file-tree-status')) {
-        const zh = next.dataset.i18nZh;
-        const en = next.dataset.i18nEn;
-        if (zh && en) next.textContent = this.isChinese() ? zh : en;
-        next = next.nextElementSibling as HTMLElement | null;
-      }
-    }
-
-    if (node.state === 'expanded' && node.children) {
-      for (const child of node.children) {
-        this.rerenderVisible(child);
-      }
-    }
-  }
 
   private localize(copy: LocalizedText): string {
     return this.isChinese() ? copy.zh : copy.en;
