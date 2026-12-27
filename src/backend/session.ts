@@ -537,8 +537,8 @@ export class SSHSession {
   }
   private sendRaw(output: Uint8Array): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      // 输出可能来自 SSH 载荷的 subarray；复制成 ArrayBuffer 支持的视图，兼容 DOM WebSocket 类型定义。
-      this.ws.send(output.slice());
+      // 解密后的载荷视图基于独立 ArrayBuffer，Workers WebSocket.send 会直接发送该视图，无需整包复制。
+      this.ws.send(output as Uint8Array<ArrayBuffer>);
       this.touchActivity();
     }
   }

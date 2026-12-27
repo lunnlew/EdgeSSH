@@ -13,17 +13,19 @@ const base = { type: 'connect', host: 'example.com', port: 22, username: 'root',
 
 function fixture(extra = {}, hooks?: any) {
   const messages: any[] = [];
+  const binary: Uint8Array[] = [];
   let closed = false;
   const config = parseConnectMessage({ ...base, ...extra });
   const ws = hooks === null
     ? null
     : { readyState: WebSocket.OPEN, send: (value: string | Uint8Array) => {
       if (typeof value === 'string') messages.push(JSON.parse(value));
+      else binary.push(value);
     }, close() {} };
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
   const session = new SSHSession(ws, socket, config, hooks ?? undefined);
   session.client.sendEncrypted = async () => {};
-  return { session, messages, closed: () => closed };
+  return { session, messages, binary, closed: () => closed };
 }
 
 function idleEvent(messages: any[]) {
@@ -82,4 +84,16 @@ test('interactive ProxyJump target session still honors idle timeout', async () 
   await new Promise(resolve => setTimeout(resolve, 130));
   assert.equal(f.closed(), true);
   assert.ok(idleEvent(f.messages));
+});
+
+test('sendRaw 直接转发基于独立缓冲区的载荷视图而不整包复制', () => {
+  const f = fixture();
+  const packet = new Uint8Array(32);
+  packet.set([1, 2, 3, 4], 10);
+  const payload = packet.subarray(10, 14);
+  f.session.sendRaw(payload);
+  assert.equal(f.binary.length, 1);
+  assert.equal(f.binary[0], payload);
+  assert.equal(f.binary[0]!.buffer, packet.buffer);
+  assert.deepEqual([...f.binary[0]!], [1, 2, 3, 4]);
 });
