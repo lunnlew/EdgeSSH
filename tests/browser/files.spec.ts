@@ -621,3 +621,23 @@ test('文件列表本地排序在独立页与工作台同步并记忆偏好', as
   expect(fixture.calls.filter((call) => call.type === 'sftp_list')).toHaveLength(sftpCallsBefore);
   expect(errors).toEqual([]);
 });
+
+test('进程监控管理器和面板在进程通道附着时按需加载', async ({ page }) => {
+  const processRequests: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes('/src/features/processes/manager.ts')) processRequests.push(request.url());
+  });
+  const fixture = await fileFixture(page, { processAttach: true });
+  expect(processRequests).toEqual([]);
+  await connectFiles(page);
+  await expect.poll(() => processRequests.length).toBeGreaterThan(0);
+  await page.locator('#files-terminal').click();
+  await expect(page.locator('#terminal-card')).toBeVisible();
+  await page.locator('#process-manager-tab').click();
+  await expect(page.locator('#process-manager-panel')).toBeVisible();
+  const row = page.locator('#process-table-body tr').filter({ hasText: '4242' });
+  await expect(row).toBeVisible();
+  await expect(row).toContainText('node demo-service --port 8080');
+  await expect(page.locator('#resource-cpu-value')).toHaveText('13%');
+  expect(fixture.processSockets).toHaveLength(1);
+});

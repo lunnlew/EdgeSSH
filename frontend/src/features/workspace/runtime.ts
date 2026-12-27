@@ -4,14 +4,12 @@ import type { KeychainKey } from '../../shared/cloud-api';
 import { bilingual, getLanguage } from '../../shared/i18n';
 import { fillKeychainSelect } from '../keychain/select';
 import { applyLanguageAttributes } from '../../app/language';
-import { FileManager } from '../files/manager';
-import { collectFileManagerElements } from '../files/elements';
-import { confirmFileTransferLeave } from '../files/leave-confirmation';
-import { FileTree } from '../files/tree';
 import type { FilePage } from '../files/page';
+import { LazyFileWorkspace, type FileWorkspace } from '../files/workspace';
+import { confirmFileTransferLeave } from '../files/leave-confirmation';
 import type { HostStore } from '../hosts/store';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import { ProcessManager, collectProcessManagerElements } from '../processes/manager';
+import { LazyProcessManager, type ProcessWorkspace } from '../processes/workspace';
 import { NetworkMetricsController } from './network-metrics';
 import { WorkspaceTerminal } from './terminal-ui';
 import { WorkspaceChrome } from './chrome';
@@ -37,9 +35,8 @@ export interface WorkspaceRuntime {
   readonly ui: ReturnType<typeof collectWorkspaceElements>;
   readonly connectionForm: ConnectionForm;
   readonly session: SshSession;
-  readonly fileManager: FileManager;
-  readonly fileTree: FileTree;
-  readonly processManager: ProcessManager;
+  readonly files: FileWorkspace;
+  readonly processes: ProcessWorkspace;
   readonly workspaceChrome: WorkspaceChrome;
   readonly workspaceTerminal: WorkspaceTerminal;
   applyLanguage(): void;
@@ -160,23 +157,13 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     fit: (send = true) => session.fitTerminal(send),
   });
 
-  const fileManager = new FileManager({
-    elements: collectFileManagerElements(),
+  const files = new LazyFileWorkspace({
+    treeContainer: ui.fileTree,
     getLanguage,
     onError: (message) => workspaceChrome.event(message, 'sftp', true),
     onStatus: (message) => workspaceChrome.event(message, 'sftp'),
   });
-  const fileTree = new FileTree({
-    container: ui.fileTree,
-    fetchEntries: (path) => fileManager.fetchDirectoryEntries(path),
-    getLanguage,
-    onNavigate: (path) => fileManager.navigate(path),
-    onError: (message) => workspaceChrome.event(message, 'sftp', true),
-    initialRoot: '/',
-  });
-  fileManager.onCwdChange((cwd) => fileTree.setCwd(cwd));
-  const processManager = new ProcessManager({
-    elements: collectProcessManagerElements(),
+  const processes = new LazyProcessManager({
     getLanguage,
     onError: (message) => workspaceChrome.event(message, 'process', true),
     onReconnect: (zh, en) => workspaceChrome.event(bilingual(zh, en), 'process'),
@@ -227,9 +214,8 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     networkMetrics,
     terminal: workspaceTerminal,
     chrome: workspaceChrome,
-    fileManager,
-    fileTree,
-    processManager,
+    files,
+    processes,
     filePage: deps.filePage,
     ensureWorkspaceRoute: deps.ensureWorkspaceRoute,
   });
@@ -291,16 +277,14 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
   new ResizeObserver(() => session.fitTerminal(true)).observe(ui.terminalStage);
   window.addEventListener('beforeunload', (event) => {
     // 3 秒防抖窗口里的输入还在编辑器内存中，卸载时同步保存不可行：交给浏览器原生提示。
-    if (fileManager.hasUnsavedEditorChanges()) {
+    if (files.hasUnsavedEditorChanges()) {
       event.preventDefault();
       event.returnValue = '';
       // 用户可能选择留在本页；此时不能 reset，否则编辑器被销毁、改动照样丢。
       return;
     }
-    fileManager.reset();
-    fileTree.setReady(false);
-    fileTree.destroy();
-    processManager.reset();
+    files.destroy();
+    processes.reset();
     networkMetrics.reset();
     session.closePage();
   });
@@ -316,9 +300,8 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     if (!ui.keyFile.files?.length) ui.keyFileName.textContent = bilingual('未选择文件', 'No file selected');
     session.status.refreshLanguage();
     workspaceChrome.refreshLanguage();
-    fileManager.setLanguage();
-    fileTree.setLanguage();
-    processManager.setLanguage();
+    files.setLanguage();
+    processes.setLanguage();
     workspaceTerminal.refreshLanguage();
   }
 
@@ -342,9 +325,8 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     ui,
     connectionForm,
     session,
-    fileManager,
-    fileTree,
-    processManager,
+    files,
+    processes,
     workspaceChrome,
     workspaceTerminal,
     applyLanguage,

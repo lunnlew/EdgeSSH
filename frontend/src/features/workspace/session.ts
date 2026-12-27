@@ -57,9 +57,8 @@ export class SshSession {
       prompts: this.prompts,
       form: this.deps.form,
       chrome: this.deps.chrome,
-      fileManager: this.deps.fileManager,
-      fileTree: this.deps.fileTree,
-      processManager: this.deps.processManager,
+      files: this.deps.files,
+      processes: this.deps.processes,
       socket: () => this.socket,
       targetKey: () => this.currentTargetKey,
       updateConnectionStatus: (message) => this.status.updateConnectionStatus(message),
@@ -115,9 +114,8 @@ export class SshSession {
         this.status.updateConnectionStatus(messageTranslation(reason));
         this.status.setState('error');
         this.deps.chrome.toast(reason, 'error');
-        this.deps.fileManager.reset();
-        this.deps.fileTree.setReady(false);
-        this.deps.processManager.reset();
+        this.deps.files.reset();
+        this.deps.processes.reset();
       },
       onReconnectAttempt: (attempt, maxAttempts) => {
         this.status.updateConnectionStatus(localized(
@@ -241,9 +239,8 @@ export class SshSession {
     this.currentExpectedFingerprint = '';
     this.currentRememberedFingerprint = '';
     this.timers.stop();
-    this.deps.fileManager.reset();
-    this.deps.fileTree.setReady(false);
-    this.deps.processManager.reset();
+    this.deps.files.reset();
+    this.deps.processes.reset();
     this.deps.networkMetrics.reset();
     this.prompts.clearHostKeyPrompt();
     this.deps.form.invalidateHistoryPasswordLoad();
@@ -402,9 +399,8 @@ export class SshSession {
 
         // Normal close or reconnect not available — full cleanup.
         this.timers.stop();
-        this.deps.fileManager.reset();
-        this.deps.fileTree.setReady(false);
-        this.deps.processManager.reset();
+        this.deps.files.reset();
+        this.deps.processes.reset();
         this.deps.networkMetrics.reset();
         this.prompts.clearHostKeyPrompt();
         this.deps.form.invalidateHistoryPasswordLoad();
@@ -440,7 +436,7 @@ export class SshSession {
     if (this.connectionState === 'disconnecting') return false;
     // 编辑器里的未保存改动先自动保存；保存失败则阻止断开，避免静默丢字。
     const requestedGeneration = this.connectGeneration;
-    if (!force && !(await this.deps.fileManager.prepareDisconnect())) return false;
+    if (!force && !(await this.deps.files.prepareDisconnect())) return false;
     if (requestedGeneration !== this.connectGeneration) return false;
     // prepareDisconnect 期间连接状态可能已经变化，再确认一次。
     if ((this.connectionState as ConnectionState) === 'disconnecting') return false;
@@ -455,9 +451,8 @@ export class SshSession {
     this.socket = null;
     this.reconnect.reset();
     this.timers.stop();
-    this.deps.fileManager.reset();
-    this.deps.fileTree.setReady(false);
-    this.deps.processManager.reset();
+    this.deps.files.reset();
+    this.deps.processes.reset();
     this.deps.networkMetrics.reset();
     this.prompts.clearHostKeyPrompt();
     this.deps.form.invalidateHistoryPasswordLoad();

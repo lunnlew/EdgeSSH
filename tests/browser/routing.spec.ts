@@ -82,3 +82,26 @@ test('首页主机编辑、备份与安全对话框仅在首次打开时加载',
   await expect(page.locator('#host-editor-dialog')).toBeVisible();
   expect(lazyDialogRequested('hosts/editor.ts')).toBe(true);
 });
+
+test('工作台与片段页不提前加载文件及进程管理器', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', (request) => requests.push(request.url()));
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
+    if (path === '/api/hosts') return route.fulfill({ json: { hosts: [] } });
+    return route.fulfill({ json: {} });
+  });
+  const requested = (module: string) => requests.some((url) => url.includes(`/src/features/${module}`));
+  await page.goto('/workspace?host=192.0.2.10&port=2222&username=deploy');
+  await expect(page.locator('#connection-panel')).toBeVisible();
+  expect(requested('workspace/runtime.ts')).toBe(true);
+  expect(requested('files/manager.ts')).toBe(false);
+  expect(requested('files/tree.ts')).toBe(false);
+  expect(requested('processes/manager.ts')).toBe(false);
+
+  await page.goto('/snippets');
+  await expect(page.locator('#snippets-page')).toBeVisible();
+  expect(requested('files/manager.ts')).toBe(false);
+  expect(requested('processes/manager.ts')).toBe(false);
+});

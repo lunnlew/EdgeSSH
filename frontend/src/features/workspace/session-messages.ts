@@ -1,7 +1,6 @@
 import { bilingual, bilingualServerMessage, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
-import type { FileManager } from '../files/manager';
-import type { FileTree } from '../files/tree';
-import type { ProcessManager } from '../processes/manager';
+import type { FileWorkspace } from '../files/workspace';
+import type { ProcessWorkspace } from '../processes/workspace';
 import type { WorkspaceChrome } from './chrome';
 import type { ConnectionForm } from './connection-form';
 import type { SessionPromptController } from './session-prompts';
@@ -11,9 +10,8 @@ export interface SessionMessageHost {
   readonly prompts: SessionPromptController;
   readonly form: ConnectionForm;
   readonly chrome: WorkspaceChrome;
-  readonly fileManager: FileManager;
-  readonly fileTree: FileTree;
-  readonly processManager: ProcessManager;
+  readonly files: FileWorkspace;
+  readonly processes: ProcessWorkspace;
   socket(): WebSocket | null;
   targetKey(): string;
   updateConnectionStatus(message: LocalizedMessage): void;
@@ -43,12 +41,12 @@ export function handleSessionMessage(message: SessionMessage, host: SessionMessa
       return;
     }
     try {
-      host.fileManager.attach(message.url);
+      host.files.attach(message.url);
     } catch {
       host.chrome.event(bilingual('无法打开文件管理连接。', 'Could not open the file-management connection.'), 'sftp', true);
       return;
     }
-    host.fileTree.setReady(true);
+    host.files.setTreeReady(true);
     host.chrome.event(bilingual('文件管理通道已可用。', 'File management channel is available.'), 'sftp');
     return;
   }
@@ -58,7 +56,7 @@ export function handleSessionMessage(message: SessionMessage, host: SessionMessa
       return;
     }
     try {
-      host.processManager.attach(message.url);
+      host.processes.attach(message.url);
     } catch {
       host.chrome.event(bilingual('无法打开进程监控连接。', 'Could not open the process-monitor connection.'), 'process', true);
       return;

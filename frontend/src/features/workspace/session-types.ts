@@ -1,10 +1,9 @@
 import type { JumpHostInput } from '../../shared/cloud-api';
 import type { LocalizedMessage } from '../../shared/i18n';
-import type { FileManager } from '../files/manager';
 import type { FilePage } from '../files/page';
-import type { FileTree } from '../files/tree';
+import type { FileWorkspace } from '../files/workspace';
 import type { HostStore } from '../hosts/store';
-import type { ProcessManager } from '../processes/manager';
+import type { ProcessWorkspace } from '../processes/workspace';
 import type { AuthMethod } from './connection-types';
 import type { ConnectionForm } from './connection-form';
 import type { NetworkMetricsController } from './network-metrics';
@@ -120,9 +119,8 @@ export interface SessionDeps {
   networkMetrics: NetworkMetricsController;
   terminal: WorkspaceTerminal;
   chrome: WorkspaceChrome;
-  fileManager: FileManager;
-  fileTree: FileTree;
-  processManager: ProcessManager;
+  files: FileWorkspace;
+  processes: ProcessWorkspace;
   filePage(): FilePage | undefined;
   ensureWorkspaceRoute(): void;
 }

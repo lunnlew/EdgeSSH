@@ -15,7 +15,7 @@ const entry = (name: string, type = 'file', size = 12) => ({
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
-export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean } = {}) {
+export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; processAttach?: boolean } = {}) {
   const hosts = options.noHosts ? [] : [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const directories = new Map([
     ['/', [entry('root', 'directory')]],
@@ -27,6 +27,7 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   const calls: Array<Record<string, any>> = [];
   const sshSockets: WebSocketRoute[] = [];
   const sftpSockets: WebSocketRoute[] = [];
+  const processSockets: WebSocketRoute[] = [];
   const nativeDownloads: Array<{ kind: string; path: string; requestId: string }> = [];
   const pendingDownloads = new Map<string, { cancel: () => void; release: () => void }>();
   const uploadedFiles = new Map<string, Buffer>();
@@ -169,6 +170,7 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
     const ready = () => {
       ws.send(JSON.stringify({ type: 'ready' }));
       ws.send(JSON.stringify({ type: 'sftp_attach', url: '/api/sftp?session=test&token=test' }));
+      if (options.processAttach) ws.send(JSON.stringify({ type: 'process_attach', url: '/api/processes?session=test&token=test' }));
     };
     ws.onMessage((raw) => {
       if (typeof raw !== 'string') { calls.push({ type: 'terminal-input', data: raw.toString() }); return; }
@@ -183,6 +185,34 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
       if (message.type === 'host_key_decision' && message.accept) ready();
     });
   });
+  if (options.processAttach) {
+    await page.routeWebSocket('**/api/processes?*', (ws) => {
+      processSockets.push(ws);
+      const send = (data: object) => ws.send(JSON.stringify(data));
+      send({ type: 'process_ready' });
+      ws.onMessage((raw) => {
+        if (typeof raw !== 'string') return;
+        const message = JSON.parse(raw);
+        calls.push(message);
+        if (message.type === 'process_start') {
+          send({
+            type: 'process_snapshot',
+            timestamp: 1_790_100_000_000,
+            metrics: {
+              cpuPercent: 12.5,
+              loadAverage: [0.1, 0.2, 0.3],
+              memory: { usedBytes: 256 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024, percent: 25 },
+              swap: { usedBytes: 0, totalBytes: 512 * 1024 * 1024, percent: 0 },
+              network: null,
+            },
+            processes: [
+              { pid: 4242, user: 'root', memoryBytes: 64 * 1024 * 1024, memoryPercent: 6.25, cpuPercent: 4.5, state: 'R', time: '0:01', command: 'node demo-service --port 8080' },
+            ],
+          });
+        }
+      });
+    });
+  }
   await page.routeWebSocket('**/api/sftp?*', (ws) => {
     sftpSockets.push(ws);
     const send = (data: object) => ws.send(JSON.stringify(data));
@@ -318,7 +348,7 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   await page.goto('/');
   await page.locator('#rail-files').click();
   return {
-    hosts, calls, sshSockets, sftpSockets, nativeDownloads, pendingDownloads, uploaded, uploadedFiles, uploadStats,
+    hosts, calls, sshSockets, sftpSockets, processSockets, nativeDownloads, pendingDownloads, uploaded, uploadedFiles, uploadStats,
     directories, textFiles, downloadContents, downloadMtimes,
   };
 }

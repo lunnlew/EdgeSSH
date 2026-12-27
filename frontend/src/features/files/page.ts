@@ -1,10 +1,18 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import type { FileManager } from './manager';
 import type { VirtualFileList } from './list';
+import type { FileListView } from './list-view';
+import type { FileSortKey } from './sort';
 import { confirmFileTransferLeave } from './leave-confirmation';
 import './page.css';
 
 export type FileConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnecting' | 'error';
+
+export interface FilePageManager {
+  setListView(view: FileListView | null): void;
+  sortBy(key: FileSortKey): void;
+  selectEntry(index: number): void;
+  activateIndex(index: number): void;
+}
 
 interface FilePageActions {
   connect(host: CloudHost): Promise<void>;
@@ -28,7 +36,7 @@ export class FilePage {
   private list: VirtualFileList | null = null;
   private activeTarget: { id?: string; label: string } | null = null;
 
-  constructor(private readonly panel: HTMLElement, private readonly actions: FilePageActions, private readonly manager: FileManager) {
+  constructor(private readonly panel: HTMLElement, private readonly actions: FilePageActions, private readonly manager: FilePageManager) {
     panel.before(this.dockMarker);
     this.root.className = 'files-page';
     this.root.hidden = true;

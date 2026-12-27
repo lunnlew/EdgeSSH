@@ -118,6 +118,7 @@ async function initialize(): Promise<void> {
       ensureRuntime(),
       import('./features/files/page'),
     ]);
+    await workspace.files.load();
     const page = new FilePage(workspace.ui.fileManagerPanel, {
       connect: async (host) => {
         const loading = workspace.connectionForm.applyProfile(host);
@@ -131,7 +132,7 @@ async function initialize(): Promise<void> {
         void navigation?.navigate('workspace');
         if (workspace.session.connectionState === 'idle' || workspace.session.connectionState === 'error') workspace.workspaceChrome.setPanelOpen(true);
       },
-    }, workspace.fileManager);
+    }, workspace.files);
     filePage = page;
     workspace.session.status.syncFilePage();
     return page;

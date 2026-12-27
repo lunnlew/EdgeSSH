@@ -11,7 +11,7 @@ export interface SessionStatusHost {
   currentSessionId(): string;
 }
 
-type SessionStatusDeps = Pick<SessionDeps, 'form' | 'hostStore' | 'filePage' | 'fileManager' | 'terminal'>;
+type SessionStatusDeps = Pick<SessionDeps, 'form' | 'hostStore' | 'filePage' | 'files' | 'terminal'>;
 
 /** SSH 会话状态、连接按钮、子标题与文件页同步的 UI 呈现层。 */
 export class SessionStatusView {
@@ -121,7 +121,7 @@ export class SessionStatusView {
     const hostId = this.deps.hostStore.find((profile) => this.deps.form.passwordContext(profile) === this.host.currentTargetKey())?.id ?? null;
     this.deps.filePage()?.setConnection(state, hostId ?? undefined, this.host.currentTargetLabel());
     // 文件管理按主机 id 记住最后访问的目录；临时连接（无 id）不记录。
-    this.deps.fileManager.setHostId(hostId);
+    this.deps.files.setHostId(hostId);
     const stateLabel = label ?? ({
       idle: bilingual('离线', 'Offline'),
       connecting: bilingual('连接中', 'Connecting'),
