@@ -7,7 +7,6 @@ interface InstallPromptEvent extends Event {
 }
 
 export interface PwaSetupOptions {
-  installButtons: HTMLButtonElement[];
   updateButtons: HTMLButtonElement[];
   offlineBanner: HTMLElement | null;
   production: boolean;
@@ -23,14 +22,15 @@ function isStandaloneDisplay(): boolean {
 }
 
 export function setupInstallPrompt(
-  buttons: HTMLButtonElement[],
   toast: PwaSetupOptions['toast'],
   translate: PwaSetupOptions['translate'],
+  root: Document = document,
 ): void {
-  if (!buttons.length) return;
   let deferred: InstallPromptEvent | null = null;
-  const setVisible = (visible: boolean) => {
-    for (const button of buttons) button.hidden = !visible;
+  const buttons = () => Array.from(root.querySelectorAll<HTMLButtonElement>('[data-pwa-install]'));
+  const syncVisible = () => {
+    const visible = Boolean(deferred) && !isStandaloneDisplay();
+    for (const button of buttons()) button.hidden = !visible;
   };
   const installed = () => toast(translate('EdgeSSH 已安装到桌面。', 'EdgeSSH was installed.'), 'info');
 
@@ -38,26 +38,32 @@ export function setupInstallPrompt(
     event.preventDefault();
     deferred = event as InstallPromptEvent;
     // 已在独立窗口运行（已安装）时不再提示安装。
-    if (!isStandaloneDisplay()) setVisible(true);
+    syncVisible();
   });
-  for (const button of buttons) {
-    button.addEventListener('click', () => {
-      const prompt = deferred;
-      deferred = null;
-      setVisible(false);
-      if (!prompt) return;
-      void prompt.prompt().then(async () => {
-        const choice = await prompt.userChoice;
-        if (choice?.outcome === 'accepted') installed();
-      }).catch(() => { /* 浏览器拒绝安装提示时不影响页面操作。 */ });
-    });
-  }
+  // 首页按路由懒加载，安装按钮可能在提示事件之后才进入 DOM。
+  root.addEventListener('click', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest<HTMLButtonElement>('[data-pwa-install]');
+    if (!button || !root.contains(button)) return;
+    const prompt = deferred;
+    deferred = null;
+    syncVisible();
+    if (!prompt) return;
+    void prompt.prompt().then(async () => {
+      const choice = await prompt.userChoice;
+      if (choice?.outcome === 'accepted') installed();
+    }).catch(() => { /* 浏览器拒绝安装提示时不影响页面操作。 */ });
+  });
   window.addEventListener('appinstalled', () => {
     deferred = null;
-    setVisible(false);
+    syncVisible();
     installed();
   });
-  if (isStandaloneDisplay()) setVisible(false);
+  if (typeof MutationObserver !== 'undefined') {
+    new MutationObserver(syncVisible).observe(root, { childList: true, subtree: true });
+  }
+  syncVisible();
 }
 
 export function setupNetworkStatus(
@@ -127,7 +133,7 @@ export function setupServiceWorker(
 }
 
 export function initPwa(options: PwaSetupOptions): void {
-  setupInstallPrompt(options.installButtons, options.toast, options.translate);
+  setupInstallPrompt(options.toast, options.translate);
   setupNetworkStatus(options.offlineBanner, options.toast, options.translate);
   if (!options.production) return;
   const container = options.serviceWorker === undefined

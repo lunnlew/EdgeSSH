@@ -8,10 +8,12 @@ import {
   MAX_RUNTIME_ASSETS,
   SHELL_CACHE,
   SHELL_VERSION,
+  PRECACHE_MANIFEST,
   extractShellAssets,
   isBypassedPath,
   isCacheableResponse,
   isStaticAssetPath,
+  parsePrecacheManifest,
 } from '../frontend/public/pwa-sw-policy.js';
 import { setupServiceWorker } from '../frontend/src/pwa.ts';
 
@@ -114,6 +116,13 @@ test('Service Worker 策略只缓存同源静态资源，跳过 API、认证、�
     '/manifest.webmanifest', '/assets/index-abc.css', '/assets/chunk-def.js', '/favicon.svg', '/assets/index-abc.js',
   ]));
   assert.deepEqual(extractShellAssets('<!doctype html><script src="/auth/login"></script>'), []);
+
+  assert.equal(PRECACHE_MANIFEST, '/pwa-precache-manifest.json');
+  assert.deepEqual(parsePrecacheManifest([
+    '/assets/index-abc.js', '/assets/index-abc.css', '/assets/index-abc.js',
+    '/api/hosts', '/assets/../api/hosts', 'https://cdn.example.com/x.js', 42,
+  ]), ['/assets/index-abc.js', '/assets/index-abc.css']);
+  assert.deepEqual(parsePrecacheManifest({}), []);
 
   const sw = read('../frontend/public/sw.js');
   assert.match(sw, /from '\.\/pwa-sw-policy\.js'/);

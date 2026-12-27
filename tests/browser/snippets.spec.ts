@@ -55,6 +55,7 @@ test('终端浮窗折叠、拖动与键盘复位；填入草稿而不执行，�
   await connectFiles(page);
   await page.locator('#files-terminal').click();
   const panel = page.locator('#snippet-panel');
+  await expect(panel).toBeVisible();
   const expand = panel.getByRole('button', { name: '展开代码片段' });
   if (await expand.count()) await expand.click();
   await expect(panel.locator('.snippet-card')).toHaveCount(10);
@@ -104,6 +105,7 @@ test('浮窗片段使用两行紧凑布局、可访问图标和完整命令，�
   await connectFiles(page);
   await page.locator('#files-terminal').click();
   const panel = page.locator('#snippet-panel');
+  await expect(panel).toBeVisible();
   if (await panel.getByRole('button', { name: '展开代码片段' }).count()) await panel.getByRole('button', { name: '展开代码片段' }).click();
   const cards = panel.locator('.snippet-card');
   await expect(cards).toHaveCount(2);

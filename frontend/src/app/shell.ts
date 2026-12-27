@@ -1,11 +1,12 @@
 import { createElement, KeyRound, Bot } from 'lucide';
+import { HostPreferences } from '../host-preferences';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import type { HomePage } from '../features/home/home-page';
 import type { FilePage } from '../features/files/page';
 import type { Snippets } from '../snippets';
 import type { Keychain } from '../keychain';
 import type { ForwardPage } from '../forward-page';
-import { AgentCliPage } from '../agent-cli-page';
+import type { AgentCliPage } from '../agent-cli-page';
 import type { RouteName, RouteParams } from './routes';
 
 export interface AppShellPages {
@@ -17,21 +18,33 @@ export interface AppShellPages {
   agentCli: AgentCliPage;
 }
 
+export type AppShellPageName = keyof AppShellPages;
+export type AppShellPageLoaders = { [Name in AppShellPageName]: () => Promise<AppShellPages[Name]> };
+
 export interface AppShellActions {
   navigate(name: RouteName, params?: RouteParams): Promise<boolean>;
   leaveWorkspace(force?: boolean): Promise<boolean>;
+  notify(message: string): void;
 }
 
-/** 路由视图外壳：挂载总览内嵌页面、切换首页/管理页/工作台可见性并处理登录失效。 */
+const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'forwarding', 'keychain', 'agentCli'];
+
+/** 路由视图外壳：按路由懒加载页面、挂载总览内嵌页面、切换可见性并处理登录失效。 */
 export class AppShell {
+  private readonly loaded: Partial<AppShellPages> = {};
+  private readonly loading = new Map<AppShellPageName, Promise<AppShellPages[AppShellPageName]>>();
+  private readonly mounted = new Set<AppShellPageName>();
+  private hosts: CloudHost[] | null = null;
+  private account: { account: { username: string }; provider: string } | null = null;
+  private signedOut = false;
+  private pendingNotice?: string;
+  private homeChromeReady = false;
+  private viewToken = 0;
+
   constructor(
-    private readonly pages: AppShellPages,
+    private readonly loaders: AppShellPageLoaders,
     private readonly actions: AppShellActions,
   ) {
-    pages.home.layout.append(pages.files.root, pages.snippets.page, pages.forwarding.root, pages.keychain.root, pages.agentCli.root);
-    pages.home.root.querySelector('#rail-keychain')!.prepend(createElement(KeyRound));
-    pages.home.root.querySelector('#rail-agent-cli')!.prepend(createElement(Bot));
-
     const topbar = document.querySelector('#app .topbar-actions')!;
     const back = document.createElement('button');
     back.className = 'icon-button home-back'; back.textContent = '← 主机总览'; back.type = 'button';
@@ -47,129 +60,195 @@ export class AppShell {
     topbar.append(forwarding);
   }
 
+  private load<K extends AppShellPageName>(name: K): Promise<AppShellPages[K]> {
+    const ready = this.loaded[name];
+    if (ready) return Promise.resolve(ready as AppShellPages[K]);
+    let pending = this.loading.get(name);
+    if (!pending) {
+      pending = this.loaders[name]().then((page) => {
+        (this.loaded as Record<string, unknown>)[name] = page;
+        this.loading.delete(name);
+        this.onPageLoaded(name);
+        return page;
+      }, (error: unknown) => {
+        this.loading.delete(name);
+        this.actions.notify(error instanceof Error ? `页面加载失败：${error.message}` : '页面加载失败，请刷新页面重试。');
+        throw error;
+      });
+      this.loading.set(name, pending);
+    }
+    return pending as Promise<AppShellPages[K]>;
+  }
+
+  private onPageLoaded(name: AppShellPageName): void {
+    if (name === 'home') {
+      const home = this.loaded.home!;
+      if (!this.homeChromeReady) {
+        home.root.querySelector('#rail-keychain')!.prepend(createElement(KeyRound));
+        home.root.querySelector('#rail-agent-cli')!.prepend(createElement(Bot));
+        this.homeChromeReady = true;
+      }
+      if (this.signedOut) home.handleSignedOut();
+      else if (this.account) home.setAccount(this.account.account, this.account.provider);
+      if (this.hosts) home.setHosts(this.hosts);
+      if (this.pendingNotice !== undefined) {
+        const message = this.pendingNotice;
+        this.pendingNotice = undefined;
+        home.notice(message);
+      }
+      this.mountLoadedPages();
+      return;
+    }
+    if (name === 'files' && this.hosts) this.loaded.files!.setHosts(this.hosts);
+    if (name === 'forwarding' && this.hosts) this.loaded.forwarding!.setHosts(this.hosts);
+    if (name === 'agentCli' && this.account) this.loaded.agentCli!.setProvider(this.account.provider);
+    this.mountPage(name);
+  }
+
+  private mountPage(name: AppShellPageName): void {
+    const home = this.loaded.home;
+    if (!home || name === 'home' || this.mounted.has(name)) return;
+    const node = name === 'files' ? this.loaded.files?.root
+      : name === 'snippets' ? this.loaded.snippets?.page
+        : name === 'forwarding' ? this.loaded.forwarding?.root
+          : name === 'keychain' ? this.loaded.keychain?.root
+            : this.loaded.agentCli?.root;
+    if (!node) return;
+    home.layout.append(node);
+    this.mounted.add(name);
+  }
+
+  private mountLoadedPages(): void {
+    for (const name of MANAGEMENT_PAGES) this.mountPage(name);
+  }
+
   setAccount(account: { username: string }, provider: string): void {
-    this.pages.home.setAccount(account, provider);
-    this.pages.agentCli.setProvider(provider);
+    this.signedOut = false;
+    this.account = { account, provider };
+    this.loaded.home?.setAccount(account, provider);
+    this.loaded.agentCli?.setProvider(provider);
   }
 
   async enterHome(options: { refresh?: boolean } = {}): Promise<void> {
+    const token = ++this.viewToken;
+    const home = await this.load('home');
+    if (token !== this.viewToken) return;
     this.hidePages();
     document.getElementById('app')!.hidden = true;
-    await this.pages.home.enterHome(options);
+    await home.enterHome(options);
   }
 
-  showHome(): void {
+  async showHome(): Promise<void> {
+    const token = ++this.viewToken;
+    const home = await this.load('home');
+    if (token !== this.viewToken) return;
     this.hidePages();
     document.getElementById('app')!.hidden = true;
-    this.pages.home.showHome();
+    home.showHome();
   }
 
   showWorkspace(loadSnippets = true): void {
-    this.pages.home.prepareWorkspace();
+    const token = ++this.viewToken;
+    const home = this.loaded.home;
+    home?.prepareWorkspace();
     this.hidePages();
-    this.pages.home.deactivateHome();
-    this.pages.home.root.hidden = true;
+    home?.deactivateHome();
+    if (home) home.root.hidden = true;
     document.getElementById('app')!.hidden = false;
     window.dispatchEvent(new Event('resize'));
-    if (loadSnippets) this.pages.snippets.load();
+    // 代码片段模块按需加载：浮窗在模块到达后挂到终端，不阻塞工作台与直连流程。
+    void this.load('snippets').then((snippets) => {
+      if (token === this.viewToken && loadSnippets) snippets.load();
+    }, () => {});
   }
 
-  showFiles(): void {
-    this.pages.agentCli.hide();
-    this.pages.keychain.hide();
-    this.pages.forwarding.hide();
-    this.pages.snippets.hide();
-    this.pages.home.deactivateHome();
-    this.pages.home.root.hidden = false;
-    this.pages.home.content.hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.pages.home.selectNavigation('rail-files');
-    this.pages.files.show();
+  async showFiles(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, files] = await Promise.all([this.load('home'), this.load('files')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-files');
+    files.show();
   }
 
-  showSnippets(): void {
-    this.pages.agentCli.hide();
-    this.pages.keychain.hide();
-    this.pages.forwarding.hide();
+  async showSnippets(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, snippets] = await Promise.all([this.load('home'), this.load('snippets')]);
+    if (token !== this.viewToken) return;
     // 仅切换视图，不结束 SSH；在片段页编辑后可回到同一会话。
-    this.pages.files.hide();
-    this.pages.home.deactivateHome();
-    this.pages.home.root.hidden = false;
-    this.pages.home.content.hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.pages.home.selectNavigation('rail-snippets');
-    this.pages.snippets.show();
+    this.showManagement(home, 'rail-snippets');
+    snippets.show();
   }
 
-  showForwarding(): void {
-    this.pages.agentCli.hide();
-    this.pages.keychain.hide();
-    this.pages.files.hide();
-    this.pages.snippets.hide();
-    this.pages.home.deactivateHome();
-    this.pages.home.root.hidden = false;
-    this.pages.home.content.hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.pages.home.selectNavigation('rail-forward');
-    this.pages.forwarding.show();
+  async showForwarding(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, forwarding] = await Promise.all([this.load('home'), this.load('forwarding')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-forward');
+    forwarding.show();
   }
 
-  showKeychain(): void {
-    this.pages.agentCli.hide();
-    this.pages.files.hide();
-    this.pages.snippets.hide();
-    this.pages.forwarding.hide();
-    this.pages.home.deactivateHome();
-    this.pages.home.root.hidden = false;
-    this.pages.home.content.hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.pages.home.selectNavigation('rail-keychain');
-    this.pages.home.root.querySelector('#rail-keychain')!.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    this.pages.keychain.show();
+  async showKeychain(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, keychain] = await Promise.all([this.load('home'), this.load('keychain')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-keychain');
+    home.root.querySelector('#rail-keychain')!.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    keychain.show();
   }
 
-  showAgentCli(): void {
-    this.pages.files.hide();
-    this.pages.snippets.hide();
-    this.pages.forwarding.hide();
-    this.pages.keychain.hide();
-    this.pages.home.deactivateHome();
-    this.pages.home.root.hidden = false;
-    this.pages.home.content.hidden = true;
-    document.getElementById('app')!.hidden = true;
-    this.pages.home.selectNavigation('rail-agent-cli');
-    this.pages.home.root.querySelector('#rail-agent-cli')!.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    this.pages.agentCli.show();
+  async showAgentCli(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, agentCli] = await Promise.all([this.load('home'), this.load('agentCli')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-agent-cli');
+    home.root.querySelector('#rail-agent-cli')!.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    agentCli.show();
   }
 
   handleSignedOut(): void {
     // Authentication revocation must not be blocked by an unsavable draft.
     void this.actions.leaveWorkspace(true);
-    this.pages.snippets.clear();
-    this.pages.keychain.clear();
-    this.pages.home.handleSignedOut();
-    this.showHome();
+    this.signedOut = true;
+    this.account = null;
+    this.hosts = null;
+    this.loaded.snippets?.clear();
+    this.loaded.keychain?.clear();
+    this.loaded.home?.handleSignedOut();
+    void this.showHome().catch(() => {});
   }
 
   setHosts(hosts: CloudHost[]): void {
-    this.pages.files.setHosts(hosts);
-    this.pages.forwarding.setHosts(hosts);
-    this.pages.home.setHosts(hosts);
+    this.hosts = hosts;
+    this.loaded.files?.setHosts(hosts);
+    this.loaded.forwarding?.setHosts(hosts);
+    this.loaded.home?.setHosts(hosts);
   }
 
   recordHostOpen(hostId: string): void {
-    this.pages.home.recordHostOpen(hostId);
+    if (this.loaded.home) this.loaded.home.recordHostOpen(hostId);
+    // 直达路由可能尚未加载首页；最近连接偏好直接落盘，首页稍后创建时会从存储读取。
+    else new HostPreferences().recordRecent(hostId);
   }
 
   notice(message: string): void {
-    this.pages.home.notice(message);
+    if (this.loaded.home) this.loaded.home.notice(message);
+    else this.pendingNotice = message;
+  }
+
+  private showManagement(home: HomePage, navigationId: string): void {
+    this.hidePages();
+    home.deactivateHome();
+    home.root.hidden = false;
+    home.content.hidden = true;
+    document.getElementById('app')!.hidden = true;
+    home.selectNavigation(navigationId);
   }
 
   private hidePages(): void {
-    this.pages.agentCli.hide();
-    this.pages.keychain.hide();
-    this.pages.forwarding.hide();
-    this.pages.files.hide();
-    this.pages.snippets.hide();
+    this.loaded.agentCli?.hide();
+    this.loaded.keychain?.hide();
+    this.loaded.forwarding?.hide();
+    this.loaded.files?.hide();
+    this.loaded.snippets?.hide();
   }
 }

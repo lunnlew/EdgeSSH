@@ -1,6 +1,7 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { FileManager } from './manager';
 import type { ArboristFileList } from './list';
+import { confirmFileTransferLeave } from './leave-confirmation';
 import './page.css';
 
 export type FileConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnecting' | 'error';
@@ -192,8 +193,6 @@ export class FilePage {
   }
 
   confirmLeave(): boolean {
-    // 编辑器的未保存内容由断开流程统一自动保存，这里只打断正在进行的传输。
-    const progress = this.panel.querySelector<HTMLElement>('#file-manager-progress')!;
-    return progress.hidden || confirm('文件正在传输，离开或断开连接将取消传输。仍要继续吗？');
+    return confirmFileTransferLeave(this.panel);
   }
 }

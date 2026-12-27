@@ -1,6 +1,22 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+
+
+function pwaPrecacheManifest(): Plugin {
+  return {
+    name: 'pwa-precache-manifest',
+    apply: 'build',
+    generateBundle(_options, bundle) {
+      const assets = Object.keys(bundle)
+        .filter((fileName) => fileName.startsWith('assets/') && /\.(?:js|css)$/.test(fileName))
+        .sort()
+        .map((fileName) => `/${fileName}`);
+      this.emitFile({ type: 'asset', fileName: 'pwa-precache-manifest.json', source: JSON.stringify(assets) });
+    },
+  };
+}
 
 export default defineConfig({
+  plugins: [pwaPrecacheManifest()],
   root: 'frontend',
   base: '/',
   server: {

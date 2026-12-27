@@ -2,15 +2,13 @@ import { createElement, Maximize, Minimize } from 'lucide';
 import { AppNavigator } from './app/navigation';
 import { AppShell } from './app/shell';
 import type { RouteName, RouteParams } from './app/routes';
-import { HomePage } from './features/home/home-page';
+import type { FilePage } from './features/files/page';
+import type { Keychain } from './keychain';
 import { HostStore } from './features/hosts/store';
-import { FilePage } from './features/files/page';
-import { Snippets } from './snippets';
-import { ForwardPage } from './forward-page';
-import { AgentCliPage } from './agent-cli-page';
-import { Keychain, fillKeychainSelect } from './keychain';
+import { fillKeychainSelect } from './keychain-select';
 import { FileManager } from './features/files/manager';
 import { collectFileManagerElements } from './features/files/elements';
+import { confirmFileTransferLeave } from './features/files/leave-confirmation';
 import { FileTree } from './features/files/tree';
 import { ProcessManager, collectProcessManagerElements } from './process-manager';
 import { NetworkMetricsController } from './features/workspace/network-metrics';
@@ -20,6 +18,7 @@ import { ConnectionForm } from './features/workspace/connection-form';
 import { currentColorScheme } from './features/workspace/theme';
 import { AuthPromptDialog, initAuthPromptDialog } from './auth-prompt';
 import { initPwa } from './pwa';
+import './dashboard.css';
 import './style.css';
 
 import { collectWorkspaceElements, element } from './features/workspace/elements';
@@ -66,7 +65,8 @@ const connectionForm = new ConnectionForm({
   profileCount: ui.profileCount,
 }, {
   hostStore,
-  keychain: () => keychain,
+  keychainKeys: () => keychain?.keys ?? [],
+  loadKeychain,
   connectGeneration: () => session.connectGeneration,
   currentTargetKey: () => session.currentTargetKey,
   currentRememberedFingerprint: () => session.currentRememberedFingerprint,
@@ -129,8 +129,23 @@ function applyLanguage(language: Language, persist = false): void {
 
 let shell: AppShell | undefined;
 let navigation: AppNavigator | undefined;
-let keychain: Keychain;
+let keychain: Keychain | undefined;
+let keychainLoading: Promise<Keychain> | undefined;
 let filePage: FilePage | undefined;
+
+function ensureKeychain(): Promise<Keychain> {
+  keychainLoading ??= import('./keychain').then(({ Keychain: KeychainPage }) => {
+    const instance = new KeychainPage(() => { void navigation?.navigate('workspace'); });
+    instance.addEventListener('change', () => fillKeychainSelect(ui.keychainId, instance.keys));
+    keychain = instance;
+    return instance;
+  });
+  return keychainLoading;
+}
+
+function loadKeychain(): void {
+  void ensureKeychain().then((instance) => instance.load());
+}
 
 let fileManager: FileManager;
 let fileTree: FileTree;
@@ -383,65 +398,88 @@ async function initialize(): Promise<void> {
     connectionForm.clearCredentials();
     return true;
   };
-  const page = new FilePage(ui.fileManagerPanel, {
-    connect: async (host) => {
-      const loading = connectionForm.applyProfile(host);
-      const selectionGeneration = connectionForm.historyPasswordLoadGeneration;
-      await loading;
-      // 返回总览会作废凭据读取；即使用户立刻回到文件页，也不能启动已经取消的连接。
-      if (selectionGeneration === connectionForm.historyPasswordLoadGeneration && document.body.dataset.route === 'files') await session.connect();
-    },
-    disconnect: async () => { await session.disconnect(); },
-    openTerminal: () => {
-      void navigation?.navigate('workspace');
-      if (session.connectionState === 'idle' || session.connectionState === 'error') workspaceChrome.setPanelOpen(true);
-    },
-  }, fileManager);
-  filePage = page;
-  keychain = new Keychain(() => { void navigation?.navigate('workspace'); });
-  keychain.addEventListener('change', () => fillKeychainSelect(ui.keychainId, keychain.keys));
-  ui.form.querySelector('input[name="authMethod"][value="keychain"]')!.addEventListener('change', () => void keychain.load());
-  element('manage-keychain').addEventListener('click', () => { void navigation?.navigate('keychain'); });
-  const snippets = new Snippets(ui.terminalCard, (snippet) => {
-    // 片段只进入草稿，尤其多行命令不能通过粘贴意外立即执行。
-    const input = document.getElementById('command-editor-input') as HTMLTextAreaElement;
-    if (input.value.trim() && input.value !== snippet.command
-      && !confirm(bilingual('替换命令编辑器中的现有内容？', 'Replace the current command draft?'))) return;
-    input.value = snippet.command;
-    input.dispatchEvent(new Event('input'));
-    if (document.getElementById('command-editor')!.hidden) document.getElementById('command-editor-toggle')!.click();
-    input.focus();
-    workspaceChrome.toast(bilingual('已填入命令编辑器，确认后再发送。', 'Added to the command editor. Review before sending.'), 'info');
-  }, () => { void navigation?.navigate('workspace'); }, () => { void navigation?.navigate('snippets'); });
+  const loadFiles = async (): Promise<FilePage> => {
+    const { FilePage } = await import('./features/files/page');
+    const page = new FilePage(ui.fileManagerPanel, {
+      connect: async (host) => {
+        const loading = connectionForm.applyProfile(host);
+        const selectionGeneration = connectionForm.historyPasswordLoadGeneration;
+        await loading;
+        // 返回总览会作废凭据读取；即使用户立刻回到文件页，也不能启动已经取消的连接。
+        if (selectionGeneration === connectionForm.historyPasswordLoadGeneration && document.body.dataset.route === 'files') await session.connect();
+      },
+      disconnect: async () => { await session.disconnect(); },
+      openTerminal: () => {
+        void navigation?.navigate('workspace');
+        if (session.connectionState === 'idle' || session.connectionState === 'error') workspaceChrome.setPanelOpen(true);
+      },
+    }, fileManager);
+    filePage = page;
+    session.syncFilePage();
+    return page;
+  };
+  const loadSnippets = async () => {
+    const { Snippets } = await import('./snippets');
+    return new Snippets(ui.terminalCard, (snippet) => {
+      // 片段只进入草稿，尤其多行命令不能通过粘贴意外立即执行。
+      const input = document.getElementById('command-editor-input') as HTMLTextAreaElement;
+      if (input.value.trim() && input.value !== snippet.command
+        && !confirm(bilingual('替换命令编辑器中的现有内容？', 'Replace the current command draft?'))) return;
+      input.value = snippet.command;
+      input.dispatchEvent(new Event('input'));
+      if (document.getElementById('command-editor')!.hidden) document.getElementById('command-editor-toggle')!.click();
+      input.focus();
+      workspaceChrome.toast(bilingual('已填入命令编辑器，确认后再发送。', 'Added to the command editor. Review before sending.'), 'info');
+    }, () => { void navigation?.navigate('workspace'); }, () => { void navigation?.navigate('snippets'); });
+  };
+  const loadForward = async () => {
+    const { ForwardPage } = await import('./forward-page');
+    return new ForwardPage();
+  };
+  const loadAgentCli = async () => {
+    const { AgentCliPage } = await import('./agent-cli-page');
+    return new AgentCliPage();
+  };
   const navigate = (name: RouteName, params?: RouteParams): Promise<boolean> =>
     navigation ? navigation.navigate(name, params) : Promise.resolve(false);
-  const home = new HomePage({
-    keychain,
-    navigate,
-    refresh: async () => {
-      const hosts = await hostStore.load();
-      connectionForm.renderProfiles();
-      return hosts;
-    },
-    quickConnect: () => {
-      connectionForm.clearForm();
-      workspaceChrome.setPanelOpen(true);
-      requestAnimationFrame(() => { session.fitTerminal(false); ui.host.focus(); });
-    },
-    confirmLeaveFiles: () => page.confirmLeave(),
-    leaveWorkspace,
-  });
+  const loadHome = async () => {
+    const [{ HomePage }, keychainInstance] = await Promise.all([
+      import('./features/home/home-page'),
+      ensureKeychain(),
+    ]);
+    return new HomePage({
+      keychain: keychainInstance,
+      navigate,
+      refresh: async () => {
+        const hosts = await hostStore.load();
+        connectionForm.renderProfiles();
+        return hosts;
+      },
+      quickConnect: () => {
+        connectionForm.clearForm();
+        workspaceChrome.setPanelOpen(true);
+        requestAnimationFrame(() => { session.fitTerminal(false); ui.host.focus(); });
+      },
+      confirmLeaveFiles: () => confirmFileTransferLeave(ui.fileManagerPanel),
+      leaveWorkspace,
+    });
+  };
+  ui.form.querySelector('input[name="authMethod"][value="keychain"]')!.addEventListener('change', loadKeychain);
+  element('manage-keychain').addEventListener('click', () => { void navigation?.navigate('keychain'); });
   const appShell = new AppShell({
-    home,
-    files: page,
-    snippets,
-    forwarding: new ForwardPage(),
-    keychain,
-    agentCli: new AgentCliPage(),
-  }, { navigate, leaveWorkspace });
+    home: loadHome,
+    files: loadFiles,
+    snippets: loadSnippets,
+    forwarding: loadForward,
+    keychain: ensureKeychain,
+    agentCli: loadAgentCli,
+  }, {
+    navigate,
+    leaveWorkspace,
+    notify: (message) => workspaceChrome.toast(message, 'error'),
+  });
   shell = appShell;
   initPwa({
-    installButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pwa-install]')),
     updateButtons: Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pwa-update]')),
     offlineBanner: ui.networkBanner,
     production: import.meta.env.PROD,
@@ -460,7 +498,7 @@ async function initialize(): Promise<void> {
     },
     beginLinkLoading: () => session.beginLinkLoading(),
     endLinkLoading: () => session.endLinkLoading(),
-    confirmLeaveFiles: () => filePage?.confirmLeave() ?? true,
+    confirmLeaveFiles: () => confirmFileTransferLeave(ui.fileManagerPanel),
     leaveWorkspace,
   });
   await navigation.boot();

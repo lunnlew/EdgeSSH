@@ -1,10 +1,11 @@
 // Service Worker 与 Node 测试共用的缓存策略（纯函数，不访问浏览器状态）。
 export const CACHE_PREFIX = 'edgessh-pwa-';
 // 调整缓存策略或预缓存列表时递增，激活阶段会清掉旧版本缓存。
-export const SHELL_VERSION = 'v1';
+export const SHELL_VERSION = 'v2';
 export const SHELL_CACHE = `${CACHE_PREFIX}shell-${SHELL_VERSION}`;
 export const ASSET_CACHE = `${CACHE_PREFIX}assets-${SHELL_VERSION}`;
 export const MAX_RUNTIME_ASSETS = 120;
+export const PRECACHE_MANIFEST = '/pwa-precache-manifest.json';
 
 export const CORE_PATHS = Object.freeze([
   '/',
@@ -28,6 +29,18 @@ export function isBypassedPath(pathname) {
 export function isStaticAssetPath(pathname) {
   if (pathname === '/' || pathname === '/index.html') return false;
   return !isBypassedPath(pathname);
+}
+
+/** 构建产物清单只接受 /assets/ 下的同源静态脚本与样式，避免把任意路径写入预缓存。 */
+export function parsePrecacheManifest(value) {
+  if (!Array.isArray(value)) return [];
+  const assets = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.startsWith('/assets/') || item.includes('..')) continue;
+    if (!isStaticAssetPath(item)) continue;
+    assets.add(item);
+  }
+  return [...assets];
 }
 
 export function isCacheableResponse(response) {

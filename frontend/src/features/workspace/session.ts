@@ -282,6 +282,15 @@ export class SshSession {
     this.deps.terminal.setConnected(state === 'connected');
   }
 
+  /** 文件页按需加载后，把当前会话状态与进度补写到迟到创建的文件页。 */
+  syncFilePage(): void {
+    if (this.connectionState === 'idle' && !this.currentTargetLabel) return;
+    const hostId = this.deps.hostStore.find((profile) => this.deps.form.passwordContext(profile) === this.currentTargetKey)?.id;
+    const page = this.deps.filePage();
+    page?.setConnection(this.connectionState, hostId, this.currentTargetLabel);
+    page?.setMessage(localize(this.currentSessionSubtitle));
+  }
+
   fitTerminal(send = true): void {
     this.deps.terminal.fit(send);
   }

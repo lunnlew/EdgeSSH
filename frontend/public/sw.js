@@ -3,11 +3,13 @@ import {
   CACHE_PREFIX,
   CORE_PATHS,
   MAX_RUNTIME_ASSETS,
+  PRECACHE_MANIFEST,
   SHELL_CACHE,
   extractShellAssets,
   isBypassedPath,
   isCacheableResponse,
   isStaticAssetPath,
+  parsePrecacheManifest,
 } from './pwa-sw-policy.js';
 
 // 以 ES Module 注册（register('/sw.js', { type: 'module' })）。
@@ -48,6 +50,14 @@ async function precacheShell() {
   const html = await shellResponse.clone().text();
   await cache.put('/', shellResponse);
   const paths = new Set([...CORE_PATHS, ...extractShellAssets(html)]);
+  try {
+    const manifestResponse = await fetch(new Request(PRECACHE_MANIFEST, { cache: 'reload' }));
+    if (isCacheableResponse(manifestResponse)) {
+      for (const asset of parsePrecacheManifest(await manifestResponse.json())) paths.add(asset);
+    }
+  } catch {
+    // 清单缺失时仍预缓存 HTML 壳直接引用的入口资源。
+  }
   await Promise.all([...paths].map(async (path) => {
     if (path === '/') return;
     try {

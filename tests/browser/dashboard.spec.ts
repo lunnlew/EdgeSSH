@@ -224,7 +224,7 @@ test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => 
   await expect(editor.locator('select[name="authMethod"]')).toHaveValue(host.authMethod);
   await expect(editor.locator('select[name="sessionPlacement"]')).toHaveValue('auto');
   await expect(editor.locator('textarea[name="privateKey"]')).toHaveValue('');
-  await expect(page.locator('dialog[aria-labelledby="forward-key-heading"]')).not.toHaveAttribute('open', '');
+  await expect(page.locator('dialog[aria-labelledby="forward-key-heading"][open]')).toHaveCount(0);
 
   await editor.getByRole('button', { name: '取消' }).click();
   await expect(editor).toBeHidden();

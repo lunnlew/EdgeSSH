@@ -1,7 +1,7 @@
-  import { hostCredentials, resolveJumpHostInput, jumpHopCount, type Credentials, type JumpHostInput } from '../../cloud-api';
+  import { hostCredentials, resolveJumpHostInput, jumpHopCount, type Credentials, type JumpHostInput, type KeychainKey } from '../../cloud-api';
   import { historyKey, historyLabel } from '../../history';
   import { HostStore, type SavedProfile } from '../hosts/store';
-  import { Keychain, fillKeychainSelect } from '../../keychain';
+  import { fillKeychainSelect } from '../../keychain-select';
   import { countryFlag } from '../../flags';
   import { SSH_FINGERPRINT_RE } from '../../host-key';
   import { bilingual, getLanguage, localize, messageTranslation, type LocalizedMessage } from '../../i18n';
@@ -62,7 +62,8 @@
 
   export interface ConnectionFormDeps {
     hostStore: HostStore;
-    keychain(): Keychain;
+    keychainKeys(): KeychainKey[];
+    loadKeychain(): void;
     connectGeneration(): number;
     currentTargetKey(): string;
     currentRememberedFingerprint(): string;
@@ -413,8 +414,8 @@
     this.ui.hostCaKey.value = profile.hostCaKey ?? '';
     this.setAuthMethod(profile.keychainId ? 'keychain' : profile.authMethod);
     if (profile.keychainId) {
-      fillKeychainSelect(this.ui.keychainId, this.deps.keychain().keys, profile.keychainId);
-      void this.deps.keychain().load();
+      fillKeychainSelect(this.ui.keychainId, this.deps.keychainKeys(), profile.keychainId);
+      this.deps.loadKeychain();
     }
     this.passwordDirty = false;
     this.historyPasswordLoading = true;

@@ -40,7 +40,7 @@ export class AppNavigator {
       this.deps.beginLinkLoading();
     } else {
       document.body.dataset.route = 'home';
-      this.deps.shell.showHome();
+      await this.deps.shell.showHome();
     }
 
     try {
@@ -103,19 +103,19 @@ export class AppNavigator {
         this.deps.shell.showWorkspace();
         return;
       case 'files':
-        this.deps.shell.showFiles();
+        await this.deps.shell.showFiles();
         return;
       case 'snippets':
-        this.deps.shell.showSnippets();
+        await this.deps.shell.showSnippets();
         return;
       case 'forward':
-        this.deps.shell.showForwarding();
+        await this.deps.shell.showForwarding();
         return;
       case 'keychain':
-        this.deps.shell.showKeychain();
+        await this.deps.shell.showKeychain();
         return;
       case 'agent-cli':
-        this.deps.shell.showAgentCli();
+        await this.deps.shell.showAgentCli();
         return;
       case 'connect':
         await this.enterConnect(to.params.hostId ?? '', generation);

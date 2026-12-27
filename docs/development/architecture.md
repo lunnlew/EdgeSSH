@@ -70,13 +70,14 @@ SSHSession（src/backend/session.ts）
 
 `frontend/src/app/routes.ts` 定义路径与参数（`/`、`/connect/:hostId`、`/workspace`、`/files`、`/snippets`、`/forward`、`/keychain`、`/agent-cli`），`router.ts` 处理 History API 前进/后退、内部链接拦截和异步守卫（文件传输确认、离开工作台断开）；`navigation.ts` 负责认证启动、登录失效、路由到 `AppShell` 页面切换的映射，以及直达连接的单主机读取与失败恢复。路由激活时由导航器写入 `body[data-route]`（`connect` 映射为工作台样式），页面 CSS 与快捷键只读取该路由状态，不再保留旧的 `data-view` 兼容壳。`features/hosts/store.ts` 集中管理主机列表、凭据保存后的刷新、主机密钥指纹以及 `GET /api/hosts/:id` 单主机查找，首页列表与直达路由共用同一份状态。
 
-`main.ts` 只保留控制器装配、事件绑定与路由启动；`index.html` 仅保留通用外壳（顶栏、PWA 入口与网络横幅），工作台连接面板、终端、文件/进程面板与共享对话框模板位于 `features/workspace/view.ts`，静态元素索引在 `features/workspace/elements.ts`，其余按职责拆在 `features/workspace/`：
+`main.ts` 只保留工作台核心控制器装配、事件绑定与路由启动；首页、文件页、代码片段、端口转发、密钥链与 Agent CLI 通过 `AppShellPageLoaders` 在对应路由激活时动态 `import()`，所有管理页共用懒加载后的首页布局挂载点。`AppShell` 缓存已加载页面、待应用的主机/账号/通知状态，并用激活序号避免慢加载页面覆盖新路由；`dashboard.css` 作为全局配色/共享弹窗主题在主入口静态引入，保持位于 `style.css` 之前，避免懒加载 CSS 反超共享样式顺序。`index.html` 仅保留通用外壳（顶栏、PWA 入口与网络横幅），工作台连接面板、终端、文件/进程面板与共享对话框模板位于 `features/workspace/view.ts`，静态元素索引在 `features/workspace/elements.ts`，其余按职责拆在 `features/workspace/`：
 
 - `session.ts`：SSH 会话状态机（WebSocket、票据授权、重连、主机密钥/交互验证、终端输入输出、状态与计时器）。
 - `connection-form.ts`：连接表单校验、凭据隔离、会话历史、密钥文件与表单事件绑定。
 - `connection-link.ts`：连接链接的安全预填参数读取与 `/workspace` 链接生成；不读取凭据、命令或自动连接参数。
 - `terminal-ui.ts`、`network-metrics.ts`、`chrome.ts`、`theme.ts`：终端实例、网络速率、工作台页签/事件流与明暗配色。
 - `view.ts`、`elements.ts`：工作台视图模板字符串与元素索引；模板在入口装配阶段挂载到 `#app` 后再收集元素。
+- `keychain-select.ts`：密钥下拉填充的轻量共享工具，避免连接表单与主机编辑静态引入密钥链页面模块。
 - `i18n.ts`：中英文文案表、消息翻译与服务端事件文本。
 
 首页拆为 `features/home/home-page.ts` 与 `app/shell.ts`：`HomePage` 负责首页模板、首页控制器装配、主机状态与事件绑定；`AppShell` 负责挂载内嵌页面、切换首页/管理页/工作台可见性、顶部按钮与登录失效清理。主机列表渲染、命令面板、配色选择器、离线提醒、主机编辑表单、状态探测队列、备份/恢复对话框、模板与图标分别位于 `features/hosts/list.ts`、`command-menu.ts`、`palette-picker.ts`、`alerts.ts`、`editor.ts`、`status.ts`、`backup-dialog.ts`、`view.ts`。`HostStatusController` 管理探测队列与 TTL，`HostListView` 负责行 DOM 与筛选，`HostAlertsController` 管理浏览器偏好和系统通知，`PalettePicker` 管理首页配色菜单，`HomeCommandMenu` 组装主机与快捷操作项。
@@ -87,7 +88,7 @@ SSHSession（src/backend/session.ts）
 
 ### PWA 离线外壳
 
-`frontend/src/pwa.ts` 只负责页面层的安装提示、离线横幅与更新按钮，不接触凭据或 SSH 会话；Service Worker 在 `frontend/src/pwa.ts` 仅于生产构建调用 `setupServiceWorker` 注册。缓存策略拆在 `frontend/public/pwa-sw-policy.js`（可与 `tests/pwa.test.ts` 在 Node 中直接验证），`frontend/public/sw.js` 只做安装预缓存、激活清理与导航/静态资源响应。所有 `/api`、`/auth`、`/cli-auth`、`/_forward` 与带 `Authorization` / `Range` / `Set-Cookie` 的请求直接放行到网络，绝不写入离线缓存；修改缓存策略或核心预缓存列表时递增 `SHELL_VERSION`，并同步更新 `tests/pwa.test.ts` 与浏览器测试。`frontend/public/icons/` 由 `scripts/generate-pwa-icons.mjs` 按 favicon 几何生成，不引入外部图像依赖。
+`frontend/src/pwa.ts` 只负责页面层的安装提示、离线横幅与更新按钮，不接触凭据或 SSH 会话；安装按钮按 `[data-pwa-install]` 动态发现，兼容首页懒加载；Service Worker 在 `frontend/src/pwa.ts` 仅于生产构建调用 `setupServiceWorker` 注册。构建时 `vite.config.ts` 的 `pwa-precache-manifest` 插件生成 `/pwa-precache-manifest.json`，列出所有路由动态 chunk 与样式；`frontend/public/sw.js` 安装阶段合并该清单与 HTML 壳直接引用的入口资源，保证离线重载时按需路由模块也可用。缓存策略拆在 `frontend/public/pwa-sw-policy.js`（可与 `tests/pwa.test.ts` 在 Node 中直接验证），`frontend/public/sw.js` 只做安装预缓存、激活清理与导航/静态资源响应。所有 `/api`、`/auth`、`/cli-auth`、`/_forward` 与带 `Authorization` / `Range` / `Set-Cookie` 的请求直接放行到网络，绝不写入离线缓存；修改缓存策略或核心预缓存列表时递增 `SHELL_VERSION`，并同步更新 `tests/pwa.test.ts` 与浏览器测试。`frontend/public/icons/` 由 `scripts/generate-pwa-icons.mjs` 按 favicon 几何生成，不引入外部图像依赖。
 
 ### `src/shared/host-contracts.ts`：跨层主机契约
 
@@ -99,7 +100,7 @@ SSHSession（src/backend/session.ts）
 
 ### 文件列表的两套渲染器
 
-独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 负责 SFTP 会话与事件编排，`connection-controller.ts` 管理 WebSocket 连接、请求代际与断线自动重连，`message-router.ts` 分发 SFTP 文本/二进制消息并归类服务端错误，`controls-controller.ts` 绑定工具栏事件并维护按钮启用状态，`elements.ts` 收集页面元素引用，`request-tracker.ts` 分配带连接代际的请求 ID 并维护待处理请求表，`directory-controller.ts` 管理目录导航、历史、缓存与路径记忆，`feedback-controller.ts` 负责状态文案、错误提示、传输进度与下载保存，`actions.ts` 执行新建 / 重命名 / 删除 / 权限修改，`transfer-controller.ts` 管理单文件 / 目录上传下载、续传与取消，`editor-session.ts` 管理在线编辑器的打开、保存、冲突处理与断开前自动保存。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
+独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 负责 SFTP 会话与事件编排，`connection-controller.ts` 管理 WebSocket 连接、请求代际与断线自动重连，`message-router.ts` 分发 SFTP 文本/二进制消息并归类服务端错误，`controls-controller.ts` 绑定工具栏事件并维护按钮启用状态，`elements.ts` 收集页面元素引用，`request-tracker.ts` 分配带连接代际的请求 ID 并维护待处理请求表，`directory-controller.ts` 管理目录导航、历史、缓存与路径记忆，`feedback-controller.ts` 负责状态文案、错误提示、传输进度与下载保存，`actions.ts` 执行新建 / 重命名 / 删除 / 权限修改，`transfer-controller.ts` 管理单文件 / 目录上传下载、续传与取消，`editor-session.ts` 管理在线编辑器的打开、保存、冲突处理与断开前自动保存。传输离开确认只依赖共享面板的进度状态，由 `leave-confirmation.ts` 提供给独立文件页与路由守卫，因此即使文件页尚未懒加载，工作台传输也能被同一规则拦截。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
 
 ## 协议与资源硬边界
 

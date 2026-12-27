@@ -13,7 +13,6 @@ import { dashboardTemplate } from '../hosts/view';
 import { HostPreferences } from '../../host-preferences';
 import { SecurityDialog } from '../../security-dialog';
 import type { RouteName, RouteParams } from '../../app/routes';
-import '../../dashboard.css';
 
 interface HomePageActions {
   keychain: Keychain;
