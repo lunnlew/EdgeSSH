@@ -13,7 +13,7 @@
 
 ## 合并上游时
 
-1. 正常合并上游的 `styles/style.css`、`main.ts` 和业务模块，不把品牌样式搬回这些文件。
+1. 正常合并上游的 `styles/style.css`、`styles/workspace.css`、`main.ts` 和业务模块，不把品牌样式搬回这些文件。
 2. 保留 `main.ts` 里 `styles/dashboard.css` 先于 `styles/style.css` 的静态导入顺序，以及 HTML 的浅色默认值。
 3. 若上游改名或删除 CSS 变量/组件类，在适配层更新对应映射，而不是维护第二份组件。
 4. 执行 `npm run check`。主题的静态契约测试用于提醒入口或关键选择器漂移，不代替浏览器验收。
