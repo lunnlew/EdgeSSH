@@ -23,3 +23,16 @@ export interface FileEditorOptions {
    */
   requestSave: (content: string, origin: 'manual' | 'auto') => EditorSaveResult;
 }
+
+export interface EditorUploadRequest {
+  path: string;
+  name: string;
+  content: string;
+  autoSave: boolean;
+  expectedMtime: number | null;
+  source: {
+    name: string;
+    size: number;
+    slice(start: number, end: number): Promise<ArrayBuffer>;
+  };
+}

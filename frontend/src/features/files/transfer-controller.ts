@@ -1,5 +1,5 @@
 import type { JsonRecord } from './model';
-import type { EditorUploadRequest } from './editor-session';
+import type { EditorUploadRequest } from './editor-types';
 import { DownloadTransfer } from './download-transfer';
 import { UploadTransfer } from './upload-transfer';
 import type { FileTransferDeps, TransferHost } from './transfer-types';

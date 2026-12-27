@@ -1,5 +1,5 @@
 import type { SftpUploadStartMessage } from '../../../../src/shared/protocol';
-import type { EditorUploadRequest } from './editor-session';
+import type { EditorUploadRequest } from './editor-types';
 import {
   MAX_SFTP_UPLOAD_SIZE, SFTP_UPLOAD_CHUNK_SIZE,
   normalizePath, joinPath, numberValue,
