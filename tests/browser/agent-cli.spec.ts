@@ -14,7 +14,7 @@ test('Agent CLI 页面提供站点专属接入命令，可复制且不会读取�
   await expect(page.locator('body')).toHaveAttribute('data-view', 'agent-cli');
   await expect(page.locator('#rail-agent-cli')).toHaveAttribute('aria-current', 'page');
   await expect(page.locator('#agent-cli-heading')).toBeFocused();
-  await expect(page.locator('[data-command="install"]')).toHaveText('npm install --global @aozorae/edgessh');
+  await expect(page.locator('[data-command="install"]')).toHaveText('npm install --global @karoy/edgessh');
   await expect(page.locator('[data-command="login"]')).toContainText(`edgessh login --url ${new URL(baseURL!).origin}`);
   await page.locator('[data-copy="login"]').click();
   await expect(page.locator('.agent-cli-copy-status')).toHaveText('已复制。');
@@ -82,7 +82,7 @@ test('GitHub 登录站点说明 CLI 可用且无需 cloudflared，剪贴板失�
   await expect(page.locator('[data-provider-requirements]')).toContainText('无需 cloudflared');
   await expect(page.locator('[data-provider-warning]')).toContainText('--token / EDGESSH_TOKEN');
   await expect(page.locator('[data-cloudflared-link]')).toBeHidden();
-  await expect(page.locator('[data-command="install"]')).toHaveText('npm install --global @aozorae/edgessh');
+  await expect(page.locator('[data-command="install"]')).toHaveText('npm install --global @karoy/edgessh');
   await page.locator('[data-copy="install"]').click();
   await expect(page.locator('.agent-cli-copy-status')).toContainText('剪贴板不可用');
 });

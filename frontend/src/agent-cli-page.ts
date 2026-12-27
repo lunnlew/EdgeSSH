@@ -58,7 +58,7 @@ export class AgentCliPage {
       <p class="agent-cli-copy-status" role="status" aria-live="polite"></p>`;
 
     const commands: Record<string, string> = {
-      install: 'npm install --global @aozorae/edgessh',
+      install: 'npm install --global @karoy/edgessh',
       login: `edgessh login --url ${location.origin}\nedgessh status\nedgessh hosts`,
       agent: `Use EdgeSSH CLI for this workspace: ${location.origin}\n` +
         'List hosts with edgessh hosts. Run commands with edgessh exec HOST_ID --json -- \'command\'.\n' +

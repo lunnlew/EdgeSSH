@@ -193,6 +193,12 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 - **效率优化**：Playwright 浏览器按 `package-lock.json` 缓存，浏览器测试使用 `--workers=4 --retries=1` 降低高负载下的偶发失败；`npm run check` 只包含应用类型、单测与 Wrangler dry-run，文档校验由 `npm run test:docs` 在文档工作流中执行。
 - **条件隔离允许**：`Deploy` 的部署作业绑定 `production` 环境（可在 **Settings → Environments → production** 配置必需审核人、等待计时器或部署分支策略）；`Deploy docs` 使用 `github-pages` 环境且只拥有 `pages: write` / `id-token: write`。可复用工作流通过显式 `secrets:` 映射传递最小凭据，不使用 `secrets: inherit`。
 
+## 发布 CLI npm 包
+
+- `Publish CLI` 工作流仅在推送 `cli-v*` 标签或手动触发时运行；推送标签时会校验标签与 `cli/package.json` 版本一致，先安装 `cli/` 依赖并运行 CLI 测试，再执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。
+- 发布前在仓库 **Settings → Secrets and variables → Actions** 保存具有该包发布权限的 `NPM_TOKEN`；工作流只在必需的发布步骤通过 `NODE_AUTH_TOKEN` 引用该 Secret，不使用 `secrets: inherit`。
+- 发布新版本时先更新 `cli/package.json` 与 `cli/package-lock.json` 的版本并提交到 `main`，再推送对应的 `cli-v<version>` 标签，或在 Actions 中手动运行 `Publish CLI`。
+
 ## 上游更新（不自动跟进）
 
 本仓库不包含自动拉取或自动部署上游 `aozorae/EdgeSSH` 提交的工作流。上游代码会接触你的 Cloudflare Secret 与 SSH 凭据，任何“按提交标记自动部署”的机制都等价于把生产部署权限授予上游提交者，因此默认不启用。

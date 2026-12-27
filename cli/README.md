@@ -7,12 +7,12 @@
 服务端须与 CLI 0.18.0 或更新版本同步更新（新增 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级；`--stdin`/`--stdin-file` 需要新版服务端，`get ... -` 标准输出由 CLI 0.19.0 起提供，单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供（旧服务端缺少 `retryable:false` 标记时，部分 SSH 认证/密钥交换错误可能归为 `remote`）。
 
 ```sh
-npm install --global @aozorae/edgessh
+npm install --global @karoy/edgessh
 edgessh login --url https://ssh.example.com
 edgessh hosts
 ```
 
-不全局安装时，用 `npx --yes @aozorae/edgessh <命令>` 替代 `edgessh <命令>`。源码开发仍可在仓库根目录执行 `npm --prefix cli ci` 后用 `node cli/bin.mjs`，或执行 `npm install --global ./cli` 从本地安装。
+不全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。源码开发仍可在仓库根目录执行 `npm --prefix cli ci` 后用 `node cli/bin.mjs`，或执行 `npm install --global ./cli` 从本地安装。
 
 `login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令通过 `cloudflared access token` 获取缓存令牌，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会复制到 CLI 配置。
 
@@ -202,3 +202,7 @@ npx wrangler deploy --dry-run
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
 生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 `stdin`、二进制输入帧、`exec_eof`/`exec_input_ack`、`agent_sign`/`agent_sign_response` 认证控制消息与 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等），不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页目录下载在浏览器内生成无压缩 ZIP。
+
+## 发布 npm 包
+
+`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.21.0`）。

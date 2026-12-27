@@ -81,7 +81,7 @@ test('Agent CLI 独立页可从导航访问，并保留认证和写入安全边�
   const html = readFileSync(path.join(dist, 'usage/agent-cli.html'), 'utf8');
   const terminal = readFileSync(path.join(dist, 'usage/terminal.html'), 'utf8');
   assert.ok(terminal.includes(`href="${base}/usage/agent-cli"`));
-  assert.match(html, /@aozorae\/edgessh/);
+  assert.match(html, /@karoy\/edgessh/);
   assert.match(html, /GitHub OAuth/);
   assert.match(html, /EDGESSH_TOKEN/);
   assert.match(html, /不自动重试远端命令/);

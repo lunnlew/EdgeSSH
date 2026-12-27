@@ -26,13 +26,13 @@ CLI 与网页进入同一个管理员工作区，拥有相同的远端权限，�
 
 ### 1. 安装 npm 包
 
-官方包为 [@aozorae/edgessh](https://www.npmjs.com/package/@aozorae/edgessh)，安装后命令名为 `edgessh`。
+官方包为 [@karoy/edgessh](https://www.npmjs.com/package/@karoy/edgessh)，安装后命令名为 `edgessh`。
 
 ```sh
-npm install --global @aozorae/edgessh
+npm install --global @karoy/edgessh
 ```
 
-不希望全局安装时，用 `npx --yes @aozorae/edgessh <命令>` 替代 `edgessh <命令>`。若 npm 上的发布版本落后于本仓库功能，可直接使用本仓库 `cli/` 目录：`node cli/bin.mjs <命令>`。
+不希望全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。若 npm 上的发布版本落后于本仓库功能，可直接使用本仓库 `cli/` 目录：`node cli/bin.mjs <命令>`。
 
 ### 2. 由用户完成登录
 
@@ -191,7 +191,7 @@ edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
 CLI **0.17.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。传输中断自动重试与续传需要配套服务端，先更新服务端，再升级 CLI：
 
 ```sh
-npm install --global @aozorae/edgessh
+npm install --global @karoy/edgessh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 ```

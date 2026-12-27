@@ -256,18 +256,35 @@ test('no automatic upstream deployment workflow exists and third-party actions a
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
   const preview = await readFile(new URL('../.github/workflows/deploy-preview.yml', import.meta.url), 'utf8');
   const docs = await readFile(new URL('../.github/workflows/docs.yml', import.meta.url), 'utf8');
+  const publish = await readFile(new URL('../.github/workflows/publish-cli.yml', import.meta.url), 'utf8');
 
   assert.ok(deploy.includes('workflow_call:'));
   assert.ok(deploy.includes('deployment_ref:'));
   assert.ok(deploy.includes("ref: ${{ inputs.deployment_ref || github.sha }}"));
   assert.ok(preview.includes('uses: ./.github/workflows/deploy.yml'));
-  for (const [workflow, name] of [[deploy, 'deploy'], [preview, 'preview'], [docs, 'docs']] as const) {
+  for (const [workflow, name] of [[deploy, 'deploy'], [preview, 'preview'], [docs, 'docs'], [publish, 'publish']] as const) {
     assert.equal(workflow.includes('ENABLE_UPSTREAM_AUTO_UPDATE'), false, name);
     const uses = [...workflow.matchAll(/^\s*uses: actions\/[^\s]+.*$/gm)].map((match) => match[0]);
     for (const line of uses) {
       assert.match(line, /uses: actions\/[^@\s]+@[0-9a-f]{40}(?: # v\d+)?$/, `${name} 未固定 Action 提交 SHA：${line}`);
     }
   }
+});
+
+test('CLI npm publish workflow tests the package, checks the version tag, and uses only the npm token', async () => {
+  const publish = await readFile(new URL('../.github/workflows/publish-cli.yml', import.meta.url), 'utf8');
+  const packageJson = JSON.parse(await readFile(new URL('../cli/package.json', import.meta.url), 'utf8'));
+  assert.equal(packageJson.name, '@karoy/edgessh');
+  assert.ok(publish.includes("      - 'cli-v*'"));
+  assert.ok(publish.includes('workflow_dispatch:'));
+  assert.equal(publish.includes('pull_request_target'), false);
+  assert.equal(publish.includes('schedule:'), false);
+  assert.equal(publish.includes('secrets: inherit'), false);
+  assert.ok(publish.includes('NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}'));
+  assert.ok(publish.includes('npm test'));
+  assert.ok(publish.includes('npm publish --provenance --access public'));
+  assert.ok(publish.includes('cli/package.json'));
+  assert.ok(publish.includes('id-token: write'));
 });
 
 test('workflows gate deployments and run only the required scopes on push', async () => {
@@ -280,8 +297,11 @@ test('workflows gate deployments and run only the required scopes on push', asyn
   assert.equal(deploy.includes('schedule:'), false);
   assert.equal(preview.includes('schedule:'), false);
   assert.equal(docs.includes('schedule:'), false);
+  const publish = await readFile(new URL('../.github/workflows/publish-cli.yml', import.meta.url), 'utf8');
+  assert.equal(publish.includes('schedule:'), false);
   assert.equal(deploy.includes('secrets: inherit'), false);
   assert.equal(preview.includes('secrets: inherit'), false);
+  assert.equal(publish.includes('secrets: inherit'), false);
 
   // 按需执行：纯文档推送不触发 Worker 部署，其余推送按变更范围跳过无关检查。
   assert.ok(deploy.includes("      - 'docs/**'"));
