@@ -59,6 +59,8 @@ SSHSession（src/backend/session.ts）
 
 `SSHClientHost` 只包含会话层回调：状态通知、主机密钥通知/确认、键盘交互、Agent 签名、认证完成、通道消息、keepalive 回应与远端关闭。新增协议能力应优先放在 `src/ssh/` 并通过该接口通知会话。
 
+`src/ssh/auth.ts` 只负责公钥/Agent 认证请求签名与口令、键盘交互认证转发；OpenSSH/PEM 私钥解析、公钥 blob 校验、DER/PKCS#8 构造与 ECDSA 签名格式转换集中在 `src/ssh/private-key.ts` 的 `SSHPrivateKey`。
+
 ### `src/backend/session.ts`：工作区编排
 
 `SSHSession` 保留与用户工作区相关的状态：shell/exec PTY、终端窗口、空闲/keepalive 定时器、端口转发、浏览器 UI 提示的 Promise 与超时，以及 WebSocket 消息编排。
