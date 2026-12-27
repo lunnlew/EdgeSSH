@@ -251,7 +251,7 @@ test('large uploads accept the 2 GiB boundary with bounded chunks and cancellati
   assert.equal(messages[0].type, 'sftp_upload_ready');
   assert.equal(messages[0].maxInFlightChunks, 8);
   // 不分配 2 GiB 测试内存，直接检验接近边界的 offset 和累计确认值。
-  (handler as any).upload.received = limit - 64 * 1024;
+  (handler as any).uploads.current.received = limit - 64 * 1024;
   await handler.uploadChunk(new Uint8Array(64 * 1024));
   assert.deepEqual(client.writes, [{ offset: limit - 64 * 1024, length: 64 * 1024 }]);
   assert.equal(messages.at(-1)!.loaded, limit);

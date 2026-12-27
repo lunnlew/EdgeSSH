@@ -1,6 +1,7 @@
 import { SSH_MSG_CHANNEL_SUCCESS } from '../types';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
-import { SFTPHandler, type DownloadStreamResult } from './sftp-handler';
+import { SFTPHandler } from './sftp-handler';
+import type { DownloadStreamResult } from './sftp-download';
 import type { SftpServerMessage } from '../shared/protocol';
 
 interface PendingChannelOpen {

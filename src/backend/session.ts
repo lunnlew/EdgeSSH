@@ -25,7 +25,7 @@ import {
 } from '../ssh/auth-password';
 import { SSHChannel } from '../ssh/channel';
 import { SftpController } from './sftp-controller';
-import type { DownloadStreamResult } from './sftp-handler';
+import type { DownloadStreamResult } from './sftp-download';
 import { ProcessController } from './process-controller';
 import { base64Bytes, readSSHString, readUint32 } from '../ssh/utils';
 import { parseSystemProbe, SYSTEM_PROBE_COMMAND } from './system-info';

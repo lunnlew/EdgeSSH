@@ -64,7 +64,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 
-负责 SFTP 附着 WebSocket 的接入与卸载、控制消息校验、SFTP 通道打开/关闭、并发读取上限、待发送上传字节上限、请求 ID 与 JSON/二进制响应。协议解析仍由 `src/ssh/sftp.ts` 完成。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道。
+负责 SFTP 附着 WebSocket 的接入与卸载、控制消息校验、SFTP 通道打开/关闭、并发读取上限、待发送上传字节上限、请求 ID 与 JSON/二进制响应。协议解析仍由 `src/ssh/sftp.ts` 完成。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道。`SFTPHandler` 只编排列目录、递归删除、建目录、重命名与权限修改；下载流与在线文本读取的状态机在 `sftp-download.ts`，目录 ZIP 扫描、读块窗口与 HTTP 流适配在 `sftp-download-read.ts`，上传临时文件/并发写入/原子落位在 `sftp-upload.ts`，限额、传输回调类型与冲突错误分别位于 `sftp-limits.ts`、`sftp-types.ts`、`sftp-errors.ts`。
 
 ### `src/backend/process-controller.ts`：进程面板附着通道
 

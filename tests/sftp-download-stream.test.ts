@@ -151,7 +151,7 @@ test('openDownloadStream 以 HTTP 流输出单文件并同步进度事件', asyn
   assert.equal(messages.at(-1)!.filename, 'app.log');
   assert.equal(messages.at(-1)!.size, content.length);
   assert.equal(client.closed.length, 1);
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
 });
 
 test('openDownloadStream 拒绝超限文件、目录与并发下载并发送 sftp_error', async () => {
@@ -160,7 +160,7 @@ test('openDownloadStream 拒绝超限文件、目录与并发下载并发送 sft
   await assert.rejects(handler.openDownloadStream('req-big', '/root/huge.bin'), /64 MiB/);
   assert.equal(messages.at(-1)!.type, 'sftp_error');
   assert.equal(messages.at(-1)!.operation, 'download');
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
 
   addDir(client, '/root/dir');
   await assert.rejects(handler.openDownloadStream('req-dir', '/root/dir'), /not a regular file/);
@@ -180,7 +180,7 @@ test('openDownloadStream 取消后释放句柄并通知取消', async () => {
   handler.cancelDownload('req-cancel');
   await assert.rejects(readAll(download.stream));
   assert.equal(client.closed.length, 1);
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
   assert.equal(messages.at(-1)!.type, 'sftp_download_cancelled');
   assert.equal(messages.at(-1)!.requestId, 'req-cancel');
 });
@@ -195,7 +195,7 @@ test('openDownloadStream 读取失败时向流与 WebSocket 报告错误', async
   assert.equal(messages.at(-1)!.type, 'sftp_error');
   assert.equal(messages.at(-1)!.operation, 'download');
   assert.equal(client.closed.length, 1);
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
 });
 
 test('openFolderDownloadStream 在服务端递归打包流式 ZIP 并跳过符号链接', async () => {
@@ -236,7 +236,7 @@ test('openFolderDownloadStream 在服务端递归打包流式 ZIP 并跳过符�
   assert.equal(progress.at(-1)!.total, download.size);
   assert.equal(messages.at(-1)!.type, 'sftp_download_done');
   assert.equal(messages.at(-1)!.size, download.size);
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
 });
 
 test('openFolderDownloadStream 拒绝非目录、符号链接根和超限目录', async () => {
@@ -254,7 +254,7 @@ test('openFolderDownloadStream 拒绝非目录、符号链接根和超限目录'
   ]);
   await assert.rejects(handler.openFolderDownloadStream('req-f3', '/root/big'), /larger than 64 MiB/);
   assert.equal(messages.at(-1)!.type, 'sftp_error');
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
 });
 
 test('openFolderDownloadStream 取消后停止遍历并通知取消', async () => {
@@ -271,5 +271,5 @@ test('openFolderDownloadStream 取消后停止遍历并通知取消', async () =
   assert.equal(messages.at(-1)!.type, 'sftp_download_cancelled');
   assert.equal(messages.at(-1)!.requestId, 'req-fc');
   assert.equal(client.closed.length, 0);
-  assert.equal((handler as any).activeDownload, null);
+  assert.equal((handler as any).downloads.current, null);
 });
