@@ -1,11 +1,8 @@
-import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
-import { installTerminalClipboard } from '../terminal/clipboard';
-import { attachTerminalHighlights } from '../terminal/highlights';
-import { createTerminalTools, type TerminalToolsController } from '../terminal/tools';
-import { createTerminalSearch, type TerminalSearchController } from '../terminal/search';
+import type { Terminal } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
 import { resetTerminalForConnection } from '../terminal/session';
+import type { TerminalToolsController } from '../terminal/tools';
+import type { TerminalSearchController } from '../terminal/search';
 import {
   clampTerminalFontSize, DEFAULT_TERMINAL_FONT_SIZE, loadTerminalFontSize,
   MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE, saveTerminalFontSize, TERMINAL_FONT_SIZE_STEP,
@@ -32,108 +29,188 @@ export interface WorkspaceTerminalOptions {
   onResize(cols: number, rows: number, send: boolean): void;
 }
 
-/** 终端工作台视图：xterm 实例、主题、字号、剪贴板、搜索与快捷工具条。 */
+interface TerminalEngine {
+  term: Terminal;
+  fitAddon: FitAddon;
+  highlightScheme: (scheme: 'dark' | 'light') => void;
+  tools: TerminalToolsController;
+  search: TerminalSearchController;
+}
+
+const FALLBACK_COLS = 80;
+const FALLBACK_ROWS = 24;
+const MAX_PENDING_OUTPUT = 1_000_000;
+
+/** 终端工作台视图：xterm 引擎与附加模块按需加载，文件页等无需终端时只缓冲会话输出。 */
 export class WorkspaceTerminal {
-  readonly term: Terminal;
-  private readonly fitAddon = new FitAddon();
-  private readonly highlightScheme: (scheme: 'dark' | 'light') => void;
-  private readonly tools: TerminalToolsController;
-  private readonly search: TerminalSearchController;
+  private engine: TerminalEngine | null = null;
+  private engineLoading: Promise<void> | null = null;
+  private pendingWrites: Array<string | Uint8Array> = [];
+  private pendingBytes = 0;
+  private connected = false;
   private fontSize = loadTerminalFontSize();
   private resizeFrame = 0;
 
   constructor(private readonly options: WorkspaceTerminalOptions) {
-    this.term = new Terminal({
-      // 语义高亮通过 xterm 的装饰 API 上色，原始文本和控制序列仍由 xterm 解析。
-      allowProposedApi: true,
-      convertEol: false,
-      cursorBlink: true,
-      cursorStyle: 'block',
-      fontFamily: 'Cascadia Code, SFMono-Regular, Consolas, Liberation Mono, monospace',
-      fontSize: this.fontSize,
-      lineHeight: 1.18,
-      letterSpacing: 0,
-      macOptionClickForcesSelection: true,
-      scrollback: 10_000,
-      tabStopWidth: 8,
-      theme: terminalTheme(),
-    });
-    this.term.loadAddon(this.fitAddon);
-    this.term.loadAddon(new WebLinksAddon());
-    this.term.open(options.elements.terminal);
-    installTerminalClipboard(this.term, {
-      localize: options.localize,
-      notify: options.notify,
-      canPaste: options.canPaste,
-      send: (data) => { options.send(data); },
-    });
-    this.highlightScheme = attachTerminalHighlights(this.term, options.elements.highlight);
-    this.tools = createTerminalTools({
-      send: options.send,
-      focusTerminal: () => this.term.focus(),
-      refitTerminal: () => this.fit(true),
-      localize: options.localize,
-    });
-    this.search = createTerminalSearch({
-      terminal: this.term,
-      root: options.elements.search,
-      toggle: options.elements.searchToggle,
-      localize: options.localize,
-      focusTerminal: () => this.term.focus(),
-    });
-    this.term.onData((data) => this.tools.handleTerminalData(data));
-    options.elements.clear.addEventListener('click', () => this.term.clear());
+    options.elements.clear.addEventListener('click', () => this.clear());
     options.elements.fontDecrease.addEventListener('click', () => this.setFontSize(this.fontSize - TERMINAL_FONT_SIZE_STEP));
     options.elements.fontIncrease.addEventListener('click', () => this.setFontSize(this.fontSize + TERMINAL_FONT_SIZE_STEP));
     options.elements.fontReset.addEventListener('click', () => this.setFontSize(DEFAULT_TERMINAL_FONT_SIZE));
     this.updateFontControls();
   }
 
+  ensureLoaded(): Promise<void> {
+    if (this.engine) return Promise.resolve();
+    if (this.engineLoading) return this.engineLoading;
+    this.engineLoading = Promise.all([
+      import('@xterm/xterm'),
+      import('@xterm/addon-fit'),
+      import('@xterm/addon-web-links'),
+      import('../terminal/clipboard'),
+      import('../terminal/highlights'),
+      import('../terminal/tools'),
+      import('../terminal/search'),
+    ]).then(([xterm, fitModule, linksModule, clipboard, highlights, toolsModule, searchModule]) => {
+      const { elements, localize, notify } = this.options;
+      const term = new xterm.Terminal({
+        // 语义高亮通过 xterm 的装饰 API 上色，原始文本和控制序列仍由 xterm 解析。
+        allowProposedApi: true,
+        convertEol: false,
+        cursorBlink: true,
+        cursorStyle: 'block',
+        fontFamily: 'Cascadia Code, SFMono-Regular, Consolas, Liberation Mono, monospace',
+        fontSize: this.fontSize,
+        lineHeight: 1.18,
+        letterSpacing: 0,
+        macOptionClickForcesSelection: true,
+        scrollback: 10_000,
+        tabStopWidth: 8,
+        theme: terminalTheme(),
+      });
+      const fitAddon = new fitModule.FitAddon();
+      term.loadAddon(fitAddon);
+      term.loadAddon(new linksModule.WebLinksAddon());
+      term.open(elements.terminal);
+      clipboard.installTerminalClipboard(term, {
+        localize,
+        notify,
+        canPaste: this.options.canPaste,
+        send: (data) => { this.options.send(data); },
+      });
+      const highlightScheme = highlights.attachTerminalHighlights(term, elements.highlight);
+      const tools = toolsModule.createTerminalTools({
+        send: this.options.send,
+        focusTerminal: () => term.focus(),
+        refitTerminal: () => this.fit(true),
+        localize,
+      });
+      const search = searchModule.createTerminalSearch({
+        terminal: term,
+        root: elements.search,
+        toggle: elements.searchToggle,
+        localize,
+        focusTerminal: () => term.focus(),
+      });
+      term.onData((data) => tools.handleTerminalData(data));
+      this.engine = { term, fitAddon, highlightScheme, tools, search };
+      const scheme = currentColorScheme();
+      term.options.theme = terminalTheme(scheme);
+      highlightScheme(scheme);
+      tools.setConnected(this.connected);
+      this.refreshLanguage();
+      const pending = this.pendingWrites;
+      this.pendingWrites = [];
+      this.pendingBytes = 0;
+      for (const data of pending) term.write(data);
+      this.fit(document.body.dataset.route === 'workspace');
+    }).catch(() => {
+      this.engineLoading = null;
+      this.options.notify(this.options.localize('终端组件加载失败，请刷新页面重试。', 'Failed to load the terminal component. Refresh and try again.'), true);
+    });
+    return this.engineLoading;
+  }
+
+  dimensions(): { cols: number; rows: number } {
+    return this.engine
+      ? { cols: this.engine.term.cols, rows: this.engine.term.rows }
+      : { cols: FALLBACK_COLS, rows: FALLBACK_ROWS };
+  }
+
   write(data: string | Uint8Array): void {
-    this.term.write(data);
+    if (this.engine) {
+      this.engine.term.write(data);
+      return;
+    }
+    this.pendingWrites.push(data);
+    this.pendingBytes += typeof data === 'string' ? data.length : data.byteLength;
+    while (this.pendingBytes > MAX_PENDING_OUTPUT && this.pendingWrites.length > 1) {
+      const removed = this.pendingWrites.shift()!;
+      this.pendingBytes -= typeof removed === 'string' ? removed.length : removed.byteLength;
+    }
   }
 
   focus(): void {
-    this.term.focus();
+    this.engine?.term.focus();
   }
 
   clear(): void {
-    this.term.clear();
+    if (this.engine) this.engine.term.clear();
+    else {
+      this.pendingWrites = [];
+      this.pendingBytes = 0;
+    }
   }
 
   resetForConnection(): void {
-    resetTerminalForConnection(this.term);
+    if (this.engine) resetTerminalForConnection(this.engine.term);
+    else {
+      // 新会话不应继承未加载终端前的旧输出；首次挂载时从空白终端开始。
+      this.pendingWrites = [];
+      this.pendingBytes = 0;
+    }
   }
 
   closeSearch(): void {
-    this.search.close(false);
+    this.engine?.search.close(false);
   }
 
   setConnected(connected: boolean): void {
-    this.tools.setConnected(connected);
+    this.connected = connected;
+    this.engine?.tools.setConnected(connected);
   }
 
   refreshLanguage(): void {
-    this.tools.refreshLanguage();
-    this.search.refreshLanguage();
+    this.engine?.tools.refreshLanguage();
+    this.engine?.search.refreshLanguage();
     this.updateFontControls();
   }
 
   applyTheme(): void {
+    if (!this.engine) return;
     const scheme = currentColorScheme();
-    this.term.options.theme = terminalTheme(scheme);
-    this.highlightScheme(scheme);
+    this.engine.term.options.theme = terminalTheme(scheme);
+    this.engine.highlightScheme(scheme);
   }
 
   fit(send = true): void {
+    if (!this.engine) {
+      if (document.body.dataset.route === 'workspace') {
+        void this.ensureLoaded().then(() => {
+          if (this.engine) this.fit(send);
+        });
+      }
+      return;
+    }
     cancelAnimationFrame(this.resizeFrame);
     this.resizeFrame = requestAnimationFrame(() => {
+      const engine = this.engine;
+      if (!engine) return;
       try {
-        this.fitAddon.fit();
+        engine.fitAddon.fit();
         // 握手完成前不能发 resize：此时服务端还没有会话，任何非 connect 消息都会被判成重复
         // 连接，进而把正在进行的握手一起掐断。进入终端必然会触发 ResizeObserver（布局变化），
         // 所以这个时序很容易命中；真实尺寸在 markReady 里补发一次。
-        this.options.onResize(this.term.cols, this.term.rows, send);
+        this.options.onResize(engine.term.cols, engine.term.rows, send);
       } catch {
         // The terminal can be temporarily dimensionless during a panel drawer transition.
       }
@@ -143,10 +220,10 @@ export class WorkspaceTerminal {
   private setFontSize(value: number): void {
     const size = clampTerminalFontSize(value);
     this.fontSize = size;
-    this.term.options.fontSize = size;
     saveTerminalFontSize(size);
+    if (this.engine) this.engine.term.options.fontSize = size;
     this.updateFontControls();
-    this.fit(true);
+    if (this.engine) this.fit(true);
   }
 
   private updateFontControls(): void {

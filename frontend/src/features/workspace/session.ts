@@ -89,7 +89,8 @@ export class SshSession {
         this.deps.terminal.closeSearch();
         this.deps.terminal.resetForConnection();
         this.fitTerminal(true);
-        const config = buildConnectionConfig(params, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
+        const { cols, rows } = this.deps.terminal.dimensions();
+        const config = buildConnectionConfig(params, cols, rows);
         ws.send(JSON.stringify(config));
         this.status.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
         this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输（自动重连）。', 'WebSocket established; opening SSH transport (auto-reconnect).'), 'transport');
@@ -220,8 +221,8 @@ export class SshSession {
     }
     const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data);
     if (this.socket !== activeSocket || generation !== this.connectGeneration) return;
-    if (this.decoder.encoding === 'utf-8') this.deps.terminal.term.write(bytes);
-    else this.deps.terminal.term.write(this.decoder.decode(bytes, { stream: true }));
+    if (this.decoder.encoding === 'utf-8') this.deps.terminal.write(bytes);
+    else this.deps.terminal.write(this.decoder.decode(bytes, { stream: true }));
   }
 
   sendTerminalData(data: string): boolean {
@@ -289,6 +290,7 @@ export class SshSession {
     const abortController = new AbortController();
     this.authorizationAbort = abortController;
     this.ui.terminalEmpty.hidden = true;
+    if (document.body.dataset.route !== 'files') await this.deps.terminal.ensureLoaded();
     this.deps.terminal.closeSearch();
     this.deps.terminal.resetForConnection();
     this.fitTerminal(false);
@@ -355,7 +357,8 @@ export class SshSession {
           return;
         }
         this.fitTerminal(false);
-        const config = buildConnectionConfig(connectionParams, this.deps.terminal.term.cols, this.deps.terminal.term.rows);
+        const { cols, rows } = this.deps.terminal.dimensions();
+        const config = buildConnectionConfig(connectionParams, cols, rows);
         activeSocket.send(JSON.stringify(config));
         this.status.updateConnectionStatus(localized('正在打开 TCP 连接...', 'Opening TCP connection...'));
         this.deps.chrome.event(bilingual('WebSocket 已建立，正在打开 SSH 传输。', 'WebSocket established; opening SSH transport.'), 'transport');

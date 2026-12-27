@@ -170,6 +170,20 @@ test('大目录虚拟化、首尾键盘导航与滚动选择', async ({ page }) 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test('独立文件页不加载终端引擎，打开终端后才装载', async ({ page }) => {
+  const xtermRequests: string[] = [];
+  page.on('request', (request) => {
+    if (/xterm/i.test(request.url())) xtermRequests.push(request.url());
+  });
+  await fileFixture(page);
+  await connectFiles(page);
+  await expect(page.locator('.files-list')).toContainText('README.md');
+  expect(xtermRequests).toEqual([]);
+  await page.locator('#files-terminal').click();
+  await expect(page.locator('#terminal-card')).toBeVisible();
+  await expect.poll(() => xtermRequests.length).toBeGreaterThan(0);
+});
+
 test('复用新建文件夹、重命名和删除协议', async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);

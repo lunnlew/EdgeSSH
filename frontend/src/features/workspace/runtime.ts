@@ -138,6 +138,8 @@ export function createWorkspaceRuntime(deps: WorkspaceRuntimeDeps): WorkspaceRun
     onResize: (cols, rows, send) => session.sendResize(cols, rows, send),
   });
 
+  if (document.body.dataset.route === 'workspace') void workspaceTerminal.ensureLoaded();
+
   const workspaceChrome = new WorkspaceChrome({
     panel: ui.panel,
     panelToggle: ui.panelToggle,

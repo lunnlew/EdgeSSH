@@ -196,7 +196,10 @@ async function initialize(): Promise<void> {
   }, {
     navigate,
     leaveWorkspace,
-    ensureWorkspace: async () => { await ensureRuntime(); },
+    ensureWorkspace: async () => {
+      const workspace = await ensureRuntime();
+      if (document.body.dataset.route === 'workspace') void workspace.workspaceTerminal.ensureLoaded();
+    },
     notify,
   });
   shell = appShell;
