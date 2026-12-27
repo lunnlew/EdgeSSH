@@ -4,12 +4,13 @@ import { FileBrowserController } from './list-controller';
 import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import { FileEditorSession } from './editor-session';
 import { FileTransferController } from './transfer-controller';
+import { FileActionController } from './actions';
 // 按主机记住路径的模块在连接成功后才按需加载，首屏不带这段逻辑。
 import type { StorageLike } from './paths';
 import {
-  normalizePath, joinPath, parseNewDirectoryPath, parentPath, isRecord,
+  normalizePath, joinPath, parentPath, isRecord,
   sizeExceedsLimit, parseSftpEntry,
-  type LocalizedText, type SFTPEntry, type JsonRecord, type NewDirectoryPath,
+  type LocalizedText, type SFTPEntry, type JsonRecord,
 } from './model';
 
 
@@ -151,6 +152,7 @@ export class FileManager {
   private readonly browser: FileBrowserController;
   private readonly editorSession: FileEditorSession;
   private readonly transfer: FileTransferController;
+  private readonly actions: FileActionController;
 
   private socket: WebSocket | null = null;
   private generation = 0;
@@ -245,6 +247,23 @@ export class FileManager {
       completeEditorSave: (mtime) => this.editorSession.completeSave(mtime),
       abortEditorSave: () => this.editorSession.handleTransferAborted(),
       handleEditorSaveError: (conflict, fromAutosave, serverMessage) => this.editorSession.handleSaveError(conflict, fromAutosave, serverMessage),
+    });
+    this.actions = new FileActionController({
+      localize: (copy) => this.localize(copy),
+      confirmAction: this.confirmAction,
+      promptAction: this.promptAction,
+      isReady: () => this.ready,
+      hasTransfer: () => this.hasTransfer(),
+      cwd: () => this.cwd,
+      generation: () => this.generation,
+      selectedEntry: () => this.browser.selectedEntry(),
+      createRequest: (operation, path) => this.createRequest(operation, path),
+      deletePending: (requestId) => { this.pending.delete(requestId); },
+      pendingOperation: (requestId) => this.pending.get(requestId),
+      send: (message) => this.send(message),
+      setStatus: (copy) => this.setStatus(copy),
+      showError: (message) => this.showError(message),
+      refresh: () => this.refresh(),
     });
     this.editorSession = new FileEditorSession({
       elements: { panel: this.elements.panel, error: this.elements.error },
@@ -605,10 +624,10 @@ export class FileManager {
     this.elements.download.addEventListener('click', () => this.transfer.downloadSelected(), { signal });
     this.elements.edit.addEventListener('click', () => this.editorSession.editSelected(), { signal });
     this.elements.progressCancel.addEventListener('click', () => this.transfer.cancelTransfer(), { signal });
-    this.elements.mkdir.addEventListener('click', () => void this.createDirectory(), { signal });
-    this.elements.rename.addEventListener('click', () => void this.renameSelected(), { signal });
-    this.elements.chmod.addEventListener('click', () => void this.chmodSelected(), { signal });
-    this.elements.delete.addEventListener('click', () => void this.deleteSelected(), { signal });
+    this.elements.mkdir.addEventListener('click', () => void this.actions.createDirectory(), { signal });
+    this.elements.rename.addEventListener('click', () => void this.actions.renameSelected(), { signal });
+    this.elements.chmod.addEventListener('click', () => void this.actions.chmodSelected(), { signal });
+    this.elements.delete.addEventListener('click', () => void this.actions.deleteSelected(), { signal });
     this.browser.bind(signal);
   }
 
@@ -690,10 +709,10 @@ export class FileManager {
       return;
     }
     if (type === 'sftp_mkdirp_result') {
-      if (!this.transfer.handleFolderMkdirpResult(message)) this.handleMutationResult(message);
+      if (!this.transfer.handleFolderMkdirpResult(message)) this.actions.handleMutationResult(message);
       return;
     }
-    if (type.endsWith('_result')) this.handleMutationResult(message);
+    if (type.endsWith('_result')) this.actions.handleMutationResult(message);
   }
 
   private handleReady(message: JsonRecord): void {
@@ -826,101 +845,6 @@ export class FileManager {
     } else {
       this.transfer.downloadSelected();
     }
-  }
-
-  private async createDirectory(): Promise<void> {
-    if (!this.ready || this.hasTransfer()) return;
-    const input = await this.promptAction(this.localize({
-      zh: '新文件夹路径（单级名称，或 a/b/c 多级路径；以 / 开头为绝对路径）',
-      en: 'New folder path (a name, nested a/b/c, or absolute /path)',
-    }), '');
-    if (input === null) return;
-    let target: NewDirectoryPath;
-    try {
-      target = parseNewDirectoryPath(this.cwd, input);
-    } catch {
-      this.showError(this.localize({
-        zh: '文件夹路径无效（不能为空、包含 .. 段或控制字符）。',
-        en: 'The folder path is invalid (empty, contains a ".." segment, or has control characters).',
-      }));
-      return;
-    }
-    const requestId = this.createRequest(target.recursive ? 'mkdirp' : 'mkdir', target.path);
-    this.send(target.recursive
-      ? { type: 'sftp_mkdirp', requestId, path: target.path }
-      : { type: 'sftp_mkdir', requestId, path: target.path });
-    this.setStatus({ zh: '正在新建文件夹…', en: 'Creating folder…' });
-  }
-
-  private async renameSelected(): Promise<void> {
-    const entry = this.browser.selectedEntry();
-    if (!this.ready || !entry || this.hasTransfer()) return;
-    const input = await this.promptAction(this.localize({ zh: '输入新名称', en: 'Enter a new name' }), entry.name);
-    if (input === null || input === entry.name) return;
-    let newPath: string;
-    try { newPath = joinPath(this.cwd, input); } catch {
-      this.showError(this.localize({ zh: '文件名无效。', en: 'The file name is invalid.' }));
-      return;
-    }
-    const oldPath = joinPath(this.cwd, entry.name);
-    const requestId = this.createRequest('rename', oldPath);
-    this.send({ type: 'sftp_rename', requestId, oldPath, newPath });
-    this.setStatus({ zh: '正在重命名…', en: 'Renaming…' });
-  }
-
-  private async deleteSelected(): Promise<void> {
-    const entry = this.browser.selectedEntry();
-    if (!this.ready || !entry || this.hasTransfer()) return;
-    const directory = entry.type === 'directory';
-    const confirmed = await this.confirmAction(directory ? this.localize({
-      zh: `确定要删除目录“${entry.name}”及其中的所有内容吗？此操作无法撤销。`,
-      en: `Delete the folder “${entry.name}” and everything inside it? This cannot be undone.`,
-    }) : this.localize({
-      zh: `确定要删除“${entry.name}”吗？此操作无法撤销。`,
-      en: `Delete “${entry.name}”? This cannot be undone.`,
-    }));
-    if (!confirmed) return;
-    const path = joinPath(this.cwd, entry.name);
-    const operation = directory ? 'rmtree' : 'delete';
-    const requestId = this.createRequest(operation, path);
-    this.send(directory
-      ? { type: 'sftp_rmtree', requestId, path }
-      : { type: 'sftp_delete', requestId, path });
-    this.setStatus({ zh: '正在删除…', en: 'Deleting…' });
-  }
-
-  private async chmodSelected(): Promise<void> {
-    const entry = this.browser.selectedEntry();
-    if (!this.ready || !entry || this.hasTransfer() || (entry.type !== 'file' && entry.type !== 'directory')) return;
-    const raw = typeof entry.permissionsRaw === 'number'
-      ? entry.permissionsRaw & 0o7777
-      : typeof entry.permissionsRaw === 'string' && /^\d+$/.test(entry.permissionsRaw)
-        ? Number(entry.permissionsRaw) & 0o7777
-        : 0o644;
-    const input = await this.promptAction(this.localize({
-      zh: `输入“${entry.name}”的新权限（八进制，例如 644 或 755）`,
-      en: `Enter the new permissions for “${entry.name}” (octal, e.g. 644 or 755)`,
-    }), raw.toString(8).padStart(3, '0'));
-    if (input === null) return;
-    const trimmed = input.trim();
-    if (!/^[0-7]{3,4}$/.test(trimmed) || Number.parseInt(trimmed, 8) > 0o7777) {
-      this.showError(this.localize({ zh: '权限必须是 3 到 4 位八进制数（000–7777）。', en: 'Permissions must be a 3–4 digit octal mode (000–7777).' }));
-      return;
-    }
-    const mode = Number.parseInt(trimmed, 8);
-    const path = joinPath(this.cwd, entry.name);
-    const requestId = this.createRequest('chmod', path);
-    this.send({ type: 'sftp_chmod', requestId, path, mode });
-    this.setStatus({ zh: '正在修改权限…', en: 'Updating permissions…' });
-  }
-
-  private handleMutationResult(message: JsonRecord): void {
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    const pending = this.pending.get(requestId);
-    if (!pending || pending.generation !== this.generation || !['mkdir', 'mkdirp', 'rename', 'delete', 'rmdir', 'rmtree', 'chmod'].includes(pending.operation)) return;
-    this.pending.delete(requestId);
-    this.setStatus({ zh: '操作完成', en: 'Operation completed' });
-    this.refresh();
   }
 
   private async handleBinary(data: Exclude<SocketData, string>, generation: number): Promise<void> {
