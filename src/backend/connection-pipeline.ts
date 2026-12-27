@@ -1,0 +1,259 @@
+import { connect } from 'cloudflare:sockets';
+import {
+  MAX_JUMP_HOPS,
+  type Env,
+  type JumpConnectionConfig,
+  type SSHByteStream,
+  type SSHConnectionConfig,
+  type SSHSessionHooks,
+} from '../types';
+import { assertPublicTarget, isInternalTarget, isMeshAddress, toSocketHostname } from './security';
+import { SSHSession } from './session';
+import type { AuxiliaryAttachRegistry } from './attach-registry';
+import type { MainAttachment } from './attachment-routes';
+import { SSHAuthDefectError } from '../ssh/client';
+import type { JumpPromptController } from './jump-prompts';
+import { readKeychainKey } from '../accounts/keychain';
+import { APIError } from '../accounts/http';
+import type { ForwardChannel } from '../forwarding/channel';
+
+export interface PendingConnection {
+  cancelled: boolean;
+  socket?: Socket;
+  closedSockets: WeakSet<Socket>;
+}
+
+export interface ConnectionPipelineHost {
+  env: Env;
+  state: DurableObjectState;
+  sessions: Map<WebSocket, SSHSession>;
+  jumpSessions: Map<WebSocket, SSHSession[]>;
+  jumpPrompts: JumpPromptController;
+  pendingConnections: Map<WebSocket, PendingConnection>;
+  sftpAttachments: AuxiliaryAttachRegistry;
+  processAttachments: AuxiliaryAttachRegistry;
+}
+
+/** 把跳板机的 direct-tcpip 通道包装成目标 SSH 的双向字节流。 */
+class ChannelByteStream implements SSHByteStream {
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<Uint8Array>;
+  private readonly forward: ForwardChannel;
+
+  constructor(forward: ForwardChannel) {
+    this.forward = forward;
+    this.readable = forward.readable;
+    this.writable = new WritableStream<Uint8Array>({
+      write: async (chunk) => forward.write(chunk),
+    });
+  }
+
+  close(): void {
+    void this.forward.close().catch(() => undefined);
+  }
+}
+
+export function closePendingSocket(pending: PendingConnection, socket = pending.socket): void {
+  if (!socket || pending.closedSockets.has(socket)) return;
+  pending.closedSockets.add(socket);
+  if (pending.socket === socket) pending.socket = undefined;
+  try { void socket.close().catch(() => undefined); } catch { /* already closed */ }
+}
+
+/**
+ * SSH 连接建立流水线：凭据解析、跳板机校验与串接、SSRF 校验后的 TCP 连接及聚焦目标会话注册。
+ * 所有异步步骤之间通过 `assertActive` 确认连接尝试未被取消或替换。
+ */
+export class ConnectionPipeline {
+  private readonly host: ConnectionPipelineHost;
+
+  constructor(host: ConnectionPipelineHost) {
+    this.host = host;
+  }
+
+  async establish(ws: WebSocket, config: SSHConnectionConfig, pending: PendingConnection): Promise<void> {
+    const host = this.host;
+    if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+    const jumpChain = this.jumpChain(config.jump);
+    if (jumpChain.length > MAX_JUMP_HOPS) throw new Error(`Too many jump hosts (max ${MAX_JUMP_HOPS})`);
+    const keychainTargets = [config, ...jumpChain];
+    if (keychainTargets.some((target) => target.keychainId)) {
+      const accountId = await host.state.storage.get<string>('account-id');
+      // 使用票据绑定的工作区取密钥，浏览器只发送引用，不能指定其他账户。
+      // 各跳凭据独立读取，并行执行以缩短首包延迟。
+      await Promise.all(keychainTargets
+        .filter((target) => target.keychainId)
+        .map((target) => this.resolveKeychain(target, accountId!)));
+      this.assertActive(ws, pending);
+    }
+    const jump = jumpChain[0];
+    if (jump) {
+      if (!isInternalTarget(config.host)) throw new Error('Jump host requires a private internal target');
+      if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+      for (let index = 0; index < jumpChain.length; index++) {
+        const hop = jumpChain[index];
+        if (hop.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+        if (index === 0) {
+          if (isInternalTarget(hop.host) || isMeshAddress(hop.host)) throw new Error('The first jump host must be a public address');
+        } else if (!isInternalTarget(hop.host) || isMeshAddress(hop.host)) {
+          throw new Error('Nested jump hosts must be private internal targets');
+        }
+      }
+    }
+    const viaMesh = Boolean(host.env.MESH) && isMeshAddress(config.host);
+    const [targetAddresses, jumpAddresses] = await Promise.all([
+      viaMesh ? Promise.resolve([config.host]) : jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
+      jump ? assertPublicTarget(jump.host) : Promise.resolve([] as string[]),
+    ]);
+    this.assertActive(ws, pending);
+    this.sendStatus(ws, 'tcp_connecting', jump
+      ? `Connecting to jump${jumpChain.length > 1 ? ` 1/${jumpChain.length}` : ''} ${toSocketHostname(jump.host)}:${jump.port} → ${config.host}:${config.port}`
+      : `Connecting to ${toSocketHostname(config.host)}:${config.port}`);
+
+    // Connect to the exact address that passed SSRF validation. Keeping the
+    // original hostname only for host-key pinning prevents DNS rebinding.
+    let socket: SSHByteStream;
+    if (jump) {
+      const jumpSocket = await this.openVerifiedAddress(jumpAddresses, jump.port, pending);
+      this.assertActive(ws, pending, jumpSocket);
+      const jumpSessions: SSHSession[] = [];
+      let stream: SSHByteStream = jumpSocket;
+      for (let index = 0; index < jumpChain.length; index++) {
+        const hop = jumpChain[index];
+        const hopIndex = index + 1;
+        const jumpConfig: SSHConnectionConfig = {
+          type: 'connect', host: hop.host, port: hop.port,
+          username: hop.username, authMethod: hop.authMethod,
+          ...(hop.password !== undefined ? { password: hop.password } : {}),
+          ...(hop.privateKey !== undefined ? { privateKey: hop.privateKey } : {}),
+          ...(hop.certificate !== undefined ? { certificate: hop.certificate } : {}),
+          ...(hop.keyPassphrase !== undefined ? { keyPassphrase: hop.keyPassphrase } : {}),
+          expectedFingerprint: hop.expectedFingerprint,
+          ...(hop.hostCaKey !== undefined ? { hostCaKey: hop.hostCaKey } : {}),
+          cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
+        };
+        const jumpHooks: SSHSessionHooks = {
+          label: 'jump',
+          hopIndex,
+          status: (event, message) => this.sendStatus(ws, event, message, 'jump', hopIndex),
+          confirmHostKey: (fingerprint, keyType, expectedFingerprint) =>
+            host.jumpPrompts.confirmHostKey(ws, fingerprint, keyType, expectedFingerprint, hopIndex),
+          promptKeyboardInteractive: (challenge) => host.jumpPrompts.promptKeyboardInteractive(ws, challenge, hopIndex),
+        };
+        const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks);
+        jumpSessions.push(jumpSession);
+        host.jumpSessions.set(ws, jumpSessions);
+        await jumpSession.start();
+        await jumpSession.ready;
+        this.assertActive(ws, pending, jumpSocket);
+        const next = jumpChain[index + 1] ?? config;
+        const forward = await jumpSession.openForward(next.port, next.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+        this.assertActive(ws, pending, jumpSocket);
+        this.sendStatus(ws, 'forward_opened',
+          jumpChain.length > 1
+            ? `Jump ${hopIndex}/${jumpChain.length} tunnel opened to ${next.host}:${next.port}`
+            : `Jump tunnel opened to ${next.host}:${next.port}`,
+          'jump', hopIndex);
+        stream = new ChannelByteStream(forward);
+      }
+      pending.socket = undefined;
+      socket = stream;
+    } else {
+      socket = await this.openVerifiedAddress(targetAddresses, config.port, pending, viaMesh);
+      this.assertActive(ws, pending, socket as Socket);
+    }
+    const { jump: _jump, ...targetConfig } = config;
+    const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined);
+    const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
+    if (sftpAttachUrl) ssh.setSFTPAttachUrl(sftpAttachUrl);
+    const processAttachUrl = host.processAttachments.bindSession(ws, ssh);
+    if (processAttachUrl) ssh.setProcessAttachUrl(processAttachUrl);
+    host.sessions.set(ws, ssh);
+    host.pendingConnections.delete(ws);
+    pending.socket = undefined;
+    ws.serializeAttachment({ role: 'main', phase: 'connected' } satisfies MainAttachment);
+    await ssh.start();
+  }
+
+  private jumpChain(jump?: JumpConnectionConfig): JumpConnectionConfig[] {
+    const chain: JumpConnectionConfig[] = [];
+    for (let hop = jump; hop; hop = hop.jump) chain.push(hop);
+    return chain;
+  }
+
+  private async resolveKeychain(
+    config: { keychainId?: string; privateKey?: string; certificate?: string; keyPassphrase?: string },
+    accountId: string,
+  ): Promise<void> {
+    if (!config.keychainId) return;
+    try {
+      const entry = await readKeychainKey(this.host.env, accountId, config.keychainId);
+      config.privateKey = entry.privateKey;
+      // 密钥链里存的口令与证书作为缺省值，连接消息里显式带的值优先。
+      if (!config.keyPassphrase && entry.passphrase) config.keyPassphrase = entry.passphrase;
+      if (!config.certificate && entry.certificate) config.certificate = entry.certificate;
+    } catch (error) {
+      if (error instanceof APIError && error.status === 404) throw new SSHAuthDefectError('密钥不存在，请重新选择密钥链。');
+      throw new Error('密钥链读取失败，请稍后重试。');
+    }
+  }
+
+  private sendStatus(ws: WebSocket, event: string, message: string, hop?: 'jump' | 'target', hopIndex?: number): void {
+    try { ws.send(JSON.stringify({ type: 'status', event, message, ...(hop ? { hop } : {}), ...(hopIndex ? { hopIndex } : {}) })); } catch { /* already closed */ }
+  }
+
+  private connectTimeout(): number {
+    const configured = Number(this.host.env.CONNECT_TIMEOUT_MS ?? 10_000);
+    return Number.isFinite(configured) ? Math.min(30_000, Math.max(2_000, Math.floor(configured))) : 10_000;
+  }
+
+  private async openVerifiedAddress(addresses: string[], port: number, pending: PendingConnection, viaMesh = false): Promise<Socket> {
+    let lastError: unknown = new Error('No verified target address is available');
+    for (const address of addresses) {
+      if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+      if (viaMesh) {
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const socket = await Promise.race([
+            this.host.env.MESH!.connect(`${address}:${port}`),
+            new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TCP connection timed out')), this.connectTimeout()); }),
+          ]);
+          pending.socket = socket;
+          if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+          return socket;
+        } catch (error) {
+          lastError = error;
+          closePendingSocket(pending);
+          if (pending.cancelled) throw error;
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+        continue;
+      }
+      const socket = connect({ hostname: toSocketHostname(address), port }, { secureTransport: 'off', allowHalfOpen: false });
+      pending.socket = socket;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          socket.opened,
+          new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TCP connection timed out')), this.connectTimeout()); }),
+        ]);
+        if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+        return socket;
+      } catch (error) {
+        lastError = error;
+        closePendingSocket(pending, socket);
+        if (pending.cancelled) throw error;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+    }
+    throw lastError;
+  }
+
+  private assertActive(ws: WebSocket, pending: PendingConnection, socket?: Socket): void {
+    if (!pending.cancelled && this.host.pendingConnections.get(ws) === pending && ws.readyState === WebSocket.OPEN) return;
+    if (socket) closePendingSocket(pending, socket);
+    throw new Error('SSH connection attempt was cancelled');
+  }
+}

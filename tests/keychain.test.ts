@@ -17,7 +17,7 @@ const bundle = await build({
   resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts' },
   plugins: [{ name: 'no-real-sockets', setup(build) {
     build.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({ path: 'sockets', namespace: 'test' }));
-    build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: 'export function connect() { throw Error("Real sockets forbidden"); }' }));
+    build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: 'export function connect(...args) { const stub = globalThis.__EDGESSH_TEST_CONNECT__; if (!stub) throw Error("Real sockets forbidden"); return stub(...args); }' }));
   } }], bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const { keychainRoute, readKeychainKey, generatePrivateKey, hostsRoute, parseConnectMessage, SSHAuth, SSHSessionDO, SSHSession } =
@@ -239,7 +239,9 @@ test('DO 只按票据工作区解密密钥并交给既有 SSH 会话', async (co
     const state = { getWebSockets: () => [], storage: { get: async () => owner } };
     const object = new SSHSessionDO(state, f.env);
     let connected = false;
-    object.openVerifiedAddress = async () => { connected = true; return {}; };
+    const previousConnect = (globalThis as any).__EDGESSH_TEST_CONNECT__;
+    (globalThis as any).__EDGESSH_TEST_CONNECT__ = () => { connected = true; return { opened: Promise.resolve(), close: async () => undefined }; };
+    context.after(() => { (globalThis as any).__EDGESSH_TEST_CONNECT__ = previousConnect; });
     const messages: any[] = [];
     const ws = { readyState: WebSocket.OPEN, deserializeAttachment: () => ({ role: 'main', phase: 'waiting' }), serializeAttachment: () => {}, send: (message: string) => messages.push(JSON.parse(message)), close: () => {} };
     await object.webSocketMessage(ws, JSON.stringify({ type: 'connect', host: '8.8.8.8', port: 22, username: 'root', authMethod: 'publickey', keychainId: key.id }));
@@ -273,10 +275,12 @@ test('DO 按顺序建立多跳跳板机会话并逐跳标记 hopIndex', async (c
   });
   const object = new SSHSessionDO({ getWebSockets: () => [], storage: { get: async () => 'owner' } }, f.env);
   const verified: { addresses: string[]; port: number }[] = [];
-  object.openVerifiedAddress = async (addresses: string[], port: number) => {
-    verified.push({ addresses, port });
-    return {} as any;
+  const previousConnect = (globalThis as any).__EDGESSH_TEST_CONNECT__;
+  (globalThis as any).__EDGESSH_TEST_CONNECT__ = (options: { hostname: string; port: number }) => {
+    verified.push({ addresses: [options.hostname], port: options.port });
+    return { opened: Promise.resolve(), close: async () => undefined };
   };
+  context.after(() => { (globalThis as any).__EDGESSH_TEST_CONNECT__ = previousConnect; });
   const messages: any[] = [];
   const ws = {
     readyState: WebSocket.OPEN, deserializeAttachment: () => ({ role: 'main', phase: 'waiting' }),
@@ -545,7 +549,9 @@ test('DO 解析密钥链时补齐证书并交给 SSH 会话', async (context) =>
   SSHSession.prototype.start = async function() { configs.push(this.config); };
   context.after(() => { SSHSession.prototype.start = originalStart; });
   const object = new SSHSessionDO({ getWebSockets: () => [], storage: { get: async () => 'owner' } }, f.env);
-  object.openVerifiedAddress = async () => ({});
+  const previousConnect = (globalThis as any).__EDGESSH_TEST_CONNECT__;
+  (globalThis as any).__EDGESSH_TEST_CONNECT__ = () => ({ opened: Promise.resolve(), close: async () => undefined });
+  context.after(() => { (globalThis as any).__EDGESSH_TEST_CONNECT__ = previousConnect; });
   const messages: any[] = [];
   const ws = { readyState: WebSocket.OPEN, deserializeAttachment: () => ({ role: 'main', phase: 'waiting' }), serializeAttachment: () => {}, send: (message: string) => messages.push(JSON.parse(message)), close: () => {} };
   await object.webSocketMessage(ws, JSON.stringify({ type: 'connect', host: '8.8.8.8', port: 22, username: 'root', authMethod: 'publickey', keychainId: key.id }));
