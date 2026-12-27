@@ -93,7 +93,7 @@ SSHSession（src/backend/session.ts）
 - `session.ts`：SSH 会话状态机（WebSocket、票据授权、重连、终端输入输出、状态与计时器）；状态标签、连接按钮、子标题、链接加载态与文件页同步的 UI 呈现拆在 `session-status-view.ts`；控制消息分发、交互验证/主机密钥提示、连接参数与重连工厂分别拆在 `session-messages.ts`、`session-prompts.ts`、`session-connection.ts`，自动重连管理器生命周期与日志事件分发拆在 `session-reconnect.ts`，会话票据申请拆在 `session-ticket.ts`，在线时长计时与周期 ping 拆在 `session-timers.ts`，共享类型与依赖契约位于 `session-types.ts`。
 - `connection-form.ts`：连接表单状态、凭据隔离、密钥文件与表单事件绑定；表单字段校验拆在 `connection-validation.ts`，连接历史的凭据回填/保存/删除/指纹与系统信息持久化拆在 `connection-history.ts`，历史卡片渲染拆在 `connection-history-view.ts`，元素与依赖契约位于 `connection-form-types.ts`。
 - `connection-link.ts`：连接链接的安全预填参数读取与 `/workspace` 链接生成；不读取凭据、命令或自动连接参数。
-- `terminal-ui.ts`、`network-metrics.ts`、`chrome.ts`、`theme.ts`：终端装配、网络速率、工作台页签/事件流与明暗配色；`terminal-ui.ts` 只在首次需要终端时动态导入 xterm、附加组件与 `features/terminal/` 控制器，并负责未加载期间的输出缓冲、主题/字号/连接状态同步，终端细项位于 `features/terminal/`；其中搜索控制器 `search.ts` 进一步把 `@xterm/addon-search` 推迟到首次打开搜索面板时再加载，右键菜单与剪贴板读写位于 `clipboard.ts`，复制/剪切/粘贴快捷键、原生 paste 事件与 Clipboard API 回退协调拆在 `clipboard-shortcuts.ts`。
+- `terminal-ui.ts`、`network-metrics.ts`、`chrome.ts`、`theme.ts`：终端装配、网络速率、工作台页签/事件流与明暗配色；`terminal-ui.ts` 只在首次需要终端时动态导入 xterm、xterm 样式表、附加组件与 `features/terminal/` 控制器，并负责未加载期间的输出缓冲、主题/字号/连接状态同步，终端细项位于 `features/terminal/`；其中搜索控制器 `search.ts` 进一步把 `@xterm/addon-search` 推迟到首次打开搜索面板时再加载，右键菜单与剪贴板读写位于 `clipboard.ts`，复制/剪切/粘贴快捷键、原生 paste 事件与 Clipboard API 回退协调拆在 `clipboard-shortcuts.ts`。
 - `view.ts`、`elements.ts`：工作台视图模板字符串与元素索引；模板在入口装配阶段挂载到 `#app` 后再收集元素。
 - `connection-types.ts`、`ui-state.ts`、`ws-reconnect.ts`：连接状态类型、面板控件状态解析与 WebSocket 重连管理。
 - `features/keychain/select.ts`：密钥下拉填充的轻量共享工具，避免连接表单与主机编辑静态引入密钥链页面模块。

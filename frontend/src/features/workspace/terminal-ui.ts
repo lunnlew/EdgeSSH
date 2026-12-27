@@ -64,13 +64,14 @@ export class WorkspaceTerminal {
     if (this.engineLoading) return this.engineLoading;
     this.engineLoading = Promise.all([
       import('@xterm/xterm'),
+      import('@xterm/xterm/css/xterm.css'),
       import('@xterm/addon-fit'),
       import('@xterm/addon-web-links'),
       import('../terminal/clipboard'),
       import('../terminal/highlights'),
       import('../terminal/tools'),
       import('../terminal/search'),
-    ]).then(([xterm, fitModule, linksModule, clipboard, highlights, toolsModule, searchModule]) => {
+    ]).then(([xterm, _xtermCss, fitModule, linksModule, clipboard, highlights, toolsModule, searchModule]) => {
       const { elements, localize, notify } = this.options;
       const term = new xterm.Terminal({
         // 语义高亮通过 xterm 的装饰 API 上色，原始文本和控制序列仍由 xterm 解析。
