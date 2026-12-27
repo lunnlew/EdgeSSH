@@ -5,11 +5,10 @@ import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import { FileEditorSession } from './editor-session';
 import { FileTransferController } from './transfer-controller';
 import { FileActionController } from './actions';
-// 按主机记住路径的模块在连接成功后才按需加载，首屏不带这段逻辑。
-import type { StorageLike } from './paths';
+import { FileDirectoryController, type CwdChangeListener } from './directory-controller';
 import {
-  normalizePath, joinPath, parentPath, isRecord,
-  sizeExceedsLimit, parseSftpEntry,
+  normalizePath, joinPath, isRecord,
+  sizeExceedsLimit,
   type LocalizedText, type SFTPEntry, type JsonRecord,
 } from './model';
 
@@ -53,20 +52,7 @@ export interface FileManagerOptions {
   onStatus?: (message: string) => void;
 }
 
-/** Listener invoked whenever the FileManager's current working directory changes. */
-export type CwdChangeListener = (cwd: string) => void;
-
-interface DirectoryListing {
-  path: string;
-  entries: SFTPEntry[];
-  isTruncated: boolean;
-}
-
-/** 短时复用的目录结果：面板列表与目录树共享同一次 sftp_list。 */
-const DIRECTORY_CACHE_TTL_MS = 10_000;
-const DIRECTORY_CACHE_LIMIT = 64;
-
-interface PendingRequest {
+export interface PendingRequest {
   generation: number;
   operation: string;
   path: string;
@@ -77,7 +63,6 @@ interface PendingRequest {
 }
 
 type SocketData = string | ArrayBuffer | ArrayBufferView | Blob;
-type FilePathsModule = typeof import('./paths');
 
 const DISCONNECTED: LocalizedText = {
   zh: '连接 SSH 后即可管理文件',
@@ -132,15 +117,6 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
   };
 }
 
-/** localStorage 在隐私模式 / 被禁用时可能直接抛错，这里统一降级为「不记录」。 */
-function resolvePathStorage(): Pick<StorageLike, 'getItem' | 'setItem'> | null {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 export class FileManager {
   private readonly elements: FileManagerElements;
   private readonly getLanguage: () => string;
@@ -153,30 +129,13 @@ export class FileManager {
   private readonly editorSession: FileEditorSession;
   private readonly transfer: FileTransferController;
   private readonly actions: FileActionController;
+  private readonly directory: FileDirectoryController;
 
   private socket: WebSocket | null = null;
   private generation = 0;
   private requestSequence = 0;
   private ready = false;
-  private cwd = '/';
-  private homePath = '/';
-  private history = ['/'];
-  private historyIndex = 0;
-  /** 用户主动切目录/刷新的序号；迟到的「恢复上次目录」不能覆盖它之后的操作。 */
-  private navigationRevision = 0;
   private pending = new Map<string, PendingRequest>();
-  private activeListRequest: string | null = null;
-  /** 按目录缓存最近列表，供面板导航、目录树展开与祖先预取共享。 */
-  private readonly directoryCache = new Map<string, { listing: DirectoryListing; fetchedAt: number }>();
-  private readonly directoryFetches = new Map<string, Promise<DirectoryListing>>();
-  private directoryCacheRevision = 0;
-  /** 当前主机 id；临时连接没有 id，不写 localStorage。 */
-  private hostId: string | null = null;
-  private readonly pathStorage: Pick<StorageLike, 'getItem' | 'setItem'> | null;
-  private paths: FilePathsModule | null = null;
-  private pathsLoading: Promise<FilePathsModule | null> | null = null;
-  /** 恢复上次目录失败后，等回落列表返回时展示的提示。 */
-  private listNotice: LocalizedText | null = null;
   private messageQueue: Promise<void> = Promise.resolve();
   private statusCopy: LocalizedText = DISCONNECTED;
   /** Auto-reconnect state: true while the SSH session is alive and we want a file channel. */
@@ -187,14 +146,6 @@ export class FileManager {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /** Current reconnect attempt count (0 = no attempt). */
   private reconnectAttempts = 0;
-  /** Pending tree-view directory fetch promises, keyed by `tree-` prefixed requestId. */
-  private treeLists = new Map<string, {
-    resolve: (value: { path: string; entries: SFTPEntry[]; isTruncated: boolean }) => void;
-    reject: (error: Error) => void;
-    generation: number;
-  }>();
-  /** Registered cwd-change listeners, notified on every successful cwd mutation. */
-  private cwdListeners = new Set<CwdChangeListener>();
 
   constructor(options: FileManagerOptions) {
     this.elements = options.elements;
@@ -203,7 +154,6 @@ export class FileManager {
     this.promptAction = options.prompt ?? ((message, value) => window.prompt(message, value));
     this.onError = options.onError;
     this.onStatus = options.onStatus;
-    this.pathStorage = resolvePathStorage();
     this.browser = new FileBrowserController({
       elements: this.elements,
       getLanguage: () => this.getLanguage(),
@@ -213,26 +163,53 @@ export class FileManager {
       updateControls: () => this.updateControls(),
       activate: (entry) => this.activateEntry(entry),
     });
+    this.directory = new FileDirectoryController({
+      elements: {
+        path: this.elements.path,
+        loading: this.elements.loading,
+        empty: this.elements.empty,
+        error: this.elements.error,
+      },
+      localize: (copy) => this.localize(copy),
+      isChinese: () => this.isChinese(),
+      isReady: () => this.ready,
+      isSocketOpen: () => this.isSocketOpen(),
+      generation: () => this.generation,
+      createRequest: (operation, path, extra) => this.createRequest(operation, path, extra),
+      getPending: (requestId) => this.pending.get(requestId),
+      isPending: (requestId, pending) => this.pending.get(requestId) === pending,
+      deletePending: (requestId) => { this.pending.delete(requestId); },
+      allocateTreeRequestId: () => `tree-${this.generation}-${++this.requestSequence}`,
+      send: (message) => this.send(message),
+      reportServerError: (message) => this.handleServerError(message),
+      confirmDiscard: () => this.editorSession.confirmDiscard(),
+      cancelOpenEditorRequest: () => this.editorSession.cancelOpenRequest(),
+      sortedEntries: (entries) => this.browser.sortedEntries(entries),
+      applyListing: (entries, isTruncated, directoryChanged) => this.browser.applyListing(entries, isTruncated, directoryChanged),
+      setStatus: (copy) => this.setStatus(copy),
+      showError: (message) => this.showError(message),
+      updateControls: () => this.updateControls(),
+    });
     this.transfer = new FileTransferController({
       localize: (copy) => this.localize(copy),
       confirmAction: this.confirmAction,
       isReady: () => this.ready,
       isSocketOpen: () => this.isSocketOpen(),
       generation: () => this.generation,
-      cwd: () => this.cwd,
+      cwd: () => this.directory.cwd,
       hasEditorActivity: () => this.editorSession.hasPendingActivity(),
       selectedEntry: () => this.browser.selectedEntry(),
-      findListedEntry: (path) => this.browser.entries.find((entry) => joinPath(this.cwd, entry.name) === path) ?? null,
+      findListedEntry: (path) => this.browser.entries.find((entry) => joinPath(this.directory.cwd, entry.name) === path) ?? null,
       updateListedEntry: (path, size, mtime) => {
-        const entry = this.browser.entries.find((item) => joinPath(this.cwd, item.name) === path);
+        const entry = this.browser.entries.find((item) => joinPath(this.directory.cwd, item.name) === path);
         if (!entry) return;
         entry.size = size;
         if (mtime !== null) entry.mtime = mtime;
         this.browser.render();
       },
-      refresh: () => this.refresh(),
-      setListNotice: (copy) => { this.listNotice = copy; },
-      hasActiveListRequest: () => this.activeListRequest !== null,
+      refresh: () => this.directory.refresh(),
+      setListNotice: (copy) => this.directory.setListNotice(copy),
+      hasActiveListRequest: () => this.directory.hasActiveListRequest(),
       createRequest: (operation, path) => this.createRequest(operation, path),
       deletePending: (requestId) => { this.pending.delete(requestId); },
       send: (message) => this.send(message),
@@ -254,7 +231,7 @@ export class FileManager {
       promptAction: this.promptAction,
       isReady: () => this.ready,
       hasTransfer: () => this.hasTransfer(),
-      cwd: () => this.cwd,
+      cwd: () => this.directory.cwd,
       generation: () => this.generation,
       selectedEntry: () => this.browser.selectedEntry(),
       createRequest: (operation, path) => this.createRequest(operation, path),
@@ -263,7 +240,7 @@ export class FileManager {
       send: (message) => this.send(message),
       setStatus: (copy) => this.setStatus(copy),
       showError: (message) => this.showError(message),
-      refresh: () => this.refresh(),
+      refresh: () => this.directory.refresh(),
     });
     this.editorSession = new FileEditorSession({
       elements: { panel: this.elements.panel, error: this.elements.error },
@@ -272,7 +249,7 @@ export class FileManager {
       isReady: () => this.ready,
       isSocketOpen: () => this.isSocketOpen(),
       generation: () => this.generation,
-      cwd: () => this.cwd,
+      cwd: () => this.directory.cwd,
       hasTransfer: () => this.hasTransfer(),
       selectedEntry: () => this.browser.selectedEntry(),
       createRequest: (operation, path) => this.createRequest(operation, path),
@@ -349,9 +326,7 @@ export class FileManager {
       if (!keepTransfers) this.transfer.abort(false);
       this.pending.clear();
       this.editorSession.resetRequests();
-      this.activeListRequest = null;
-      this.clearDirectoryCache();
-      this.rejectTreeLists(new Error('SFTP connection closed'));
+      this.directory.handleConnectionLost();
       if (event.code !== 1000 && event.code !== 1005 && this.wantConnection) {
         // Unexpected drop. Auto-reconnect unless the user intentionally tore the session down.
         this.scheduleReconnect();
@@ -391,10 +366,8 @@ export class FileManager {
     this.socket = null;
     this.ready = false;
     this.pending.clear();
-    this.activeListRequest = null;
     this.browser.cancelPending();
-    this.clearDirectoryCache();
-    this.rejectTreeLists(new Error('SFTP session reset'));
+    this.directory.resetPendingRequests();
     this.transfer.onConnectionReset(preserveTransfer);
     if (socket) {
       if (socket.readyState === WebSocket.OPEN) {
@@ -403,10 +376,7 @@ export class FileManager {
       }
       if (socket.readyState < WebSocket.CLOSING) socket.close(1000, 'SFTP client reset');
     }
-    this.cwd = '/';
-    this.homePath = '/';
-    this.history = ['/'];
-    this.historyIndex = 0;
+    this.directory.resetLocation();
     this.editorSession.resetRequests();
     if (preserveEditor) this.editorSession.cancelAutosave();
     else this.editorSession.close();
@@ -415,56 +385,13 @@ export class FileManager {
 
   destroy(): void {
     this.reset();
-    this.cwdListeners.clear();
+    this.directory.clearListeners();
     this.bindings.abort();
   }
 
-  list(path = this.cwd): string | null {
-    this.navigationRevision++;
-    return this.requestList(path, 'push');
-  }
-
+  /** 供文件树等外部导航入口使用。 */
   navigate(path: string): void {
-    let normalized: string;
-    try {
-      normalized = normalizePath(path);
-    } catch {
-      this.showError(this.localize({ zh: '请输入有效的绝对路径。', en: 'Enter a valid absolute path.' }));
-      return;
-    }
-    void this.navigateGuarded(normalized, 'push');
-  }
-
-  back(): void {
-    if (!this.ready || this.historyIndex <= 0) return;
-    void this.navigateGuarded(this.history[this.historyIndex - 1], 'index', this.historyIndex - 1);
-  }
-
-  up(): void {
-    if (this.ready) void this.navigateGuarded(parentPath(this.cwd), 'push');
-  }
-
-  home(): void {
-    if (this.ready) void this.navigateGuarded(this.homePath, 'push');
-  }
-
-  /** 切目录前先确认编辑器里的未保存改动。 */
-  private async navigateGuarded(
-    path: string,
-    historyMode: PendingRequest['historyMode'],
-    historyIndex?: number,
-  ): Promise<void> {
-    this.navigationRevision++;
-    if (!(await this.editorSession.confirmDiscard())) return;
-    if (!this.ready) return;
-    this.requestList(path, historyMode, historyIndex);
-  }
-
-  refresh(): void {
-    if (!this.ready) return;
-    this.navigationRevision++;
-    this.clearDirectoryCache();
-    this.requestList(this.cwd, 'none');
+    this.directory.navigate(path);
   }
 
   setLanguage(): void {
@@ -473,11 +400,6 @@ export class FileManager {
     this.updateProgressLanguage();
     this.editorSession.setLanguage();
     this.updateControls();
-  }
-
-  /** 未保存的编辑器内容会阻止切目录 / 断开连接；供 FilePage 与导航共用。 */
-  confirmEditorLeave(): boolean {
-    return this.editorSession.confirmLeave();
   }
 
   prepareDisconnect(): Promise<boolean> {
@@ -495,7 +417,7 @@ export class FileManager {
 
   /** 由连接层告知当前主机 id；只有带 id 的连接才会记住路径。 */
   setHostId(hostId: string | null): void {
-    this.hostId = hostId;
+    this.directory.setHostId(hostId);
   }
 
   selectEntry(index: number): void {
@@ -506,87 +428,14 @@ export class FileManager {
     this.browser.activateIndex(index);
   }
 
-  /**
-   * Fetch directory entries for the tree view **without** disturbing the
-   * right-side panel (cwd, history, activeListRequest, or rendered entries).
-   * Uses a `tree-` prefixed requestId so handleListResult / handleServerError
-   * route the response to the tree channel instead of the normal list flow.
-   */
+  /** 文件树展开节点时按需拉取目录条目，不影响右侧面板。 */
   fetchDirectoryEntries(path: string): Promise<{ path: string; entries: SFTPEntry[]; isTruncated: boolean }> {
-    if (!this.ready || !this.isSocketOpen()) {
-      return Promise.reject(new Error(this.localize({ zh: 'SFTP 尚未就绪。', en: 'SFTP is not ready.' })));
-    }
-    let normalized: string;
-    try {
-      normalized = normalizePath(path);
-    } catch {
-      return Promise.reject(new Error(this.localize({ zh: '路径无效。', en: 'Invalid path.' })));
-    }
-    return this.fetchDirectoryListing(normalized).then((listing) => ({
-      path: listing.path,
-      entries: this.browser.sortedEntries(listing.entries),
-      isTruncated: listing.isTruncated,
-    }));
+    return this.directory.fetchDirectoryEntries(path);
   }
 
-  /** 同一目录的并发请求（面板、目录树、祖先预取）共享一次在途 sftp_list。 */
-  private fetchDirectoryListing(path: string): Promise<DirectoryListing> {
-    const cached = this.directoryCache.get(path);
-    if (cached) {
-      if (Date.now() - cached.fetchedAt <= DIRECTORY_CACHE_TTL_MS) {
-        this.directoryCache.delete(path);
-        this.directoryCache.set(path, cached);
-        return Promise.resolve(cached.listing);
-      }
-      this.directoryCache.delete(path);
-    }
-    const inflight = this.directoryFetches.get(path);
-    if (inflight) return inflight;
-    const generation = this.generation;
-    const revision = this.directoryCacheRevision;
-    const requestId = `tree-${generation}-${++this.requestSequence}`;
-    const response = new Promise<DirectoryListing>((resolve, reject) => {
-      this.treeLists.set(requestId, { resolve, reject, generation });
-      this.send({ type: 'sftp_list', requestId, path });
-    });
-    const resolved = response.then((listing) => {
-      if (generation === this.generation && revision === this.directoryCacheRevision) {
-        this.storeDirectoryListing(path, listing);
-      }
-      return listing;
-    });
-    let tracked: Promise<DirectoryListing>;
-    tracked = resolved.finally(() => {
-      if (this.directoryFetches.get(path) === tracked) this.directoryFetches.delete(path);
-    });
-    this.directoryFetches.set(path, tracked);
-    return tracked;
-  }
-
-  private storeDirectoryListing(path: string, listing: DirectoryListing): void {
-    if (this.directoryCache.has(path)) this.directoryCache.delete(path);
-    this.directoryCache.set(path, { listing, fetchedAt: Date.now() });
-    while (this.directoryCache.size > DIRECTORY_CACHE_LIMIT) {
-      const oldest = this.directoryCache.keys().next().value;
-      if (oldest === undefined) break;
-      this.directoryCache.delete(oldest);
-    }
-  }
-
-  private clearDirectoryCache(): void {
-    this.directoryCacheRevision++;
-    this.directoryCache.clear();
-    this.directoryFetches.clear();
-  }
-
-  /**
-   * Register a listener that fires whenever the current working directory
-   * changes (after a successful list navigation or sftp_ready). Returns an
-   * unsubscribe function.
-   */
+  /** 注册当前目录变化监听，返回取消订阅函数。 */
   onCwdChange(listener: CwdChangeListener): () => void {
-    this.cwdListeners.add(listener);
-    return () => { this.cwdListeners.delete(listener); };
+    return this.directory.onCwdChange(listener);
   }
 
   async handle(data: SocketData): Promise<void> {
@@ -598,16 +447,16 @@ export class FileManager {
     this.elements.path.addEventListener('keydown', (event) => {
       if (event.key !== 'Enter') return;
       event.preventDefault();
-      this.navigate(this.elements.path.value);
+      this.directory.navigate(this.elements.path.value);
     }, { signal });
     // 用户开始编辑路径时，迟到的「恢复上次目录」不得覆盖输入。
     this.elements.path.addEventListener('input', () => {
-      this.navigationRevision++;
+      this.directory.markPathInput();
     }, { signal });
-    this.elements.back.addEventListener('click', () => this.back(), { signal });
-    this.elements.up.addEventListener('click', () => this.up(), { signal });
-    this.elements.home.addEventListener('click', () => this.home(), { signal });
-    this.elements.refresh.addEventListener('click', () => this.refresh(), { signal });
+    this.elements.back.addEventListener('click', () => this.directory.back(), { signal });
+    this.elements.up.addEventListener('click', () => this.directory.up(), { signal });
+    this.elements.home.addEventListener('click', () => this.directory.home(), { signal });
+    this.elements.refresh.addEventListener('click', () => this.directory.refresh(), { signal });
     this.elements.upload.addEventListener('click', () => this.elements.uploadInput.click(), { signal });
     this.elements.uploadInput.addEventListener('change', () => {
       const file = this.elements.uploadInput.files?.[0];
@@ -654,7 +503,7 @@ export class FileManager {
     }
     if (type === 'sftp_list_result') {
       if (this.transfer.handleFolderListResult(message)) return;
-      this.handleListResult(message);
+      this.directory.handleListResult(message);
       return;
     }
     if (type === 'sftp_read_text_start' && typeof message.requestId === 'string') {
@@ -720,126 +569,16 @@ export class FileManager {
     let cwd: string;
     try { cwd = normalizePath(typeof message.cwd === 'string' ? message.cwd : '/'); } catch { cwd = '/'; }
     this.ready = true;
-    this.cwd = cwd;
-    this.emitCwdChange(cwd);
-    this.homePath = cwd;
-    this.history = [cwd];
-    this.historyIndex = 0;
-    this.elements.path.value = cwd;
+    this.directory.initializeConnection(cwd);
     this.updateControls();
     this.transfer.resume();
-    void this.restoreRememberedDirectory(cwd);
-  }
-
-  /** 连上后回到该主机上次访问的目录；目录已失效时由 handleServerError 回落 /。 */
-  private async restoreRememberedDirectory(home: string): Promise<void> {
-    const generation = this.generation;
-    const navigationRevision = this.navigationRevision;
-    const paths = await this.loadPathModule();
-    if (generation !== this.generation || !this.ready || navigationRevision !== this.navigationRevision) return;
-    let remembered: string | null = null;
-    if (paths && this.hostId) {
-      const record = paths.readRememberedPath(this.pathStorage, this.hostId);
-      if (record) {
-        try {
-          remembered = normalizePath(record.directory);
-        } catch {
-          remembered = null;
-        }
-      }
-    }
-    const restore = remembered !== null && remembered !== home ? remembered : null;
-    this.elements.path.value = restore ?? home;
-    this.requestList(restore ?? home, restore ? 'push' : 'none', undefined, restore !== null);
-  }
-
-  private loadPathModule(): Promise<FilePathsModule | null> {
-    this.pathsLoading ??= import('./paths').then(
-      (module) => {
-        this.paths = module;
-        return module;
-      },
-      () => null,
-    );
-    return this.pathsLoading;
-  }
-
-  private requestList(
-    path: string,
-    historyMode: PendingRequest['historyMode'],
-    historyIndex?: number,
-    restorePath = false,
-  ): string | null {
-    if (!this.ready || !this.isSocketOpen()) return null;
-    let normalized: string;
-    try { normalized = normalizePath(path); } catch {
-      this.showError(this.localize({ zh: '请输入有效的绝对路径。', en: 'Enter a valid absolute path.' }));
-      return null;
-    }
-    if (this.activeListRequest) this.pending.delete(this.activeListRequest);
-    // 切目录会让还在途中的「打开编辑器」请求过期，避免迟到结果在新目录里弹出编辑器。
-    if (normalized !== this.cwd) this.editorSession.cancelOpenRequest();
-    const requestId = this.createRequest('list', normalized, { historyMode, historyIndex, restorePath });
-    const pending = this.pending.get(requestId)!;
-    this.activeListRequest = requestId;
-    this.elements.loading.hidden = false;
-    this.elements.empty.hidden = true;
-    this.elements.error.hidden = true;
-    this.setStatus({ zh: `正在读取 ${normalized}`, en: `Loading ${normalized}` });
-    void this.fetchDirectoryListing(normalized).then(
-      (listing) => this.applyDirectoryListing(requestId, pending, listing),
-      (error) => {
-        if (this.pending.get(requestId) !== pending) return;
-        this.handleServerError({
-          type: 'sftp_error',
-          requestId,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      },
-    );
-    return requestId;
-  }
-
-  private applyDirectoryListing(requestId: string, pending: PendingRequest, listing: DirectoryListing): void {
-    if (this.pending.get(requestId) !== pending) return;
-    if (pending.generation !== this.generation || pending.operation !== 'list') return;
-    this.pending.delete(requestId);
-    if (requestId !== this.activeListRequest) return;
-    this.activeListRequest = null;
-    const path = listing.path;
-    const directoryChanged = path !== this.cwd || pending.historyMode !== 'none';
-    this.cwd = path;
-    this.emitCwdChange(path);
-    this.rememberDirectory(path);
-    if (pending.historyMode === 'push' && this.history[this.historyIndex] !== path) {
-      this.history = this.history.slice(0, this.historyIndex + 1);
-      this.history.push(path);
-      this.historyIndex = this.history.length - 1;
-    } else if (pending.historyMode === 'index' && pending.historyIndex !== undefined) {
-      this.historyIndex = pending.historyIndex;
-    }
-    this.elements.path.value = path;
-    this.elements.loading.hidden = true;
-    this.elements.error.hidden = true;
-    const listStatus = this.browser.applyListing(listing.entries, listing.isTruncated, directoryChanged);
-    const notice = this.listNotice;
-    this.listNotice = null;
-    this.setStatus(notice ?? listStatus);
-    this.updateControls();
-  }
-
-  private handleListResult(message: JsonRecord): void {
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    // 面板列表请求也经由共享 tree- 通道返回，由 fetchDirectoryListing 的 Promise 驱动渲染。
-    if (requestId.startsWith('tree-')) {
-      this.resolveTreeList(message, requestId);
-    }
+    void this.directory.restoreRememberedDirectory(cwd);
   }
 
   private activateEntry(entry: SFTPEntry | null): void {
     if (!entry) return;
     if (entry.type === 'directory' || entry.type === 'symlink') {
-      this.navigate(joinPath(this.cwd, entry.name));
+      this.directory.navigate(joinPath(this.directory.cwd, entry.name));
     } else if (this.editorSession.canEdit(entry)) {
       this.editorSession.openEntry(entry);
     } else {
@@ -857,7 +596,7 @@ export class FileManager {
     this.editorSession.discardTextRead(requestId);
     // === Tree-view fetch error: route to tree channel, never enter right-side error handling ===
     if (requestId.startsWith('tree-')) {
-      this.rejectTreeList(message, requestId);
+      this.directory.rejectTreeList(message, requestId);
       return;
     }
     if (this.transfer.handlePendingError(requestId, message)) return;
@@ -868,87 +607,11 @@ export class FileManager {
     if (this.editorSession.handleReloadError(requestId, message)) return;
     if (requestId && (!pending || pending.generation !== this.generation)) return;
     if (requestId) this.pending.delete(requestId);
-    if (pending?.operation === 'list' && requestId !== this.activeListRequest) return;
-    if (requestId === this.activeListRequest) {
-      this.activeListRequest = null;
-      this.elements.loading.hidden = true;
-    }
-    // 恢复上次目录失败：回落到 / 并提示一句，不把用户丢在错误面板里。
-    if (pending?.operation === 'list' && pending.restorePath) {
-      this.listNotice = {
-        zh: '上次访问的目录已不可用，已回到 /。',
-        en: 'The last visited folder is unavailable; returned to /.',
-      };
-      this.requestList('/', 'none');
-      return;
-    }
+    if (this.directory.handleListError(requestId, pending) !== 'continue') return;
     const fallback = this.localize({ zh: '文件操作失败。', en: 'The file operation failed.' });
     const serverMessage = typeof message.message === 'string' && message.message ? message.message : fallback;
     if (this.transfer.handleServerError(message, requestId, serverMessage)) return;
     this.showError(serverMessage);
-  }
-
-  /** Resolve a pending tree-view fetch promise with parsed, sorted entries. */
-  private resolveTreeList(message: JsonRecord, requestId: string): void {
-    const entry = this.treeLists.get(requestId);
-    if (!entry || entry.generation !== this.generation) return;
-    this.treeLists.delete(requestId);
-    let path: string;
-    try { path = normalizePath(typeof message.path === 'string' ? message.path : ''); }
-    catch {
-      entry.reject(new Error(
-        this.localize({ zh: '目录列表数据异常。', en: 'The directory listing response was malformed.' }),
-        { cause: 'invalid path in tree list result' },
-      ));
-      return;
-    }
-    if (!Array.isArray(message.entries)) {
-      entry.reject(new Error(
-        this.localize({ zh: '目录列表数据异常。', en: 'The directory listing response was malformed.' }),
-        { cause: 'invalid entries in tree list result' },
-      ));
-      return;
-    }
-    const entries = message.entries
-      .map((raw) => parseSftpEntry(raw))
-      .filter((item): item is SFTPEntry => item !== null);
-    entries.sort((left, right) => {
-      if (left.type === 'directory' && right.type !== 'directory') return -1;
-      if (left.type !== 'directory' && right.type === 'directory') return 1;
-      return left.name.localeCompare(right.name, this.isChinese() ? 'zh-CN' : 'en', { numeric: true, sensitivity: 'base' });
-    });
-    entry.resolve({ path, entries, isTruncated: message.isTruncated === true });
-  }
-
-  /** Reject a single pending tree-view fetch promise with the server error message. */
-  private rejectTreeList(message: JsonRecord, requestId: string): void {
-    const entry = this.treeLists.get(requestId);
-    if (!entry || entry.generation !== this.generation) return;
-    this.treeLists.delete(requestId);
-    const fallback = this.localize({ zh: '文件操作失败。', en: 'The file operation failed.' });
-    const serverMessage = typeof message.message === 'string' && message.message ? message.message : fallback;
-    entry.reject(new Error(serverMessage));
-  }
-
-  /** Reject all pending tree-view fetch promises (used on reset / close / destroy). */
-  private rejectTreeLists(error: Error): void {
-    this.treeLists.forEach((entry) => {
-      entry.reject(error);
-    });
-    this.treeLists.clear();
-  }
-
-  /** 记录该主机最后成功列出的目录（localStorage 只存主机 id、路径、时间戳）。 */
-  private rememberDirectory(directory: string): void {
-    if (!this.hostId || !this.paths) return;
-    this.paths.writeRememberedPath(this.pathStorage, this.hostId, directory);
-  }
-
-  /** Notify all registered cwd-change listeners. Listener errors are swallowed. */
-  private emitCwdChange(cwd: string): void {
-    this.cwdListeners.forEach((listener) => {
-      try { listener(cwd); } catch { /* listener errors are non-fatal */ }
-    });
   }
 
   private createRequest(operation: string, path: string, extra: Partial<PendingRequest> = {}): string {
@@ -980,10 +643,10 @@ export class FileManager {
     this.elements.filter.disabled = !this.ready;
     this.elements.tableWrap.querySelectorAll<HTMLButtonElement>('.file-table button[data-sort-key]')
       .forEach((button) => { button.disabled = !this.ready; });
-    this.elements.back.disabled = !this.ready || this.historyIndex <= 0;
-    this.elements.up.disabled = !this.ready || this.cwd === '/';
+    this.elements.back.disabled = !this.ready || !this.directory.canGoBack;
+    this.elements.up.disabled = !this.ready || !this.directory.canGoUp;
     // 列目录失败时 cwd 仍是上次成功路径，允许用主目录按钮恢复，而不把错误页锁在原处。
-    this.elements.home.disabled = !this.ready || (this.cwd === this.homePath && this.elements.error.hidden);
+    this.elements.home.disabled = !this.ready || (this.directory.atHome && this.elements.error.hidden);
     this.elements.refresh.disabled = !this.ready;
     this.elements.upload.disabled = !idle;
     this.elements.uploadFolder.disabled = !idle;
@@ -1030,7 +693,7 @@ export class FileManager {
   }
 
   private showError(message: string): void {
-    this.listNotice = null;
+    this.directory.clearNotice();
     this.elements.loading.hidden = true;
     this.elements.empty.hidden = true;
     this.elements.error.textContent = message;
