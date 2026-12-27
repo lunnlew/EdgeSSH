@@ -109,7 +109,7 @@ SSHSession（src/backend/session.ts）
 
 ### 文件列表的两套渲染器
 
-独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 负责 SFTP 会话与事件编排，`connection-controller.ts` 管理 WebSocket 连接、请求代际与断线自动重连，`message-router.ts` 分发 SFTP 文本/二进制消息并归类服务端错误，`controls-controller.ts` 绑定工具栏事件并维护按钮启用状态，`elements.ts` 收集页面元素引用，`request-tracker.ts` 分配带连接代际的请求 ID 并维护待处理请求表，`directory-controller.ts` 管理目录导航、历史、缓存与路径记忆，`feedback-controller.ts` 负责状态文案、错误提示、传输进度与下载保存，`actions.ts` 执行新建 / 重命名 / 删除 / 权限修改，`transfer-controller.ts` 管理单文件 / 目录上传下载、续传与取消，`editor-session.ts` 管理在线编辑器的打开、保存、冲突处理与断开前自动保存。传输离开确认只依赖共享面板的进度状态，由 `leave-confirmation.ts` 提供给独立文件页与路由守卫，因此即使文件页尚未懒加载，工作台传输也能被同一规则拦截。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
+独立文件页使用 React Arborist 虚拟列表，工作台终端旁的原生表格保留为加载失败回退。两者共享 `frontend/src/features/files/list-model.ts` 中的列顺序、表头文案与格式化入口，以及 `frontend/src/features/files/list-controller.ts` 中的筛选、排序、选中项与键盘语义；`manager.ts` 负责 SFTP 会话与事件编排，`connection-controller.ts` 管理 WebSocket 连接、请求代际与断线自动重连，`message-router.ts` 分发 SFTP 文本/二进制消息并归类服务端错误，`controls-controller.ts` 绑定工具栏事件并维护按钮启用状态，`elements.ts` 收集页面元素引用，`request-tracker.ts` 分配带连接代际的请求 ID 并维护待处理请求表，`directory-controller.ts` 管理目录导航、历史、缓存与路径记忆，`feedback-controller.ts` 负责状态文案、错误提示、传输进度与下载保存，`actions.ts` 执行新建 / 重命名 / 删除 / 权限修改，`transfer-controller.ts` 协调传输生命周期与错误归类，上行单文件 / 目录上传与编辑器保存归属 `upload-transfer.ts`，下行单文件 / 目录下载与续传归属 `download-transfer.ts`，共享状态与依赖契约在 `transfer-types.ts`，`editor-session.ts` 管理在线编辑器的打开、保存、冲突处理与断开前自动保存。传输离开确认只依赖共享面板的进度状态，由 `leave-confirmation.ts` 提供给独立文件页与路由守卫，因此即使文件页尚未懒加载，工作台传输也能被同一规则拦截。修改列字段时同时更新共享模型、`tests/file-list-model.test.ts` 和对应浏览器测试，避免两套渲染器行为分叉。
 
 ## 协议与资源硬边界
 
