@@ -2,10 +2,7 @@ import type { FileListView } from './list-view';
 import type { FileSortKey } from './sort';
 import { FileBrowserController } from './list-controller';
 import type { SftpClientMessage, SftpUploadStartMessage } from '../../../../src/shared/protocol';
-import { TextReadBuffer } from './text-buffer';
-import { MAX_EDITOR_FILE_SIZE, isEditableTextFile } from './language';
-import type { EditorDocument, EditorSaveResult, FileEditor } from './editor';
-import { expectedMtimeFor, nextMtimeBaseline } from './mtime';
+import { FileEditorSession, type EditorUploadRequest } from './editor-session';
 import { ZipWriter } from './zip';
 // 按主机记住路径的模块在连接成功后才按需加载，首屏不带这段逻辑。
 import type { StorageLike } from './paths';
@@ -102,8 +99,6 @@ interface UploadState {
   editorContent?: string;
   /** 这次保存是否由自动保存触发（决定冲突后是「恢复自动保存」还是保留草稿）。 */
   autoSave?: boolean;
-  /** 保存结束时回调（关闭 / 断开前的 flush 用它等待结果）。 */
-  editorDone?: (completed: boolean) => void;
   sent: number;
   acknowledged: number;
   sending: boolean;
@@ -188,11 +183,6 @@ const DISCONNECTED_CHANNEL: LocalizedText = {
   en: 'File management connection lost',
 };
 
-const EDITOR_LEAVE_COPY: LocalizedText = {
-  zh: '编辑器中有未保存的修改，继续将丢失这些修改。仍要继续吗？',
-  en: 'The editor has unsaved changes. Continue and lose them?',
-};
-
 // Auto-reconnect for the file manager after an unexpected drop.
 // 多留一次重试窗口，避免主 SSH 重连较慢时文件通道先放弃、丢失可续传状态。
 const RECONNECT_MAX_ATTEMPTS = 4;
@@ -254,6 +244,7 @@ export class FileManager {
   private readonly onStatus?: FileManagerOptions['onStatus'];
   private readonly bindings = new AbortController();
   private readonly browser: FileBrowserController;
+  private readonly editorSession: FileEditorSession;
 
   private socket: WebSocket | null = null;
   private generation = 0;
@@ -275,17 +266,6 @@ export class FileManager {
   private downloadState: DownloadState | null = null;
   private folderUpload: FolderUploadState | null = null;
   private folderDownload: FolderDownloadState | null = null;
-  /** 当前打开的在线编辑器（按需动态加载）。 */
-  private editor: FileEditor | null = null;
-  private textRead: TextReadBuffer | null = null;
-  /** 编辑器对应的远端文档元数据：path + 打开时的 mtime。 */
-  private editorDocument: EditorDocument | null = null;
-  /** 正在读取的文本文件请求；与 pending 里的 readText 对应。 */
-  private editorRequest: { requestId: string; path: string; name: string } | null = null;
-  /** 冲突后「以远端为准」的读取请求。 */
-  private reloadRequest: { requestId: string; path: string } | null = null;
-  /** 正在进行的编辑器保存；关闭 / 断开前的 flush 用它等待结果。 */
-  private activeEditorSave: { promise: Promise<boolean>; resolve: (completed: boolean) => void } | null = null;
   /** 当前主机 id；临时连接没有 id，不写 localStorage。 */
   private hostId: string | null = null;
   private readonly pathStorage: Pick<StorageLike, 'getItem' | 'setItem'> | null;
@@ -293,9 +273,6 @@ export class FileManager {
   private pathsLoading: Promise<FilePathsModule | null> | null = null;
   /** 恢复上次目录失败后，等回落列表返回时展示的提示。 */
   private listNotice: LocalizedText | null = null;
-  /** 冲突确认框正开着：关闭 / 断开不要在同一次交互里再弹第二个确认。 */
-  private conflictPending = false;
-  private disconnectPreparation: Promise<boolean> | null = null;
   private uploadConfirmationPending = false;
   private messageQueue: Promise<void> = Promise.resolve();
   private statusCopy: LocalizedText = DISCONNECTED;
@@ -332,6 +309,25 @@ export class FileManager {
       updateStatusText: (copy) => this.updateStatusText(copy),
       updateControls: () => this.updateControls(),
       activate: (entry) => this.activateEntry(entry),
+    });
+    this.editorSession = new FileEditorSession({
+      elements: { panel: this.elements.panel, error: this.elements.error },
+      localize: (copy) => this.localize(copy),
+      confirmAction: this.confirmAction,
+      isReady: () => this.ready,
+      isSocketOpen: () => this.isSocketOpen(),
+      generation: () => this.generation,
+      cwd: () => this.cwd,
+      hasTransfer: () => this.hasTransfer(),
+      selectedEntry: () => this.browser.selectedEntry(),
+      createRequest: (operation, path) => this.createRequest(operation, path),
+      deletePending: (requestId) => { this.pending.delete(requestId); },
+      send: (message) => this.send(message),
+      reportServerError: (message) => this.handleServerError(message),
+      setStatus: (copy) => this.setStatus(copy),
+      showError: (message) => this.showError(message),
+      updateControls: () => this.updateControls(),
+      beginEditorUpload: (request) => this.beginEditorUpload(request),
     });
     this.bindControls();
     this.renderDisconnected();
@@ -398,9 +394,7 @@ export class FileManager {
       this.ready = false;
       if (!keepTransfers) this.abortTransfers(false);
       this.pending.clear();
-      this.editorRequest = null;
-      this.reloadRequest = null;
-      this.textRead = null;
+      this.editorSession.resetRequests();
       this.activeListRequest = null;
       this.clearDirectoryCache();
       this.rejectTreeLists(new Error('SFTP connection closed'));
@@ -431,7 +425,7 @@ export class FileManager {
 
   /** 页面即将卸载时用：编辑器里还有没保存（且可能还在 3 秒防抖窗口内）的改动。 */
   hasUnsavedEditorChanges(): boolean {
-    return this.editor?.isDirty() === true || this.editor?.isSaving() === true;
+    return this.editorSession.hasUnsavedChanges();
   }
 
   private resetConnection(preserveEditor: boolean, preserveTransfer = false): void {
@@ -474,11 +468,9 @@ export class FileManager {
     this.homePath = '/';
     this.history = ['/'];
     this.historyIndex = 0;
-    this.editorRequest = null;
-    this.reloadRequest = null;
-    this.textRead = null;
-    if (preserveEditor) this.editor?.cancelAutosave();
-    if (!preserveEditor) this.closeEditor();
+    this.editorSession.resetRequests();
+    if (preserveEditor) this.editorSession.cancelAutosave();
+    else this.editorSession.close();
     this.renderDisconnected();
   }
 
@@ -524,15 +516,9 @@ export class FileManager {
     historyIndex?: number,
   ): Promise<void> {
     this.navigationRevision++;
-    if (!(await this.confirmEditorDiscard())) return;
+    if (!(await this.editorSession.confirmDiscard())) return;
     if (!this.ready) return;
     this.requestList(path, historyMode, historyIndex);
-  }
-
-  private async confirmEditorDiscard(): Promise<boolean> {
-    if (!this.editor?.isDirty()) return true;
-    const answer = this.confirmAction(this.localize(EDITOR_LEAVE_COPY));
-    return typeof answer === 'boolean' ? answer : await answer;
   }
 
   refresh(): void {
@@ -546,15 +532,17 @@ export class FileManager {
     this.updateStatusText(this.statusCopy);
     this.browser.refreshLanguage();
     this.updateProgressLanguage();
-    this.editor?.setLanguage();
+    this.editorSession.setLanguage();
     this.updateControls();
   }
 
   /** 未保存的编辑器内容会阻止切目录 / 断开连接；供 FilePage 与导航共用。 */
   confirmEditorLeave(): boolean {
-    if (!this.editor?.isDirty()) return true;
-    // confirmAction 默认是同步的 window.confirm；异步实现无法阻塞同步导航，按「停留」处理以避免丢改动。
-    return this.confirmAction(this.localize(EDITOR_LEAVE_COPY)) === true;
+    return this.editorSession.confirmLeave();
+  }
+
+  prepareDisconnect(): Promise<boolean> {
+    return this.editorSession.prepareDisconnect();
   }
 
   setListView(view: FileListView | null): void {
@@ -757,181 +745,19 @@ export class FileManager {
     this.requestTransferCancel();
   }
 
-  /** 文本白名单 + ≤ 2 MiB 才允许在线编辑；二进制 / 超限仍走下载。 */
-  private canEdit(entry: SFTPEntry): boolean {
-    if (entry.type !== 'file' || !isEditableTextFile(entry.name)) return false;
-    const size = transferSize(entry.size);
-    return size !== null && size <= MAX_EDITOR_FILE_SIZE;
-  }
-
-  private editHint(entry: SFTPEntry | null): string {
-    if (!entry || entry.type !== 'file') {
-      return this.localize({ zh: '仅文本文件支持在线编辑', en: 'Only text files can be edited online' });
-    }
-    if (!isEditableTextFile(entry.name)) {
-      return this.localize({ zh: '该类型不支持在线编辑，请下载后查看', en: 'This file type cannot be edited online; download it instead' });
-    }
-    return this.localize({ zh: '文件超过 2 MiB，无法在线编辑', en: 'Files larger than 2 MiB cannot be edited online' });
-  }
-
-  private editSelected(): void {
-    const entry = this.browser.selectedEntry();
-    if (!entry) return;
-    if (!this.canEdit(entry)) {
-      this.showError(this.editHint(entry));
-      return;
-    }
-    void this.openEditor(entry);
-  }
-
-  private async openEditor(entry: SFTPEntry): Promise<void> {
-    if (!this.ready || this.hasTransfer() || this.editorRequest || this.editor) return;
-    if (!this.isSocketOpen()) return;
-    let path: string;
-    try {
-      path = joinPath(this.cwd, entry.name);
-    } catch {
-      this.showError(this.localize({ zh: '文件名无效。', en: 'The file name is invalid.' }));
-      return;
-    }
-    this.elements.error.hidden = true;
-    const requestId = this.createRequest('readText', path);
-    this.editorRequest = { requestId, path, name: entry.name };
-    this.setStatus({ zh: `正在读取 ${entry.name}`, en: `Opening ${entry.name}` });
-    this.updateControls();
-    this.send({ type: 'sftp_read_text', requestId, path });
-  }
-
-  private async handleReadTextResult(message: JsonRecord): Promise<void> {
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    const request = this.editorRequest;
-    if (!request || request.requestId !== requestId) return;
-    try {
-      this.pending.delete(requestId);
-      const generation = this.generation;
-      let path: string;
-      try {
-        path = normalizePath(typeof message.path === 'string' ? message.path : request.path);
-      } catch {
-        path = request.path;
-      }
-      const content = message.content;
-      const size = numberValue(message.size);
-      const mtime = numberValue(message.mtime);
-      if (typeof content !== 'string' || size === null) {
-        this.showError(this.localize({ zh: '文件服务返回了无法识别的文本内容。', en: 'The file service returned unreadable text content.' }));
-        this.updateControls();
-        return;
-      }
-      if (size > MAX_EDITOR_FILE_SIZE) {
-        this.showError(this.localize({ zh: '文件超过 2 MiB，无法在线编辑。', en: 'Files larger than 2 MiB cannot be edited online.' }));
-        this.updateControls();
-        return;
-      }
-      let module: typeof import('./editor');
-      try {
-        module = await import('./editor');
-      } catch {
-        this.showError(this.localize({ zh: '编辑器组件加载失败，请刷新页面重试。', en: 'The editor failed to load. Refresh the page and try again.' }));
-        this.updateControls();
-        return;
-      }
-      if (generation !== this.generation || !this.ready || this.editorRequest !== request) return;
-      const document: EditorDocument = {
-        path,
-        name: request.name,
-        content,
-        mtime: nextMtimeBaseline(mtime),
-      };
-      let editor: FileEditor;
-      try {
-        editor = await module.FileEditor.create({
-          localize: (copy) => this.localize(copy),
-          requestClose: () => void this.requestCloseEditor(),
-          requestSave: (value, origin) => this.saveEditor(value, undefined, origin),
-        }, document);
-      } catch {
-        this.showError(this.localize({ zh: '编辑器初始化失败。', en: 'The editor could not be initialized.' }));
-        this.updateControls();
-        return;
-      }
-      if (generation !== this.generation || this.editorRequest !== request) {
-        editor.destroy();
-        return;
-      }
-      this.editor = editor;
-      if (mtime === null) editor.pauseAutosave();
-      this.editorDocument = document;
-      this.elements.panel.append(editor.element);
-      editor.focus();
-      this.setStatus({ zh: `正在编辑 ${request.name}`, en: `Editing ${request.name}` });
-      this.updateControls();
-    } finally {
-      if (this.editorRequest === request) this.editorRequest = null;
-      this.updateControls();
-    }
-  }
-
-  /**
-   * 编辑器保存：复用上传通道（临时文件 + rename）。expectedMtime 为打开时的
-   * 远端 mtime，null 表示用户已确认强制覆盖。
-   */
-  private saveEditor(
-    content: string,
-    expectedMtime?: number | null,
-    origin: 'manual' | 'auto' = 'manual',
-    done?: (completed: boolean) => void,
-  ): EditorSaveResult {
-    const editor = this.editor;
-    const document = this.editorDocument;
-    if (!editor || !document) return 'failed';
-    const reject = (message: string): EditorSaveResult => {
-      editor.markSaveFailed(message);
-      done?.(false);
-      return 'failed';
-    };
-    if (!this.ready || !this.isSocketOpen()) {
-      return reject(this.localize({ zh: '保存失败：SFTP 连接已断开。', en: 'Save failed: the SFTP connection is closed.' }));
-    }
-    if (this.hasTransfer()) {
-      // 自动保存遇到其他传输：通道忙，稍后重试；编辑器保存进行中的重复请求交给合并逻辑。
-      if (origin === 'auto' || editor.isSaving()) {
-        done?.(false);
-        return 'retry';
-      }
-      return reject(this.localize({ zh: '保存失败：已有传输进行中，请稍后再试。', en: 'Save failed: another transfer is in progress. Try again shortly.' }));
-    }
-    if (expectedMtime === undefined && expectedMtimeFor(document.mtime) === null) {
-      editor.pauseAutosave();
-      if (origin === 'manual') void this.handleEditorConflict(false);
-      done?.(false);
-      return 'failed';
-    }
-    const bytes = new TextEncoder().encode(content);
-    if (bytes.length > MAX_EDITOR_FILE_SIZE) {
-      return reject(this.localize({ zh: '保存失败：内容超过 2 MiB 限制。', en: 'Save failed: the content exceeds the 2 MiB limit.' }));
-    }
-    // A null version is only allowed after the user explicitly confirms an overwrite.
-    const mtimeCheck = expectedMtime === undefined ? expectedMtimeFor(document.mtime) : expectedMtime;
-    const requestId = this.createRequest('upload', document.path);
-    let resolveSave: (completed: boolean) => void = () => undefined;
-    const promise = new Promise<boolean>((resolve) => { resolveSave = resolve; });
-    this.activeEditorSave = { promise, resolve: resolveSave };
+  /** 编辑器保存复用上传通道；接管上传状态并启动上传。 */
+  private beginEditorUpload(request: EditorUploadRequest): void {
+    const requestId = this.createRequest('upload', request.path);
     this.uploadState = {
       generation: this.generation,
       requestId,
       uploadId: this.createUploadId(),
       overwrite: true,
-      source: {
-        name: document.name,
-        size: bytes.length,
-        slice: (start, end) => Promise.resolve(bytes.slice(start, end).buffer as ArrayBuffer),
-      },
-      path: document.path,
-      expectedMtime: mtimeCheck,
-      editorContent: content,
-      autoSave: origin === 'auto',
-      editorDone: done,
+      source: request.source,
+      path: request.path,
+      expectedMtime: request.expectedMtime,
+      editorContent: request.content,
+      autoSave: request.autoSave,
       sent: 0,
       acknowledged: 0,
       sending: false,
@@ -942,199 +768,9 @@ export class FileManager {
       cancelling: false,
       cancelSent: false,
     };
-    this.showProgress('upload', document.name, 0);
-    editor.markSaving();
+    this.showProgress('upload', request.name, 0);
     this.updateControls();
     this.sendUploadStart(this.uploadState, false);
-    return 'started';
-  }
-
-  /** 结束一次编辑器保存：唤醒 flush 等待者并回调本次保存的 done。 */
-  private completeEditorSave(state: UploadState, completed: boolean): void {
-    const active = this.activeEditorSave;
-    this.activeEditorSave = null;
-    active?.resolve(completed);
-    const done = state.editorDone;
-    state.editorDone = undefined;
-    done?.(completed);
-  }
-
-  /**
-   * 关闭 / 断开前把未保存内容存掉。返回：
-   * - saved：已保存（或本来就没有改动）
-   * - paused：自动保存因冲突暂停，交由调用方走现有确认流程
-   * - failed：尝试保存但失败（错误已提示），调用方必须阻止关闭 / 断开
-   * - unavailable：连接或通道不可用，无法自动保存
-   */
-  private async flushEditor(): Promise<'saved' | 'paused' | 'failed' | 'unavailable'> {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const editor = this.editor;
-      if (!editor) return 'saved';
-      if (this.activeEditorSave) {
-        const completed = await this.activeEditorSave.promise;
-        if (!completed) return editor.isAutosavePaused() ? 'paused' : 'failed';
-        continue;
-      }
-      if (!editor.isDirty()) return 'saved';
-      if (editor.isAutosavePaused()) return 'paused';
-      if (!this.ready || !this.isSocketOpen()) return 'unavailable';
-      if (this.hasTransfer()) return 'unavailable';
-      const content = editor.content();
-      const completed = await new Promise<boolean>((resolve) => {
-        if (this.saveEditor(content, undefined, 'manual', resolve) !== 'started') resolve(false);
-      });
-      if (!completed) return editor.isAutosavePaused() ? 'paused' : 'failed';
-    }
-    return this.editor?.isDirty() === false ? 'saved' : 'failed';
-  }
-
-  /**
-   * 断开 / 切换主机前调用：有未保存改动先自动保存。
-   * 自动保存因冲突暂停时沿用一期的确认流程；真正保存失败则阻止断开。
-   */
-  prepareDisconnect(): Promise<boolean> {
-    const editor = this.editor;
-    if (!editor || (!editor.isDirty() && !editor.isSaving())) return Promise.resolve(true);
-    if (this.conflictPending) return Promise.resolve(false);
-    // 连点断开按钮时复用同一次保存，避免两次 flush 互相抢通道。
-    this.disconnectPreparation ??= this.runPrepareDisconnect().finally(() => {
-      this.disconnectPreparation = null;
-    });
-    return this.disconnectPreparation;
-  }
-
-  private async runPrepareDisconnect(): Promise<boolean> {
-    const result = await this.flushEditor();
-    if (result === 'saved') return true;
-    if (result === 'paused' || result === 'unavailable') return this.confirmEditorLeave();
-    return false;
-  }
-
-  private async requestCloseEditor(): Promise<void> {
-    const editor = this.editor;
-    if (!editor) return;
-    if (!editor.isDirty() && !editor.isSaving()) {
-      this.closeEditor();
-      return;
-    }
-    const result = await this.flushEditor();
-    if (this.editor !== editor) return;
-    if (result === 'saved') {
-      this.closeEditor();
-      return;
-    }
-    // 保存失败或冲突确认还没结束：错误通道已提示，保持编辑器打开。
-    if (result === 'failed' || (result === 'paused' && this.conflictPending)) return;
-    const answer = this.confirmAction(this.localize({
-      zh: '编辑器中有未保存的修改，关闭将丢失这些修改。仍要关闭吗？',
-      en: 'The editor has unsaved changes. Close and lose them?',
-    }));
-    const allowed = typeof answer === 'boolean' ? answer : await answer;
-    if (allowed) this.closeEditor();
-  }
-
-  private closeEditor(): void {
-    if (!this.editor) return;
-    const editor = this.editor;
-    // 关掉编辑器后迟到的「以远端为准」读取不再有意义，连 pending 一起丢掉，
-    // 否则它的失败会被当成普通错误弹到已经关闭的页面上。
-    if (this.reloadRequest) this.pending.delete(this.reloadRequest.requestId);
-    this.reloadRequest = null;
-    this.editor = null;
-    this.editorDocument = null;
-    // 先把「编辑」按钮恢复成可用，destroy() 才把焦点还得到打开编辑器前的元素上。
-    this.updateControls();
-    editor.destroy();
-  }
-
-  /**
-   * mtime 冲突：绝不静默覆盖。自动保存触发的冲突会暂停自动保存；
-   * 选「放弃我的修改」时自动保存场景改为重新读取远端版本（手动保存保留草稿）。
-   */
-  private async handleEditorConflict(fromAutosave: boolean): Promise<void> {
-    const editor = this.editor;
-    if (!editor) return;
-    editor.pauseAutosave();
-    this.showError(this.localize({
-      zh: '远端文件在你打开之后已被修改，已阻止覆盖。',
-      en: 'The remote file changed after you opened it; the save was blocked.',
-    }));
-    this.conflictPending = true;
-    let overwrite = false;
-    try {
-      const answer = this.confirmAction(this.localize({
-        zh: '远端文件在你打开之后已被修改。你是要保留自己的版本（覆盖远端），还是放弃修改、以远端为准？',
-        en: 'The remote file changed after you opened it. Keep your version (overwrite the remote), or discard your changes and reload the remote version?',
-      }));
-      overwrite = typeof answer === 'boolean' ? answer : await answer;
-    } finally {
-      this.conflictPending = false;
-    }
-    if (this.editor !== editor) return;
-    if (overwrite) {
-      this.saveEditor(editor.content(), null, fromAutosave ? 'auto' : 'manual');
-      return;
-    }
-    if (!fromAutosave) {
-      // 手动保存取消：保留草稿，自动保存继续暂停（一期行为，避免丢改动）。
-      editor.markSaveFailed(this.localize({ zh: '保存已取消：远端版本较新。', en: 'Save cancelled: the remote version is newer.' }), true);
-      return;
-    }
-    this.reloadEditorContent(editor);
-  }
-
-  /** 冲突后以远端为准：重新 sftp_read_text，成功后替换正文并恢复自动保存。 */
-  private reloadEditorContent(editor: FileEditor): void {
-    const document = this.editorDocument;
-    if (this.editor !== editor || !document) return;
-    if (!this.ready || !this.isSocketOpen() || this.hasTransfer()) {
-      editor.markSaveFailed(this.localize({ zh: '无法读取远端版本：连接或传输不可用。', en: 'Could not read the remote version: the connection or transfer is unavailable.' }), true);
-      return;
-    }
-    const requestId = this.createRequest('reloadEditor', document.path);
-    this.reloadRequest = { requestId, path: document.path };
-    this.send({ type: 'sftp_read_text', requestId, path: document.path });
-    this.setStatus({ zh: '正在读取远端版本…', en: 'Reading the remote version…' });
-  }
-
-  private handleReloadResult(message: JsonRecord): void {
-    const request = this.reloadRequest;
-    const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    if (!request || request.requestId !== requestId) return;
-    this.reloadRequest = null;
-    this.pending.delete(requestId);
-    const editor = this.editor;
-    const document = this.editorDocument;
-    if (!editor || !document) return;
-    const content = message.content;
-    const mtime = numberValue(message.mtime);
-    if (typeof content !== 'string' || mtime === null) {
-      const copy = this.localize({ zh: '文件服务返回了无法识别的文本内容。', en: 'The file service returned unreadable text content.' });
-      editor.markSaveFailed(copy, true);
-      this.showError(copy);
-      return;
-    }
-    editor.applyRemoteContent(content, mtime);
-    document.mtime = mtime;
-    this.elements.error.hidden = true;
-    this.setStatus({ zh: '已按远端版本重新载入', en: 'Reloaded the remote version' });
-    this.updateControls();
-  }
-
-  private textErrorCopy(message: JsonRecord): string {
-    const reason = message.reason;
-    if (reason === 'too-large') {
-      return this.localize({ zh: '文件超过 2 MiB，无法在线编辑。', en: 'Files larger than 2 MiB cannot be edited online.' });
-    }
-    if (reason === 'binary') {
-      return this.localize({ zh: '文件包含二进制内容，无法在线编辑。', en: 'This file contains binary data and cannot be edited online.' });
-    }
-    if (reason === 'encoding') {
-      return this.localize({ zh: '文件不是有效的 UTF-8 文本，无法在线编辑。', en: 'This file is not valid UTF-8 text and cannot be edited online.' });
-    }
-    return typeof message.message === 'string' && message.message
-      ? message.message
-      : this.localize({ zh: '无法打开该文件。', en: 'The file could not be opened.' });
   }
 
   async handle(data: SocketData): Promise<void> {
@@ -1170,7 +806,7 @@ export class FileManager {
       else this.showError(this.localize({ zh: '所选目录中没有可上传的文件（空目录请使用 CLI `put -r`）。', en: 'The selected folder has no files to upload (use CLI `put -r` for empty folders).' }));
     }, { signal });
     this.elements.download.addEventListener('click', () => this.downloadSelected(), { signal });
-    this.elements.edit.addEventListener('click', () => this.editSelected(), { signal });
+    this.elements.edit.addEventListener('click', () => this.editorSession.editSelected(), { signal });
     this.elements.progressCancel.addEventListener('click', () => this.cancelTransfer(), { signal });
     this.elements.mkdir.addEventListener('click', () => void this.createDirectory(), { signal });
     this.elements.rename.addEventListener('click', () => void this.renameSelected(), { signal });
@@ -1210,23 +846,11 @@ export class FileManager {
       return;
     }
     if (type === 'sftp_read_text_start' && typeof message.requestId === 'string') {
-      this.textRead = new TextReadBuffer(message.requestId, MAX_EDITOR_FILE_SIZE);
+      this.editorSession.startTextRead(message.requestId);
       return;
     }
     if (type === 'sftp_read_text_result') {
-      const read = this.textRead;
-      if (!read || read.requestId !== message.requestId) return;
-      this.textRead = null;
-      try { message.content = read.finish(numberValue(message.size)); }
-      catch (error) {
-        this.handleServerError({ type: 'sftp_error', requestId: message.requestId, message: String(error) });
-        return;
-      }
-      if (this.reloadRequest && message.requestId === this.reloadRequest.requestId) {
-        this.handleReloadResult(message);
-        return;
-      }
-      await this.handleReadTextResult(message);
+      await this.editorSession.handleTextResult(message);
       return;
     }
     if (type === 'sftp_upload_ready') {
@@ -1888,11 +1512,7 @@ export class FileManager {
     }
     if (this.activeListRequest) this.pending.delete(this.activeListRequest);
     // 切目录会让还在途中的「打开编辑器」请求过期，避免迟到结果在新目录里弹出编辑器。
-    if (this.editorRequest && normalized !== this.cwd) {
-      this.pending.delete(this.editorRequest.requestId);
-      this.editorRequest = null;
-      this.updateControls();
-    }
+    if (normalized !== this.cwd) this.editorSession.cancelOpenRequest();
     const requestId = this.createRequest('list', normalized, { historyMode, historyIndex, restorePath });
     const pending = this.pending.get(requestId)!;
     this.activeListRequest = requestId;
@@ -1954,8 +1574,8 @@ export class FileManager {
     if (!entry) return;
     if (entry.type === 'directory' || entry.type === 'symlink') {
       this.navigate(joinPath(this.cwd, entry.name));
-    } else if (this.canEdit(entry)) {
-      void this.openEditor(entry);
+    } else if (this.editorSession.canEdit(entry)) {
+      this.editorSession.openEntry(entry);
     } else {
       this.downloadSelected();
     }
@@ -2147,12 +1767,7 @@ export class FileManager {
     this.hideProgress();
     const mtime = numberValue(message.mtime);
     const savingEditor = state.editorContent !== undefined;
-    if (savingEditor && this.editor && this.editorDocument) {
-      // An unavailable post-save version pauses automatic writes until explicitly resolved.
-      this.editorDocument.mtime = nextMtimeBaseline(mtime);
-      this.editor.markSaved(mtime);
-    }
-    if (savingEditor) this.completeEditorSave(state, true);
+    if (savingEditor) this.editorSession.completeSave(mtime);
     this.setStatus(savingEditor
       ? { zh: `已保存 ${state.source.name}`, en: `Saved ${state.source.name}` }
       : { zh: `已上传 ${state.source.name}`, en: `Uploaded ${state.source.name}` });
@@ -2229,18 +1844,7 @@ export class FileManager {
   }
 
   private async handleBinary(data: Exclude<SocketData, string>, generation: number): Promise<void> {
-    const read = this.textRead;
-    if (read) {
-      const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
-        : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
-      if (generation !== this.generation || read !== this.textRead) return;
-      try { read.append(bytes); }
-      catch (error) {
-        this.send({ type: 'sftp_download_cancel', requestId: read.requestId });
-        this.handleServerError({ type: 'sftp_error', requestId: read.requestId, message: String(error) });
-      }
-      return;
-    }
+    if (await this.editorSession.handleBinary(data, generation)) return;
     const state = this.downloadState;
     if (!state || state.generation !== generation || generation !== this.generation) return;
     let buffer: ArrayBuffer;
@@ -2321,7 +1925,7 @@ export class FileManager {
 
   private handleServerError(message: JsonRecord): void {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    if (this.textRead?.requestId === requestId) this.textRead = null;
+    this.editorSession.discardTextRead(requestId);
     // === Tree-view fetch error: route to tree channel, never enter right-side error handling ===
     if (requestId.startsWith('tree-')) {
       this.rejectTreeList(message, requestId);
@@ -2349,24 +1953,9 @@ export class FileManager {
     }
     const pending = requestId ? this.pending.get(requestId) : undefined;
     // 打开编辑器失败不依赖 pending 是否还在（读取请求可能已被取消）。
-    if (pending?.operation === 'readText' || (requestId && this.editorRequest?.requestId === requestId)) {
-      this.pending.delete(requestId);
-      this.editorRequest = null;
-      this.showError(this.textErrorCopy(message));
-      this.updateControls();
-      return;
-    }
+    if (this.editorSession.handleReadError(requestId, pending?.operation, message)) return;
     // 冲突后「以远端为准」的重新读取失败：保留草稿与暂停状态，只报错。
-    if (this.reloadRequest && requestId === this.reloadRequest.requestId) {
-      this.pending.delete(requestId);
-      this.reloadRequest = null;
-      const reason = typeof message.message === 'string' && message.message
-        ? message.message
-        : this.localize({ zh: '无法读取远端版本。', en: 'Could not read the remote version.' });
-      this.editor?.markSaveFailed(reason, true);
-      this.showError(reason);
-      return;
-    }
+    if (this.editorSession.handleReloadError(requestId, message)) return;
     if (requestId && (!pending || pending.generation !== this.generation)) return;
     if (requestId) this.pending.delete(requestId);
     if (pending?.operation === 'list' && requestId !== this.activeListRequest) return;
@@ -2419,12 +2008,7 @@ export class FileManager {
       }
     }
     if (upload?.editorContent !== undefined) {
-      if (message.conflict === true) {
-        void this.handleEditorConflict(upload.autoSave === true);
-        return;
-      }
-      this.editor?.markSaveFailed(serverMessage);
-      this.showError(serverMessage);
+      this.editorSession.handleSaveError(message.conflict === true, upload.autoSave === true, serverMessage);
       return;
     }
     this.showError(serverMessage);
@@ -2581,7 +2165,7 @@ export class FileManager {
   private hasTransfer(): boolean {
     return this.uploadState !== null || this.downloadState !== null
       || this.folderUpload !== null || this.folderDownload !== null
-      || this.editorRequest !== null || this.reloadRequest !== null || this.textRead !== null;
+      || this.editorSession.hasPendingActivity();
   }
 
   private abortTransfers(updateControls: boolean): void {
@@ -2595,10 +2179,7 @@ export class FileManager {
     this.folderUpload = null;
     this.folderDownload = null;
     this.hideProgress();
-    if (interruptedSave && interrupted) {
-      this.editor?.markSaveFailed(this.localize({ zh: '保存未完成，连接或传输已中断。', en: 'The save did not complete: the connection or transfer was interrupted.' }));
-      this.completeEditorSave(interrupted, false);
-    }
+    if (interruptedSave) this.editorSession.handleTransferAborted();
     if (updateControls) this.updateControls();
   }
 
@@ -2619,7 +2200,7 @@ export class FileManager {
 
   private updateControls(): void {
     const selected = this.browser.selectedEntry();
-    const idle = this.ready && !this.hasTransfer() && !this.uploadConfirmationPending && this.editorRequest === null;
+    const idle = this.ready && !this.hasTransfer() && !this.uploadConfirmationPending;
     this.elements.path.disabled = !this.ready;
     this.elements.filter.disabled = !this.ready;
     this.elements.tableWrap.querySelectorAll<HTMLButtonElement>('.file-table button[data-sort-key]')
@@ -2641,11 +2222,11 @@ export class FileManager {
       : this.localize({ zh: '下载', en: 'Download' });
     this.elements.download.title = downloadHint;
     this.elements.download.setAttribute('aria-label', downloadHint);
-    const editable = selected !== null && this.canEdit(selected);
-    this.elements.edit.disabled = !idle || this.editor !== null || !editable;
+    const editable = selected !== null && this.editorSession.canEdit(selected);
+    this.elements.edit.disabled = !idle || this.editorSession.hasSession() || !editable;
     const editLabel = editable || !selected
       ? this.localize({ zh: '编辑', en: 'Edit' })
-      : this.editHint(selected);
+      : this.editorSession.editHint(selected);
     this.elements.edit.title = editLabel;
     this.elements.edit.setAttribute('aria-label', editLabel);
     this.elements.rename.disabled = !idle || !selected;

@@ -1,7 +1,7 @@
 /**
  * 远端文本文件在线编辑器。
  *
- * 这个模块只会被 file-manager 通过 `import()` 按需加载，CodeMirror 及其语言包
+ * 这个模块只会被编辑器会话通过 `import()` 按需加载，CodeMirror 及其语言包
  * 因此不会进入首屏 / 终端首屏 chunk。语言包与 markdown 预览依赖（marked、
  * DOMPurify）同样在真正打开对应文件时才加载。
  */
