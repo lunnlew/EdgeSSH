@@ -1,14 +1,15 @@
 import type { Env } from '../types.ts';
 import { authProvider } from './auth-provider.ts';
-import { githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenExchange } from './github-auth.ts';
+import { githubAccountForRequest, githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenExchange } from './github-auth.ts';
 import { APIError, json } from './http.ts';
 import { currentAccount } from './auth.ts';
 import { revokeWorkspaceSessions, workspaceState } from './workspace.ts';
+import { revokeBrowserSession } from './sessions.ts';
 import { recordAudit } from './audit.ts';
 
 export async function authRoute(request: Request, env: Env): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!['/auth/login', '/auth/callback', '/api/auth/logout', '/api/cli-token', '/cli-auth'].includes(path)) return null;
+  if (!['/auth/login', '/auth/callback', '/api/auth/logout', '/api/auth/session', '/api/cli-token', '/cli-auth'].includes(path)) return null;
   const provider = authProvider(env);
   if (path === '/api/auth/logout') {
     if (request.method !== 'POST') return json({ error: '请使用 POST 退出登录。' }, 405);
@@ -18,6 +19,22 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
     await revokeWorkspaceSessions(env, workspace);
     await recordAudit(env, workspace.accountId, 'auth.logout', 'auth', provider);
     return clearGithubCookies(json({ redirect: provider === 'cloudflare' ? '/cdn-cgi/access/logout' : '/' }));
+  }
+  if (path === '/api/auth/session') {
+    if (request.method !== 'DELETE') return json({ error: 'Method not allowed' }, 405);
+    if (provider !== 'github') {
+      throw new APIError('当前登录方式不支持仅退出此设备，请使用退出登录。', 400);
+    }
+    const identity = await githubAccountForRequest(request, env);
+    if (identity.cliToken) throw new APIError('CLI 令牌不能退出浏览器会话。', 403);
+    if (!identity.session?.jti) {
+      throw new APIError('当前会话为旧版登录凭据，无法单独吊销，请使用退出登录后重新登录。', 409);
+    }
+    await revokeBrowserSession(env, {
+      jti: identity.session.jti, accountId: identity.accountId, expiresAt: identity.session.expiresAt,
+    });
+    await recordAudit(env, identity.accountId, 'auth.session_revoke', 'auth', 'github');
+    return clearGithubCookies(json({ ok: true, redirect: '/' }));
   }
   if (path === '/api/cli-token') {
     if (provider !== 'github') return json({ error: '当前未启用 GitHub 登录。' }, 404);

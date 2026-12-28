@@ -95,6 +95,7 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
     if (path === '/api/auth/me') {
       return route.fulfill({ json: { account: { username: 'Administrator' }, provider: options.provider ?? 'cloudflare' } });
     }
+    if (path === '/api/auth/session' && method === 'DELETE') return route.fulfill({ json: { ok: true, redirect: '/' } });
     if (path === '/api/cli-tokens' && method === 'GET') {
       return route.fulfill({ json: { tokens: options.tokens ?? [] } });
     }
@@ -162,6 +163,8 @@ test('安全面板按需加载：设置 TOTP、启用后触发二次验证并缓
   await page.locator('#open-security').click();
   const dialog = page.getByRole('dialog', { name: '安全与审计' });
   await expect(dialog).toBeVisible();
+  await expect(page.locator('#session-revoke-access')).toBeVisible();
+  await expect(page.locator('#session-revoke-github')).toBeHidden();
   await expect(page.locator('#security-otp-status')).toContainText('未启用');
   await expect(page.locator('#audit-list')).toContainText('修改主机');
   await expect(page.locator('#audit-list')).toContainText('主机 · Alpha host');
@@ -233,6 +236,18 @@ test('安全面板按需加载：设置 TOTP、启用后触发二次验证并缓
   await expect(page.locator('#security-otp-message')).toContainText('二次验证已关闭');
   await expect(page.locator('#audit-list')).toContainText('关闭二次验证');
   expect(fixture.state.otpEnabled).toBe(false);
+});
+
+test('GitHub 会话可从安全面板仅退出此设备', async ({ page }) => {
+  const fixture = await securityFixture(page, { provider: 'github' });
+  await page.locator('#open-security').click();
+  await expect(page.locator('#session-revoke-github')).toBeVisible();
+  await expect(page.locator('#session-revoke-access')).toBeHidden();
+  page.once('dialog', (confirm) => void confirm.accept());
+  await page.locator('#session-revoke-button').click();
+  await expect(page.locator('#security-dialog')).toBeHidden();
+  await expect(page.locator('#account-label')).toHaveText('未登录');
+  expect(fixture.writes.some((write) => write.path === '/api/auth/session')).toBe(true);
 });
 
 test('CLI 令牌列表展示最后使用时间，从未使用时明确标注', async ({ page }) => {
