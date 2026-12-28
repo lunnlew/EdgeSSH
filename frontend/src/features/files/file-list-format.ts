@@ -11,7 +11,7 @@ export function fileListColumnValues(entry: SFTPEntry, language: string): string
 }
 
 export function formatFileSize(bytes: number | string): string {
-  if (typeof bytes === 'string') return sizeExceedsLimit(bytes) ? '> 64 MiB' : formatFileSize(Number(bytes));
+  if (typeof bytes === 'string') return sizeExceedsLimit(bytes) ? '> 2 GiB' : formatFileSize(Number(bytes));
   if (bytes < 1024) return `${bytes} B`;
   const units = ['KiB', 'MiB', 'GiB'];
   let value = bytes;

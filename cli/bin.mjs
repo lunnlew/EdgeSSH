@@ -19,7 +19,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
-  edgessh get <host> <remote> <local>         Download file (64 MiB max; '-' writes raw bytes to stdout)
+  edgessh get <host> <remote> <local>         Download file (2 GiB max; '-' writes raw bytes to stdout)
   edgessh put <host> <local> <remote>         Upload file (2 GiB max)
   edgessh mkdir <host> <path>                 Create directory
   edgessh rm <host> <path>                    Remove file
@@ -117,13 +117,14 @@ try {
     if (options['max-output'] !== undefined && command !== 'exec') throw usageError('--max-output is only valid with exec');
     if (options['max-stdin'] !== undefined && !(command === 'exec' && (options.stdin || options['stdin-file'] !== undefined))) throw usageError('--max-stdin requires --stdin or --stdin-file');
     if (options.env !== undefined && command !== 'exec') throw usageError('--env is only valid with exec');
+    const fileTransfer = command === 'get' || command === 'put';
+    if (options.retries !== undefined && !fileTransfer) throw usageError('--retries is only valid with get/put');
     const stdoutDownload = command === 'get' && args[2] === '-';
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
     if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
-    const fileTransfer = command === 'get' || command === 'put';
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));

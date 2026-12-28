@@ -126,6 +126,8 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(conflict.code, 2); assert.match(conflict.stderr, /^edgessh: \[usage\] /); assert.match(conflict.stderr, /not both/);
       const wrong = await cli('ls', 'fixture', '--stdin');
       assert.equal(wrong.code, 2); assert.match(wrong.stderr, /^edgessh: \[usage\] /); assert.match(wrong.stderr, /only valid with exec/);
+      const wrongRetries = await cli('ls', 'fixture', '--retries', '1');
+      assert.equal(wrongRetries.code, 2); assert.match(wrongRetries.stderr, /^edgessh: \[usage\] /); assert.match(wrongRetries.stderr, /only valid with get\/put/);
     });
     await t.test('exec supports env, multiline commands, and configurable bounded limits', async () => {
       let result = await cli('exec', 'fixture', '--json', '--env', 'EDGESSH_TEST_A=hello world', '--env', 'EDGESSH_TEST_EMPTY=', '--', 'printf "%s|%s" "$EDGESSH_TEST_A" "$EDGESSH_TEST_EMPTY"');

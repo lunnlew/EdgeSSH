@@ -10,7 +10,7 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含 2 GiB 上传、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -150,7 +150,7 @@ tar czf - ./project | edgessh exec HOST_ID --stdin -- 'tar xzf - -C /tmp/my-agen
 edgessh get HOST_ID /tmp/my-agent-task/config.json - | jq .
 ```
 
-`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 64 MiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。目录和归档通过与 `tar`/`jq`、`exec --stdin` 等本地工具管道协作处理，不尝试把 `get/put` 变成递归复制或同步命令。`rmdir` 只删除空目录；需要递归删除目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
+`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 2 GiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。目录和归档通过与 `tar`/`jq`、`exec --stdin` 等本地工具管道协作处理，不尝试把 `get/put` 变成递归复制或同步命令。`rmdir` 只删除空目录；需要递归删除目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -189,7 +189,7 @@ edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
 
 ### 大文件上传
 
-CLI **0.17.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；服务端也需更新到配套版本。传输中断自动重试与续传需要配套服务端，先更新服务端，再升级 CLI：
+CLI **0.17.0+** 和更新后的网页都支持单文件 **2 GiB** 上传；CLI **0.23.0+** 与服务端同步后单文件下载也提升到 **2 GiB**（目录 ZIP 下载服务端单独限 64 MiB）。服务端也需更新到配套版本。传输中断自动重试与续传需要配套服务端，先更新服务端，再升级 CLI：
 
 ```sh
 npm install --global @karoy/edgessh
@@ -199,7 +199,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 网页端在文件管理中选择目标目录后上传即可，无需把文件整体载入内存。两端都按 64 KiB 分块，最多 8 块（512 KiB）在途；进度以远端确认写入的字节为准，全部确认后才提交。
 
-`get/put` 默认时限为 **6 小时**，可用 `--timeout` 调到最多 **24 小时**，包含认证、建连、自动重试和续传时间。`get/put` 遇到连接中断（WebSocket/SFTP 断开、SSH 会话重建）时自动重新建立会话并续传：上传按远端半文件已落盘大小继续，下载按本地已接收字节偏移继续并校验远端文件大小与 mtime；默认最多重试 **3** 次（`--retries 0..10`，退避 0.5/1/2/4 秒）。认证失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。网页上传与浏览器原生下载不保证跨重连续传（浏览器下载断线后需重新发起）；CLI 进程退出或本地进度丢失后需要重新发起；取消或强制退出要先检查远端状态，可能残留 `.cf-webssh-upload-*` 临时文件。下载上限仍为 **64 MiB**，与上传上限不同；更大的文件或目录请使用服务器已有工具或分批传输。
+`get/put` 默认时限为 **6 小时**，可用 `--timeout` 调到最多 **24 小时**，包含认证、建连、自动重试和续传时间；服务端对单次下载同样施加最长 24 小时硬限制，并在同一 SFTP 会话只允许一个下载/在线文本读取任务。`get/put` 遇到连接中断（WebSocket/SFTP 断开、SSH 会话重建）时自动重新建立会话并续传：上传按远端半文件已落盘大小继续，下载按本地已接收字节偏移继续并校验远端文件大小与 mtime；默认最多重试 **3** 次（`--retries 0..10`，退避 0.5/1/2/4 秒），重试次数与总时限都有上限。认证失败、服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超过限制）不会重试。网页上传与浏览器原生下载不保证跨重连续传（浏览器下载断线或超时后需重新发起）；CLI 进程退出或本地进度丢失后需要重新发起；取消或强制退出要先检查远端状态，可能残留 `.cf-webssh-upload-*` 临时文件。下载上限同为 **2 GiB**；网页目录 ZIP 下载合计上限仍单独为 **64 MiB**，更大的文件或目录请使用服务器已有工具或分批传输。
 
 2 GiB 是应用的单文件限制，不绕过远端磁盘、权限及 SSH 策略；传输期间如果服务器发起会话内 rekey，连接会自动完成重新密钥交换并继续传输。
 
@@ -246,7 +246,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
-| 文件大小 | 上传单文件最多 2 GiB，下载单文件最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
+| 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |

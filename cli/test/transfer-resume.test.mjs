@@ -444,3 +444,72 @@ test('download rejects invalid or changed remote permissions instead of retrying
   assert.deepEqual(retries, [{ attempt: 1, max: 2, message: 'WebSocket transport failed' }]);
   await assert.rejects(lstat(target), { code: 'ENOENT' });
 });
+
+test('download enforces the 2 GiB limit from server metadata and accepts the exact boundary', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-download-limit-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const limit = 2 * 1024 * 1024 * 1024;
+  let opens = 0;
+  const openChannel = async () => {
+    opens++;
+    const queue = [
+      { type: 'sftp_download_start', requestId: 'cli', filename: 'huge.bin', size: limit + 1, mtime: 1 },
+      { type: 'sftp_download_done', requestId: 'cli', filename: 'huge.bin', size: limit + 1 },
+    ];
+    return {
+      channel: scriptedChannel({
+        send(message) { assert.equal(message.type, 'sftp_download'); },
+        async next() { return queue.shift(); },
+      }),
+      close() {},
+    };
+  };
+  const target = join(directory, 'huge.bin');
+  await assert.rejects(downloadResumable(openChannel, '/tmp/huge.bin', target, false, {
+    retries: 3,
+    onRetry() { assert.fail('download size limit must not retry'); },
+  }), /File exceeds 2 GiB/);
+  assert.equal(opens, 1);
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
+
+  const boundaryQueue = [
+    { type: 'sftp_download_start', requestId: 'cli', filename: 'limit.bin', size: limit, mtime: 1 },
+    { type: 'sftp_error', operation: 'download', message: 'Remote read failed' },
+  ];
+  await assert.rejects(downloadResumable(async () => ({
+    channel: scriptedChannel({
+      send(message) { assert.equal(message.type, 'sftp_download'); },
+      async next() { return boundaryQueue.shift() ?? { type: 'sftp_error', operation: 'download', message: 'Remote read failed' }; },
+    }),
+    close() {},
+  }), '/tmp/limit.bin', join(directory, 'limit.bin'), false, { retries: 0 }), /Remote read failed/);
+});
+
+test('download retries are capped and aborting the transfer stops backoff', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-download-retry-guard-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const controller = new AbortController();
+  let opens = 0;
+  let maxSeen = 0;
+  const target = join(directory, 'retry.bin');
+  await assert.rejects(downloadResumable(async () => {
+    opens++;
+    return {
+      channel: scriptedChannel({
+        send() {},
+        async next() { throw retryableError('WebSocket transport failed'); },
+      }),
+      close() {},
+    };
+  }, '/tmp/retry.bin', target, false, {
+    retries: 99,
+    signal: controller.signal,
+    onRetry(_attempt, max) {
+      maxSeen = max;
+      controller.abort(new Error('transfer time budget exhausted'));
+    },
+  }), /transfer time budget exhausted/);
+  assert.equal(maxSeen, 10);
+  assert.equal(opens, 1);
+  await assert.rejects(lstat(target), { code: 'ENOENT' });
+});

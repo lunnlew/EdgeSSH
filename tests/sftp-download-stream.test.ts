@@ -156,8 +156,9 @@ test('openDownloadStream 以 HTTP 流输出单文件并同步进度事件', asyn
 
 test('openDownloadStream 拒绝超限文件、目录与并发下载并发送 sftp_error', async () => {
   const { client, messages, handler } = setup();
-  client.attrs.set('/root/huge.bin', { size: 64 * 1024 * 1024 + 1, mtime: 1, permissions: 0o100644 });
-  await assert.rejects(handler.openDownloadStream('req-big', '/root/huge.bin'), /64 MiB/);
+  const limit = 2 * 1024 * 1024 * 1024;
+  client.attrs.set('/root/huge.bin', { size: limit + 1, mtime: 1, permissions: 0o100644 });
+  await assert.rejects(handler.openDownloadStream('req-big', '/root/huge.bin'), /2 GiB/);
   assert.equal(messages.at(-1)!.type, 'sftp_error');
   assert.equal(messages.at(-1)!.operation, 'download');
   assert.equal((handler as any).downloads.current, null);
@@ -169,8 +170,55 @@ test('openDownloadStream 拒绝超限文件、目录与并发下载并发送 sft
   addFile(client, '/root/a.txt', 'a');
   const first = await handler.openDownloadStream('req-1', '/root/a.txt');
   await assert.rejects(handler.openDownloadStream('req-2', '/root/a.txt'), /Another download/);
-  assert.equal(messages.at(-1)!.type, 'sftp_error');
+  await assert.rejects(handler.openFolderDownloadStream('req-3', '/root/dir'), /Another download/);
+  for (const requestId of ['req-2', 'req-3']) {
+    const errors = messages.filter((message) => message.type === 'sftp_error' && message.requestId === requestId);
+    assert.equal(errors.length, 1);
+  }
   await readAll(first.stream);
+});
+
+test('单文件下载允许 2 GiB 边界并按偏移续传，超过边界在打开前拒绝', async () => {
+  const { client, messages, handler } = setup();
+  const limit = 2 * 1024 * 1024 * 1024;
+  client.files.set('/root/limit.bin', Buffer.alloc(0));
+  client.attrs.set('/root/limit.bin', { size: limit, mtime: 1_790_100_000, permissions: 0o100644 });
+  const stream = await handler.openDownloadStream('req-limit', '/root/limit.bin');
+  assert.equal(stream.size, limit);
+  assert.equal(messages[0].type, 'sftp_download_start');
+  assert.equal(messages[0].size, limit);
+  handler.cancelDownload('req-limit');
+  await assert.rejects(readAll(stream.stream));
+  assert.equal((handler as any).downloads.current, null);
+
+  const openedBefore = client.opened.length;
+  await handler.download('req-offset', '/root/limit.bin', limit, limit, 1_790_100_000);
+  const start = messages.find((message) => message.type === 'sftp_download_start' && message.requestId === 'req-offset');
+  assert.equal(start.offset, limit);
+  assert.equal(start.size, limit);
+  assert.equal(messages.at(-1)!.type, 'sftp_download_done');
+  assert.equal(messages.at(-1)!.size, limit);
+
+  client.attrs.set('/root/over.bin', { size: limit + 1, mtime: 1, permissions: 0o100644 });
+  await handler.download('req-over', '/root/over.bin', 0);
+  assert.equal(messages.at(-1)!.type, 'sftp_error');
+  assert.match(messages.at(-1)!.message, /2 GiB/);
+  assert.equal(client.opened.length, openedBefore + 1);
+});
+
+test('openDownloadStream 超时后释放句柄、回报错误并清理并发占用', async () => {
+  const { client, messages, handler } = setup();
+  addFile(client, '/root/slow.bin', 'slow');
+  (handler as any).downloads.maxDurationMs = 25;
+  client.readFile = () => new Promise<Uint8Array | null>(() => {});
+  const download = await handler.openDownloadStream('req-timeout', '/root/slow.bin');
+  await assert.rejects(readAll(download.stream), /maximum duration/);
+  assert.equal(messages.at(-1)!.type, 'sftp_error');
+  assert.equal(messages.at(-1)!.requestId, 'req-timeout');
+  assert.equal(messages.at(-1)!.operation, 'download');
+  assert.match(messages.at(-1)!.message, /maximum duration/);
+  assert.equal((handler as any).downloads.current, null);
+  assert.equal(client.closed.length, 1);
 });
 
 test('openDownloadStream 取消后释放句柄并通知取消', async () => {

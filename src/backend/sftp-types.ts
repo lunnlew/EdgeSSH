@@ -8,5 +8,6 @@ export type SendBinary = (data: Uint8Array) => void;
 export interface DownloadState {
   requestId: string;
   cancelled: boolean;
+  timedOut?: boolean;
   onCancel?: () => void;
 }

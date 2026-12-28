@@ -1,4 +1,4 @@
-export const MAX_SFTP_FILE_SIZE = 64 * 1024 * 1024;
+export const MAX_SFTP_FILE_SIZE = 2 * 1024 * 1024 * 1024;
 export const MAX_SFTP_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 export const SFTP_UPLOAD_CHUNK_SIZE = 64 * 1024;
 

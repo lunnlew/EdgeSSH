@@ -38,7 +38,7 @@ export class DownloadTransfer {
     }
     if (entry.type !== 'file') return;
     if (sizeExceedsLimit(entry.size)) {
-      this.deps.showError(this.deps.localize({ zh: '文件不能超过 64 MiB。', en: 'Files cannot exceed 64 MiB.' }));
+      this.deps.showError(this.deps.localize({ zh: '文件不能超过 2 GiB。', en: 'Files cannot exceed 2 GiB.' }));
       return;
     }
     const path = joinPath(this.deps.cwd(), entry.name);

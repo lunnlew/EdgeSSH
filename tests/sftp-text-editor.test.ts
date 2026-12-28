@@ -260,15 +260,15 @@ test('large uploads accept the 2 GiB boundary with bounded chunks and cancellati
   assert.equal(messages.at(-1)!.type, 'sftp_upload_cancelled');
 });
 
-test('oversized uploads fail before opening a file and downloads keep their memory-safe limit', async () => {
+test('oversized uploads and downloads fail before opening a file at the 2 GiB boundary', async () => {
   const { client, messages, handler } = setup();
   await handler.startUpload('too-large', '/root/large.bin', 2 * 1024 * 1024 * 1024 + 1, false);
   assert.equal(client.opened.length, 0);
   assert.match(messages.at(-1)!.message, /2 GiB/);
-  client.attrs.size = 65 * 1024 * 1024;
+  client.attrs.size = 2 * 1024 * 1024 * 1024 + 1;
   await handler.download('download', '/root/large.bin');
   assert.equal(client.opened.length, 0);
-  assert.match(messages.at(-1)!.message, /64 MiB download/);
+  assert.match(messages.at(-1)!.message, /2 GiB download/);
 });
 
 test('large overwrite cancellation removes only its temporary file', async () => {

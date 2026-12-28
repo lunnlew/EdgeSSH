@@ -4,8 +4,12 @@ export const MAX_DIRECTORY_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_FILENAME_BYTES = 1024;
 export const MAX_RMTREE_ENTRIES = 10_000;
 export const MAX_RMTREE_DEPTH = 64;
-export const MAX_DOWNLOAD_SIZE = 64 * 1024 * 1024;
+export const MAX_DOWNLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 export const MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
+// 目录 ZIP 需要服务端扫描并流式打包，单独保持 64 MiB 上限以控制免费套餐资源。
+export const MAX_FOLDER_DOWNLOAD_SIZE = 64 * 1024 * 1024;
+// 单次下载最长存活时间，与 SFTP 会话允许的最长时限一致。
+export const MAX_DOWNLOAD_DURATION_MS = 24 * 60 * 60 * 1000;
 export const TRANSFER_CHUNK_SIZE = 64 * 1024;
 // 最多 512 KiB 在途，留出 session 的 1 MiB 上传队列余量。
 export const UPLOAD_WINDOW_CHUNKS = 8;

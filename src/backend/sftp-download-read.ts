@@ -1,5 +1,6 @@
 import { SFTP_OPEN_FLAGS, getSFTPFileKind, type SFTPAttrs, type SFTPClient } from '../ssh/sftp';
-import { DOWNLOAD_WINDOW_CHUNKS, MAX_DOWNLOAD_SIZE, MAX_FILENAME_BYTES, MAX_RMTREE_DEPTH, MAX_RMTREE_ENTRIES, TRANSFER_CHUNK_SIZE } from './sftp-limits';
+import { DOWNLOAD_TIMEOUT_MESSAGE } from './sftp-errors';
+import { DOWNLOAD_WINDOW_CHUNKS, MAX_DOWNLOAD_SIZE, MAX_FILENAME_BYTES, MAX_FOLDER_DOWNLOAD_SIZE, MAX_RMTREE_DEPTH, MAX_RMTREE_ENTRIES, TRANSFER_CHUNK_SIZE } from './sftp-limits';
 import type { DownloadState, SendJSON } from './sftp-types';
 
 export interface FolderZipFile {
@@ -67,11 +68,11 @@ export async function scanFolderZip(
           } else if (kind === 'file') {
             const size = safeSize(entry.attrs);
             if (size === null) throw new Error('The remote file size is invalid; it cannot be downloaded as a ZIP.');
-            if (size > MAX_DOWNLOAD_SIZE) {
+            if (size > MAX_FOLDER_DOWNLOAD_SIZE) {
               throw new Error('The folder contains a file larger than 64 MiB; it cannot be downloaded as a ZIP.');
             }
             totalSize += size;
-            if (totalSize > MAX_DOWNLOAD_SIZE) {
+            if (totalSize > MAX_FOLDER_DOWNLOAD_SIZE) {
               throw new Error('The folder exceeds the 64 MiB download limit and cannot be downloaded as a ZIP.');
             }
             files.push({
@@ -213,22 +214,32 @@ export function createDownloadStream(options: DownloadStreamOptions): ReadableSt
     closed = true;
     await cleanup.close();
   };
+  const cancellationError = (): Error => new Error(download.timedOut ? DOWNLOAD_TIMEOUT_MESSAGE : 'Download cancelled');
   const notifyCancelled = (): void => {
     if (finished) return;
     finished = true;
     sendJSON({ type: 'sftp_download_cancelled', requestId: download.requestId });
   };
   download.onCancel = () => {
-    notifyCancelled();
+    if (finished) return;
+    finished = true;
+    const error = cancellationError();
+    if (download.timedOut) reportError('download', error, download.requestId);
+    else sendJSON({ type: 'sftp_download_cancelled', requestId: download.requestId });
     void close();
-    try { controllerRef?.error(new Error('Download cancelled')); } catch { /* stream is already closed */ }
+    try { controllerRef?.error(error); } catch { /* stream is already closed */ }
   };
   return new ReadableStream<Uint8Array>({
     start: (controller) => { controllerRef = controller; },
     pull: async (controller) => {
       controllerRef = controller;
-      if (download.cancelled || finished) {
-        try { controller.error(new Error('Download cancelled')); } catch { /* ignore */ }
+      if (finished) return;
+      if (download.cancelled) {
+        const error = cancellationError();
+        finished = true;
+        if (download.timedOut) reportError('download', error, download.requestId);
+        else sendJSON({ type: 'sftp_download_cancelled', requestId: download.requestId });
+        try { controller.error(error); } catch { /* ignore */ }
         return;
       }
       try {
@@ -243,7 +254,7 @@ export function createDownloadStream(options: DownloadStreamOptions): ReadableSt
           return;
         }
         emitted += value.length;
-        if (size === null && emitted > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 64 MiB download limit');
+        if (size === null && emitted > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 2 GiB download limit');
         sendJSON(size === null
           ? { type: 'sftp_download_progress', requestId: download.requestId, loaded: emitted }
           : { type: 'sftp_download_progress', requestId: download.requestId, loaded: emitted, total: size });
@@ -252,12 +263,15 @@ export function createDownloadStream(options: DownloadStreamOptions): ReadableSt
         if (finished) return;
         finished = true;
         await close();
-        if (download.cancelled) {
+        if (download.timedOut) {
+          reportError('download', new Error(DOWNLOAD_TIMEOUT_MESSAGE), download.requestId);
+        } else if (download.cancelled) {
           sendJSON({ type: 'sftp_download_cancelled', requestId: download.requestId });
         } else {
           reportError('download', error, download.requestId);
         }
-        try { controller.error(error instanceof Error ? error : new Error(String(error))); } catch { /* ignore */ }
+        const failure = download.timedOut ? new Error(DOWNLOAD_TIMEOUT_MESSAGE) : error;
+        try { controller.error(failure instanceof Error ? failure : new Error(String(failure))); } catch { /* ignore */ }
       }
     },
     cancel: async () => {

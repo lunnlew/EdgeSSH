@@ -5,9 +5,11 @@ import { randomUUID } from 'node:crypto';
  * CLI 单文件下载/上传与断线续传会话。
  * 下载使用 WebSocket 分块协议并校验 size/mtime，上传按服务端确认偏移续传。
  */
-const DOWNLOAD_LIMIT = 64 * 1024 * 1024;
+const DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
 const UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
+const DEFAULT_TRANSFER_RETRIES = 3;
+const MAX_TRANSFER_RETRIES = 10;
 const TRANSFER_RETRY_DELAYS = [500, 1000, 2000, 4000];
 function isRetryableTransferError(error) {
   return Boolean(error) && error.retryable === true;
@@ -44,7 +46,9 @@ class TransferSession {
   constructor(openChannel, options = {}) {
     this.openChannel = openChannel;
     this.options = options;
-    this.retries = Number.isInteger(options.retries) && options.retries >= 0 ? options.retries : 3;
+    this.retries = Number.isInteger(options.retries) && options.retries >= 0
+      ? Math.min(options.retries, MAX_TRANSFER_RETRIES)
+      : DEFAULT_TRANSFER_RETRIES;
     this.handle = null;
   }
 
@@ -85,6 +89,7 @@ async function downloadOverChannel(channel, file, remote, state) {
   const result = await channel.until('sftp_download_done', async message => {
     if (message.type === 'sftp_download_start') {
       if (Number.isSafeInteger(message.size)) {
+        if (message.size > DOWNLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
         if (state.expected !== undefined && state.expected !== message.size) throw new Error('Remote file size changed during download');
         state.expected = message.size;
       }
@@ -105,7 +110,7 @@ async function downloadOverChannel(channel, file, remote, state) {
       return;
     }
     if (!Buffer.isBuffer(message)) return;
-    if (state.loaded + message.length > DOWNLOAD_LIMIT) throw new Error('File exceeds 64 MiB');
+    if (state.loaded + message.length > DOWNLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
     let offset = 0;
     while (offset < message.length) {
       const written = await file.write(message, offset, message.length - offset, state.loaded + offset);
@@ -115,6 +120,7 @@ async function downloadOverChannel(channel, file, remote, state) {
     state.loaded += message.length;
   });
   if (typeof result.size !== 'number') throw new Error('Incomplete download');
+  if (result.size > DOWNLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
   if (state.loaded !== result.size || state.expected !== undefined && state.loaded !== state.expected) throw new Error('Incomplete download');
   return { size: state.loaded };
 }
