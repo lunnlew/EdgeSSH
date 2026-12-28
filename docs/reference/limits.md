@@ -58,6 +58,7 @@
 - `workers.dev` 和自定义域名均可作为正式入口，使用所选模式的认证保护。
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
+- 加密私钥解密的 CPU 成本：OpenSSH 新格式私钥的 bcrypt KDF（纯 JS）默认 16/24 轮单次约 0.2–0.4 秒 CPU，超过 Workers Free 每请求 10ms 上限，建议使用 Workers Paid 或改用无口令私钥（仍由 `ENCRYPTION_KEY` + AES-256-GCM 加密存 D1）；加密 PKCS#8 的耗时主要取决于 PBKDF2 迭代次数（2048 次约 0.7–1.2ms，100000 次约 25ms）。实测与优化见[加密 CPU 实测与优化](/development/crypto-cpu)。
 - CLI `exec` 命令是单个字符串，可包含换行，UTF-8 编码后最多 4096 字节且不含 NUL；不申请 PTY，默认 60 秒超时（最多 600 秒），不提供无限时长或无限输出，长任务与超大结果应交给远端 `tmux`/`systemd` 或文件。
 - CLI `exec --env KEY=VALUE` 可为每次命令设置 SSH 环境变量（可重复；名称限 `[A-Za-z_][A-Za-z0-9_]{0,63}` 且排除原型保留名，最多 32 项、单值 4096 字节、名称与值合计 8192 字节，值不含 NUL）。服务端在 `exec` 请求前按顺序发送 `env` 请求，是否进入远端进程由 sshd 的 `AcceptEnv`/`SetEnv` 等策略决定；值只保留在当前会话内存，会话关闭时清除，不落盘或写入日志，也不应通过命令行长期传递秘密。
 - CLI `exec` 输出默认最多接收 1 MiB；`--max-output` 与连接字段 `maxOutputBytes` 可在 1..64 MiB 配置（服务端省略字段时默认 16 MiB，绝对上限 64 MiB）。输出由 SSH 通道经带首字节标签（1=stdout，2=stderr）的原始二进制 WebSocket 帧透传，不再使用 base64；服务端在客户端处理并确认 512 KiB 后才补充 SSH 本地窗口（`exec_output_ack`），在途输出受通道本地窗口约束。超限会报错并断开，不把截断结果标成成功。
