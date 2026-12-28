@@ -81,9 +81,28 @@ export function securityDialogTemplate(): string {
         </div>
       </section>
       <section class="security-section" aria-labelledby="audit-log-title">
-        <div class="security-section-head"><h3 id="audit-log-title">敏感操作审计</h3><button type="button" class="home-text-button" id="audit-refresh">刷新 ↻</button></div>
+        <div class="security-section-head"><h3 id="audit-log-title" data-i18n-zh="敏感操作审计" data-i18n-en="Sensitive action audit">敏感操作审计</h3><button type="button" class="home-text-button" id="audit-refresh" data-i18n-zh="刷新 ↻" data-i18n-en="Refresh ↻">刷新 ↻</button></div>
+        <div class="audit-toolbar" role="group" aria-label="审计筛选与导出" data-i18n-aria-label-zh="审计筛选与导出" data-i18n-aria-label-en="Audit filters and export">
+          <label class="audit-field"><span data-i18n-zh="动作" data-i18n-en="Action">动作</span><select id="audit-filter-action" data-i18n-aria-label-zh="按动作筛选" data-i18n-aria-label-en="Filter by action"></select></label>
+          <label class="audit-field"><span data-i18n-zh="时间范围" data-i18n-en="Time range">时间范围</span>
+            <select id="audit-filter-range" data-i18n-aria-label-zh="按时间范围筛选" data-i18n-aria-label-en="Filter by time range">
+              <option value="all" data-i18n-zh="全部时间" data-i18n-en="All time">全部时间</option>
+              <option value="today" data-i18n-zh="今天" data-i18n-en="Today">今天</option>
+              <option value="7d" data-i18n-zh="最近 7 天" data-i18n-en="Last 7 days">最近 7 天</option>
+              <option value="30d" data-i18n-zh="最近 30 天" data-i18n-en="Last 30 days">最近 30 天</option>
+              <option value="custom" data-i18n-zh="自定义" data-i18n-en="Custom">自定义</option>
+            </select>
+          </label>
+          <label class="audit-field" id="audit-custom-from-wrap" hidden><span data-i18n-zh="开始日期" data-i18n-en="From date">开始日期</span><input type="date" id="audit-filter-from"></label>
+          <label class="audit-field" id="audit-custom-to-wrap" hidden><span data-i18n-zh="结束日期" data-i18n-en="To date">结束日期</span><input type="date" id="audit-filter-to"></label>
+          <div class="audit-toolbar-actions">
+            <button type="button" class="home-text-button" id="audit-export-csv" data-i18n-zh="导出 CSV" data-i18n-en="Export CSV">导出 CSV</button>
+            <button type="button" class="home-text-button" id="audit-export-json" data-i18n-zh="导出 JSON" data-i18n-en="Export JSON">导出 JSON</button>
+          </div>
+        </div>
         <p id="audit-status" class="security-status" role="status">正在加载审计记录…</p>
         <div id="audit-list" class="audit-list" role="list"></div>
-        <p class="credential-help">仅记录操作类型、目标类型/ID 与时间，不保存密码、私钥、命令或 IP；每个管理员账号最多保留最近 200 条。打开本面板或刷新时才读取。</p>
+        <button type="button" class="home-button audit-load-more" id="audit-load-more" hidden data-i18n-zh="加载更多" data-i18n-en="Load more">加载更多</button>
+        <p class="credential-help" data-i18n-zh="仅记录操作类型、目标类型/ID、来源类别与时间，不保存密码、私钥、命令、Cookie、令牌或 IP；每个管理员账号默认保留最近 200 条（可通过 AUDIT_LIMIT 配置为 50–1000）。打开本面板、筛选或刷新时才读取。" data-i18n-en="Records only action, target type/ID, source category, and time — never passwords, private keys, commands, cookies, tokens, or IP addresses. Each account keeps the latest 200 entries by default (configurable 50–1000 via AUDIT_LIMIT). Entries are read only when you open, filter, or refresh this panel.">仅记录操作类型、目标类型/ID、来源类别与时间，不保存密码、私钥、命令、Cookie、令牌或 IP；每个管理员账号默认保留最近 200 条（可通过 AUDIT_LIMIT 配置为 50–1000）。打开本面板、筛选或刷新时才读取。</p>
       </section>`;
 }

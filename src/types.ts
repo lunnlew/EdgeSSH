@@ -116,6 +116,7 @@ export interface Env {
   SSH_SESSIONS: DurableObjectNamespace;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
+  AUDIT_LIMIT?: string;
   MESH?: { connect(address: string): Promise<Socket> };
   MESH_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;

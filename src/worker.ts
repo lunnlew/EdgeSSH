@@ -10,7 +10,7 @@ import { keychainRoute } from './accounts/keychain';
 import { forwardRulesRoute } from './accounts/forward-rules';
 import { meshRoute } from './accounts/mesh';
 import { securityRoute } from './accounts/security';
-import { auditRoute } from './accounts/audit';
+import { auditRoute, requestAuditSource } from './accounts/audit';
 import { assertCliTokenAction, assertCliTokenConnection, cliTokensRoute } from './accounts/cli-tokens';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
@@ -185,9 +185,9 @@ export default {
       if (url.pathname.startsWith('/api/security/')) {
         // 二次验证兑换只要求有效令牌；其余安全设置只能由 manage 令牌或浏览器会话修改。
         if (url.pathname !== '/api/security/step-up') assertCliTokenAction(cliToken, 'manage');
-        return corsResponse(await securityRoute(request, env, account!.id, url.pathname));
+        return corsResponse(await securityRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken)));
       }
-      if (url.pathname === '/api/audit') {
+      if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export') {
         assertCliTokenAction(cliToken, 'manage');
         return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
       }
@@ -198,7 +198,7 @@ export default {
       }
       if (url.pathname.startsWith('/api/keychain')) {
         assertCliTokenAction(cliToken, 'manage');
-        return await keychainRoute(request, env, account!.id, url.pathname);
+        return await keychainRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken));
       }
       if (url.pathname.startsWith('/api/forward-rules')) {
         assertCliTokenAction(cliToken, 'manage');

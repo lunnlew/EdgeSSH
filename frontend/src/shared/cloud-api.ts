@@ -1,3 +1,4 @@
+import { buildAuditQueryString, type AuditQueryFilters } from './audit-query';
 import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
@@ -141,8 +142,62 @@ export const startSecurityOtpSetup = (): Promise<SecurityOtpSetup> => api('/api/
 export const enableSecurityOtp = (secret: string, code: string): Promise<SecurityOtpStatus> => api('/api/security/otp/enable', 'POST', { secret, code });
 export const disableSecurityOtp = (code: string): Promise<SecurityOtpStatus> => api('/api/security/otp/disable', 'POST', { code });
 
-export interface AuditEntry { id: string; action: string; targetType: string; targetId: string | null; createdAt: number }
-export const listAudit = (): Promise<{ entries: AuditEntry[]; limit: number }> => api('/api/audit');
+export interface AuditEntry {
+  id: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  createdAt: number;
+  source: string | null;
+}
+export interface AuditListResponse {
+  entries: AuditEntry[];
+  limit: number;
+  pageSize?: number;
+  offset?: number;
+  total?: number;
+  hasMore?: boolean;
+  nextOffset?: number | null;
+}
+export interface AuditListOptions extends AuditQueryFilters {
+  actions?: string[];
+}
+export const AUDIT_PAGE_SIZE = 50;
+export const listAudit = (options: AuditListOptions = {}): Promise<AuditListResponse> => {
+  const query = buildAuditQueryString({
+    ...options,
+    limit: options.limit ?? AUDIT_PAGE_SIZE,
+    offset: options.offset ?? 0,
+  });
+  return api(`/api/audit${query}`);
+};
+export function auditExportPath(format: 'json' | 'csv', filters: AuditQueryFilters = {}): string {
+  const query = buildAuditQueryString(filters);
+  return `/api/audit/export${query}${query ? '&' : '?'}format=${format}`;
+}
+export async function fetchAuditExport(
+  format: 'json' | 'csv', filters: AuditQueryFilters = {},
+): Promise<{ filename: string; blob: Blob }> {
+  const response = await fetch(auditExportPath(format, filters), { credentials: 'same-origin' });
+  if (!response.ok) {
+    let message = '导出审计记录失败，请重试。';
+    try {
+      const data = await response.json() as { error?: string };
+      if (typeof data.error === 'string' && data.error) message = data.error;
+    } catch { /* 非 JSON 错误响应沿用默认文案。 */ }
+    if (response.status === 401) {
+      clearStepUpToken();
+      window.dispatchEvent(new Event('auth-required'));
+    }
+    throw new APIError(message, response.status);
+  }
+  const disposition = response.headers.get('Content-Disposition') ?? '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  return {
+    filename: match?.[1] ?? `edgessh-audit.${format}`,
+    blob: await response.blob(),
+  };
+}
 
 export type CliTokenAction = 'read' | 'connect' | 'exec' | 'sftp' | 'manage';
 export interface CliToken {

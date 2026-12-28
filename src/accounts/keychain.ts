@@ -6,7 +6,7 @@ import { parseStoredKeychainRefs } from './host-metadata';
 import { generatePrivateKey } from './key-generation.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { requireStepUp } from './security.ts';
-import { recordAudit } from './audit.ts';
+import { recordAudit, requestAuditSource } from './audit.ts';
 
 interface KeyPayload { name: string; publicKey: string; privateKey: string; fingerprint: string; passphrase?: string; certificate?: string }
 interface KeyRow { id: string; encrypted_payload: string; updated_at: number }
@@ -90,7 +90,10 @@ async function keychainReferencedByHost(env: Env, accountId: string, keyId: stri
   return referenced;
 }
 
-export async function keychainRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
+export async function keychainRoute(
+  request: Request, env: Env, accountId: string, pathname: string, source?: string | null,
+): Promise<Response> {
+  const auditSource = source ?? requestAuditSource(env);
   if (pathname === '/api/keychain/generate') {
     if (request.method !== 'POST') throw new APIError('不支持此请求方法。', 405);
     const body = await readJSON(request, 1024);
@@ -157,14 +160,14 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
       throw new APIError('此密钥仍被主机使用，请先修改或删除关联主机。', 409);
     }
     await env.DB.prepare('DELETE FROM keychain WHERE id = ? AND account_id = ?').bind(id, accountId).run();
-    await recordAudit(env, accountId, 'keychain.delete', 'keychain', id);
+    await recordAudit(env, accountId, 'keychain.delete', 'keychain', id, auditSource);
     return json({ ok: true });
   }
   const previous = id ? await readKeychainKey(env, accountId, id) : undefined;
   // 私钥只在用户明确导出时返回；列表、保存响应和主机凭据接口均只提供引用。
   // 导出的若是加密私钥，必须连同口令一起返回，否则用户拿到的文件无法使用。
   if (exportingPrivateKey) {
-    await recordAudit(env, accountId, 'keychain.private_key.export', 'keychain', id);
+    await recordAudit(env, accountId, 'keychain.private_key.export', 'keychain', id, auditSource);
     return json({ privateKey: previous!.privateKey, ...(previous!.passphrase ? { passphrase: previous!.passphrase } : {}),
       ...(previous!.certificate ? { certificate: previous!.certificate } : {}) });
   }
@@ -225,6 +228,6 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM keychain WHERE account_id = ?) < 100`)
       .bind(keyId, accountId, encrypted, now, ...metadataValues, accountId).run();
   if (!result.meta.changes) throw new APIError(id ? '密钥不存在，请刷新列表。' : '最多保存 100 个密钥。', id ? 404 : 409);
-  await recordAudit(env, accountId, id ? 'keychain.update' : 'keychain.create', 'keychain', keyId);
+  await recordAudit(env, accountId, id ? 'keychain.update' : 'keychain.create', 'keychain', keyId, auditSource);
   return json({ key: metadata(keyId, payload, now) }, id ? 200 : 201);
 }

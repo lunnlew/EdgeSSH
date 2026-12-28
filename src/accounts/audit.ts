@@ -1,28 +1,48 @@
 import type { Env } from '../types.ts';
+import { secureResponse } from '../http-security.ts';
+import { authProvider } from './auth-provider.ts';
 import { APIError, json } from './http.ts';
 import { logObservabilityEvent } from '../observability/log.ts';
+import { auditCsv } from './audit-csv.ts';
+import { AUDIT_ACTIONS, type AuditAction } from '../shared/audit-actions.ts';
 
+export { AUDIT_ACTIONS, type AuditAction };
+
+/** 默认每账号保留条数（也是列表分页的默认/最大页大小）。 */
 export const AUDIT_LIMIT = 200;
-export const AUDIT_ACTIONS = [
-  'auth.login',
-  'auth.logout',
-  'auth.session_revoke',
-  'host.create',
-  'host.update',
-  'host.delete',
-  'host.credentials.read',
-  'host.jump_credentials.read',
-  'keychain.create',
-  'keychain.update',
-  'keychain.delete',
-  'keychain.private_key.export',
-  'session.create',
-  'security.otp.enable',
-  'security.otp.disable',
-  'cli_token.create',
-  'cli_token.revoke',
-] as const;
-export type AuditAction = typeof AUDIT_ACTIONS[number];
+/** AUDIT_LIMIT 可配置范围与数据库硬上限（迁移 0015 的触发器以此兜底）。 */
+export const AUDIT_MIN_LIMIT = 50;
+export const AUDIT_HARD_LIMIT = 1000;
+export const AUDIT_MAX_PAGE_SIZE = 200;
+export const AUDIT_MAX_OFFSET = 100_000;
+const AUDIT_SOURCE_MAX_LENGTH = 128;
+
+export interface AuditEntry {
+  id: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  createdAt: number;
+  source: string | null;
+}
+
+export interface AuditQuery {
+  actions?: readonly string[];
+  from?: number | null;
+  to?: number | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  total: number;
+  offset: number;
+  pageSize: number;
+  retentionLimit: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
 
 interface AuditRow {
   id: string;
@@ -30,14 +50,46 @@ interface AuditRow {
   target_type: string;
   target_id: string | null;
   created_at: number;
+  source: string | null;
+}
+
+interface AuditFilter {
+  actions: AuditAction[];
+  from: number | null;
+  to: number | null;
+}
+
+/** 审计来源仅保存类别标签（web / access / cli:<令牌名称> / cli），不保存 Cookie、令牌或 IP。 */
+export function normalizeAuditSource(source: unknown): string | null {
+  if (typeof source !== 'string') return null;
+  const cleaned = source.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, AUDIT_SOURCE_MAX_LENGTH);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** 按当前登录方式与 CLI 令牌上下文推断审计来源，调用点无需逐层透传请求对象。 */
+export function requestAuditSource(env: Pick<Env, 'AUTH_PROVIDER'>, cliToken?: { name?: string } | null): string {
+  if (cliToken) {
+    const name = typeof cliToken.name === 'string' ? cliToken.name.trim() : '';
+    return normalizeAuditSource(name ? `cli:${name}` : 'cli') ?? 'cli';
+  }
+  return authProvider(env) === 'github' ? 'web' : 'access';
+}
+
+/** 解析 AUDIT_LIMIT（50–1000 的整数，默认 200）；缺省或非法值回退默认 200。 */
+export function auditRetentionLimit(env: Pick<Env, 'AUDIT_LIMIT'>): number {
+  const raw = env.AUDIT_LIMIT?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return AUDIT_LIMIT;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < AUDIT_MIN_LIMIT || value > AUDIT_HARD_LIMIT) return AUDIT_LIMIT;
+  return value;
 }
 
 /**
- * 仅记录敏感操作的类型与资源 ID；不记录凭据、命令内容、IP 或请求体。
+ * 仅记录敏感操作的类型、资源 ID 与来源类别；不记录凭据、命令内容、IP 或请求体。
  * 审计写入失败不应破坏已经完成的主操作，仅输出不含秘密的服务端日志。
  *
- * 每账户最多保留最近 AUDIT_LIMIT 条：写入只执行单条 INSERT，由迁移 0012 的
- * audit_log_trim 触发器仅在超过上限时按需裁剪，避免每次写入都附带 DELETE 子查询。
+ * 写入始终只有单条 INSERT：每账户硬上限由迁移 0015 的 audit_log_trim 触发器按
+ * audit_retention 中同步的保留上限（缺省 1000）条件裁剪，不在写入路径附带 DELETE。
  */
 export async function recordAudit(
   env: Pick<Env, 'DB'>,
@@ -45,12 +97,15 @@ export async function recordAudit(
   action: AuditAction,
   targetType: string,
   targetId?: string,
+  source?: string | null,
 ): Promise<void> {
   const safeTargetId = typeof targetId === 'string' && targetId.length > 0 && targetId.length <= 128 ? targetId : null;
   try {
     await env.DB.prepare(
-      'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).bind(crypto.randomUUID(), accountId, action, targetType.slice(0, 32), safeTargetId, Date.now()).run();
+      'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).bind(
+      crypto.randomUUID(), accountId, action, targetType.slice(0, 32), safeTargetId, Date.now(), normalizeAuditSource(source),
+    ).run();
   } catch {
     logObservabilityEvent({
       event: 'audit.write_failed',
@@ -64,20 +119,183 @@ export async function recordAudit(
   }
 }
 
-export async function listAudit(env: Pick<Env, 'DB'>, accountId: string): Promise<Array<{
-  id: string; action: string; targetType: string; targetId: string | null; createdAt: number;
-}>> {
-  const rows = await env.DB.prepare(
-    `SELECT id, action, target_type, target_id, created_at FROM audit_log
-     WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-  ).bind(accountId, AUDIT_LIMIT).all<AuditRow>();
-  return rows.results.map((row) => ({
-    id: row.id, action: row.action, targetType: row.target_type, targetId: row.target_id, createdAt: row.created_at,
-  }));
+/**
+ * 低频同步可配置保留窗口：在列出/导出审计时写入 audit_retention 并按当前上限裁剪一次。
+ * 之后新插入由触发器按同一上限自动裁剪；在首次同步前触发器仍以硬上限 1000 兜底。
+ */
+async function syncAuditRetention(env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string): Promise<number> {
+  const retention = auditRetentionLimit(env);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO audit_retention(account_id, retention_limit) VALUES (?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET retention_limit = excluded.retention_limit
+       WHERE audit_retention.retention_limit != excluded.retention_limit`,
+    ).bind(accountId, retention).run();
+    await env.DB.prepare(
+      `DELETE FROM audit_log
+       WHERE account_id = ?
+         AND id NOT IN (
+           SELECT id FROM audit_log WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+         )`,
+    ).bind(accountId, accountId, retention).run();
+  } catch (error) {
+    console.error('[audit] 同步审计保留窗口失败', error instanceof Error ? error.message : 'unknown');
+  }
+  return retention;
 }
 
+function buildFilter(filter: AuditFilter): { where: string; binds: Array<string | number> } {
+  const clauses: string[] = [];
+  const binds: Array<string | number> = [];
+  if (filter.actions.length > 0) {
+    clauses.push(`action IN (${filter.actions.map(() => '?').join(', ')})`);
+    binds.push(...filter.actions);
+  }
+  if (filter.from !== null) {
+    clauses.push('created_at >= ?');
+    binds.push(filter.from);
+  }
+  if (filter.to !== null) {
+    clauses.push('created_at <= ?');
+    binds.push(filter.to);
+  }
+  return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', binds };
+}
+
+export async function queryAudit(
+  env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string, query: AuditQuery = {},
+): Promise<AuditPage> {
+  const retentionLimit = await syncAuditRetention(env, accountId);
+  const pageSize = Math.min(Math.max(query.limit ?? retentionLimit, 1), AUDIT_HARD_LIMIT);
+  const offset = Math.max(query.offset ?? 0, 0);
+  const filter: AuditFilter = {
+    actions: [...new Set(query.actions ?? [])] as AuditAction[],
+    from: query.from ?? null,
+    to: query.to ?? null,
+  };
+  const { where, binds } = buildFilter(filter);
+  const inner = `SELECT id, action, target_type, target_id, created_at, source, rowid AS rid
+    FROM audit_log WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`;
+  const rows = await env.DB.prepare(
+    `SELECT id, action, target_type, target_id, created_at, source FROM (${inner}) ${where}
+     ORDER BY created_at DESC, rid DESC LIMIT ? OFFSET ?`,
+  ).bind(accountId, retentionLimit, ...binds, pageSize, offset).all<AuditRow>();
+  const countRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM (${inner}) ${where}`,
+  ).bind(accountId, retentionLimit, ...binds).first<{ total: number }>();
+  const entries = rows.results.map((row) => ({
+    id: row.id, action: row.action, targetType: row.target_type, targetId: row.target_id,
+    createdAt: row.created_at, source: row.source ?? null,
+  }));
+  const total = Number(countRow?.total ?? 0);
+  const nextOffset = offset + entries.length < total ? offset + entries.length : null;
+  return { entries, total, offset, pageSize, retentionLimit, hasMore: nextOffset !== null, nextOffset };
+}
+
+export async function listAudit(
+  env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string, query: AuditQuery = {},
+): Promise<AuditEntry[]> {
+  return (await queryAudit(env, accountId, query)).entries;
+}
+
+const EPOCH_SECONDS = /^\d{1,11}$/;
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parseAuditTime(name: 'from' | 'to', raw: string): number {
+  const value = raw.trim();
+  if (EPOCH_SECONDS.test(value)) {
+    const ms = Number(value) * 1000;
+    if (Number.isSafeInteger(ms)) return ms;
+  } else if (ISO_TIMESTAMP.test(value)) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return ms;
+  }
+  const label = name === 'from' ? 'from' : 'to';
+  throw new APIError(`${label} 时间格式无效，请使用 ISO 8601 时间戳（含时区）或 Unix 秒。`, 400);
+}
+
+/** 解析筛选条件；`from` 与 `to` 均为闭区间边界（from <= createdAt <= to）。 */
+export function parseAuditFilters(params: URLSearchParams): AuditFilter {
+  const actionValues = params.getAll('action');
+  const actions: AuditAction[] = [];
+  if (actionValues.length > 0) {
+    const raw = actionValues.flatMap((value) => value.split(',')).map((value) => value.trim());
+    if (raw.some((value) => value.length === 0)) throw new APIError('审计动作参数无效。', 400);
+    for (const value of raw) {
+      if (!(AUDIT_ACTIONS as readonly string[]).includes(value)) throw new APIError('审计动作参数无效。', 400);
+      if (!actions.includes(value as AuditAction)) actions.push(value as AuditAction);
+    }
+  }
+  const fromRaw = params.get('from');
+  const toRaw = params.get('to');
+  const from = fromRaw === null || fromRaw === '' ? null : parseAuditTime('from', fromRaw);
+  const to = toRaw === null || toRaw === '' ? null : parseAuditTime('to', toRaw);
+  if (from !== null && to !== null && from > to) throw new APIError('开始时间不能晚于结束时间。', 400);
+  return { actions, from, to };
+}
+
+export function parseAuditPagination(params: URLSearchParams): { limit: number; offset: number } {
+  const limitRaw = params.get('limit');
+  let limit = AUDIT_LIMIT;
+  if (limitRaw !== null) {
+    if (!/^\d+$/.test(limitRaw)) throw new APIError(`limit 必须为 1 到 ${AUDIT_MAX_PAGE_SIZE} 的整数。`, 400);
+    limit = Number(limitRaw);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > AUDIT_MAX_PAGE_SIZE) {
+      throw new APIError(`limit 必须为 1 到 ${AUDIT_MAX_PAGE_SIZE} 的整数。`, 400);
+    }
+  }
+  const offsetRaw = params.get('offset');
+  let offset = 0;
+  if (offsetRaw !== null) {
+    if (!/^\d+$/.test(offsetRaw)) throw new APIError('offset 必须为非负整数。', 400);
+    offset = Number(offsetRaw);
+    if (!Number.isSafeInteger(offset) || offset > AUDIT_MAX_OFFSET) {
+      throw new APIError('offset 必须为非负整数。', 400);
+    }
+  }
+  return { limit, offset };
+}
+
+/**
+ * GET /api/audit：列出保留窗口内最近记录，支持 action（可重复或逗号分隔）、
+ * from/to（闭区间，ISO 8601 或 Unix 秒）、limit/offset 分页。
+ * GET /api/audit/export?format=json|csv：复用相同筛选条件，导出当前窗口内全部匹配记录。
+ */
 export async function auditRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
-  if (pathname !== '/api/audit') throw new APIError('接口不存在。', 404);
+  if (pathname !== '/api/audit' && pathname !== '/api/audit/export') throw new APIError('接口不存在。', 404);
   if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
-  return json({ entries: await listAudit(env, accountId), limit: AUDIT_LIMIT });
+  const params = new URL(request.url).searchParams;
+  const filter = parseAuditFilters(params);
+  if (pathname === '/api/audit/export') {
+    const format = params.get('format') ?? 'json';
+    if (format !== 'json' && format !== 'csv') throw new APIError('导出格式仅支持 json 或 csv。', 400);
+    const page = await queryAudit(env, accountId, { ...filter, limit: AUDIT_HARD_LIMIT, offset: 0 });
+    const headers = new Headers({
+      'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="edgessh-audit.${format}"`,
+    });
+    if (format === 'csv') {
+      headers.set('Content-Type', 'text/csv; charset=utf-8');
+      return secureResponse(new Response(auditCsv(page.entries), { headers }));
+    }
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    const document = JSON.stringify({
+      exportedAt: new Date().toISOString(),
+      retentionLimit: page.retentionLimit,
+      count: page.entries.length,
+      entries: page.entries,
+    }, null, 2);
+    return secureResponse(new Response(document, { headers }));
+  }
+  const pagination = parseAuditPagination(params);
+  const page = await queryAudit(env, accountId, { ...filter, ...pagination });
+  return json({
+    entries: page.entries,
+    limit: page.retentionLimit,
+    pageSize: page.pageSize,
+    offset: page.offset,
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  });
 }

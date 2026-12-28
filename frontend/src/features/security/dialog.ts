@@ -1,9 +1,10 @@
 import {
-  auditActionLabel, auditTargetLabel,
+  AUDIT_ACTIONS, auditActionLabel, auditSourceLabel, auditTargetLabel,
 } from './audit-format';
+import { auditTimeRangeBounds, type AuditTimeRange } from '../../shared/audit-query';
 import {
-  createCliToken, disableSecurityOtp, enableSecurityOtp, listAudit, listCliTokens, revokeCliToken,
-  revokeCurrentSession, securityOtpStatus, startSecurityOtpSetup,
+  AUDIT_PAGE_SIZE, createCliToken, disableSecurityOtp, enableSecurityOtp, fetchAuditExport, listAudit,
+  listCliTokens, revokeCliToken, revokeCurrentSession, securityOtpStatus, startSecurityOtpSetup,
   type AuditEntry, type CliToken, type CliTokenAction, type SecurityOtpStatus,
 } from '../../shared/cloud-api';
 import { bilingual } from '../../shared/i18n';
@@ -49,6 +50,9 @@ export class SecurityDialog {
   private otpEnabled = false;
   private setupSecret = '';
   private createdToken = '';
+  private auditEntries: AuditEntry[] = [];
+  private auditNextOffset: number | null = null;
+  private auditRequestId = 0;
 
   constructor(resolveTarget: TargetResolver, options: SecurityDialogOptions = {}) {
     this.resolveTarget = resolveTarget;
@@ -60,6 +64,7 @@ export class SecurityDialog {
     root.className = 'host-dialog security-dialog';
     root.setAttribute('aria-labelledby', 'security-dialog-title');
     root.innerHTML = securityDialogTemplate();
+    this.populateAuditActions();
     this.bind();
   }
 
@@ -82,6 +87,7 @@ export class SecurityDialog {
     this.resetTokenDisplay();
     this.get('#session-revoke-github').hidden = this.provider() !== 'github';
     this.get('#session-revoke-access').hidden = this.provider() === 'github';
+    this.resetAuditView();
     this.setStatus('#audit-status', '正在加载审计记录…');
     this.get('#audit-list').replaceChildren();
     this.root.showModal();
@@ -115,6 +121,9 @@ export class SecurityDialog {
       this.input('#security-otp-disable-code').value = '';
       this.resetTokenDisplay();
       this.resetMessages();
+      this.auditRequestId++;
+      this.auditEntries = [];
+      this.auditNextOffset = null;
     });
     root.querySelector('#security-otp-setup-button')!.addEventListener('click', () => void this.startSetup());
     root.querySelector('#security-otp-setup-cancel')!.addEventListener('click', () => this.cancelSetup());
@@ -122,6 +131,13 @@ export class SecurityDialog {
     root.querySelector('#security-otp-disable-button')!.addEventListener('click', () => void this.disable());
     root.querySelector('#session-revoke-button')!.addEventListener('click', () => void this.revokeSession());
     root.querySelector('#audit-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadAudit(this.generation); });
+    root.querySelector('#audit-filter-action')!.addEventListener('change', () => this.onAuditFilterChange());
+    root.querySelector('#audit-filter-range')!.addEventListener('change', () => this.onAuditFilterChange());
+    root.querySelector('#audit-filter-from')!.addEventListener('change', () => this.onAuditFilterChange());
+    root.querySelector('#audit-filter-to')!.addEventListener('change', () => this.onAuditFilterChange());
+    root.querySelector('#audit-export-csv')!.addEventListener('click', () => void this.exportAudit('csv'));
+    root.querySelector('#audit-export-json')!.addEventListener('click', () => void this.exportAudit('json'));
+    root.querySelector('#audit-load-more')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadAudit(this.generation, true); });
     root.querySelector('#cli-token-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.refreshCliTokens(); });
     root.querySelector('#cli-token-form')!.addEventListener('submit', (event) => { event.preventDefault(); void this.createToken(); });
     root.querySelector('#cli-token-copy')!.addEventListener('click', () => void this.copyCreatedToken());
@@ -174,10 +190,10 @@ export class SecurityDialog {
   private setActionBusy(disabled: boolean): void {
     this.actionBusy = disabled;
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(
-      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #session-revoke-button, #audit-refresh, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
+      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #session-revoke-button, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
     )) button.disabled = disabled;
-    for (const input of this.root.querySelectorAll<HTMLInputElement>(
-      '#security-otp-enable-code, #security-otp-disable-code, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
+    for (const input of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+      '#security-otp-enable-code, #security-otp-disable-code, #audit-filter-action, #audit-filter-range, #audit-filter-from, #audit-filter-to, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
     )) input.disabled = disabled;
     if (!disabled) {
       this.actionCheckbox('read').disabled = true;
@@ -323,18 +339,149 @@ export class SecurityDialog {
     }
   }
 
-  private async loadAudit(generation: number): Promise<void> {
+  private select(selector: string): HTMLSelectElement { return this.root.querySelector<HTMLSelectElement>(selector)!; }
+
+  private populateAuditActions(): void {
+    const select = this.select('#audit-filter-action');
+    const all = document.createElement('option');
+    all.value = '';
+    all.textContent = '全部动作';
+    all.dataset.i18nZh = '全部动作';
+    all.dataset.i18nEn = 'All actions';
+    select.replaceChildren(all);
+    for (const action of AUDIT_ACTIONS) {
+      const option = document.createElement('option');
+      option.value = action;
+      option.textContent = auditActionLabel(action);
+      select.append(option);
+    }
+  }
+
+  private resetAuditView(): void {
+    this.auditRequestId++;
+    this.auditEntries = [];
+    this.auditNextOffset = null;
+    this.select('#audit-filter-action').value = '';
+    this.select('#audit-filter-range').value = 'all';
+    this.input('#audit-filter-from').value = '';
+    this.input('#audit-filter-to').value = '';
+    this.syncAuditCustomRange();
+    this.setAuditLoadMore(false);
+  }
+
+  private syncAuditCustomRange(): void {
+    const custom = this.select('#audit-filter-range').value === 'custom';
+    this.get('#audit-custom-from-wrap').hidden = !custom;
+    this.get('#audit-custom-to-wrap').hidden = !custom;
+  }
+
+  private setAuditLoadMore(visible: boolean): void {
+    const button = this.root.querySelector<HTMLButtonElement>('#audit-load-more')!;
+    button.hidden = !visible;
+    button.disabled = !visible || this.actionBusy;
+  }
+
+  private setAuditStatus(message: string): void {
+    this.setStatus('#audit-status', message);
+  }
+
+  private readAuditFilters(): { actions?: string[]; from?: string; to?: string } | null {
+    const action = this.select('#audit-filter-action').value;
+    const range = this.select('#audit-filter-range').value as AuditTimeRange;
+    const bounds = auditTimeRangeBounds(
+      range, Date.now(), this.input('#audit-filter-from').value, this.input('#audit-filter-to').value,
+    );
+    if (bounds.error === 'invalid-date') {
+      this.setAuditStatus(bilingual('请填写有效的开始/结束日期。', 'Enter valid start and end dates.'));
+      return null;
+    }
+    if (bounds.error === 'invalid-range') {
+      this.setAuditStatus(bilingual('开始日期不能晚于结束日期。', 'The start date cannot be after the end date.'));
+      return null;
+    }
+    return {
+      ...(action ? { actions: [action] } : {}),
+      ...(bounds.from ? { from: bounds.from } : {}),
+      ...(bounds.to ? { to: bounds.to } : {}),
+    };
+  }
+
+  private onAuditFilterChange(): void {
+    this.syncAuditCustomRange();
+    if (!this.actionBusy) void this.loadAudit(this.generation);
+  }
+
+  private async loadAudit(generation: number, append = false): Promise<void> {
+    const filters = this.readAuditFilters();
+    if (!filters) return;
     const status = this.get('#audit-status');
+    const requestId = ++this.auditRequestId;
     status.hidden = false;
-    status.textContent = '正在加载审计记录…';
+    if (!append) {
+      this.auditEntries = [];
+      this.auditNextOffset = null;
+      this.get('#audit-list').replaceChildren();
+      this.setAuditLoadMore(false);
+    }
+    status.textContent = append
+      ? bilingual('正在加载更多审计记录…', 'Loading more audit entries…')
+      : bilingual('正在加载审计记录…', 'Loading audit entries…');
     try {
-      const data = await listAudit();
+      const offset = append && this.auditNextOffset !== null ? this.auditNextOffset : 0;
+      const data = await listAudit({ ...filters, limit: AUDIT_PAGE_SIZE, offset });
+      if (generation !== this.generation || requestId !== this.auditRequestId || !this.root.open) return;
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      this.auditEntries = append ? [...this.auditEntries, ...entries] : entries;
+      const nextOffset = typeof data.nextOffset === 'number'
+        ? data.nextOffset
+        : (data.hasMore && entries.length > 0 ? offset + entries.length : null);
+      this.auditNextOffset = nextOffset;
+      this.renderAudit(this.auditEntries);
+      const total = typeof data.total === 'number' ? data.total : this.auditEntries.length;
+      const windowLimit = typeof data.limit === 'number' ? data.limit : 200;
+      const filtered = Boolean(filters.actions?.length || filters.from || filters.to);
+      if (total === 0) {
+        status.textContent = filtered
+          ? bilingual('没有匹配的审计记录。', 'No matching audit entries.')
+          : bilingual('暂无审计记录。', 'No audit entries yet.');
+      } else {
+        status.textContent = bilingual(
+          `显示 ${this.auditEntries.length} / ${total} 条记录（窗口上限 ${windowLimit} 条）`,
+          `Showing ${this.auditEntries.length} of ${total} entries (retention window ${windowLimit})`,
+        );
+      }
+      this.setAuditLoadMore(nextOffset !== null);
+    } catch (error) {
+      if (generation !== this.generation || requestId !== this.auditRequestId || !this.root.open) return;
+      status.textContent = error instanceof Error
+        ? error.message
+        : bilingual('审计记录加载失败，请重试。', 'Failed to load audit entries. Please try again.');
+    }
+  }
+
+  private async exportAudit(format: 'json' | 'csv'): Promise<void> {
+    if (this.actionBusy) return;
+    const filters = this.readAuditFilters();
+    if (!filters) return;
+    const generation = this.generation;
+    try {
+      const { filename, blob } = await fetchAuditExport(format, filters);
       if (generation !== this.generation || !this.root.open) return;
-      this.renderAudit(data.entries);
-      status.textContent = data.entries.length ? `最近 ${data.entries.length} 条记录（最多保留 ${data.limit} 条）` : '暂无审计记录。';
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.setAuditStatus(bilingual(`已导出审计记录（${format.toUpperCase()}）。`, `Audit entries exported (${format.toUpperCase()}).`));
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      status.textContent = error instanceof Error ? error.message : '审计记录加载失败，请重试。';
+      this.setAuditStatus(error instanceof Error
+        ? error.message
+        : bilingual('导出审计记录失败，请重试。', 'Failed to export audit entries. Please try again.'));
     }
   }
 
@@ -344,7 +491,7 @@ export class SecurityDialog {
     if (!entries.length) {
       const empty = document.createElement('p');
       empty.className = 'audit-empty';
-      empty.textContent = '暂无敏感操作记录。';
+      empty.textContent = bilingual('暂无敏感操作记录。', 'No sensitive actions recorded yet.');
       list.append(empty);
       return;
     }
@@ -366,7 +513,11 @@ export class SecurityDialog {
       const resolved = entry.targetId ? this.resolveTarget(entry.targetType, entry.targetId) : null;
       target.textContent = auditTargetLabel(entry.targetType, entry.targetId, resolved);
       if (entry.targetId) target.title = `${entry.targetType}:${entry.targetId}`;
-      row.append(main, target);
+      const source = document.createElement('span');
+      source.className = 'audit-entry-source';
+      source.textContent = auditSourceLabel(entry.source);
+      if (entry.source) source.title = entry.source;
+      row.append(main, target, source);
       list.append(row);
     }
   }

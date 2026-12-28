@@ -15,7 +15,7 @@ import { readKeychainKey } from './keychain';
 import { parseHostCaKey } from '../ssh/host-certificate';
 import { base64Bytes, toBufferSource } from '../ssh/utils';
 import { requireStepUp } from './security';
-import { recordAudit } from './audit';
+import { recordAudit, requestAuditSource } from './audit';
 import {
   assertCliTokenAction, assertCliTokenConnection, cliTokenAllowsHost, type CliTokenContext,
 } from './cli-tokens';
@@ -154,6 +154,7 @@ async function refreshStaleLocations(env: Env, accountId: string, stale: HostRec
 export async function hostsRoute(
   request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext, ctx?: BackgroundTasks,
 ): Promise<Response> {
+  const auditSource = requestAuditSource(env, cliToken);
   const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status|host-key))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
@@ -187,7 +188,7 @@ export async function hostsRoute(
       assertCliTokenAction(cliToken, 'manage');
       await requireStepUp(request, env, accountId);
       await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
-      await recordAudit(env, accountId, 'host.delete', 'host', id);
+      await recordAudit(env, accountId, 'host.delete', 'host', id, auditSource);
       return json({ ok: true });
     }
     previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env, accountId, id);
@@ -223,13 +224,13 @@ export async function hostsRoute(
         `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
       ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
       if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
-      await recordAudit(env, accountId, 'host.update', 'host', id);
+      await recordAudit(env, accountId, 'host.update', 'host', id, auditSource);
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'credentials' && request.method === 'POST') {
       assertCliTokenConnection(cliToken);
       await requireStepUp(request, env, accountId);
-      await recordAudit(env, accountId, 'host.credentials.read', 'host', id);
+      await recordAudit(env, accountId, 'host.credentials.read', 'host', id, auditSource);
       return json({ password: previous.password, privateKey: previous.privateKey, certificate: previous.certificate,
         keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
@@ -242,7 +243,7 @@ export async function hostsRoute(
         if (!/^\d{1,2}$/.test(hopParam)) throw new APIError('跳板机序号无效。');
         for (let index = 0; index < Number(hopParam) && jump; index++) jump = jump.jump;
       }
-      await recordAudit(env, accountId, 'host.jump_credentials.read', 'host', id);
+      await recordAudit(env, accountId, 'host.jump_credentials.read', 'host', id, auditSource);
       return json(jump
         ? { password: jump.password, privateKey: jump.privateKey, certificate: jump.certificate,
           keychainId: jump.keychainId, keyPassphrase: jump.keyPassphrase }
@@ -297,14 +298,14 @@ export async function hostsRoute(
       `UPDATE hosts SET encrypted_payload = ?, updated_at = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ?`,
     ).bind(encrypted, now, ...metadataValues, id, accountId).run();
     if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
-    await recordAudit(env, accountId, 'host.update', 'host', hostId);
+    await recordAudit(env, accountId, 'host.update', 'host', hostId, auditSource);
   } else {
     // 在同一 SQL 语句里检查配额与元数据列，避免并发新增绕过限制。
     const result = await env.DB.prepare(`INSERT INTO hosts(id, account_id, encrypted_payload, updated_at, name, group_name, host, port, username, auth_method, keychain_id, keychain_refs, has_certificate, location_checked_at, metadata_json)
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM hosts WHERE account_id = ?) < 200`)
       .bind(hostId, accountId, encrypted, now, ...metadataValues, accountId).run();
     if (!result.meta.changes) throw new APIError('第一版每个账户最多保存 200 台主机。', 409);
-    await recordAudit(env, accountId, 'host.create', 'host', hostId);
+    await recordAudit(env, accountId, 'host.create', 'host', hostId, auditSource);
   }
   return json({ host: hostMetadata(hostId, payload, now) }, id ? 200 : 201);
 }

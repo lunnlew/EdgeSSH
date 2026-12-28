@@ -2,7 +2,7 @@ import { jwtVerify, SignJWT } from 'jose';
 import type { Env } from '../types.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { decryptHost, deriveSigningKey, encryptHost, signingSecret } from './crypto.ts';
-import { recordAudit } from './audit.ts';
+import { recordAudit, requestAuditSource } from './audit.ts';
 import { base32Decode, generateTotpSecret, totpUri, verifyTotpCode } from './totp.ts';
 
 const STEP_UP_SECONDS = 300;
@@ -123,6 +123,7 @@ async function verifyOtpOrRecordFailure(
 
 export async function enableOtp(
   env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, secret: string, code: string, now = Date.now(),
+  source?: string | null,
 ): Promise<{ enabled: true; enabledAt: number }> {
   if (typeof secret !== 'string') throw new APIError('二次验证密钥无效。', 400);
   const normalized = secret.trim().replace(/[\s-]/g, '').toUpperCase();
@@ -139,18 +140,19 @@ export async function enableOtp(
     otpEnabledAt: enabledAt, lastUsedStep: matched.step, otpEpoch: crypto.randomUUID(), failedAttempts: 0, lockedUntil: 0,
   };
   await writeSecurityPayload(env, accountId, payload, now);
-  await recordAudit(env, accountId, 'security.otp.enable', 'security', 'otp');
+  await recordAudit(env, accountId, 'security.otp.enable', 'security', 'otp', source);
   return { enabled: true, enabledAt };
 }
 
 export async function disableOtp(
   env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, code: string, now = Date.now(),
+  source?: string | null,
 ): Promise<{ enabled: false }> {
   const payload = await readSecurityPayload(env, accountId);
   if (!payload?.otpSecret) throw new APIError('二次验证未启用。', 409);
   await verifyOtpOrRecordFailure(env, accountId, payload, code, now);
   await deleteSecurityPayload(env, accountId);
-  await recordAudit(env, accountId, 'security.otp.disable', 'security', 'otp');
+  await recordAudit(env, accountId, 'security.otp.disable', 'security', 'otp', source);
   return { enabled: false };
 }
 
@@ -177,7 +179,10 @@ export async function requireStepUp(request: Request, env: Pick<Env, 'DB' | 'ENC
   }
 }
 
-export async function securityRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
+export async function securityRoute(
+  request: Request, env: Env, accountId: string, pathname: string, source?: string | null,
+): Promise<Response> {
+  const auditSource = source ?? requestAuditSource(env);
   if (pathname === '/api/security/otp') {
     if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
     return json(await otpStatus(env, accountId));
@@ -192,13 +197,13 @@ export async function securityRoute(request: Request, env: Env, accountId: strin
     if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
     const body = await readJSON(request, 2048);
     if (typeof body.secret !== 'string' || typeof body.code !== 'string') throw new APIError('请提供密钥与验证码。', 400);
-    return json(await enableOtp(env, accountId, body.secret, body.code.trim()));
+    return json(await enableOtp(env, accountId, body.secret, body.code.trim(), Date.now(), auditSource));
   }
   if (pathname === '/api/security/otp/disable') {
     if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
     const body = await readJSON(request, 1024);
     if (typeof body.code !== 'string') throw new APIError('请输入当前验证码。', 400);
-    return json(await disableOtp(env, accountId, body.code.trim()));
+    return json(await disableOtp(env, accountId, body.code.trim(), Date.now(), auditSource));
   }
   if (pathname === '/api/security/step-up') {
     if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);

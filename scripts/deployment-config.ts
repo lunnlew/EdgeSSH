@@ -20,6 +20,7 @@ export interface DeploymentSettings {
   githubAdminId?: string;
   adminEmail?: string;
   identityProviderIds: string[];
+  auditLimit?: string;
   secrets: Partial<RuntimeSecrets>;
 }
 
@@ -87,6 +88,10 @@ export function readDeploymentSettings(
   if (identityProviderIds.some((id) => !/^[a-f0-9-]{36}$/i.test(id))) {
     throw new Error('ACCESS_IDP_IDS 必须是逗号分隔的 Cloudflare 身份提供程序 UUID。');
   }
+  const auditLimit = env.AUDIT_LIMIT?.trim() || undefined;
+  if (auditLimit && (!/^\d+$/.test(auditLimit) || Number(auditLimit) < 50 || Number(auditLimit) > 1000)) {
+    throw new Error('AUDIT_LIMIT 必须是 50 到 1000 之间的整数。');
+  }
   const githubClientId = authProvider === 'github' ? env.GH_CLIENT_ID!.trim() : undefined;
   const githubAdmin = authProvider === 'github' ? env.GH_ADMIN?.trim().toLowerCase() || undefined : undefined;
   if (githubAdmin && !/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(githubAdmin)) {
@@ -130,7 +135,7 @@ export function readDeploymentSettings(
     accountId, apiToken: env.CLOUDFLARE_API_TOKEN!.trim(), workerName,
     databaseName, databaseId, customDomain, previewDomain, deployPreview, observabilityEnabled,
     authProvider, githubClientId, githubAdmin, githubAdminId,
-    adminEmail, identityProviderIds, secrets,
+    adminEmail, identityProviderIds, auditLimit, secrets,
   };
 }
 
@@ -167,6 +172,7 @@ export function createDeploymentConfig(
       ...template.vars as TomlTable,
       AUTH_PROVIDER: settings.authProvider,
       CLOUDFLARE_ACCOUNT_ID: settings.accountId,
+      ...(settings.auditLimit ? { AUDIT_LIMIT: settings.auditLimit } : {}),
       ...(runtime ? { APP_ORIGIN: `https://${runtime.hostname}` } : {}),
       ...(runtime?.previewOrigin ? { PREVIEW_ORIGIN: runtime.previewOrigin } : {}),
       ...(settings.authProvider === 'github' ? {
