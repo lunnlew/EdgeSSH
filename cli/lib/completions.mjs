@@ -1,0 +1,206 @@
+import { usageError } from './errors.mjs';
+
+export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
+
+export const CLI_COMMANDS = [
+  'login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh',
+  'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
+  'completions', 'help',
+];
+
+export const CLI_OPTIONS = [
+  '--url', '--json', '--json-stream', '--stdin', '--stdin-file', '--env', '--timeout',
+  '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
+  '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
+  '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
+  '--local', '--socks', '--help',
+];
+
+const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove'];
+const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
+
+function bashScript() {
+  return `# bash completion for edgessh
+_edgessh_completions() {
+  local cur prev words cword
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  local commands="${CLI_COMMANDS.join(' ')}"
+  local options="${CLI_OPTIONS.join(' ')}"
+  if [[ "$prev" == "completions" ]]; then
+    COMPREPLY=( $(compgen -W "${COMPLETION_SHELLS.join(' ')}" -- "$cur") )
+    return 0
+  fi
+  if [[ "$prev" == "--on-conflict" ]]; then
+    COMPREPLY=( $(compgen -W "${IMPORT_CONFLICT_STRATEGIES.join(' ')}" -- "$cur") )
+    return 0
+  fi
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "$options" -- "$cur") )
+    return 0
+  fi
+  local cmd="\${COMP_WORDS[1]}"
+  case "$cmd" in
+    forward)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${FORWARD_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+  esac
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+    return 0
+  fi
+  COMPREPLY=( $(compgen -W "$options" -- "$cur") )
+}
+complete -F _edgessh_completions edgessh
+`;
+}
+
+function zshScript() {
+  const commandLines = CLI_COMMANDS.map(cmd => `    '${cmd}'`).join('\n');
+  return `#compdef edgessh
+# zsh completion for edgessh
+_edgessh() {
+  local -a commands
+  commands=(
+${commandLines}
+  )
+  local -a options
+  options=(
+${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
+  )
+  _arguments -C \\
+    '(-h --help)'{-h,--help}'[Show help]' \\
+    '--json[Exec: one JSON object with stdout/stderr/exitCode]' \\
+    '--json-stream[Exec: NDJSON streaming start/stdout/stderr/exit events]' \\
+    '--stdin[Exec: stream local stdin to the remote command]' \\
+    '--stdin-file[Exec: stream a local file to the remote command stdin]:file:_files' \\
+    '--env[Exec: set an SSH environment variable KEY=VALUE]:env:' \\
+    '--timeout[Lifetime in seconds including connection]:seconds:' \\
+    '--max-output[Exec output limit in bytes]:bytes:' \\
+    '--max-stdin[Exec stdin limit in bytes]:bytes:' \\
+    '--fingerprint[Verify a known target host fingerprint]:fingerprint:' \\
+    '--jump-fingerprint[Verify a known jump host fingerprint]:fingerprint:' \\
+    '--accept-new[Trust and pin first-seen host keys]' \\
+    '--force[Allow overwriting files or backup output]' \\
+    '--dry-run[import: validate backup without writing]' \\
+    '--retries[get/put: retry interrupted transfers]:count:' \\
+    '--token[GitHub mode: use an existing CLI token]:token:' \\
+    '--name[GitHub login token name]:name:' \\
+    '--passphrase-file[export/import: read backup passphrase from file]:file:_files' \\
+    '--on-conflict[import: host name conflict strategy]:strategy:(${IMPORT_CONFLICT_STRATEGIES.join(' ')})' \\
+    '--agent[Authenticate with the local SSH agent]' \\
+    '--agent-socket[SSH agent socket]:path:_files' \\
+    '--agent-key[Agent key selector]:selector:' \\
+    '--host[git-ssh: saved EdgeSSH host ID/name]:host:' \\
+    '--bind[forward: loopback listener address]:address:(127.0.0.1 ::1 localhost)' \\
+    '*--local[forward: local TCP listener LOCAL_PORT:REMOTE_HOST:REMOTE_PORT]:mapping:' \\
+    '*--socks[forward: loopback SOCKS5 listener]:port:' \\
+    '--url[Override saved site]:origin:' \\
+    '1:command:->command' \\
+    '*::arg:->args'
+  case "$state" in
+    command)
+      _describe 'command' commands
+      ;;
+    args)
+      case "$words[1]" in
+        completions)
+          _values 'shell' ${COMPLETION_SHELLS.join(' ')}
+          ;;
+        forward)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'forward command' ${FORWARD_SUBCOMMANDS.join(' ')}
+          else
+            _files
+          fi
+          ;;
+        export|import)
+          _files
+          ;;
+      esac
+      ;;
+  esac
+}
+compdef _edgessh edgessh
+`;
+}
+
+function fishScript() {
+  const lines = ['# fish completion for edgessh'];
+  const descriptions = {
+    login: 'Open browser login and save site',
+    status: 'Show authenticated workspace',
+    logout: 'Forget local CLI configuration',
+    hosts: 'List hosts (JSON, no credentials)',
+    export: 'Encrypted backup of hosts, credentials and keychain',
+    import: 'Restore hosts/keychain from encrypted backup',
+    exec: 'Run once, preserve SSH exit code',
+    'git-ssh': 'Git SSH transport adapter',
+    forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
+    connect: 'Interactive terminal',
+    ls: 'List remote directory',
+    get: 'Download file',
+    put: 'Upload file',
+    mkdir: 'Create directory',
+    rm: 'Remove file',
+    rmdir: 'Remove empty directory',
+    mv: 'Rename remote path',
+    completions: 'Print shell completion script',
+    help: 'Show help',
+  };
+  for (const command of CLI_COMMANDS) {
+    lines.push(`complete -c edgessh -n '__fish_use_subcommand' -a '${command}' -d '${descriptions[command] ?? ''}'`);
+  }
+  const optionDescriptions = {
+    '--json': 'Exec: one JSON result object',
+    '--json-stream': 'Exec: NDJSON streaming events',
+    '--stdin': 'Exec: stream local stdin',
+    '--stdin-file': 'Exec: stream a local file to stdin',
+    '--env': 'Exec: SSH environment variable KEY=VALUE',
+    '--timeout': 'Lifetime in seconds including connection',
+    '--max-output': 'Exec output limit in bytes',
+    '--max-stdin': 'Exec stdin limit in bytes',
+    '--fingerprint': 'Verify target host fingerprint',
+    '--jump-fingerprint': 'Verify jump host fingerprint',
+    '--accept-new': 'Trust first-seen host keys',
+    '--force': 'Allow overwriting files or backup output',
+    '--dry-run': 'import: validate without writing',
+    '--retries': 'get/put: retry interrupted transfers',
+    '--token': 'GitHub mode: existing CLI token',
+    '--passphrase-file': 'export/import: read passphrase from file',
+    '--on-conflict': 'import: host name conflict strategy',
+    '--agent': 'Use local SSH agent',
+    '--agent-socket': 'SSH agent socket path',
+    '--agent-key': 'Agent key selector',
+    '--host': 'git-ssh: saved host ID or name',
+    '--bind': 'forward: loopback bind address',
+    '--local': 'forward: LOCAL_PORT:REMOTE_HOST:REMOTE_PORT',
+    '--socks': 'forward: loopback SOCKS5 port',
+    '--url': 'Override saved site origin',
+  };
+  for (const option of CLI_OPTIONS) {
+    const long = option.slice(2);
+    const flags = option === '--help' ? '-s h -l help' : `-l ${long}`;
+    const needsArg = ['url', 'stdin-file', 'env', 'timeout', 'max-output', 'max-stdin', 'fingerprint', 'jump-fingerprint',
+      'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks']
+      .includes(long) ? ' -r' : '';
+    const description = optionDescriptions[option] ?? 'Show help';
+    const values = option === '--on-conflict' ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'` : '';
+    lines.push(`complete -c edgessh ${flags}${needsArg}${values} -d '${description}'`);
+  }
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from completions' -a '${COMPLETION_SHELLS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from forward' -n 'not __fish_seen_subcommand_from ${FORWARD_SUBCOMMANDS.join(' ')}' -a '${FORWARD_SUBCOMMANDS.join(' ')}'`);
+  return `${lines.join('\n')}\n`;
+}
+
+export function completionsScript(shell) {
+  if (!COMPLETION_SHELLS.includes(shell)) {
+    throw usageError(`Unsupported shell: ${shell}. Supported shells: ${COMPLETION_SHELLS.join(', ')}`);
+  }
+  if (shell === 'bash') return bashScript();
+  if (shell === 'zsh') return zshScript();
+  return fishScript();
+}

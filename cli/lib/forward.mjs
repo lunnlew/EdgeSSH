@@ -64,6 +64,105 @@ export function parseForwardConfig(options) {
   return { bind, listeners };
 }
 
+const FORWARD_PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const FORWARD_PROFILE_HOST = /^[^\s\u0000-\u001f\u007f]{1,255}$/;
+const FORWARD_MAX_LISTENERS = 64;
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function validateForwardProfileName(name) {
+  if (typeof name !== 'string' || !FORWARD_PROFILE_NAME.test(name)) {
+    throw usageError('Forward profile name must be 1..64 characters: letters, digits, ".", "_" or "-"');
+  }
+  return name;
+}
+
+/** 校验本地保存的转发配置（bind + listeners），不访问网络。 */
+export function normalizeForwardConfig(raw) {
+  if (!isRecord(raw)) throw usageError('Invalid forward configuration');
+  const bind = raw.bind ?? '127.0.0.1';
+  if (!['127.0.0.1', '::1', 'localhost'].includes(bind)) {
+    throw usageError('--bind must be 127.0.0.1, ::1 or localhost');
+  }
+  if (!Array.isArray(raw.listeners) || raw.listeners.length < 1 || raw.listeners.length > FORWARD_MAX_LISTENERS) {
+    throw usageError('forward requires at least one --local or --socks listener');
+  }
+  const listeners = [];
+  const usedPorts = new Set();
+  const reserve = (port) => {
+    if (port !== 0 && usedPorts.has(port)) throw usageError(`Duplicate local port: ${port}`);
+    if (port !== 0) usedPorts.add(port);
+  };
+  for (const item of raw.listeners) {
+    if (!isRecord(item)) throw usageError('Invalid forward listener');
+    if (!validPort(item.localPort, true) || !Number.isInteger(item.localPort)) {
+      throw usageError(`Invalid local port: ${item.localPort}`);
+    }
+    reserve(item.localPort);
+    if (item.kind === 'socks') {
+      listeners.push({ kind: 'socks', localPort: item.localPort });
+    } else if (item.kind === 'tcp') {
+      const remoteHost = validateForwardHost(item.remoteHost);
+      if (!Number.isInteger(item.remotePort) || !validPort(item.remotePort)) {
+        throw usageError(`Invalid remote port: ${item.remotePort}`);
+      }
+      listeners.push({ kind: 'tcp', localPort: item.localPort, remoteHost, remotePort: item.remotePort });
+    } else {
+      throw usageError('Invalid forward listener kind');
+    }
+  }
+  return { bind, listeners };
+}
+
+/** 读取并校验配置文件中保存的命名转发配置。 */
+export function parseSavedForwardProfile(name, raw) {
+  validateForwardProfileName(name);
+  if (!isRecord(raw)) throw usageError(`Forward profile not found: ${name}`);
+  if (typeof raw.host !== 'string' || !FORWARD_PROFILE_HOST.test(raw.host)) {
+    throw usageError(`Invalid stored host for forward profile: ${name}`);
+  }
+  let config;
+  try { config = normalizeForwardConfig(raw); }
+  catch (error) {
+    throw usageError(`Invalid stored forward profile ${name}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { name, host: raw.host, ...config, ...(typeof raw.savedAt === 'string' ? { savedAt: raw.savedAt } : {}) };
+}
+
+/**
+ * 本地端口占用检查：逐个尝试绑定非 0 本地端口后立即释放；端口 0 由系统运行时分配，直接通过。
+ * 不建立 SSH 会话、不发送任何网络请求。
+ */
+export async function checkForwardPorts(config) {
+  const checks = [];
+  for (const listener of config.listeners) {
+    if (listener.localPort === 0) {
+      checks.push({ name: 'port', ok: true, kind: listener.kind, localPort: 0, address: null, detail: 'ephemeral port assigned at run time' });
+      continue;
+    }
+    const address = hostForDisplay(config.bind, listener.localPort);
+    try {
+      await new Promise((resolve, reject) => {
+        const server = createServer();
+        server.once('error', reject);
+        server.listen(listener.localPort, config.bind, () => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      });
+      checks.push({ name: 'port', ok: true, kind: listener.kind, localPort: listener.localPort, address });
+    } catch (error) {
+      const code = error && typeof error === 'object' ? error.code : undefined;
+      const detail = code === 'EADDRINUSE'
+        ? `port already in use (${address})`
+        : `unable to listen on ${address}: ${error instanceof Error ? error.message : String(error)}`;
+      checks.push({ name: 'port', ok: false, kind: listener.kind, localPort: listener.localPort, address, error: detail });
+    }
+  }
+  return checks;
+}
+
 function encodeFrame(id, data) {
   const frame = Buffer.allocUnsafe(4 + data.length);
   frame.writeUInt32BE(id, 0);
