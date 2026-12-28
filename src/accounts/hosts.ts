@@ -3,7 +3,13 @@ import { hostProbeTarget, probeHostTarget } from '../backend/host-status';
 import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost } from './location';
-import { hostMetadata, validate, systemInfo, connectionTrustSnapshot, type HostPayload } from './host-payload';
+import {
+  hostMetadata, validate, systemInfo, connectionTrustSnapshot, publicHostMetadata, type HostPayload,
+} from './host-payload';
+import {
+  HOST_METADATA_ASSIGNMENTS, HOST_METADATA_SELECT, hostMetadataValues, parseHostMetadataRow,
+  type HostMetadataRow, type StoredHostMetadata,
+} from './host-metadata';
 import { readKeychainKey } from './keychain';
 import { requireStepUp } from './security';
 import { recordAudit } from './audit';
@@ -12,6 +18,13 @@ import {
 } from './cli-tokens';
 
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
+
+interface HostRecord {
+  row: HostMetadataRow;
+  metadata: StoredHostMetadata;
+  payload?: HostPayload;
+  locationCheckedAt: number | null;
+}
 
 const LOCATION_RETRY_MS = 24 * 60 * 60 * 1000;
 const LOCATION_REFRESH_BATCH = 8;
@@ -23,6 +36,73 @@ async function refreshLocation(payload: HostPayload): Promise<void> {
   payload.locationCheckedAt = Date.now();
 }
 
+async function fetchHostPayloads(env: Env, accountId: string, ids: string[]): Promise<HostRow[]> {
+  const rows: HostRow[] = [];
+  for (let offset = 0; offset < ids.length; offset += 90) {
+    const chunk = ids.slice(offset, offset + 90);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const page = await env.DB.prepare(
+      `SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? AND id IN (${placeholders}) ORDER BY updated_at DESC`,
+    ).bind(accountId, ...chunk).all<HostRow>();
+    rows.push(...page.results);
+  }
+  return rows;
+}
+
+async function selectHostMetadataRows(env: Env, accountId: string, allowedHosts: readonly string[] | null): Promise<HostMetadataRow[]> {
+  if (!allowedHosts) {
+    return (await env.DB.prepare(`SELECT ${HOST_METADATA_SELECT} FROM hosts WHERE account_id = ? ORDER BY updated_at DESC`)
+      .bind(accountId).all<HostMetadataRow>()).results;
+  }
+  const results: HostMetadataRow[] = [];
+  // D1 单条语句绑定参数有限；主机范围最多 200 台，按小批次查询元数据列。
+  for (let offset = 0; offset < allowedHosts.length; offset += 90) {
+    const chunk = allowedHosts.slice(offset, offset + 90);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const page = await env.DB.prepare(
+      `SELECT ${HOST_METADATA_SELECT} FROM hosts WHERE account_id = ? AND id IN (${placeholders}) ORDER BY updated_at DESC`,
+    ).bind(accountId, ...chunk).all<HostMetadataRow>();
+    results.push(...page.results);
+  }
+  return results.sort((a, b) => b.updated_at - a.updated_at);
+}
+
+/**
+ * 列表读取：优先直接使用明文公开元数据列，不再解密凭据密文。
+ * 迁移前的旧行缺少元数据列时，才回退解密对应主机一次，并尽力把元数据写回；
+ * 回填写回失败不影响本次响应。
+ */
+async function loadHostRecords(env: Env, accountId: string, rows: HostMetadataRow[]): Promise<HostRecord[]> {
+  const entries = rows.map((row) => ({ row, metadata: parseHostMetadataRow(row) }));
+  const missingIds = entries.filter((entry) => !entry.metadata).map((entry) => entry.row.id);
+  const decrypted = new Map<string, HostPayload>();
+  if (missingIds.length) {
+    const payloadRows = await fetchHostPayloads(env, accountId, missingIds);
+    await Promise.all(payloadRows.map(async (row) => {
+      decrypted.set(row.id, await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id));
+    }));
+    await Promise.all(entries
+      .filter((entry) => !entry.metadata && decrypted.has(entry.row.id))
+      .map(async (entry) => {
+        try {
+          await env.DB.prepare(`UPDATE hosts SET ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
+            .bind(...hostMetadataValues(decrypted.get(entry.row.id)!), entry.row.id, accountId, entry.row.updated_at).run();
+        } catch {
+          // 回填尽力而为：写回失败或并发修改时不覆盖新数据，下次列表读取会再尝试。
+        }
+      }));
+  }
+  return entries.map((entry) => {
+    const payload = decrypted.get(entry.row.id);
+    return {
+      row: entry.row,
+      metadata: entry.metadata ?? publicHostMetadata(payload!),
+      ...(payload ? { payload } : {}),
+      locationCheckedAt: payload ? (payload.locationCheckedAt ?? null) : entry.row.location_checked_at,
+    };
+  });
+}
+
 export async function hostsRoute(
   request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
@@ -32,40 +112,36 @@ export async function hostsRoute(
   if (cliToken && id && !cliTokenAllowsHost(cliToken, id)) throw new APIError('主机不存在。', 404);
   if (!id && request.method === 'GET') {
     assertCliTokenAction(cliToken, 'read');
-    let rows: HostRow[];
-    const allowedHosts = cliToken?.hostIds ?? null;
-    if (allowedHosts) {
-      const results: HostRow[] = [];
-      // D1 单条语句绑定参数有限；主机范围最多 200 台，按小批次查询并只解密允许的主机。
-      for (let offset = 0; offset < allowedHosts.length; offset += 90) {
-        const chunk = allowedHosts.slice(offset, offset + 90);
-        const placeholders = chunk.map(() => '?').join(', ');
-        const page = await env.DB.prepare(
-          `SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? AND id IN (${placeholders}) ORDER BY updated_at DESC`,
-        ).bind(accountId, ...chunk).all<HostRow>();
-        results.push(...page.results);
-      }
-      rows = results.sort((a, b) => b.updated_at - a.updated_at);
-    } else {
-      rows = (await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? ORDER BY updated_at DESC')
-        .bind(accountId).all<HostRow>()).results;
-    }
-    const records = await Promise.all(rows.map(async (row) => ({
-      row, payload: await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id),
-    })));
+    const rows = await selectHostMetadataRows(env, accountId, cliToken?.hostIds ?? null);
+    const records = await loadHostRecords(env, accountId, rows);
     const retryBefore = Date.now() - LOCATION_RETRY_MS;
-    const stale = records.filter(({ payload }) => !payload.location && (payload.locationCheckedAt ?? 0) < retryBefore)
-      .slice(0, LOCATION_REFRESH_BATCH);
+    const stale = records.filter(({ metadata, locationCheckedAt }) =>
+      !metadata.location && (locationCheckedAt ?? 0) < retryBefore).slice(0, LOCATION_REFRESH_BATCH);
     if (stale.length) {
-      // 每次列表最多回填少量旧记录，避免大账户刷新时同时发起过多外部查询。
-      await Promise.all(stale.map(async ({ row, payload }) => {
+      // 每次列表最多回填少量旧记录，避免大账户刷新时同时发起过多外部查询；
+      // 仅定位过期的旧记录才需要为重新加密而解密，正常情况下列表路径不解密任何密文。
+      const missingPayload = stale.filter((record) => !record.payload);
+      if (missingPayload.length) {
+        const payloadRows = await fetchHostPayloads(env, accountId, missingPayload.map((record) => record.row.id));
+        const byId = new Map(payloadRows.map((row) => [row.id, row]));
+        await Promise.all(missingPayload.map(async (record) => {
+          const row = byId.get(record.row.id);
+          if (!row) return;
+          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+          record.locationCheckedAt = record.payload.locationCheckedAt ?? null;
+        }));
+      }
+      await Promise.all(stale.filter((record) => record.payload).map(async (record) => {
+        const payload = record.payload!;
         await refreshLocation(payload);
-        row.encrypted_payload = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, row.id);
+        record.metadata = publicHostMetadata(payload);
+        record.locationCheckedAt = payload.locationCheckedAt ?? null;
+        const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+        await env.DB.prepare(`UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
+          .bind(encrypted, ...hostMetadataValues(payload), record.row.id, accountId, record.row.updated_at).run();
       }));
-      await env.DB.batch(stale.map(({ row }) => env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
-        .bind(row.encrypted_payload, row.id, accountId, row.updated_at)));
     }
-    return json({ hosts: records.map(({ row, payload }) => hostMetadata(row.id, payload, row.updated_at)) });
+    return json({ hosts: records.map(({ row, metadata }) => ({ ...metadata, id: row.id, updatedAt: row.updated_at })) });
   }
   let previous: HostPayload | undefined;
   let previousRow: HostRow | undefined;
@@ -114,8 +190,9 @@ export async function hostsRoute(
       assertCliTokenAction(cliToken, 'manage');
       await refreshLocation(previous);
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
-      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
-        .bind(encrypted, id, accountId, previousRow.updated_at).run();
+      const result = await env.DB.prepare(
+        `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
+      ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
       if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
@@ -123,8 +200,9 @@ export async function hostsRoute(
       assertCliTokenAction(cliToken, 'manage');
       previous.system = systemInfo(await readJSON(request));
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
-      const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
-        .bind(encrypted, id, accountId, previousRow.updated_at).run();
+      const result = await env.DB.prepare(
+        `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
+      ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
       if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
@@ -150,17 +228,19 @@ export async function hostsRoute(
     await refreshLocation(payload);
   }
   const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, hostId);
+  const metadataValues = hostMetadataValues(payload);
   const now = Date.now();
   if (id) {
-    const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?')
-      .bind(encrypted, now, id, accountId).run();
+    const result = await env.DB.prepare(
+      `UPDATE hosts SET encrypted_payload = ?, updated_at = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ?`,
+    ).bind(encrypted, now, ...metadataValues, id, accountId).run();
     if (!result.meta.changes) throw new APIError('主机已被删除，请刷新列表。', 404);
     await recordAudit(env, accountId, 'host.update', 'host', hostId);
   } else {
-    // 在同一 SQL 语句里检查配额，避免并发新增绕过限制，也限制列表解密的 CPU 开销。
-    const result = await env.DB.prepare(`INSERT INTO hosts(id, account_id, encrypted_payload, updated_at)
-      SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM hosts WHERE account_id = ?) < 200`)
-      .bind(hostId, accountId, encrypted, now, accountId).run();
+    // 在同一 SQL 语句里检查配额与元数据列，避免并发新增绕过限制。
+    const result = await env.DB.prepare(`INSERT INTO hosts(id, account_id, encrypted_payload, updated_at, name, group_name, host, port, username, auth_method, keychain_id, keychain_refs, has_certificate, location_checked_at, metadata_json)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM hosts WHERE account_id = ?) < 200`)
+      .bind(hostId, accountId, encrypted, now, ...metadataValues, accountId).run();
     if (!result.meta.changes) throw new APIError('第一版每个账户最多保存 200 台主机。', 409);
     await recordAudit(env, accountId, 'host.create', 'host', hostId);
   }
