@@ -71,7 +71,7 @@ export class ConnectionPipeline {
     this.host = host;
   }
 
-  async establish(ws: WebSocket, config: SSHConnectionConfig, pending: PendingConnection): Promise<void> {
+  async establish(ws: WebSocket, config: SSHConnectionConfig, pending: PendingConnection, hostId?: string): Promise<void> {
     const host = this.host;
     if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
     const jumpChain = this.jumpChain(config.jump);
@@ -163,7 +163,7 @@ export class ConnectionPipeline {
       this.assertActive(ws, pending, socket as Socket);
     }
     const { jump: _jump, ...targetConfig } = config;
-    const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined);
+    const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined, hostId ? { hostId } : undefined);
     const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
     if (sftpAttachUrl) ssh.setSFTPAttachUrl(sftpAttachUrl);
     const processAttachUrl = host.processAttachments.bindSession(ws, ssh);

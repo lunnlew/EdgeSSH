@@ -10,6 +10,8 @@ import {
 import { SftpTaskScheduler } from './sftp-task-scheduler';
 import { RawSftpBridge } from './sftp-raw-bridge';
 import { readSSHString, readUint32 } from '../ssh/utils';
+import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from '../observability/log';
+import { classifySftpMessage, normalizeSftpOperation } from '../observability/classify';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -30,6 +32,8 @@ export interface SftpControllerHost {
   sendEncrypted(payload: Uint8Array): Promise<void>;
   sendChannelData(channel: SSHChannel, chunk: ChannelDataChunk): Promise<void>;
   closeAuxiliaryChannel(channel: SSHChannel): Promise<void>;
+  /** 可观测性日志用的主机标识；输出前会做不可逆哈希。 */
+  hostId?: () => string | undefined;
 }
 
 /**
@@ -152,10 +156,28 @@ export class SftpController {
     if (operation === 'list' || operation === 'download' || operation === 'read_text') {
       // 只读请求直接调度，避免目录树预取 / 面板加载与传输互相阻塞；
       // 数量由有界并发槽控制，错误仍在会话内转换为 sftp_error。
-      this.tasks.concurrent(operation, requestId, () => this.handleControl(value));
+      this.tasks.concurrent(operation, requestId, () => this.runControl(operation, value));
       return;
     }
-    await this.tasks.queue(operation, requestId, () => this.handleControl(value));
+    await this.tasks.queue(operation, requestId, () => this.runControl(operation, value));
+  }
+
+  private async runControl(operation: string, value: Record<string, unknown>): Promise<void> {
+    const startedAt = Date.now();
+    await this.handleControl(value);
+    const hostId = this.host.hostId?.();
+    logObservabilityEvent({
+      event: 'sftp.operation_completed',
+      level: 'info',
+      stage: 'sftp',
+      operation: normalizeSftpOperation(operation),
+      mode: 'sftp',
+      ...(hostId ? { hostId } : {}),
+      durationMs: Date.now() - startedAt,
+    }, {
+      sampleEvery: OBSERVABILITY_SAMPLE_EVERY.sftpSuccess,
+      sampleKey: `sftp.operation_completed:${normalizeSftpOperation(operation)}`,
+    });
   }
 
   /** 浏览器原生下载：直接向 Durable Object 的 HTTP 处理器返回字节流。 */
@@ -329,6 +351,20 @@ export class SftpController {
   }
 
   sendError(operation: string, message: string, requestId?: string): void {
+    const normalizedOperation = normalizeSftpOperation(operation);
+    const classification = classifySftpMessage(message);
+    const hostId = this.host.hostId?.();
+    logObservabilityEvent({
+      event: 'sftp.operation_failed',
+      level: classification.errorKind === 'protocol' || classification.errorKind === 'limit' ? 'warn' : 'error',
+      stage: 'sftp',
+      operation: normalizedOperation,
+      errorKind: classification.errorKind,
+      errorCode: classification.errorCode,
+      retryable: classification.retryable,
+      mode: 'sftp',
+      ...(hostId ? { hostId } : {}),
+    });
     this.sendJson({ type: 'sftp_error', operation, message, requestId });
   }
 

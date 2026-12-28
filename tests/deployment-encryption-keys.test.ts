@@ -23,7 +23,7 @@ const baseEnv = {
 const settings: DeploymentSettings = {
   accountId: 'a'.repeat(32), apiToken: 'token', workerName: 'edgessh',
   databaseName: 'edgessh-accounts', adminEmail: 'admin@example.com',
-  authProvider: 'cloudflare', identityProviderIds: [], secrets: {},
+  authProvider: 'cloudflare', identityProviderIds: [], observabilityEnabled: false, secrets: {},
 };
 const database = { uuid: 'test-database', name: settings.databaseName };
 const json = (result: unknown) => Response.json({ success: true, result });

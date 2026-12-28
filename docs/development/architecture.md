@@ -82,6 +82,10 @@ SSHSession（src/backend/session.ts）
 
 负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限以及进程/系统采集命令通道；逐次 kill 的独立 exec 通道、超时、stderr/stdout 限长聚合与结果回包拆在 `src/backend/process-kill.ts` 的 `ProcessKillController`。它通过 `ProcessControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道，并直接把 JSON 控制报文写到附着 WebSocket。
 
+### `src/observability/`：可选可观测性与结构化日志
+
+`log.ts` 是零依赖外部上报的轻量结构化日志：向 `console` 输出单行 JSON，按白名单字段（`event`、`level`、`stage`/`phase`、`errorKind`/`errorCode`、`retryable`、`hostHash`、`durationMs`、`closeCode`/`closeReason`、`operation`、`mode`、协商算法等）输出，输入中的非白名单字段（密码、私钥、令牌、命令、路径、主机地址、Cookie 等）一律丢弃，允许字段的值也必须是受控令牌/数字；主机标识经 SHA-256 截断为 `hostHash` 后输出。`classify.ts` 只按错误类型/名称与内部固定文案映射为受控错误码，不输出原始错误消息。`OBSERVABILITY_STRUCTURED_LOGS` 是总开关常量，`OBSERVABILITY_SAMPLE_EVERY` 定义高频事件采样（目前只对 `auth.request_rejected` 1/5 与 `sftp.operation_completed` 1/20 采样，失败与连接生命周期事件全量记录），`logObservabilityEvent` 支持注入 sink 以便单测。接入点只保留少量关键位置：Worker 入口异常响应、`SSHSession`/`ConnectionPipeline`/DO 的连接失败与成功协商算法、会话关闭与 DO WebSocket 关闭码、`SftpController` 与转发通道失败及 SFTP 成功采样，以及审计/限流/CLI 令牌更新失败降级路径。持久化到 Workers Logs 默认关闭，通过部署脚本 `OBSERVABILITY_ENABLED` 开关临时开启（见 `DEPLOYMENT.md`）；不新增外部依赖、不上报第三方、不记录每帧终端/SFTP 数据。
+
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 
 `POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端 `/connect/:hostId` 新标签页直达路由使用 `GET /api/hosts/:id`（`hostsRoute`，`no-store`）只解密目标主机元数据，不拉取整张列表、位置回填或状态探测，再进入连接准备流程，并在连接开始后把地址替换为 `/workspace`；CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。主机资料的字段校验、跳板机链解析、连接信任快照、系统信息与安全元数据组装拆在 `src/accounts/host-payload.ts`，`src/accounts/hosts.ts` 的 `hostsRoute` 只负责 D1 持久化、定位回填、密钥链校验与响应编排。

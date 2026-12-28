@@ -163,6 +163,8 @@ jobs:
       CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN || vars.CUSTOM_DOMAIN }}
       PREVIEW_DOMAIN: ${{ vars.PREVIEW_DOMAIN }}
       DEPLOY_PREVIEW_WORKER: ${{ inputs.deploy_preview && 'true' || 'false' }}
+      # 可选：Variable 设为 true/1 时仅在本次部署开启 Workers Observability 结构化日志（默认关闭）。
+      OBSERVABILITY_ENABLED: ${{ vars.OBSERVABILITY_ENABLED }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

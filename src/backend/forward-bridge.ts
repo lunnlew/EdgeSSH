@@ -1,4 +1,6 @@
 import type { ForwardChannel, ForwardChannelOptions } from '../forwarding/channel.ts';
+import { logObservabilityEvent } from '../observability/log.ts';
+import { classifyForwardError } from '../observability/classify.ts';
 
 export const FORWARD_BRIDGE_MAX_CHANNELS = 24;
 export const FORWARD_BRIDGE_WINDOW_BYTES = 256 * 1024;
@@ -10,6 +12,8 @@ interface BridgeHost {
   isReady(): boolean;
   openForward(port: number, host: string, options?: ForwardChannelOptions): Promise<ForwardChannel>;
   canSend(): boolean;
+  /** 可观测性日志用的主机标识；输出前会做不可逆哈希。 */
+  hostId?: () => string | undefined;
   sendJson(value: unknown): void;
   sendBinary(frame: Uint8Array): void;
 }
@@ -131,6 +135,7 @@ export class ForwardBridge {
     const port = value.port;
     if (!isForwardHost(host) || !isForwardPort(port)) throw new Error('Invalid forwarding target');
     const sendError = (message: string) => {
+      this.logFailure(message);
       if (this.host.canSend()) this.host.sendJson({ type: 'forward_open_error', id, message });
     };
     if (this.disposed || !this.host.isReady()) {
@@ -282,8 +287,24 @@ export class ForwardBridge {
     if (this.host.canSend()) this.host.sendJson({ type: 'forward_close', id: channel.id });
   }
 
+  private logFailure(error: unknown): void {
+    const classification = classifyForwardError(error);
+    const hostId = this.host.hostId?.();
+    logObservabilityEvent({
+      event: 'forward.channel_failed',
+      level: 'error',
+      stage: 'forward',
+      errorKind: classification.errorKind,
+      errorCode: classification.errorCode,
+      retryable: classification.retryable,
+      mode: 'forward',
+      ...(hostId ? { hostId } : {}),
+    });
+  }
+
   private fail(channel: BridgeChannel, error: unknown): void {
     if (channel.state === 'closed') return;
+    this.logFailure(error);
     channel.state = 'closed';
     this.channels.delete(channel.id);
     const wake = channel.wake;

@@ -579,7 +579,7 @@ ADMIN_EMAIL=<管理员邮箱>       # Variable
 
 运行 `Deploy` Workflow。
 
-Worker 默认关闭持久化日志、追踪、Issues 和 Workers Logpush。已有独立预览 Worker 需要一起更新，见[日志与计费](DEPLOYMENT.md#cloudflare-日志与计费)。
+Worker 默认关闭持久化日志、追踪、Issues 和 Workers Logpush；排障期可在 Actions Variable 设置 `OBSERVABILITY_ENABLED=true` 临时开启结构化日志持久化（只含脱敏字段与采样事件），详见[日志与计费](DEPLOYMENT.md#cloudflare-日志与计费)。已有独立预览 Worker 需要一起更新。
 
 需要网页 HTTP 端口转发的 isolated 模式时，再按[独立预览 Worker 与端口转发](DEPLOYMENT.md#独立预览-worker-与端口转发)运行 Actions「部署预览 Worker」；普通 `Deploy` 不会创建或更新预览 Worker。
 

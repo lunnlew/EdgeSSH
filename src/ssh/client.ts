@@ -95,6 +95,7 @@ export interface SSHHostKeyNotice {
 
 export interface NegotiatedAlgorithms {
   kex: string | null;
+  hostKeyAlgorithm: string | null;
   cipherC2S: string;
   cipherS2C: string;
   macC2S: string;
@@ -208,6 +209,7 @@ export class SSHClient {
   negotiated(): NegotiatedAlgorithms {
     return {
       kex: this.kexName,
+      hostKeyAlgorithm: this.hostKeyAlgorithm,
       cipherC2S: this.cipherC2S,
       cipherS2C: this.cipherS2C,
       macC2S: this.macC2S,

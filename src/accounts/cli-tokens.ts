@@ -4,6 +4,7 @@ import { authProvider } from './auth-provider.ts';
 import { recordAudit } from './audit.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { workspaceState } from './workspace.ts';
+import { logObservabilityEvent } from '../observability/log.ts';
 
 export const CLI_TOKEN_ACTIONS = ['read', 'connect', 'exec', 'sftp', 'manage'] as const;
 export type CliTokenAction = typeof CLI_TOKEN_ACTIONS[number];
@@ -236,8 +237,15 @@ async function touchCliTokenLastUsed(
       `UPDATE cli_tokens SET last_used_at = ?
        WHERE id = ? AND account_id = ? AND (last_used_at IS NULL OR last_used_at <= ?)`,
     ).bind(now, id, accountId, threshold).run();
-  } catch (error) {
-    console.error('[cli-tokens] 更新最后使用时间失败', error instanceof Error ? error.message : 'unknown');
+  } catch {
+    logObservabilityEvent({
+      event: 'cli-token.usage_update_failed',
+      level: 'error',
+      stage: 'cli_token',
+      errorKind: 'storage',
+      errorCode: 'usage_update_failed',
+      retryable: true,
+    });
   }
 }
 

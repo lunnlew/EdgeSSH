@@ -394,11 +394,66 @@ Cloudflare 模式仍可用 `ACCESS_IDP_IDS` 为新 Access 应用选择现成 IdP
 
 主 Worker 和独立预览 Worker 默认关闭持久化日志、自动调用日志、Traces、Issues 和 Workers Logpush。配置也要求 Cloudflare 从日志和追踪的请求 URL 中移除查询字符串。
 
+### 结构化日志与可选 Observability 开关
+
+代码通过 `src/observability/log.ts` 向 `console` 输出单行 JSON 事件（`event`、`level`、`stage`、`errorKind`、`errorCode`、`retryable`、`hostHash`、`durationMs`、协商算法等固定字段），不依赖第三方服务、不新增外部上报，也不落盘。不开持久化 Observability 时，仍可用 `npx wrangler tail` 实时查看这些 JSON 行；模板默认配置不产生 Workers Logs 存储费用。
+
+**开启（推荐仅在排障期临时开启）**：
+
+- **GitHub Actions**：在仓库 Settings → Secrets and variables → Actions → Variables 新增 `OBSERVABILITY_ENABLED = true`（或 `1`），运行 **Deploy**（需要时再运行 **部署预览 Worker**）。部署脚本会把它写入生成的 `.wrangler.generated.toml`：主 Worker 与预览 Worker 都只开启 `observability.enabled` 与 `observability.logs.enabled`，继续关闭 `invocation_logs`（自动逐请求调用日志）、`traces`、`issues` 与 `logpush`，并保留 `redact_query_string = true`。
+- **本地部署**：`OBSERVABILITY_ENABLED=1 npm run deploy`；`npm run deploy:validate` 同时校验该值（只接受 `true`/`false`/`1`/`0`）。
+- **手动维护配置**：在对应的 `wrangler*.toml` 中把 `[observability] enabled` 和 `[observability.logs] enabled` 改为 `true`，保持 `invocation_logs = false`、`redact_query_string = true`、`traces/issues enabled = false` 后重新部署。
+
+**关闭**：删除 `OBSERVABILITY_ENABLED` Variable（或设为 `false`/`0`）并重新部署即可恢复默认关闭；手动配置则改回 `false`。已写入 Workers Logs 的历史日志按 Cloudflare 保留策略过期。
+
+**费用与推荐场景**：开启后按 Cloudflare Workers Logs 的写入量/存储量与 Observability 定价计费（见 [Observability 定价](https://developers.cloudflare.com/observability/pricing/)）。结构化日志只记录低噪音的错误与连接生命周期事件，SFTP 成功事件按 1/20 采样，认证失败按 1/5 采样（见下方「采样策略」），不会记录每帧终端输出或文件中继。建议只在排查连接失败、算法协商、SFTP 错误率或 DO 断线原因时临时开启，例如排障窗口 1–2 天；日常运行保持关闭，排障时也可优先用 `npx wrangler tail <Worker名称> --status error`（实时流不写入 Workers Logs）。部署后在 Cloudflare **Manage Account → Billing → Billable Usage** 核对其用量；其他账户数据集和 Workers、DO、D1 等服务仍按各自用量计算。此前保留的遥测到期前仍可能计存储。
+
+### 结构化日志字段与事件
+
+所有字段按白名单输出，值必须是受控枚举/令牌/数字；未知字段直接丢弃。
+
+| 字段 | 含义 |
+| --- | --- |
+| `event` | 固定事件名（见下表） |
+| `level` | `info` / `warn` / `error`（`error` 走 `console.error`，其余走 `console.log`） |
+| `stage` | 失败/生命周期阶段：`worker_fetch`、`connection_setup`、`session_message`、`version_exchange`、`kex`、`host_key`、`auth`、`keepalive`、`session`、`ready`、`closed`、`websocket`、`do_restart`、`sftp`、`sftp_attach`、`sftp_http`、`forward`、`audit`、`cli_token`、`rate_limit` |
+| `phase` | SSH 客户端协议阶段（`version`/`kex`/`host-confirm`/`auth`/`authenticated`/`closed`） |
+| `errorKind` / `errorCode` | 受控错误分类与细分码，例如 `auth`/`auth_failed`、`host_key`/`host_key_rejected`、`kex`/`kex_failed`、`timeout`/`connect_timeout`、`policy`/`target_not_allowed`、`network`/`connect_failed`、`sftp_status`/`status_4`、`timeout`/`sftp_timeout` |
+| `retryable` | 是否可重试（SSH 认证/主机密钥/KEX 缺陷为 `false`，其余按分类） |
+| `hostHash` | 对已保存主机 `hostId`（或未保存连接的目标标识）做 SHA-256 后截取的 16 位十六进制不可逆哈希；不出现主机名、IP、端口 |
+| `durationMs` | 请求/连接/操作耗时（毫秒） |
+| `closeCode` / `closeReason` | WebSocket 关闭码与归一化原因：`normal`、`going_away`、`abnormal`、`policy_violation`、`server_error`、`service_restart`、`auth_defect`、`other`、`unknown`；SSH 会话关闭原因含 `idle_timeout`、`remote_closed`、`session_closed`、`connection_failed` 或对应错误码（如 `host_key_rejected`、`keepalive_timeout`） |
+| `operation` | 固定操作名（SFTP 操作如 `list`/`download`/`upload`，或审计动作名） |
+| `mode` / `authMethod` / `role` | `connect`/`exec`/`sftp`/`forward`、`password`/`publickey`/`agent`、`target`/`jump`/`main`/`sftp`/`process` |
+| `kex` / `cipherC2S` / `cipherS2C` / `macC2S` / `macS2C` / `hostKeyAlgorithm` | 握手成功后的协商算法名（非敏感） |
+| `statusCode` / `route` | Worker 异常响应状态码与粗粒度路由类别（`api`/`forward`/`asset`，不含路径或查询串） |
+| `sampled` | 该事件经过采样（仅记录抽样命中的那一条） |
+
+主要事件：
+
+| 事件 | 触发点 | 级别 |
+| --- | --- | --- |
+| `ssh.connection_ready` | SSH 握手与认证完成（记录协商算法与耗时） | `info` |
+| `ssh.connection_failed` / `ssh.connection_cancelled` | 连接建立失败（SSRF/策略、超时、网络、KEX、主机密钥、认证等）或被取消 | `error` / `info` |
+| `ssh.session_closed` | 会话关闭（含空闲超时、远端关闭、失败原因、关闭码与时长） | `info` / `error` |
+| `ws.closed` / `ws.transport_error` | DO 侧 WebSocket 断开/传输异常（close code 归一化，含 DO 重启 `1012`） | `info` / `warn` |
+| `sftp.operation_failed` | SFTP 操作失败（错误类别/码，不含路径/内容） | `error` / `warn` |
+| `sftp.operation_completed` | SFTP 操作成功（采样，用于估算错误率） | `info` |
+| `sftp.download_failed` / `sftp.attach_failed` | 浏览器原生下载或 SFTP 附着失败 | `error` |
+| `forward.channel_failed` / `forward.stopped` | 端口转发通道失败/主动停止 | `error` / `info` |
+| `worker.request_failed` / `worker.request_rejected` | Worker 入口未捕获异常或 4xx/5xx 异常响应 | `error` / `warn` |
+| `auth.request_rejected` | 认证/CLI 令牌被拒绝（仅分类，采样） | `warn` |
+| `audit.write_failed` / `cli-token.usage_update_failed` / `rate-limit.check_failed` | 既有降级路径改为结构化错误日志 | `error` |
+
+在 Cloudflare **Workers Logs** 中可直接按字段筛选，例如 `event = "ssh.connection_failed"`、`errorKind = "auth"`、`closeReason = "idle_timeout"`，或按 `kex`、`cipherC2S` 聚合算法分布。
+
+**采样策略**：失败事件与连接/会话生命周期事件全部记录；`auth.request_rejected` 每 5 条记录 1 条（`OBSERVABILITY_SAMPLE_EVERY.authFailure = 5`）；`sftp.operation_completed` 每 20 条记录 1 条（`OBSERVABILITY_SAMPLE_EVERY.sftpSuccess = 20`），用于估算成功量与错误率；不记录终端输入输出帧、文件内容、每次窗口调整/心跳或逐请求调用日志。`src/observability/log.ts` 暴露 `OBSERVABILITY_STRUCTURED_LOGS` 总开关常量，设为 `false` 可在紧急情况下完全静默结构化日志（仍不影响业务行为）。
+
+**隐私边界**：日志模块按白名单构造记录，绝不输出密码、口令、私钥、证书、令牌、Cookie、请求头/查询串、命令内容、环境变量、文件路径、主机名/IP/端口、用户名、用户输入或原始错误消息；主机标识只以 `hostHash` 出现，错误只输出受控分类码。既有的审计/限流/令牌降级 `console.error` 也已迁移到同一白名单模块，避免把底层错误对象或 SQL 细节写入日志。日志只进入 Cloudflare 自身观测设施，不发送到任何第三方。
+
 - **Actions 更新**：同步后确认 `Deploy` 成功。已经部署过独立预览 Worker 的实例应运行 **部署预览 Worker**，让旧预览也应用新设置。
 - **手动更新**：在实际使用的主站和预览配置中合并新版模板的顶层 `logpush = false` 和整组 `[observability]` 表，保留原有名称、域名和绑定，然后分别重新部署。使用命名环境时也核对其覆盖项。
 - **临时排障**：使用 `npx wrangler tail <Worker名称> --status error`，实时流不会写入 Workers Logs。分享前移除完整查询字符串、Cookie、令牌等敏感信息。使用 Cloudflare Access 的实例可在 Access 中查登录记录。[实时日志](https://developers.cloudflare.com/workers/observability/logs/real-time-logs/)
-
-部署后在 Cloudflare **Manage Account → Billing → Billable Usage** 核对计费用量。此前保留的遥测到期前仍可能计存储，其他账户数据集和 Workers、DO、D1 等服务仍按各自用量计算。[Observability 定价](https://developers.cloudflare.com/observability/pricing/)
 
 ## 排障
 

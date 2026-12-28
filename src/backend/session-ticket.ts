@@ -71,6 +71,8 @@ export async function issueSessionTicket(
   // 这是该会话对象的首次 get()，locationHint 仅此时生效；实例创建后不能迁移机房。
   const stub = env.SSH_SESSIONS.get(id, locationHint ? { locationHint } : undefined);
   const headers: Record<string, string> = { 'x-client-ip': clientAddress(request), 'x-account-id': accountId };
+  // 仅用于可观测性日志的主机标识哈希，不参与授权校验。
+  if (hostId) headers['x-host-id'] = hostId;
   if (cliToken) {
     headers['x-session-mode'] = mode!;
     headers['x-session-binding'] = encodeSessionTargetBinding(binding!);

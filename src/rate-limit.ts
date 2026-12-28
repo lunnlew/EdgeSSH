@@ -1,5 +1,6 @@
 import type { Env } from './types.ts';
 import { corsResponse, jsonError } from './http-security.ts';
+import { logObservabilityEvent } from './observability/log.ts';
 
 export type RateLimitDimension = 'ip' | 'account';
 
@@ -132,8 +133,15 @@ export async function enforceRateLimits(
       const decision = await consumeRateLimit(env, check.rule, check.dimension, check.value, now);
       if (!decision.allowed) return { allowed: false, retryAfter: decision.retryAfter };
     }
-  } catch (error) {
-    console.error('[rate-limit] 限流检查失败，放行请求：', error);
+  } catch {
+    logObservabilityEvent({
+      event: 'rate-limit.check_failed',
+      level: 'error',
+      stage: 'rate_limit',
+      errorKind: 'storage',
+      errorCode: 'fail_open',
+      retryable: true,
+    });
     return { allowed: true, retryAfter: 0 };
   }
   return { allowed: true, retryAfter: 0 };

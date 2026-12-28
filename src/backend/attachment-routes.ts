@@ -1,12 +1,15 @@
 import { ATTACH_TOKEN_PATTERN, type AuxiliaryAttachRegistry } from './attach-registry';
 import { DOWNLOAD_REQUEST_ID_PATTERN, downloadContentDisposition } from './download-response';
 import type { SessionMode, SessionTargetBinding } from './session-target';
+import { logObservabilityEvent } from '../observability/log';
+import { classifySftpError } from '../observability/classify';
 
 export interface MainAttachment {
   role: 'main';
   phase: 'waiting' | 'connecting' | 'connected';
   allowedMode?: SessionMode;
   binding?: SessionTargetBinding;
+  hostId?: string;
 }
 export interface SFTPAttachment { role: 'sftp'; phase: 'connected' }
 export interface ProcessAttachment { role: 'process'; phase: 'connected' }
@@ -69,6 +72,16 @@ export async function downloadSFTP(
     if (download.size !== null) headers.set('Content-Length', String(download.size));
     return new Response(download.stream, { status: 200, headers });
   } catch (error) {
+    const classification = classifySftpError(error);
+    logObservabilityEvent({
+      event: 'sftp.download_failed',
+      level: 'error',
+      stage: 'sftp_http',
+      operation: 'download',
+      errorKind: classification.errorKind,
+      errorCode: classification.errorCode,
+      retryable: classification.retryable,
+    });
     return Response.json(
       { error: error instanceof Error ? error.message : 'Download failed' },
       { status: 400, headers: { 'Cache-Control': 'no-store' } },
@@ -107,7 +120,15 @@ export function attachSFTP(
   } catch (error) {
     attachments.cleanupWebSocket(server);
     try { server.close(1011, 'Unable to attach SFTP channel'); } catch { /* already closed */ }
-    console.error('Unable to attach SFTP WebSocket', error instanceof Error ? error.message : String(error));
+    const classification = classifySftpError(error);
+    logObservabilityEvent({
+      event: 'sftp.attach_failed',
+      level: 'error',
+      stage: 'sftp_attach',
+      errorKind: classification.errorKind,
+      errorCode: classification.errorCode,
+      retryable: classification.retryable,
+    });
     return Response.json({ error: 'Unable to attach SFTP channel' }, { status: 500 });
   }
   return new Response(null, { status: 101, webSocket: client });
