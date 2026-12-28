@@ -29,6 +29,11 @@ interface HostRecord {
 const LOCATION_RETRY_MS = 24 * 60 * 60 * 1000;
 const LOCATION_REFRESH_BATCH = 8;
 
+/** 后台任务调度器；Workers 的 ExecutionContext 满足此结构，单元测试可注入替身。 */
+export interface BackgroundTasks {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
 async function refreshLocation(payload: HostPayload): Promise<void> {
   // Mesh 主机地址是 100.96.0.0/12 私网 IP；位置解析改用节点连接器的公网出口 IP。
   // locateHost 本身会过滤私有地址，保证地理定位服务只收到公网 IP。
@@ -103,8 +108,48 @@ async function loadHostRecords(env: Env, accountId: string, rows: HostMetadataRo
   });
 }
 
+/**
+ * 列表上的位置回填：不再阻塞列表响应，改为后台定位并回写。
+ * 每次最多处理 LOCATION_REFRESH_BATCH 条 24h 未检查的旧记录，单条失败不影响其他主机；
+ * 后台任务本身也不抛错，失败时下一次列表读取会按过期规则重试。
+ */
+async function refreshStaleLocations(env: Env, accountId: string, stale: HostRecord[]): Promise<void> {
+  const missingPayload = stale.filter((record) => !record.payload);
+  if (missingPayload.length) {
+    try {
+      const payloadRows = await fetchHostPayloads(env, accountId, missingPayload.map((record) => record.row.id));
+      const byId = new Map(payloadRows.map((row) => [row.id, row]));
+      await Promise.all(missingPayload.map(async (record) => {
+        const row = byId.get(record.row.id);
+        if (!row) return;
+        try {
+          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+          record.locationCheckedAt = record.payload.locationCheckedAt ?? null;
+        } catch {
+          // 单条记录解密失败（例如密文损坏）不影响其他主机回填。
+        }
+      }));
+    } catch {
+      // 读取失败时不回填，下次列表读取会重试。
+    }
+  }
+  await Promise.all(stale.filter((record) => record.payload).map(async (record) => {
+    const payload = record.payload!;
+    try {
+      await refreshLocation(payload);
+      record.metadata = publicHostMetadata(payload);
+      record.locationCheckedAt = payload.locationCheckedAt ?? null;
+      const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+      await env.DB.prepare(`UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
+        .bind(encrypted, ...hostMetadataValues(payload), record.row.id, accountId, record.row.updated_at).run();
+    } catch {
+      // 外部定位或回写失败不影响列表响应；下次列表读取会按过期规则重试。
+    }
+  }));
+}
+
 export async function hostsRoute(
-  request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext,
+  request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext, ctx?: BackgroundTasks,
 ): Promise<Response> {
   const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
@@ -120,26 +165,11 @@ export async function hostsRoute(
     if (stale.length) {
       // 每次列表最多回填少量旧记录，避免大账户刷新时同时发起过多外部查询；
       // 仅定位过期的旧记录才需要为重新加密而解密，正常情况下列表路径不解密任何密文。
-      const missingPayload = stale.filter((record) => !record.payload);
-      if (missingPayload.length) {
-        const payloadRows = await fetchHostPayloads(env, accountId, missingPayload.map((record) => record.row.id));
-        const byId = new Map(payloadRows.map((row) => [row.id, row]));
-        await Promise.all(missingPayload.map(async (record) => {
-          const row = byId.get(record.row.id);
-          if (!row) return;
-          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, record.row.id);
-          record.locationCheckedAt = record.payload.locationCheckedAt ?? null;
-        }));
-      }
-      await Promise.all(stale.filter((record) => record.payload).map(async (record) => {
-        const payload = record.payload!;
-        await refreshLocation(payload);
-        record.metadata = publicHostMetadata(payload);
-        record.locationCheckedAt = payload.locationCheckedAt ?? null;
-        const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, record.row.id);
-        await env.DB.prepare(`UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
-          .bind(encrypted, ...hostMetadataValues(payload), record.row.id, accountId, record.row.updated_at).run();
-      }));
+      // 定位查询可能很慢，放到后台执行（ctx.waitUntil）不拖慢列表响应；
+      // 无 ExecutionContext 的调用点（如直接调用路由的测试）退回等待完成以保持原语义。
+      const task = refreshStaleLocations(env, accountId, stale);
+      if (ctx?.waitUntil) ctx.waitUntil(task);
+      else await task;
     }
     return json({ hosts: records.map(({ row, metadata }) => ({ ...metadata, id: row.id, updatedAt: row.updated_at })) });
   }
