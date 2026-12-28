@@ -65,6 +65,10 @@ export async function workspaceStateForSession(
   return { ...state, sessionRevoked: Boolean(row?.session_revoked) };
 }
 
+/**
+ * 提升 authRevision 会连带作废该账号全部 CLI 令牌（verifyCliToken 逐行比对 authRevision）；
+ * 调用方以 auth.logout 记录一次即可覆盖，不再单独写 cli_token.revoke_all，避免重复审计噪音。
+ */
 export async function revokeWorkspaceSessions(env: Pick<Env, 'DB'>, state: WorkspaceState): Promise<void> {
   const result = await env.DB.prepare(
     `UPDATE workspace_state

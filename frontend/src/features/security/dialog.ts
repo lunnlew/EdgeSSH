@@ -10,6 +10,7 @@ import { bilingual } from '../../shared/i18n';
 import { clearStepUpToken } from '../../shared/step-up';
 import '../../shared/security.css';
 import { securityDialogTemplate } from './view';
+import { formatTokenLastUsed, formatTokenTime } from './token-format';
 
 type TargetResolver = (targetType: string, targetId: string | null) => string | null;
 interface HostOption { id: string; name: string }
@@ -30,15 +31,6 @@ function formatAuditTime(createdAt: number): string {
   const date = new Date(createdAt);
   if (!Number.isFinite(date.getTime())) return '—';
   return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-}
-
-function formatTokenTime(value: number): string {
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return '—';
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: false,
-  });
 }
 
 function describeOtpStatus(status: SecurityOtpStatus): string {
@@ -524,7 +516,10 @@ export class SecurityDialog {
       const created = document.createElement('div');
       created.className = 'cli-token-entry-created';
       created.textContent = `创建于 ${formatTokenTime(token.createdAt)}`;
-      row.append(head, meta, created);
+      const used = document.createElement('div');
+      used.className = 'cli-token-entry-used';
+      used.textContent = formatTokenLastUsed(token.lastUsedAt);
+      row.append(head, meta, created, used);
       list.append(row);
     }
   }

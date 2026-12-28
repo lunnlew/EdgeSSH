@@ -11,7 +11,21 @@ const host = {
 };
 
 interface AuditRecord { id: string; action: string; targetType: string; targetId: string | null; createdAt: number }
-interface FixtureOptions { otpEnabled?: boolean; audit?: AuditRecord[]; provider?: 'github' | 'cloudflare' }
+interface CliTokenRecord {
+  id: string;
+  name: string;
+  actions: string[];
+  hostIds: string[] | null;
+  expiresAt: number;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+interface FixtureOptions {
+  otpEnabled?: boolean;
+  audit?: AuditRecord[];
+  provider?: 'cloudflare' | 'github';
+  tokens?: CliTokenRecord[];
+}
 
 function decodeBase32(value: string): Buffer {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -78,8 +92,13 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
       try { body = request.postDataJSON() as Record<string, unknown>; } catch { body = null; }
       writes.push({ path, body });
     }
-    if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: options.provider ?? 'cloudflare' } });
+    if (path === '/api/auth/me') {
+      return route.fulfill({ json: { account: { username: 'Administrator' }, provider: options.provider ?? 'cloudflare' } });
+    }
     if (path === '/api/auth/session' && method === 'DELETE') return route.fulfill({ json: { ok: true, redirect: '/' } });
+    if (path === '/api/cli-tokens' && method === 'GET') {
+      return route.fulfill({ json: { tokens: options.tokens ?? [] } });
+    }
     if (path === '/api/hosts' && method === 'GET') return route.fulfill({ json: { hosts: [host] } });
     if (path === `/api/hosts/${host.id}/status`) return route.fulfill({ json: { status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12 } });
     if (path === '/api/keychain' && method === 'GET') return route.fulfill({ json: { keys: [key] } });
@@ -229,6 +248,32 @@ test('GitHub 会话可从安全面板仅退出此设备', async ({ page }) => {
   await expect(page.locator('#security-dialog')).toBeHidden();
   await expect(page.locator('#account-label')).toHaveText('未登录');
   expect(fixture.writes.some((write) => write.path === '/api/auth/session')).toBe(true);
+});
+
+test('CLI 令牌列表展示最后使用时间，从未使用时明确标注', async ({ page }) => {
+  const createdAt = Date.UTC(2026, 5, 1, 4, 0, 0);
+  const expiresAt = Date.UTC(2026, 11, 1, 4, 0, 0);
+  await securityFixture(page, {
+    provider: 'github',
+    tokens: [
+      {
+        id: 'token-used', name: 'Agent CI', actions: ['read', 'exec'], hostIds: null,
+        createdAt, expiresAt, lastUsedAt: Date.UTC(2026, 5, 15, 12, 0, 0),
+      },
+      {
+        id: 'token-new', name: 'Fresh token', actions: ['read'], hostIds: null,
+        createdAt, expiresAt, lastUsedAt: null,
+      },
+    ],
+  });
+  await page.locator('#open-security').click();
+  const dialog = page.getByRole('dialog', { name: '安全与审计' });
+  await expect(dialog).toBeVisible();
+  const used = page.locator('.cli-token-entry[data-id="token-used"]');
+  const fresh = page.locator('.cli-token-entry[data-id="token-new"]');
+  await expect(used).toContainText('最后使用：');
+  await expect(used.locator('.cli-token-entry-used')).not.toHaveText('最后使用：从未使用');
+  await expect(fresh.locator('.cli-token-entry-used')).toHaveText('最后使用：从未使用');
 });
 
 test('取消二次验证会中止敏感操作并显示提示，不重试原请求', async ({ page }) => {
