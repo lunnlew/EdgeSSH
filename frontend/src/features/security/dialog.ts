@@ -3,9 +3,10 @@ import {
 } from './audit-format';
 import {
   createCliToken, disableSecurityOtp, enableSecurityOtp, listAudit, listCliTokens, revokeCliToken,
-  securityOtpStatus, startSecurityOtpSetup,
+  revokeCurrentSession, securityOtpStatus, startSecurityOtpSetup,
   type AuditEntry, type CliToken, type CliTokenAction, type SecurityOtpStatus,
 } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n';
 import { clearStepUpToken } from '../../shared/step-up';
 import '../../shared/security.css';
 import { securityDialogTemplate } from './view';
@@ -87,6 +88,8 @@ export class SecurityDialog {
     this.input('#security-otp-disable-code').value = '';
     this.resetCliTokenForm();
     this.resetTokenDisplay();
+    this.get('#session-revoke-github').hidden = this.provider() !== 'github';
+    this.get('#session-revoke-access').hidden = this.provider() === 'github';
     this.setStatus('#audit-status', '正在加载审计记录…');
     this.get('#audit-list').replaceChildren();
     this.root.showModal();
@@ -125,6 +128,7 @@ export class SecurityDialog {
     root.querySelector('#security-otp-setup-cancel')!.addEventListener('click', () => this.cancelSetup());
     root.querySelector('#security-otp-enable-button')!.addEventListener('click', () => void this.enable());
     root.querySelector('#security-otp-disable-button')!.addEventListener('click', () => void this.disable());
+    root.querySelector('#session-revoke-button')!.addEventListener('click', () => void this.revokeSession());
     root.querySelector('#audit-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadAudit(this.generation); });
     root.querySelector('#cli-token-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.refreshCliTokens(); });
     root.querySelector('#cli-token-form')!.addEventListener('submit', (event) => { event.preventDefault(); void this.createToken(); });
@@ -151,6 +155,10 @@ export class SecurityDialog {
     this.setMessageNode('#cli-token-message', message, tone);
   }
 
+  private setSessionMessage(message: string, tone?: 'success' | 'error'): void {
+    this.setMessageNode('#session-revoke-message', message, tone);
+  }
+
   private setMessageNode(selector: string, message: string, tone?: 'success' | 'error'): void {
     const node = this.get(selector);
     node.textContent = message;
@@ -162,6 +170,7 @@ export class SecurityDialog {
   private resetMessages(): void {
     this.setMessage('');
     this.setTokenMessage('');
+    this.setSessionMessage('');
     const status = this.get('#security-otp-status');
     status.classList.remove('is-enabled');
     this.setStatus('#audit-status', '');
@@ -173,7 +182,7 @@ export class SecurityDialog {
   private setActionBusy(disabled: boolean): void {
     this.actionBusy = disabled;
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(
-      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #audit-refresh, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
+      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #session-revoke-button, #audit-refresh, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
     )) button.disabled = disabled;
     for (const input of this.root.querySelectorAll<HTMLInputElement>(
       '#security-otp-enable-code, #security-otp-disable-code, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
@@ -290,6 +299,33 @@ export class SecurityDialog {
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
       this.setMessage(error instanceof Error ? error.message : '关闭二次验证失败，请重试。', 'error');
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async revokeSession(): Promise<void> {
+    if (this.actionBusy) return;
+    const confirmed = window.confirm(bilingual(
+      '退出此设备将吊销当前浏览器的登录会话并清除本机 Cookie，其他设备与 CLI 令牌不受影响。继续？',
+      'Sign out this device? This revokes the current browser session and clears its cookie; other devices and CLI tokens stay active.',
+    ));
+    if (!confirmed) return;
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setSessionMessage('');
+    try {
+      await revokeCurrentSession();
+      clearStepUpToken();
+      this.actionBusy = false;
+      if (generation !== this.generation || !this.root.open) return;
+      this.root.close();
+      window.dispatchEvent(new Event('auth-required'));
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setSessionMessage(error instanceof Error ? error.message : bilingual(
+        '退出此设备失败，请重试。', 'Failed to sign out this device. Please try again.',
+      ), 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }

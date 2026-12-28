@@ -39,13 +39,13 @@ Cloudflare 模式不信任单独的邮箱请求头。Worker 使用 `jose` 验证
 
 主机 API、会话票据和各类 WebSocket 附着都要求有效身份。
 
-GitHub 模式使用随机 state 与 PKCE S256，向 GitHub 核验当前用户，匹配部署时解析的管理员数字 ID，再签发 Secure/HttpOnly/SameSite=Lax Cookie（30 天）。会话校验签名、issuer、audience、有效期与管理员 ID；不信任 Access Cookie，也不保存 GitHub access token。Cloudflare 模式不接受 GitHub 会话。
+GitHub 模式使用随机 state 与 PKCE S256，向 GitHub 核验当前用户，匹配部署时解析的管理员数字 ID，再签发 Secure/HttpOnly/SameSite=Lax Cookie（30 天，载荷包含唯一 `jti`）。会话校验签名、issuer、audience、有效期与管理员 ID；不信任 Access Cookie，也不保存 GitHub access token。Cloudflare 模式不接受 GitHub 会话。
 
 CLI（GitHub 模式）使用不透明令牌 `edgessh_cli_<43 位 base64url>`（32 字节随机数），D1 `cli_tokens` 仅保存其 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID 列表、`authRevision`、创建与到期时间（毫秒），不保存完整令牌，也不写入审计。`POST /api/cli-token` 仍只接受 PKCE 兑换：`GET /cli-auth` 仅允许随机 `state`、S256 `challenge` 与 `127.0.0.1` / `localhost` 回环回调，回环地址只收到 60 秒有效的一次性授权码而非长效令牌；授权码哈希记入 D1 `cli_auth_codes` 防止重复兑换，CLI 用本地 verifier 兑换后获得默认令牌（名称「CLI 登录」、30 天有效、全部主机与操作，可用 `--name` 命名），完整令牌只返回一次。`GET /api/cli-token` 不再签发令牌。
 
 浏览器会话可在「安全与审计 → CLI 令牌」或 `GET/POST /api/cli-tokens`、`DELETE /api/cli-tokens/:id` 查看、创建、撤销令牌；这些管理接口和 `/api/auth/logout` 拒绝 CLI bearer 令牌（403），Cloudflare Access 模式直接返回 404。令牌名称限 1–80 字符，操作集合为 `read`/`connect`/`exec`/`sftp`/`manage`（本地转发使用 `connect`；非 `read` 操作自动包含 `read`；`manage` 仅允许配全部主机并覆盖所有操作），可选主机范围为非空且不重复的主机 UUID（最多 200 台），有效期独立设置为 1–365 天，每账号最多 50 个有效令牌（仅在创建时清理过期与旧 revision 行，无后台任务或 cron）。每个 Worker 请求入口最多做一次只读 D1 校验，不在 WebSocket 每帧查库；撤销直接删除 D1 行立即生效，网页退出提升 `authRevision` 同时作废该账号全部 CLI 令牌。非 `manage` 令牌按操作和主机范围限制 `/api/hosts`（列表 SQL 分块过滤且只解密允许主机）、`/api/ssh`、`/api/sftp`、`/api/sftp-download` 等路由。`POST /api/session` 对 CLI 令牌强制传入 `hostId` 与 `mode`（`connect`/`exec`/`sftp`/`forward`），Worker 校验操作与主机范围后把目标绑定（主机/端口/用户名与跳板机链摘要）和模式随票据发给 Durable Object，首个 `connect` 帧再断言模式与目标一致，防止用其他主机的票据绕过范围；浏览器登录与 Cloudflare Access 会话不受此绑定限制。CLI 本地转发使用绑定的 `forward` 模式会话（`connect` 操作），后续 `forward_open`/控制帧与二进制帧只在该会话内复用，不再查询 D1。`forward` 桥只做内存转发，不写 D1、审计或创建后台任务/定时器。原生 SFTP 适配器（CLI 0.27.0+ 的 `edgessh-sftp`）复用已绑定的 `sftp` 模式会话与 `/api/sftp` 附件令牌，不新增请求模式、D1 表或令牌操作，仍需所选主机的 `sftp` 权限；后续 `sftp_raw_*` 控制帧与原始二进制帧只在该会话内透传，不再次查询 D1。
 
-Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建 CLI 令牌。浏览器 GitHub 会话仍是无服务端存储的签名 Cookie。退出清除当前浏览器 Cookie；若 Cookie 被窃取，单次退出不会远程吊销副本，它会在到期后失效。请保护浏览器和部署凭据。
+Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建 CLI 令牌。浏览器 GitHub 会话 Cookie 携带唯一 `jti`；服务端仅在 D1 `revoked_sessions` 保存被单独吊销的 `jti`、账号、到期与吊销时间（Unix 秒），不保存会话内容。网页「安全与审计 → 当前会话 → 退出此设备」或 `DELETE /api/auth/session` 仅吊销当前浏览器的会话并清除本机 Cookie（写入 `auth.session_revoke` 审计），不提升 `authRevision`，其他设备与 CLI 令牌不受影响；该接口要求已认证并经过既有同源/Origin 校验，CLI bearer 令牌与 Cloudflare Access 模式会被拒绝。校验浏览器会话时，`revoked_sessions` 的 `jti` 主键点查合并进原有 `workspace_state` 查询，每请求仍只有一次 D1 SELECT、不缓存吊销状态，因此下一次 Worker 请求立即生效；已建立的 SSH/SFTP/进程 WebSocket 会话不会被主动断开。旧版不含 `jti` 的 Cookie 继续受 `authRevision` 约束，但不受单会话吊销约束，需重新登录或退出登录；退出登录 `/api/auth/logout` 仍提升 `authRevision` 作废全部浏览器会话与 CLI 令牌。过期吊销记录不再命中，并在下次吊销或 GitHub 登录时顺带清理，无 Cron、DO alarm 或后台任务。
 
 ## 数据加密
 

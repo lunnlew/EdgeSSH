@@ -17,10 +17,15 @@ interface WorkspaceRow {
   access_admin_email: string | null;
 }
 
-export async function workspaceState(env: Pick<Env, 'DB'>): Promise<WorkspaceState> {
-  const row = await env.DB.prepare(
-    'SELECT account_id, auth_provider, auth_revision, access_not_before, access_admin_email FROM workspace_state WHERE id = 1',
-  ).first<WorkspaceRow>();
+interface SessionWorkspaceRow extends WorkspaceRow {
+  session_revoked: number;
+}
+
+export interface SessionWorkspaceState extends WorkspaceState {
+  sessionRevoked: boolean;
+}
+
+function workspaceFromRow(row: WorkspaceRow | null): WorkspaceState {
   if (!row || (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github')) {
     throw new APIError('管理员工作区尚未完成部署初始化。', 503);
   }
@@ -31,6 +36,33 @@ export async function workspaceState(env: Pick<Env, 'DB'>): Promise<WorkspaceSta
     accessNotBefore: row.access_not_before,
     ...(row.access_admin_email ? { accessAdminEmail: row.access_admin_email.trim().toLowerCase() } : {}),
   };
+}
+
+export async function workspaceState(env: Pick<Env, 'DB'>): Promise<WorkspaceState> {
+  const row = await env.DB.prepare(
+    'SELECT account_id, auth_provider, auth_revision, access_not_before, access_admin_email FROM workspace_state WHERE id = 1',
+  ).first<WorkspaceRow>();
+  return workspaceFromRow(row);
+}
+
+/**
+ * 浏览器会话校验专用：把 revoked_sessions 的 jti 主键点查合并进现有 workspace_state 查询，
+ * 每请求仍只有一次 D1 SELECT（不新增往返，也不做会导致吊销延迟的缓存）。
+ * 旧版 Cookie 没有 jti 时传 null，仅受 authRevision 约束。
+ */
+export async function workspaceStateForSession(
+  env: Pick<Env, 'DB'>, jti: string | null, nowSeconds: number,
+): Promise<SessionWorkspaceState> {
+  const row = await env.DB.prepare(
+    `SELECT w.account_id, w.auth_provider, w.auth_revision, w.access_not_before, w.access_admin_email,
+       CASE WHEN ? IS NOT NULL AND EXISTS (
+         SELECT 1 FROM revoked_sessions r
+         WHERE r.jti = ? AND r.account_id = w.account_id AND r.expires_at > ?
+       ) THEN 1 ELSE 0 END AS session_revoked
+     FROM workspace_state w WHERE w.id = 1`,
+  ).bind(jti, jti, nowSeconds).first<SessionWorkspaceRow>();
+  const state = workspaceFromRow(row);
+  return { ...state, sessionRevoked: Boolean(row?.session_revoked) };
 }
 
 export async function revokeWorkspaceSessions(env: Pick<Env, 'DB'>, state: WorkspaceState): Promise<void> {

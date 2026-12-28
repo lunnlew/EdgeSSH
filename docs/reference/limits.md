@@ -44,6 +44,7 @@
 ## 行为边界
 
 - 地球位置不表示在线状态，也不显示伪造的延迟或在线数。
+- 浏览器会话吊销（GitHub 模式）：会话 JWT 含唯一 `jti`；`DELETE /api/auth/session`（网页「安全与审计 → 当前会话 → 退出此设备」）只吊销当前浏览器会话，D1 `revoked_sessions` 仅保存被吊销的 `jti`、账号、到期与吊销时间（Unix 秒），不保存会话内容。该点查合并进现有 `workspace_state` 查询，不增加每请求 D1 往返；无缓存，下一次请求立即生效。过期吊销行在下次吊销或登录时清理，无 Cron/DO alarm/后台任务。旧版无 `jti` Cookie 仍受 `authRevision` 约束，不能单独吊销；`/api/auth/logout` 仍全量吊销并作废全部 CLI 令牌；Cloudflare Access 模式不支持单独退出此设备。已建立的 SSH/WebSocket 会话不会被单会话吊销主动断开。
 - CLI 令牌治理（GitHub 模式）：D1 `cli_tokens` 只保存完整令牌的 SHA-256 摘要及名称、操作、可选主机范围、`authRevision`、创建/到期时间；每个 Worker 请求入口做一次只读 D1 校验，不在 WebSocket 每帧查库，不写审计，不新增 Cron/DO alarm 或后台清理。每个账号最多 50 个有效令牌，创建时顺带清理过期与旧 revision 行；令牌 1–365 天独立到期、网页撤销立即删除生效、退出登录作废全部；`manage` 只能配全部主机。CLI 会话票据绑定模式与目标主机/端口/用户名/跳板机链，首个 `connect` 帧校验，避免跨主机或跨模式越权；Cloudflare Access 模式不使用 CLI 令牌。
 - 二次验证与审计：TOTP 密钥以 AES-256-GCM（AAD `edgessh:v1:<accountId>:security:<accountId>`）存入 D1 `workspace_security`，不记录在日志或审计中；`workspace_security` 同时保存失败计数、锁定截止时间与已使用的时间步 `lastUsedStep`（每次错误验证码或成功使用验证码时更新一次 D1 行）；同一时间步验证码重放会被拒绝且不计入失败尝试。启用后修改主机的连接目标、认证方式、凭据、证书、指纹、主机 CA 或跳板机链与读取凭据一样需要 `X-Step-Up-Token`。`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT（由 `ENCRYPTION_KEY` 经 HKDF 派生签名密钥），网页只存页面内存、CLI 只存当前进程内存，不写入本地存储或 CLI 配置。敏感操作成功后向 D1 `audit_log` 写入一条记录并清理该账号超出 200 条的旧记录；写入失败只记录服务端错误、不阻止主操作；不记录凭据、私钥、命令、IP 或 User-Agent。打开安全面板按需读取状态与审计，不新增 Cron/DO alarm。
 - 离线提醒：偏好保存于浏览器 `localStorage`（`workers-webssh.statusAlerts`），通知内容只为已加载的主机名、离线/恢复状态与探测明细；不写入 D1、不发送到 Worker，也不新增 Cron、DO alarm、Web Push 订阅或后台连接。浏览器关闭、站点数据清除或权限被撤销后不会继续提醒；同一浏览器多标签页各自维护连续计数。

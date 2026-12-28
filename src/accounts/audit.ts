@@ -5,6 +5,7 @@ export const AUDIT_LIMIT = 200;
 export const AUDIT_ACTIONS = [
   'auth.login',
   'auth.logout',
+  'auth.session_revoke',
   'host.create',
   'host.update',
   'host.delete',

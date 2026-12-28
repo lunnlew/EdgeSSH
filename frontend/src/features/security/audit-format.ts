@@ -1,6 +1,7 @@
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'auth.login': '登录',
   'auth.logout': '退出登录',
+  'auth.session_revoke': '退出此设备',
   'host.create': '新建主机',
   'host.update': '修改主机',
   'host.delete': '删除主机',
