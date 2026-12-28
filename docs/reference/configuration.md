@@ -28,10 +28,11 @@
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`，需与主站跨 site；普通 `Deploy` 不创建预览 Worker |
 | `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |
 | `ENCRYPTION_KEY` | Secret，仅高级恢复/首次自备 | 32 字节 Base64；已有 Worker 密钥不会被覆盖 |
+| `ENCRYPTION_KEYS` | Secret，仅轮换/多密钥 | `kid:base64key` 逗号分隔或 JSON 数组，第一项为写密钥、其余仅解密；配置后协同 `npm run rotate:encryption` 轮换；详见「加密密钥版本与轮换」 |
 
 ## 自动生成的 Worker 配置
 
-- 共同 Secret：`ENCRYPTION_KEY`。
+- 共同 Secret：`ENCRYPTION_KEY`（首次生成并保留）；可选多密钥 `ENCRYPTION_KEYS`（仅 Actions 显式设置时同步）。
 - Cloudflare 模式 Secret：`ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`。
 - GitHub 模式 Secret：从 Actions 同步 `GH_CLIENT_SECRET`。
 - 可选 Secret：配置 `MESH_API_TOKEN` 时同步到主 Worker，用于 Mesh 节点自动入网。

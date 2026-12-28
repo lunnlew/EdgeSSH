@@ -32,7 +32,7 @@ export async function forwardRulesRoute(request: Request, env: Env, accountId: s
     const rows = await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM forward_rules WHERE account_id = ? ORDER BY updated_at DESC, id')
       .bind(accountId).all<RuleRow>();
     const rules = await Promise.all(rows.results.map(async (row) => ({
-      ...await decryptHost<ForwardRuleInput>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, `forward-rule:${row.id}`),
+      ...await decryptHost<ForwardRuleInput>(row.encrypted_payload, env, accountId, `forward-rule:${row.id}`),
       id: row.id, updatedAt: row.updated_at,
     })));
     return json({ rules });
@@ -48,7 +48,7 @@ export async function forwardRulesRoute(request: Request, env: Env, accountId: s
   const host = await env.DB.prepare('SELECT id FROM hosts WHERE id = ? AND account_id = ?').bind(payload.hostId, accountId).first();
   if (!host) throw new APIError('所选主机不存在，请刷新主机列表。', 404);
   const ruleId = id ?? crypto.randomUUID();
-  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, `forward-rule:${ruleId}`);
+  const encrypted = await encryptHost(payload, env, accountId, `forward-rule:${ruleId}`);
   const now = Date.now();
   const result = id
     ? await env.DB.prepare('UPDATE forward_rules SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?')

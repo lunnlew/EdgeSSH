@@ -87,7 +87,7 @@ async function loadHostRecords(env: Env, accountId: string, rows: HostMetadataRo
   if (missingIds.length) {
     const payloadRows = await fetchHostPayloads(env, accountId, missingIds);
     await Promise.all(payloadRows.map(async (row) => {
-      decrypted.set(row.id, await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id));
+      decrypted.set(row.id, await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, row.id));
     }));
     await Promise.all(entries
       .filter((entry) => !entry.metadata && decrypted.has(entry.row.id))
@@ -126,7 +126,7 @@ async function refreshStaleLocations(env: Env, accountId: string, stale: HostRec
         const row = byId.get(record.row.id);
         if (!row) return;
         try {
-          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, record.row.id);
           record.locationCheckedAt = record.payload.locationCheckedAt ?? null;
         } catch {
           // 单条记录解密失败（例如密文损坏）不影响其他主机回填。
@@ -142,7 +142,7 @@ async function refreshStaleLocations(env: Env, accountId: string, stale: HostRec
       await refreshLocation(payload);
       record.metadata = publicHostMetadata(payload);
       record.locationCheckedAt = payload.locationCheckedAt ?? null;
-      const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+      const encrypted = await encryptHost(payload, env, accountId, record.row.id);
       await env.DB.prepare(`UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
         .bind(encrypted, ...hostMetadataValues(payload), record.row.id, accountId, record.row.updated_at).run();
     } catch {
@@ -190,7 +190,7 @@ export async function hostsRoute(
       await recordAudit(env, accountId, 'host.delete', 'host', id);
       return json({ ok: true });
     }
-    previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
+    previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env, accountId, id);
     if (!action && request.method === 'GET') {
       assertCliTokenAction(cliToken, 'read');
       // 新标签页 /connect/:hostId 直达只需解密目标主机，避免拉取并解密整个主机列表，
@@ -251,7 +251,7 @@ export async function hostsRoute(
     if (action === 'location' && request.method === 'POST') {
       assertCliTokenAction(cliToken, 'manage');
       await refreshLocation(previous);
-      const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
+      const encrypted = await encryptHost(previous, env, accountId, id);
       const result = await env.DB.prepare(
         `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
       ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
@@ -261,7 +261,7 @@ export async function hostsRoute(
     if (action === 'system' && request.method === 'POST') {
       assertCliTokenAction(cliToken, 'manage');
       previous.system = systemInfo(await readJSON(request));
-      const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
+      const encrypted = await encryptHost(previous, env, accountId, id);
       const result = await env.DB.prepare(
         `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
       ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
@@ -289,7 +289,7 @@ export async function hostsRoute(
   if (!previous || previous.host !== payload.host || !previous.location) {
     await refreshLocation(payload);
   }
-  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, hostId);
+  const encrypted = await encryptHost(payload, env, accountId, hostId);
   const metadataValues = hostMetadataValues(payload);
   const now = Date.now();
   if (id) {

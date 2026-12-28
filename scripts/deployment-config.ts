@@ -1,6 +1,7 @@
 import type { TomlTable } from 'smol-toml';
+import { validateEncryptionKeyConfig } from './encryption-keys.ts';
 
-export const runtimeSecretNames = ['ENCRYPTION_KEY', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD', 'GH_CLIENT_SECRET'] as const;
+export const runtimeSecretNames = ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD', 'GH_CLIENT_SECRET'] as const;
 export type RuntimeSecrets = Record<(typeof runtimeSecretNames)[number], string>;
 
 export interface DeploymentSettings {
@@ -90,7 +91,7 @@ export function readDeploymentSettings(
     throw new Error('GH_ADMIN_ID 必须是 GitHub 个人账号的数字用户 ID。');
   }
   const selectedSecrets = authProvider === 'github'
-    ? ['ENCRYPTION_KEY', 'GH_CLIENT_SECRET'] : ['ENCRYPTION_KEY', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
+    ? ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'GH_CLIENT_SECRET'] : ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
   const secrets = Object.fromEntries(selectedSecrets
     .filter((name) => env[name]?.trim())
     .map((name) => [name, env[name]!.trim()])) as Partial<RuntimeSecrets>;
@@ -100,6 +101,16 @@ export function readDeploymentSettings(
       || key.length !== 32
       || key.toString('base64').replace(/=+$/, '') !== secrets.ENCRYPTION_KEY.replace(/=+$/, '')) {
       throw new Error('ENCRYPTION_KEY 必须是 Base64 编码的 32 字节密钥；已有数据时必须继续使用原密钥。');
+    }
+  }
+  if (secrets.ENCRYPTION_KEYS) {
+    try {
+      validateEncryptionKeyConfig({
+        ...(secrets.ENCRYPTION_KEY ? { ENCRYPTION_KEY: secrets.ENCRYPTION_KEY } : {}),
+        ENCRYPTION_KEYS: secrets.ENCRYPTION_KEYS,
+      });
+    } catch (error) {
+      throw new Error(`ENCRYPTION_KEYS 无效：${(error as Error).message}`);
     }
   }
   if (secrets.ACCESS_TEAM_DOMAIN && !/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(secrets.ACCESS_TEAM_DOMAIN)) {

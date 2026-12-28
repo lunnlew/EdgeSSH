@@ -16,7 +16,7 @@ npm ci
 cp .env.example .dev.vars
 ```
 
-在 `.dev.vars` 中按所选模式填写参数：设置 `AUTH_PROVIDER`、`APP_ORIGIN` 与 `ENCRYPTION_KEY`（32 字节 Base64）；Cloudflare 模式填写 `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`，GitHub 模式填写 `GH_CLIENT_ID`、`GH_CLIENT_SECRET`、`GH_ADMIN`（已有 D1 工作区状态时也可用 `GH_ADMIN_ID`）。工作区资料归属保存在 D1 `workspace_state`，不再手填 `ADMIN_ACCOUNT_ID`。可选配置包括 `CONNECT_TIMEOUT_MS`、本地 Mesh 自动创建所需的 `MESH_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID`。使用真实认证，不提供匿名绕过；GitHub 回调与 Cookie 调试建议使用可信 HTTPS 开发入口。
+在 `.dev.vars` 中按所选模式填写参数：设置 `AUTH_PROVIDER`、`APP_ORIGIN` 与 `ENCRYPTION_KEY`（32 字节 Base64）；Cloudflare 模式填写 `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`，GitHub 模式填写 `GH_CLIENT_ID`、`GH_CLIENT_SECRET`、`GH_ADMIN`（已有 D1 工作区状态时也可用 `GH_ADMIN_ID`）。工作区资料归属保存在 D1 `workspace_state`，不再手填 `ADMIN_ACCOUNT_ID`。可选配置包括 `CONNECT_TIMEOUT_MS`、多密钥/轮换用的 `ENCRYPTION_KEYS`（第一项为写密钥）、本地 Mesh 自动创建所需的 `MESH_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID`。使用真实认证，不提供匿名绕过；GitHub 回调与 Cookie 调试建议使用可信 HTTPS 开发入口。
 
 初始化本地 D1：
 

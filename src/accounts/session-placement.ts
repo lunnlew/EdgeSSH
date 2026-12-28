@@ -58,12 +58,12 @@ export interface HostSessionContext {
  * 读取当前账户的主机并返回会话机房提示与完整载荷（用于 CLI 令牌绑定目标）。
  * 未知主机返回 null；旧数据缺少位置/偏好时 placementHint 为 undefined，由调用方沿用默认放置。
  */
-export async function hostSessionContext(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>,
+export async function hostSessionContext(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>,
   accountId: string, hostId: string): Promise<HostSessionContext | null> {
   const row = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
     .bind(hostId, accountId).first<HostPlacementRow>();
   if (!row) return null;
-  const payload = await decryptHost<HostSessionPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, hostId);
+  const payload = await decryptHost<HostSessionPayload>(row.encrypted_payload, env, accountId, hostId);
   return {
     placementHint: sessionPlacementHint(payload.sessionPlacement, payload.location),
     payload,
