@@ -12,5 +12,5 @@
     "erasableSyntaxOnly": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["scripts/**/*.ts", "tests/deployment*.test.ts"]
+  "include": ["scripts/**/*.ts", "tests/deployment*.test.ts", "tests/rekey.test.ts", "tests/encryption-versioning.test.ts"]
 }

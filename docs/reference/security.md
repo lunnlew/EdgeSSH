@@ -52,11 +52,12 @@ Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建
 每条主机记录绑定固定管理员 ID。旧库沿用唯一原所有者，新库使用 `admin`；切换登录来源不重写资料或密文。Worker 使用 AES-256-GCM 加密完整主机资料，包括地址、密码或私钥、服务器指纹和位置。
 
 - 每次加密使用随机 96-bit IV。
-- AAD 绑定账户和记录 ID。
-- 数据库存储 `v1.<base64 IV>.<base64 ciphertext + tag>` 格式密文。
+- 新写入密文为 `v2.<kid>.<base64 IV>.<base64 ciphertext + tag>`，AAD 为 `edgessh:v2:<kid>:<accountId>:<hostId>`；`kid` 由密钥 SHA-256 前 8 字节派生（或显式配置），用于按版本选择解密密钥。
+- 兼容解密历史 `v1.<base64 IV>.<base64 ciphertext + tag>` 密文（AAD 为 `edgessh:v1:<accountId>:<hostId>`）。
+- 支持多密钥 `ENCRYPTION_KEYS`（第一项写密钥、其余仅解密）与重加密轮换；步骤见部署文档。未知 `kid` 或 AAD/密文不匹配时解密失败。
 - 列表响应不返回连接凭据。
 
-`ENCRYPTION_KEY` 丢失后，现有密文无法恢复。直接替换 Secret 不会自动重加密数据。
+所有旧密钥均丢失后，现有密文无法恢复。直接替换 `ENCRYPTION_KEY` 不会自动重加密数据，应按轮换流程保留旧密钥并使用 `npm run rotate:encryption`。
 
 ## 不是端到端加密
 

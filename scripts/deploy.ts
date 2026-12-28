@@ -98,7 +98,11 @@ async function main(): Promise<void> {
   });
   // Wrangler 默认保留既有 Secret；部署后再次核对名称，避免把缺少认证的版本当作成功。
   const deployedSecrets = await readWorkerSecretNames(api, settings);
-  for (const name of ['ENCRYPTION_KEY', ...requiredAuthSecrets(settings.authProvider)]) {
+  // 支持单 ENCRYPTION_KEY 与多密钥 ENCRYPTION_KEYS；二者至少存在一个。
+  if (!deployedSecrets.has('ENCRYPTION_KEY') && !deployedSecrets.has('ENCRYPTION_KEYS')) {
+    throw new Error('部署后缺少 Worker Secret：ENCRYPTION_KEY（或 ENCRYPTION_KEYS）。');
+  }
+  for (const name of requiredAuthSecrets(settings.authProvider)) {
     if (!deployedSecrets.has(name)) throw new Error(`部署后缺少 Worker Secret：${name}。`);
   }
   if (settings.authProvider === 'github') {

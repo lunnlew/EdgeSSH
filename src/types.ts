@@ -103,6 +103,8 @@ export interface TerminalSize {
 export interface Env {
   DB: D1Database;
   ENCRYPTION_KEY: string;
+  /** 多密钥配置（逗号分隔或 JSON 数组的 `kid:key` 列表，第一项为写密钥，其余仅解密）。 */
+  ENCRYPTION_KEYS?: string;
   AUTH_PROVIDER?: string;
   APP_ORIGIN?: string;
   PREVIEW_ORIGIN?: string;

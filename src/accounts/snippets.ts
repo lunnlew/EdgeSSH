@@ -23,7 +23,7 @@ async function initializeLibrary(env: Env, accountId: string): Promise<void> {
   const statements = await Promise.all(DEFAULT_SNIPPETS.map(async (snippet, index) => {
     const id = crypto.randomUUID();
     // 独立 AAD 前缀隔离主机与片段密文，同时复用现有加密格式，避免更换生产密钥。
-    const encrypted = await encryptHost(snippet, env.ENCRYPTION_KEY, accountId, `snippet:${id}`);
+    const encrypted = await encryptHost(snippet, env, accountId, `snippet:${id}`);
     return env.DB.prepare(`INSERT INTO snippets(id, account_id, encrypted_payload, updated_at)
       SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM snippet_libraries WHERE account_id = ?)`)
       .bind(id, accountId, encrypted, now - index, accountId);
@@ -43,7 +43,7 @@ export async function snippetsRoute(request: Request, env: Env, accountId: strin
     const rows = await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM snippets WHERE account_id = ? ORDER BY updated_at DESC, id')
       .bind(accountId).all<SnippetRow>();
     const snippets = await Promise.all(rows.results.map(async (row) => ({
-      ...await decryptHost<SnippetInput>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, `snippet:${row.id}`),
+      ...await decryptHost<SnippetInput>(row.encrypted_payload, env, accountId, `snippet:${row.id}`),
       id: row.id, updatedAt: row.updated_at,
     })));
     return json({ snippets });
@@ -57,7 +57,7 @@ export async function snippetsRoute(request: Request, env: Env, accountId: strin
   const payload = validateSnippet(await readJSON(request));
   if (!id) await initializeLibrary(env, accountId);
   const snippetId = id ?? crypto.randomUUID();
-  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, `snippet:${snippetId}`);
+  const encrypted = await encryptHost(payload, env, accountId, `snippet:${snippetId}`);
   const now = Date.now();
   const result = id
     ? await env.DB.prepare('UPDATE snippets SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?')

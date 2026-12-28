@@ -4,7 +4,7 @@ import { APIError, apiFailure, json, readJSON } from './http.ts';
 import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { workspaceState } from './workspace.ts';
-import { deriveSigningKey } from './crypto.ts';
+import { deriveSigningKey, signingSecret } from './crypto.ts';
 import { recordAudit } from './audit.ts';
 import {
   CLI_TOKEN_ACTIONS, CLI_TOKEN_DEFAULT_DAYS, createCliToken, normalizeCliTokenName, verifyCliToken,
@@ -22,7 +22,7 @@ const encoder = new TextEncoder();
 type GitHubConfig = Env & Required<Pick<Env, 'APP_ORIGIN' | 'GH_CLIENT_ID' | 'GH_CLIENT_SECRET' | 'GH_ADMIN_ID'>>;
 
 function config(env: Env): GitHubConfig {
-  if (!env.APP_ORIGIN || !env.GH_CLIENT_ID || !env.GH_CLIENT_SECRET || !env.GH_ADMIN_ID || !env.ENCRYPTION_KEY) {
+  if (!env.APP_ORIGIN || !env.GH_CLIENT_ID || !env.GH_CLIENT_SECRET || !env.GH_ADMIN_ID || !(env.ENCRYPTION_KEY || env.ENCRYPTION_KEYS)) {
     throw new APIError('管理员尚未配置 GitHub 登录。', 503);
   }
   return env as GitHubConfig;
@@ -52,7 +52,7 @@ function audience(env: GitHubConfig, purpose: string): string {
 async function sign(env: GitHubConfig, purpose: string, payload: JWTPayload, seconds: number): Promise<string> {
   return new SignJWT(payload).setProtectedHeader({ alg: 'HS256' }).setIssuer(env.APP_ORIGIN)
     .setAudience(audience(env, purpose)).setIssuedAt().setExpirationTime(`${seconds}s`)
-    .sign(await signingKey(env.ENCRYPTION_KEY));
+    .sign(await signingKey(signingSecret(env)));
 }
 
 async function sha256Base64url(value: string): Promise<string> {
@@ -60,7 +60,7 @@ async function sha256Base64url(value: string): Promise<string> {
 }
 
 async function verify(env: GitHubConfig, purpose: string, token: string): Promise<JWTPayload> {
-  const { payload } = await jwtVerify(token, await signingKey(env.ENCRYPTION_KEY), {
+  const { payload } = await jwtVerify(token, await signingKey(signingSecret(env)), {
     issuer: env.APP_ORIGIN, audience: audience(env, purpose), algorithms: ['HS256'], requiredClaims: ['exp', 'iat'],
   });
   return payload;

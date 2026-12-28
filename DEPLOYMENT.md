@@ -181,7 +181,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 4. 根据 `AUTH_PROVIDER` 仅准备所选认证：Cloudflare 普通重部署核对实际入口仍有 Access 网关，首次启用或从 GitHub 切回时核对应用、策略、Team Domain 与 AUD；GitHub 首次解析并固定管理员数字 ID，后续直接复用。
 5. GitHub 模式不调用 Zero Trust API；Cloudflare 模式不需要 GitHub OAuth 参数。既有 Access 应用不重写人工 IdP 配置。
 6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。
-7. 已有 `ENCRYPTION_KEY` 则保留；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节密钥。
+7. 已有 `ENCRYPTION_KEY` 或 `ENCRYPTION_KEYS` 则保留；显式配置 `ENCRYPTION_KEYS` 时同步写入该 Secret（不覆盖、不删除已有 `ENCRYPTION_KEY`）；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节 `ENCRYPTION_KEY`。
 8. 执行远程 migration，仅应用增量 schema，不清空数据；单行 `workspace_state` 永久保存资料所有者、当前认证方式和会话代次。
 9. 自动沿用旧库唯一资料所有者 ID，新库使用固定 `admin`。即使主机表后来清空，工作区 ID 也不再重新推断。新增 Secret 通过标准输入交给 Wrangler；若配置了 `MESH_API_TOKEN` 会一并写入 Worker Secret，`CLOUDFLARE_ACCOUNT_ID` 作为运行时变量写入。部署后核对当前模式必需的 Secret，并输出入口和 GitHub 回调地址。
 
@@ -221,6 +221,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 | `GH_ADMIN_ID` | Variable | 仅显式更换 GitHub 管理员时填写数字用户 ID |
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空为 `<WORKER_NAME>-preview.<账户子域>.workers.dev` |
 | `ENCRYPTION_KEY` | Secret，仅恢复/迁移使用 | 仅 Worker 尚无密钥时使用；已有密钥不会覆盖 |
+| `ENCRYPTION_KEYS` | Secret，仅轮换/多密钥 | `kid:key[,kid:key...]` 或 JSON 数组；第一项为写密钥，其余仅解密；显式配置时同步到 Worker，留空或删除则保留 Worker 现有值 |
 
 `DB`、`SSH_SESSIONS`、`ASSETS`、`MESH` 是资源绑定，不是需要用户创建的变量。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
 
@@ -326,6 +327,54 @@ CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh
 - 旧部署无需重新输入邮箱，也不要求复制 Secret 回 GitHub；同为 Cloudflare 模式的普通重部署会实际探测入口仍受 Access 保护并保留现有 Secret，不要求新增 Zero Trust API 权限。首次启用或从 GitHub 切回时才从 Access 应用核对 Team Domain、AUD 与策略；任何路径都不会仅凭 Secret 名称判定有效，也不会改写人工维护的 IdP 或身份策略。
 - 若需要自动创建/管理 Access，或更换 hostname，请提供 `ADMIN_EMAIL`。自动管理使用账户级 Access API；原有 Zone 级应用请先核对，不要在同一 hostname 叠加应用。
 - 切换认证方式不改变 `ENCRYPTION_KEY`、D1 和管理员资料所有者。不要通过更换密钥来切换登录方式。
+- 新写入的密文使用 `v2.<kid>.<iv>.<ciphertext>` 格式，旧 `v1` 密文继续可解密；需要更换加密密钥时按下一节轮换，不要直接替换 `ENCRYPTION_KEY`。
+
+## 加密密钥版本与轮换
+
+### 密文格式与 AAD
+
+- `v1`（历史格式）：`v1.<base64 IV>.<base64 ciphertext+tag>`，AAD 为 `edgessh:v1:<accountId>:<hostId>`；解密时优先尝试 `ENCRYPTION_KEY`，再依次尝试 `ENCRYPTION_KEYS` 中的密钥。
+- `v2`（当前写格式）：`v2.<kid>.<base64 IV>.<base64 ciphertext+tag>`，AAD 为 `edgessh:v2:<kid>:<accountId>:<hostId>`；解密按 `kid` 精确选密钥，未知 `kid` 直接报错。
+- `kid` 默认由密钥字节的 SHA-256 前 8 字节（16 位十六进制）派生，确定性、不泄露密钥；也可在 `ENCRYPTION_KEYS` 中显式写成 `kid:base64key`（`kid` 只能含字母、数字、`_`、`-`，最长 32 位）。显式 `kid` 之外仍会登记该密钥的派生 `kid`，以兼容历史上由 `ENCRYPTION_KEY` 写出的 v2 密文。
+- 覆盖表：`hosts`、`keychain`、`snippets`、`forward_rules`、`workspace_security`（TOTP）；各表 AAD 的 `hostId` 部分沿用现有调用（主机 ID、`keychain:<id>`、`snippet:<id>`、`forward-rule:<id>`、`security:<accountId>`）。
+
+### 多密钥配置
+
+- 保持只配置 `ENCRYPTION_KEY` 时行为不变：它是唯一写密钥，也用于解密全部 v1 与由它写出的 v2 密文。
+- 配置 `ENCRYPTION_KEYS`（逗号分隔或 JSON 字符串数组，每项 `kid:base64key` 或仅 `base64key`）时：**第一项是当前写密钥**，其余只用于解密；最多 8 把。
+  - 示例（Actions Secret）：`ENCRYPTION_KEYS=k_new:NEW_KEY_BASE64,k_old:OLD_KEY_BASE64`
+  - 旧的 `ENCRYPTION_KEY` Secret 在 Worker 中会继续保留，并作为额外的解密密钥（v1 与派生 kid 的 v2）；它不会被新部署删除或覆盖。
+- 会话/二次验证签名密钥通过 HKDF 派生：有 `ENCRYPTION_KEY` 时继续沿用旧密钥（轮换资料密钥不会强制登出）；仅在配置 `ENCRYPTION_KEYS` 时用第一项。移除 `ENCRYPTION_KEY` 或改变第一项签名源会使已有 30 天会话与未过期的 step-up 令牌失效，需重新登录。
+- 部署脚本校验密钥格式、数量、重复密钥/重复 `kid` 与冲突；不合法的 `ENCRYPTION_KEYS` 会在部署前失败。
+
+### 轮换操作步骤
+
+前提：必须能取得**旧密钥的明文值**（例如原本由 Actions Secret `ENCRYPTION_KEY` 自备并已备份）。Cloudflare API 无法读回自动生成的 Worker Secret；若旧密钥已丢失/未知，无法轮换，只能保持原状。
+
+1. 生成新密钥：`node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`，安全保存。
+2. 在 GitHub Actions Secrets 新增/更新 `ENCRYPTION_KEYS` 为 `k_new:NEW_KEY_BASE64,k_old:OLD_KEY_BASE64`（新密钥在前 = 写密钥，旧密钥在后仅解密），运行 **Deploy**。此时新写入数据用 `k_new`，旧数据仍可用 `k_old` 解密。
+3. 在本机用同一组密钥和 Cloudflare 凭据运行重加密工具（幂等，可重复执行；不会创建不存在的数据库）：
+   ```bash
+   export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... D1_DATABASE_ID=...
+   export ENCRYPTION_KEYS='k_new:NEW_KEY_BASE64,k_old:OLD_KEY_BASE64'
+   npm run rotate:encryption -- --dry-run    # 只校验可解密性并统计，不写入
+   npm run rotate:encryption                 # 分批重加密 + 回读校验；--batch-size 50 可调
+   ```
+   已是 `k_new` 的行会跳过；失败行写入日志并可用 `--failures-file failures.json` 保存，修复后直接重跑即可续跑。所有行通过回读校验且失败数为 0 后再继续。
+4. 确认已无旧格式/旧 kid 数据：用只含新密钥的配置再做一次只读检查，失败数应为 0：
+   ```bash
+   ENCRYPTION_KEYS='k_new:NEW_KEY_BASE64' npm run rotate:encryption -- --dry-run
+   ```
+5. 在 Actions 将 `ENCRYPTION_KEYS` 改为只剩新密钥 `k_new:NEW_KEY_BASE64`，运行 **Deploy**。旧数据已全部用新密钥重加密，可安全移除旧密钥。
+6. 如需彻底从 Worker 删除历史 `ENCRYPTION_KEY` Secret，在 Cloudflare 控制台（Workers → 设置 → 变量和机密）或本地 `wrangler secret delete ENCRYPTION_KEY` 删除；删除前再次确认第 4 步通过。注意删除后若你此前依赖它保持会话签名不变，现有会话会全部失效。
+7. 若原本在 Actions 保存了旧 `ENCRYPTION_KEY` Secret，完成轮换后一并更新或删除，避免后续误用。
+
+### 回滚说明
+
+- **第 2 步部署后、重加密前**：把 `ENCRYPTION_KEYS` 改回旧密钥列表（或删除该 Secret 后重部署）即可；期间可能已有少量数据以 `k_new` 写入，因此过渡期回滚时应保留 `k_new` 作为第二项：`ENCRYPTION_KEYS=k_old:OLD_KEY_BASE64,k_new:NEW_KEY_BASE64`（旧密钥在前恢复为写密钥，新密钥用于读取过渡期数据）。
+- **重加密部分完成后**：同样可把写密钥切回旧密钥（`k_old` 在前、`k_new` 在后），已重加密为 `k_new` 的行仍可读；数据处于新旧混合状态但都能解密。确认无需回滚后可再次运行重加密。
+- **不要**在重加密完成前从 `ENCRYPTION_KEYS` 移除旧密钥，否则旧格式/旧 kid 行会因未知 kid 或解密失败而报错（工具会逐行报告失败且不修改该行）。
+- 切勿直接替换 Worker 上的 `ENCRYPTION_KEY` 而不保留旧密钥：那等同于丢弃旧数据密钥。
 
 ## 切换登录方式，保留同一管理员资料
 
