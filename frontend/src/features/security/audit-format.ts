@@ -1,3 +1,24 @@
+/** 与后端 src/shared/audit-actions.ts 保持一致（tests/audit-format.test.ts 校验）。 */
+export const AUDIT_ACTIONS = [
+  'auth.login',
+  'auth.logout',
+  'auth.session_revoke',
+  'host.create',
+  'host.update',
+  'host.delete',
+  'host.credentials.read',
+  'host.jump_credentials.read',
+  'keychain.create',
+  'keychain.update',
+  'keychain.delete',
+  'keychain.private_key.export',
+  'session.create',
+  'security.otp.enable',
+  'security.otp.disable',
+  'cli_token.create',
+  'cli_token.revoke',
+] as const;
+
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'auth.login': '登录',
   'auth.logout': '退出登录',
@@ -41,4 +62,19 @@ export function auditTargetLabel(targetType: string, targetId: string | null, re
   if (resolvedName) return `${type} · ${resolvedName}`;
   if (!targetId) return type === '会话' ? '临时连接' : type;
   return `${type} · ${targetId}`;
+}
+
+/** 审计来源展示：web/access/cli:<令牌名称>；旧记录或未知来源统一显示为「未知来源」。 */
+export function auditSourceLabel(source: string | null | undefined): string {
+  if (source === null || source === undefined) return '未知来源';
+  const value = source.trim();
+  if (!value || value === 'unknown') return '未知来源';
+  if (value === 'web') return 'Web';
+  if (value === 'access') return 'Access';
+  if (value === 'cli') return 'CLI';
+  if (value.startsWith('cli:')) {
+    const name = value.slice(4).trim();
+    return name ? `CLI · ${name}` : 'CLI';
+  }
+  return value;
 }

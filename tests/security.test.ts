@@ -27,7 +27,7 @@ const {
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0012_audit_retention.sql']) {
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0012_audit_retention.sql', '0015_audit_source.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   const prepare = (sql: string) => {

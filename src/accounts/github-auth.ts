@@ -136,7 +136,7 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
       console.error('[session] 清理过期吊销记录失败', error instanceof Error ? error.message : 'unknown');
     }
     // GitHub access_token 只在本次验证中使用，不写数据库、Cookie 或日志。
-    await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github');
+    await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github', 'web');
     response = redirect('/', [setCookie(sessionCookie, session, sessionSeconds)]);
   } catch (error) {
     response = apiFailure(error);
@@ -284,7 +284,7 @@ export async function cliTokenExchange(request: Request, env: Env): Promise<Resp
     name, actions: [...CLI_TOKEN_ACTIONS], hostIds: null, expiresInDays: CLI_TOKEN_DEFAULT_DAYS,
   });
   // CLI 授权码登录创建的默认令牌由 auth.login 覆盖，不重复记录 cli_token.create。
-  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
+  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli', 'cli');
   return json({ token: created.token, username: payload.username, expiresIn: CLI_TOKEN_DEFAULT_DAYS * 24 * 60 * 60 });
 }
 

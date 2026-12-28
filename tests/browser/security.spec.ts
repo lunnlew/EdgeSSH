@@ -10,7 +10,7 @@ const host = {
   fingerprint: '', system: null, location: null, hasCredential: true, updatedAt: Date.now(),
 };
 
-interface AuditRecord { id: string; action: string; targetType: string; targetId: string | null; createdAt: number }
+interface AuditRecord { id: string; action: string; targetType: string; targetId: string | null; createdAt: number; source?: string | null }
 interface CliTokenRecord {
   id: string;
   name: string;
@@ -60,13 +60,14 @@ interface SecurityFixture {
     sensitiveAttempts: number;
     sensitiveWithHeader: number;
     audit: AuditRecord[];
+    auditRequests: string[];
   };
 }
 
 async function securityFixture(page: Page, options: FixtureOptions = {}): Promise<SecurityFixture> {
   const audit: AuditRecord[] = options.audit ?? [
-    { id: 'audit-1', action: 'auth.login', targetType: 'auth', targetId: 'cloudflare', createdAt: Date.now() - 60_000 },
-    { id: 'audit-2', action: 'host.update', targetType: 'host', targetId: host.id, createdAt: Date.now() - 30_000 },
+    { id: 'audit-1', action: 'auth.login', targetType: 'auth', targetId: 'cloudflare', createdAt: Date.now() - 60_000, source: 'access' },
+    { id: 'audit-2', action: 'host.update', targetType: 'host', targetId: host.id, createdAt: Date.now() - 30_000, source: 'web' },
   ];
   const state = {
     otpEnabled: options.otpEnabled ?? false,
@@ -74,12 +75,13 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
     sensitiveAttempts: 0,
     sensitiveWithHeader: 0,
     audit,
+    auditRequests: [] as string[],
   };
   const requests: string[] = [];
   const writes: Array<{ path: string; body: Record<string, unknown> | null }> = [];
   let enabledAt: number | null = state.otpEnabled ? Date.now() - 3_600_000 : null;
   const addAudit = (action: string, targetType: string, targetId: string | null) => {
-    audit.unshift({ id: `audit-${audit.length + 1}`, action, targetType, targetId, createdAt: Date.now() });
+    audit.unshift({ id: `audit-${audit.length + 1}`, action, targetType, targetId, createdAt: Date.now(), source: 'web' });
   };
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -143,7 +145,49 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
       return route.fulfill({ json: { token: 'browser-step-token', expiresIn: 300 } });
     }
     if (path === '/api/audit' && method === 'GET') {
-      return route.fulfill({ json: { entries: audit, limit: 200 } });
+      state.auditRequests.push(url.search);
+      const actions = (url.searchParams.get('action') ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+      const from = url.searchParams.get('from');
+      const to = url.searchParams.get('to');
+      const fromMs = from ? Date.parse(from) : null;
+      const toMs = to ? Date.parse(to) : null;
+      const filtered = audit.filter((entry) =>
+        (actions.length === 0 || actions.includes(entry.action))
+        && (fromMs === null || entry.createdAt >= fromMs)
+        && (toMs === null || entry.createdAt <= toMs));
+      const limit = Number(url.searchParams.get('limit') ?? 50);
+      const offset = Number(url.searchParams.get('offset') ?? 0);
+      const page = filtered.slice(offset, offset + limit);
+      const nextOffset = offset + page.length < filtered.length ? offset + page.length : null;
+      return route.fulfill({
+        json: {
+          entries: page, limit: 200, pageSize: limit, offset, total: filtered.length,
+          hasMore: nextOffset !== null, nextOffset,
+        },
+      });
+    }
+    if (path === '/api/audit/export' && method === 'GET') {
+      state.auditRequests.push(url.search);
+      const format = url.searchParams.get('format') ?? 'json';
+      if (format === 'csv') {
+        return route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="edgessh-audit.csv"',
+          },
+          body: `id,createdAt,action,targetType,targetId,source\r\n${audit.map((entry) =>
+            `${entry.id},${entry.createdAt},${entry.action},${entry.targetType},${entry.targetId ?? ''},${entry.source ?? ''}`).join('\r\n')}\r\n`,
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="edgessh-audit.json"',
+        },
+        body: JSON.stringify({ count: audit.length, entries: audit }),
+      });
     }
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
@@ -290,4 +334,49 @@ test('取消二次验证会中止敏感操作并显示提示，不重试原请�
   expect(fixture.state.sensitiveAttempts).toBe(1);
   expect(fixture.state.sensitiveWithHeader).toBe(0);
   expect(fixture.state.stepUpSuccesses).toBe(0);
+});
+
+test('审计面板支持动作筛选、来源展示、分页加载与导出 CSV', async ({ page }) => {
+  const now = Date.now();
+  const records: AuditRecord[] = Array.from({ length: 55 }, (_, index) => ({
+    id: `bulk-${index}`,
+    action: index === 0 ? 'host.delete' : 'host.update',
+    targetType: 'host',
+    targetId: index === 0 ? 'deleted-host' : host.id,
+    createdAt: now - index * 1000,
+    source: index === 0 ? 'cli:Agent CI' : 'web',
+  }));
+  const fixture = await securityFixture(page, { audit: records });
+  await page.locator('#open-security').click();
+  const dialog = page.getByRole('dialog', { name: '安全与审计' });
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('#audit-list .audit-entry')).toHaveCount(50);
+  await expect(page.locator('#audit-status')).toContainText('显示 50 / 55 条记录');
+  const deleted = page.locator('#audit-list .audit-entry[data-action="host.delete"]');
+  await expect(deleted.locator('.audit-entry-source')).toHaveText('CLI · Agent CI');
+  await expect(page.locator('#audit-list .audit-entry[data-action="host.update"] .audit-entry-source').first()).toHaveText('Web');
+
+  await page.locator('#audit-load-more').click();
+  await expect(page.locator('#audit-list .audit-entry')).toHaveCount(55);
+  await expect(page.locator('#audit-load-more')).toBeHidden();
+
+  await page.locator('#audit-filter-action').selectOption('host.delete');
+  await expect(page.locator('#audit-list .audit-entry')).toHaveCount(1);
+  await expect(page.locator('#audit-list')).toContainText('删除主机');
+  await expect(page.locator('#audit-list')).not.toContainText('修改主机');
+  expect(fixture.state.auditRequests.at(-1)).toContain('action=host.delete');
+
+  const downloaded = page.waitForEvent('download');
+  await page.locator('#audit-export-csv').click();
+  const download = await downloaded;
+  expect(download.suggestedFilename()).toBe('edgessh-audit.csv');
+  expect(fixture.state.auditRequests.at(-1)).toContain('format=csv');
+  await expect(page.locator('#audit-status')).toContainText('已导出审计记录（CSV）');
+
+  await page.locator('#audit-filter-range').selectOption('custom');
+  await expect(page.locator('#audit-custom-from-wrap')).toBeVisible();
+  await expect(page.locator('#audit-custom-to-wrap')).toBeVisible();
+  await page.locator('#audit-filter-from').fill('2026-06-10');
+  await page.locator('#audit-filter-to').fill('2026-06-01');
+  await expect(page.locator('#audit-status')).toContainText('开始日期不能晚于结束日期');
 });

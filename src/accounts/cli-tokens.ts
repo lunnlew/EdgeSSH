@@ -1,7 +1,7 @@
 import { base64url } from 'jose';
 import type { Env } from '../types.ts';
 import { authProvider } from './auth-provider.ts';
-import { recordAudit } from './audit.ts';
+import { recordAudit, requestAuditSource } from './audit.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { workspaceState } from './workspace.ts';
 import { logObservabilityEvent } from '../observability/log.ts';
@@ -321,6 +321,7 @@ export async function cliTokensRoute(
 ): Promise<Response> {
   if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
   if (account.cliToken) throw new APIError('CLI 令牌不能管理 CLI 令牌。', 403);
+  const auditSource = requestAuditSource(env, account.cliToken);
   const match = /^\/api\/cli-tokens(?:\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}))?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const id = match[1];
@@ -335,12 +336,12 @@ export async function cliTokensRoute(
       accountId: workspace.accountId, username: account.username, authRevision: workspace.authRevision, ...input,
     });
     // 仅记录令牌 ID；不写入明文令牌、摘要、名称或具体主机范围。
-    await recordAudit(env, workspace.accountId, 'cli_token.create', 'cli_token', created.id);
+    await recordAudit(env, workspace.accountId, 'cli_token.create', 'cli_token', created.id, auditSource);
     return json(created, 201);
   }
   if (id && request.method === 'DELETE') {
     if (!await revokeCliToken(env, workspace.accountId, id)) throw new APIError('CLI 令牌不存在或已撤销。', 404);
-    await recordAudit(env, workspace.accountId, 'cli_token.revoke', 'cli_token', id);
+    await recordAudit(env, workspace.accountId, 'cli_token.revoke', 'cli_token', id, auditSource);
     return json({ ok: true });
   }
   throw new APIError('不支持此请求方法。', 405);

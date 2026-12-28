@@ -10,6 +10,12 @@
 .security-dialog .dialog-actions { margin-top: 12px; }
 .security-dialog .host-form-grid { grid-template-columns: 1fr; }
 .security-secret { display: block; margin-top: 6px; padding: 8px 10px; border: 1px solid var(--home-line); border-radius: 6px; background: var(--home-bg); font-family: var(--home-mono); font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.audit-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin: 0 0 10px; }
+.audit-field { display: grid; gap: 4px; min-width: 120px; color: var(--home-muted); font-size: 11px; }
+.audit-field :is(select, input) { min-height: 30px; padding: 4px 8px; border: 1px solid var(--home-line); border-radius: 6px; background: var(--home-bg); color: var(--home-ink); font-size: 12px; }
+.audit-toolbar-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.audit-load-more { justify-self: center; margin-top: 10px; }
+.audit-entry-source { color: var(--home-muted); font-size: 11px; }
 .audit-list { display: grid; gap: 8px; max-height: 280px; overflow-y: auto; padding-right: 4px; }
 .audit-entry { display: grid; gap: 3px; padding: 9px 11px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-bg); font-size: 12px; }
 .audit-entry-main { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }

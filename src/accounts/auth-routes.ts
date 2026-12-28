@@ -5,7 +5,7 @@ import { APIError, json } from './http.ts';
 import { currentAccount } from './auth.ts';
 import { revokeWorkspaceSessions, workspaceState } from './workspace.ts';
 import { revokeBrowserSession } from './sessions.ts';
-import { recordAudit } from './audit.ts';
+import { recordAudit, requestAuditSource } from './audit.ts';
 
 export async function authRoute(request: Request, env: Env): Promise<Response | null> {
   const path = new URL(request.url).pathname;
@@ -17,7 +17,7 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
     if (account.cliToken) throw new APIError('CLI 令牌不能退出浏览器会话。', 403);
     const workspace = await workspaceState(env);
     await revokeWorkspaceSessions(env, workspace);
-    await recordAudit(env, workspace.accountId, 'auth.logout', 'auth', provider);
+    await recordAudit(env, workspace.accountId, 'auth.logout', 'auth', provider, requestAuditSource(env, account.cliToken));
     return clearGithubCookies(json({ redirect: provider === 'cloudflare' ? '/cdn-cgi/access/logout' : '/' }));
   }
   if (path === '/api/auth/session') {
@@ -33,7 +33,7 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
     await revokeBrowserSession(env, {
       jti: identity.session.jti, accountId: identity.accountId, expiresAt: identity.session.expiresAt,
     });
-    await recordAudit(env, identity.accountId, 'auth.session_revoke', 'auth', 'github');
+    await recordAudit(env, identity.accountId, 'auth.session_revoke', 'auth', 'github', requestAuditSource(env, identity.cliToken));
     return clearGithubCookies(json({ ok: true, redirect: '/' }));
   }
   if (path === '/api/cli-token') {

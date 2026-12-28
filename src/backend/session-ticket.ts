@@ -3,7 +3,7 @@ import type { SessionPlacementRegion } from '../shared/host-contracts';
 import { jsonError, secureResponse } from '../http-security';
 import { hostSessionContext } from '../accounts/session-placement';
 import { cliTokenAllows, cliTokenAllowsHost, type CliTokenContext } from '../accounts/cli-tokens';
-import { recordAudit } from '../accounts/audit';
+import { recordAudit, requestAuditSource } from '../accounts/audit';
 import {
   encodeSessionTargetBinding, isSessionMode, sessionTargetBinding,
   type SessionMode, type SessionTargetBinding,
@@ -83,6 +83,6 @@ export async function issueSessionTicket(
   }));
   if (!response.ok) return jsonError('Unable to create a session ticket', 503);
   const ticket = await response.json<{ ticket: string; expiresAt: number }>();
-  await recordAudit(env, accountId, 'session.create', hostId ? 'host' : 'session', hostId);
+  await recordAudit(env, accountId, 'session.create', hostId ? 'host' : 'session', hostId, requestAuditSource(env, cliToken));
   return secureResponse(Response.json({ ...ticket, sessionId: id.toString() }, { headers: { 'Cache-Control': 'no-store' } }));
 }

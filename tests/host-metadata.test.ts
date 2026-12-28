@@ -36,7 +36,7 @@ const invalidKey = 'not-a-valid-32-byte-base64-secret';
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql']) {
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0015_audit_source.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   const queries: string[] = [];
@@ -417,7 +417,7 @@ test('迁移 0001..0010 可按顺序执行并创建公开元数据列', () => {
   for (const name of [
     '0001_accounts.sql', '0002_workspace_state.sql', '0003_snippets.sql', '0004_forward_rules.sql',
     '0005_keychain.sql', '0006_security_audit.sql', '0007_access_admin.sql', '0008_cli_auth_codes.sql',
-    '0009_cli_tokens.sql', '0010_host_metadata.sql',
+    '0009_cli_tokens.sql', '0010_host_metadata.sql', '0015_audit_source.sql',
   ]) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   const hostColumns = (sqlite.prepare('PRAGMA table_info(hosts)').all() as Array<{ name: string }>).map((column) => column.name);
   for (const column of ['name', 'group_name', 'host', 'port', 'username', 'auth_method', 'keychain_id', 'keychain_refs', 'has_certificate', 'location_checked_at', 'metadata_json']) {

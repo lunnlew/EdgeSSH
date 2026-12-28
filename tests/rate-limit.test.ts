@@ -39,7 +39,7 @@ function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   for (const name of ['0001_accounts.sql', '0002_workspace_state.sql', '0005_keychain.sql',
     '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql', '0011_rate_limits.sql',
-    '0013_cli_token_last_used.sql']) {
+    '0013_cli_token_last_used.sql', '0015_audit_source.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   sqlite.prepare(`UPDATE workspace_state SET account_id = 'owner', auth_provider = 'github',
