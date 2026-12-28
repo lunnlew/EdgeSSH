@@ -130,7 +130,8 @@ https://ssh.example.com/api/auth/me
 
 ## 13. CLI 令牌治理与原生 SFTP 适配
 
-- GitHub 模式在网页「安全与审计 → CLI 令牌」创建令牌：验证名称、主机范围、操作（`read`/`connect`/`exec`/`sftp`/`manage`）与 1–365 天有效期；`manage` 仅能选择全部主机；单账号最多 50 个有效令牌。用受限令牌验证允许的主机/操作成功，范围外主机、缺少操作或模式不匹配被拒；CLI bearer 访问 `/api/cli-tokens` 与 `/api/auth/logout` 返回 403；撤销后下一次请求立即被拒；网页退出登录后该账号全部 CLI 令牌失效；CLI 0.24.0 及更早的签名 JWT 被拒；`GET /api/cli-token` 不再签发令牌。
+- GitHub 模式在网页「安全与审计 → CLI 令牌」创建令牌：验证名称、主机范围、操作（`read`/`connect`/`exec`/`sftp`/`manage`）与 1–365 天有效期；`manage` 仅能选择全部主机；单账号最多 50 个有效令牌。用受限令牌验证允许的主机/操作成功，范围外主机、缺少操作或模式不匹配被拒；CLI bearer 访问 `/api/cli-tokens`、`/api/auth/logout` 与 `DELETE /api/auth/session` 返回 403；撤销后下一次请求立即被拒；网页退出登录后该账号全部 CLI 令牌失效；CLI 0.24.0 及更早的签名 JWT 被拒；`GET /api/cli-token` 不再签发令牌。
+- GitHub 模式在两个浏览器会话中登录，于其中一个「安全与审计 → 当前会话 → 退出此设备」（或带同源 `Origin` 的 `DELETE /api/auth/session`）：确认该会话 Cookie 被清除且后续请求返回 401（提示已吊销），另一浏览器会话与 CLI 令牌仍有效，`auth_revision` 未变化；跨站 `Origin` / 无 `Origin` 的 DELETE 被 403 拒绝，`GET /api/auth/session` 返回 405；退出登录仍清除全部浏览器会话并作废 CLI 令牌；旧版无 `jti` 会话可继续访问但单独吊销返回 409。
 - 在测试主机安装 OpenSSH，验证 `sftp -S edgessh-sftp HOST_ID` 与 OpenSSH 9+ 的 `scp -S edgessh-sftp` 能经现有 `sftp` 会话读写测试文件；目标主机名不匹配时用 `EDGESSH_HOST=HOST_ID` 指定；OpenSSH 传入的 `user@host`、端口与 `-o` 不改变 EdgeSSH 主机选择。
 - 验证 `edgessh-sftp` 拒绝 `-i`、旧式 `scp -O`、exec/其它子系统与未知参数（`usage` 退出码 2）；超过 600 秒、断线或 Ctrl+C 时关闭通道与会话；不自动重试、不续传；受限令牌缺少 `sftp` 操作或主机范围不符时被拒。
 - 确认 CLI 与服务端版本不匹配或使用旧签名令牌时给出明确认证/协议错误，不静默降级。

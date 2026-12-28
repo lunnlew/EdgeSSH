@@ -3,7 +3,7 @@ import type { Env } from '../types.ts';
 import { accessToken } from './access-token.ts';
 import { APIError } from './http.ts';
 import { authProvider } from './auth-provider.ts';
-import { githubAccount } from './github-auth.ts';
+import { githubAccountForRequest } from './github-auth.ts';
 import { workspaceState, type WorkspaceState } from './workspace.ts';
 import type { CliTokenContext } from './cli-tokens.ts';
 
@@ -12,12 +12,19 @@ const resolvers = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
 export async function currentAccount(request: Request, env: Env): Promise<WorkspaceAccount> {
   const provider = authProvider(env);
+  if (provider === 'github') {
+    // GitHub 模式由 githubAccountForRequest 在同一次查询中同时校验 workspace_state 与吊销表。
+    const identity = await githubAccountForRequest(request, env);
+    return {
+      id: identity.accountId, username: identity.username,
+      ...(identity.cliToken ? { cliToken: identity.cliToken } : {}),
+    };
+  }
   const workspace = await workspaceState(env);
   if (workspace.authProvider !== provider) throw new APIError('登录方式切换尚未完成，请重新部署。', 503);
-  const identity: { username: string; cliToken?: CliTokenContext } = provider === 'github'
-    ? await githubAccount(request, env, workspace.authRevision, workspace.accountId) : await accessAccount(request, env, workspace);
+  const identity = await accessAccount(request, env, workspace);
   // 登录身份只用于展示；Cloudflare 模式固定校验管理员邮箱，GitHub 模式固定校验数字 ID，均进入 D1 中同一个管理员工作区。
-  return { id: workspace.accountId, username: identity.username, ...(identity.cliToken ? { cliToken: identity.cliToken } : {}) };
+  return { id: workspace.accountId, username: identity.username };
 }
 
 async function accessAccount(request: Request, env: Env, workspace: WorkspaceState): Promise<{ username: string }> {
