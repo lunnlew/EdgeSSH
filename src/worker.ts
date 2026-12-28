@@ -129,7 +129,7 @@ async function processUpgrade(request: Request, env: Env, accountId: string): Pr
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const isApiRequest = url.pathname.startsWith('/api/');
     const isForwardRequest = url.pathname.startsWith('/_forward/');
@@ -188,7 +188,7 @@ export default {
         assertCliTokenAction(cliToken, 'manage');
         return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
       }
-      if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken);
+      if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
       if (url.pathname.startsWith('/api/snippets')) {
         assertCliTokenAction(cliToken, 'manage');
         return await snippetsRoute(request, env, account!.id, url.pathname);
