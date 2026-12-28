@@ -20,7 +20,7 @@
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
-| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；`exec` 支持可配置上限的 `--stdin`/`--stdin-file`、`--max-output`/`--max-stdin`（默认输出 1 MiB、输入 16 MiB，最高均为 64 MiB）、可重复 `--env` 与多行命令（最多 4096 UTF-8 字节）；`git-ssh` 子命令（CLI 0.24.0+）通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`，默认输入 64 MiB、输出合计 64 MiB、最长 600 秒，不重试/不续传 |
+| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；CLI 0.25.0+ 使用命名、可按主机/操作限制（`read`/`connect`/`exec`/`sftp`/`manage`）、独立 1–365 天有效期、网页可撤销的不透明 CLI 令牌（默认 30 天、全部主机与操作，单账号最多 50 个有效令牌；`manage` 仅限全部主机）；`exec` 支持可配置上限的 `--stdin`/`--stdin-file`、`--max-output`/`--max-stdin`（默认输出 1 MiB、输入 16 MiB，最高均为 64 MiB）、可重复 `--env` 与多行命令（最多 4096 UTF-8 字节）；`git-ssh` 子命令（CLI 0.24.0+）通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`，默认输入 64 MiB、输出合计 64 MiB、最长 600 秒，不重试/不续传 |
 | 加密备份/恢复 | CLI `export/import <file>` 与网页端「备份 / 恢复」：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥，格式互通；口令 12–1024 字节；CLI 支持 `--dry-run`，网页端支持「仅校验」；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链、4 跳 |
 | 安全与审计 | 可选 TOTP（RFC 6238，HMAC-SHA1，6 位/30 秒，±1 时间窗，每步验证码仅成功使用一次）二次验证；5 分钟内 `X-Step-Up-Token` 有效；连续 5 次错误锁定 5 分钟；Cloudflare 模式固定校验部署管理员邮箱；审计日志每账号最多 200 条、仅操作/目标/时间，无凭据/命令/IP |
 | 离线提醒 | 浏览器 `Notification` opt-in；连续 2 次探测离线提醒一次、恢复提醒一次；仅当前页面可见且现有按需探测运行时生效；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
@@ -42,6 +42,7 @@
 ## 行为边界
 
 - 地球位置不表示在线状态，也不显示伪造的延迟或在线数。
+- CLI 令牌治理（GitHub 模式）：D1 `cli_tokens` 只保存完整令牌的 SHA-256 摘要及名称、操作、可选主机范围、`authRevision`、创建/到期时间；每个 Worker 请求入口做一次只读 D1 校验，不在 WebSocket 每帧查库，不写审计，不新增 Cron/DO alarm 或后台清理。每个账号最多 50 个有效令牌，创建时顺带清理过期与旧 revision 行；令牌 1–365 天独立到期、网页撤销立即删除生效、退出登录作废全部；`manage` 只能配全部主机。CLI 会话票据绑定模式与目标主机/端口/用户名/跳板机链，首个 `connect` 帧校验，避免跨主机或跨模式越权；Cloudflare Access 模式不使用 CLI 令牌。
 - 二次验证与审计：TOTP 密钥以 AES-256-GCM（AAD `edgessh:v1:<accountId>:security:<accountId>`）存入 D1 `workspace_security`，不记录在日志或审计中；`workspace_security` 同时保存失败计数、锁定截止时间与已使用的时间步 `lastUsedStep`（每次错误验证码或成功使用验证码时更新一次 D1 行）；同一时间步验证码重放会被拒绝且不计入失败尝试。启用后修改主机的连接目标、认证方式、凭据、证书、指纹、主机 CA 或跳板机链与读取凭据一样需要 `X-Step-Up-Token`。`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT（由 `ENCRYPTION_KEY` 经 HKDF 派生签名密钥），网页只存页面内存、CLI 只存当前进程内存，不写入本地存储或 CLI 配置。敏感操作成功后向 D1 `audit_log` 写入一条记录并清理该账号超出 200 条的旧记录；写入失败只记录服务端错误、不阻止主操作；不记录凭据、私钥、命令、IP 或 User-Agent。打开安全面板按需读取状态与审计，不新增 Cron/DO alarm。
 - 离线提醒：偏好保存于浏览器 `localStorage`（`workers-webssh.statusAlerts`），通知内容只为已加载的主机名、离线/恢复状态与探测明细；不写入 D1、不发送到 Worker，也不新增 Cron、DO alarm、Web Push 订阅或后台连接。浏览器关闭、站点数据清除或权限被撤销后不会继续提醒；同一浏览器多标签页各自维护连续计数。
 - PWA / 离线外壳：Service Worker 作用域为 `/`，只在生产构建注册，只缓存同源 GET 静态资源（HTML 外壳、`/assets/*`、图标、manifest、favicon 与按需加载的同源静态文件，运行时缓存上限 120 个）；明确跳过 `/api/*`、`/auth/*`、`/cli-auth`、`/_forward/*`、`sw.js`、`pwa-sw-policy.js`、带 `Authorization` / `Range` 的请求与含 `Set-Cookie` 的响应，SSH / SFTP / 进程 WebSocket 不经 Service Worker。缓存不存在浏览器本地存储中，不读取或保存 Cookie、凭据、主机资料；安装时预缓存当前页面引用的哈希资源，离线时导航回退到已缓存外壳（没有缓存时返回 503 离线提示页）。首次打开需在线完成安装后离线外壳才生效；清除站点数据或卸载应用会移除缓存。新 Service Worker 不会自动 `skipWaiting`，已有页面点击更新后才切换并重载，旧 `edgessh-pwa-*` 缓存激活时清理；不支持离线 SSH、文件管理、后台同步、Web Push 或周期同步。

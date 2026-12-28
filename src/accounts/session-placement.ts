@@ -44,17 +44,28 @@ export function sessionPlacementHint(placement: SessionPlacement | undefined,
 }
 
 interface HostPlacementRow { encrypted_payload: string }
-interface HostPlacementPayload { sessionPlacement?: SessionPlacement; location?: HostLocation | null }
+type HostSessionPayload = Record<string, unknown> & {
+  sessionPlacement?: SessionPlacement;
+  location?: HostLocation | null;
+};
+
+export interface HostSessionContext {
+  placementHint?: SessionPlacementRegion;
+  payload: HostSessionPayload;
+}
 
 /**
- * 读取当前账户的主机并返回其会话机房提示。
- * 未知主机或旧数据缺少位置/偏好时返回 undefined，由调用方沿用 Cloudflare 默认放置。
+ * 读取当前账户的主机并返回会话机房提示与完整载荷（用于 CLI 令牌绑定目标）。
+ * 未知主机返回 null；旧数据缺少位置/偏好时 placementHint 为 undefined，由调用方沿用默认放置。
  */
-export async function hostSessionPlacementHint(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>,
-  accountId: string, hostId: string): Promise<SessionPlacementRegion | undefined> {
+export async function hostSessionContext(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>,
+  accountId: string, hostId: string): Promise<HostSessionContext | null> {
   const row = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
     .bind(hostId, accountId).first<HostPlacementRow>();
-  if (!row) return undefined;
-  const payload = await decryptHost<HostPlacementPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, hostId);
-  return sessionPlacementHint(payload.sessionPlacement, payload.location);
+  if (!row) return null;
+  const payload = await decryptHost<HostSessionPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, hostId);
+  return {
+    placementHint: sessionPlacementHint(payload.sessionPlacement, payload.location),
+    payload,
+  };
 }

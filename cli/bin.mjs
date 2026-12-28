@@ -10,7 +10,7 @@ import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind 
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
 
-  edgessh login --url https://ssh.example.com  Open browser login and save site
+  edgessh login --url https://ssh.example.com [--name <label>]  Open browser login and save site
   edgessh status                             Show authenticated workspace
   edgessh logout                             Forget local CLI configuration
   edgessh hosts                              List hosts (JSON, no credentials)
@@ -43,7 +43,8 @@ Options:
   --force                  Allow get/put to replace an existing file; export: overwrite backup file
   --dry-run                import: validate backup without creating hosts/keys
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
-  --token <JWT>            GitHub mode: use a token from /api/cli-token (non-interactive)
+  --token <token>          GitHub mode: use an existing CLI token (non-interactive)
+  --name <label>           GitHub login: name the issued CLI token (1-80 chars, default "CLI 登录")
   --passphrase-file <file> export/import: read backup passphrase from file (or EDGESSH_BACKUP_PASSPHRASE env; 12+ bytes)
   --agent                  Authenticate with the local SSH agent (private key stays local)
   --agent-socket <path>    SSH agent socket (default $SSH_AUTH_SOCK / Windows OpenSSH agent pipe)
@@ -102,10 +103,10 @@ try {
     parsed = parseArgs({ allowPositionals: true, options: {
       url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
-      'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
+      'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
       'passphrase-file': { type: 'string' }, host: { type: 'string' },
-      'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
+      'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
       retries: { type: 'string' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
@@ -118,6 +119,15 @@ try {
     const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw usageError('Invalid command or arguments. Run edgessh --help');
     const gitSsh = command === 'git-ssh';
+    if (options.name !== undefined && command !== 'login') throw usageError('--name is only valid with login');
+    if (options.name !== undefined && options.token !== undefined) throw usageError('--name cannot be used with --token');
+    let loginName;
+    if (options.name !== undefined) {
+      loginName = options.name.trim();
+      if (!loginName || loginName.length > 80 || /[\u0000-\u001f\u007f]/.test(loginName)) {
+        throw usageError('--name must be 1..80 characters without control characters');
+      }
+    }
     if (options.host !== undefined && !gitSsh) throw usageError('--host is only valid with git-ssh');
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
     if (gitSsh && options.force) throw usageError('--force is not valid with git-ssh');
@@ -167,8 +177,9 @@ try {
       timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), options.timeout * 1000);
       const { authProvider } = await health(origin, controller.signal);
       if (command === 'login') {
+        if (loginName !== undefined && authProvider !== 'github') throw usageError('--name is only valid with GitHub login');
         const token = authProvider === 'github'
-          ? (options.token || await githubBrowserLogin(origin, controller.signal, options.timeout * 1000))
+          ? (options.token || await githubBrowserLogin(origin, controller.signal, options.timeout * 1000, loginName))
           : await cloudflared(['login', origin], options.timeout * 1000, controller.signal);
         client = new Client(origin, token, controller.signal, authProvider === 'github' ? 'bearer' : 'access');
         const identity = await client.request('/api/auth/me');

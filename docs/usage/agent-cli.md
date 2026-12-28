@@ -10,14 +10,14 @@ EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令�
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI、Git `git-ssh` 流式 exec 适配器、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI 与命名/受限/可撤销 CLI 令牌、Git `git-ssh` 流式 exec 适配器、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
 | 主机 | 已在网页保存可用的 SSH 主机和凭据，并核实主机指纹 |
 
 ::: warning 权限与授权
-CLI 与网页进入同一个管理员工作区，拥有相同的远端权限，不是只读沙箱。先约定允许操作的主机、目录和命令范围；覆盖文件、修改配置、重启服务和删除数据前需获得相应授权并做好备份。
+CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，具体范围以网页「安全与审计 → CLI 令牌」配置或 `edgessh status` 为准，不是只读沙箱。先约定允许操作的主机、目录和命令范围；覆盖文件、修改配置、重启服务和删除数据前需获得相应授权并做好备份。
 :::
 
 网站左侧的 **Agent CLI** 页面提供当前站点专属的登录命令、可复制的 Agent 指令及本页链接。接入时使用你自己的站点，不要照搬他人的域名。
@@ -43,10 +43,10 @@ edgessh login --url https://ssh.example.com
 edgessh hosts
 ```
 
-- **GitHub OAuth 模式**：`login` 自动识别 `/api/health` 的 `authProvider: "github"`，打开本机浏览器完成 GitHub 授权，再经 `/cli-auth` 仅回调 `http://127.0.0.1:<随机端口>/callback`（带随机 `state` 与 PKCE `challenge`）下发 60 秒有效的一次性授权码；CLI 用本地 verifier 通过 `POST /api/cli-token` 兑换 30 天有效的 CLI 专属 JWT，按站点 origin 保存在本地配置中。无需 Service Token、Access Bypass 或 cloudflared。非交互环境可由已登录浏览器访问 `/api/cli-token` 获取令牌，再执行 `edgessh login --url ... --token <JWT>` 或设置环境变量 `EDGESSH_TOKEN`。
-- **Cloudflare Access 模式**：`login` 调用 `cloudflared access login`，打开系统默认浏览器。用户完成与网页相同的 Access 验证后，cloudflared 接收并缓存应用令牌。浏览器已有登录状态不等于 CLI 已认证，仍需执行这一步。
+- **GitHub OAuth 模式**：`login` 自动识别 `/api/health` 的 `authProvider: "github"`，打开本机浏览器完成 GitHub 授权，再经 `/cli-auth` 仅回调 `http://127.0.0.1:<随机端口>/callback`（带随机 `state` 与 PKCE `challenge`）下发 60 秒有效的一次性授权码；CLI 用本地 verifier 通过 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名），按站点 origin 保存在本地配置中。服务端仅保存 SHA-256 摘要，完整令牌只在创建时返回一次；每个 Worker 请求入口只做一次只读 D1 校验，不在 WebSocket 每帧查库、不新增后台任务或审计写入。无需 Service Token、Access Bypass 或 cloudflared。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机和操作（读取、终端/转发、命令执行、文件传输、管理）限制、独立设置 1–365 天有效期的令牌，每个账号最多 50 个有效令牌；`manage` 仅允许配合全部主机。非交互环境用新令牌执行 `edgessh login --url ... --token <TOKEN>` 或设置环境变量 `EDGESSH_TOKEN`。撤销令牌立即生效，网页退出登录提升 `authRevision` 同时作废全部 CLI 令牌；旧版 CLI 0.24.0 及更早使用的签名 JWT 不再接受，请成对升级 CLI 与服务端并重新登录或创建令牌。
+- **Cloudflare Access 模式**：`login` 调用 `cloudflared access login`，打开系统默认浏览器。用户完成与网页相同的 Access 验证后，cloudflared 接收并缓存应用令牌。浏览器已有登录状态不等于 CLI 已认证，仍需执行这一步；该模式不使用 CLI 令牌。
 
-后续普通命令使用缓存令牌，不弹浏览器、不自动重新登录、不自动重试远端命令；`get/put` 的文件传输在连接中断时自动重连续传（见[大文件上传](#大文件上传)）。认证过期时由用户重新执行 `login`。不要把浏览器 Cookie、CLI 令牌或 Access 令牌贴进 Agent 对话。
+后续普通命令使用缓存令牌，不弹浏览器、不自动重新登录、不自动重试远端命令；`get/put` 的文件传输在连接中断时自动重连续传（见[大文件上传](#大文件上传)）。认证过期、令牌被撤销或当前令牌的主机范围/操作权限不足时由用户重新执行 `login` 或在网页更新令牌。不要把浏览器 Cookie、CLI 令牌或 Access 令牌贴进 Agent 对话。
 
 `status` 返回当前站点、登录身份与 provider；`hosts` 返回主机元数据，不输出密码或私钥。两者成功后即可接入 Agent。
 
@@ -58,7 +58,8 @@ edgessh hosts
 通过 EdgeSSH CLI 访问 https://ssh.example.com 的工作区。
 先执行 edgessh hosts 获取主机 ID；使用 edgessh exec HOST_ID --json -- 'command' 执行远端命令。
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
-认证失效时请用户手动运行 edgessh login --url https://ssh.example.com，不自动重新登录。
+只访问当前 CLI 令牌允许的主机和操作。
+认证失效或权限不足时请用户手动运行 edgessh login --url https://ssh.example.com 或更新令牌，不自动重新登录。
 未知或变化的主机指纹交给用户核实，不自行使用 --accept-new。
 不读取、展示或复制本地 Access 令牌、CLI 令牌及 SSH 私钥。
 只修改已授权的路径，覆盖前备份，修改后核验，结束后清理本次测试文件。
@@ -255,15 +256,15 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 支持网页保存的密码、OpenSSH / PEM / PKCS#8 私钥、可选 OpenSSH 用户证书与密钥链引用；主机或跳板机保存的主机 CA 公钥也会自动用于验证 OpenSSH 主机证书（通过 CA 验证的首次连接无需 `--accept-new`，且不会自动写入本地固定指纹）。主机凭据仍经 Worker 解密并用于 SSH 认证，不落 CLI 配置；这不是端到端加密，安全边界见[架构与安全边界](../reference/security)。
 
-配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点和主机指纹（按站点 origin、目标主机及每一跳跳板机分别固化）；可用 `EDGESSH_CONFIG` 指定独立配置。GitHub CLI JWT 与 Access JWT 都不保存在该配置中：前者按 origin 存于独立的令牌文件，后者由 cloudflared 缓存。
+配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的 CLI 令牌和主机/跳板机指纹（主机与每一跳跳板机分别固化）；可用 `EDGESSH_CONFIG` 指定独立配置。Access JWT 不保存在该配置中，由 cloudflared 缓存；GitHub 模式存放的是不透明 CLI 令牌而非旧版签名 JWT。
 
-`edgessh logout` 仅清理 CLI 的站点和指纹配置，**不删除 cloudflared 共享缓存，也不撤销已签发令牌**。需要立即撤销时，使用 Cloudflare Access 会话撤销，或网页的退出功能（会提升 `authRevision`，同时撤销网页与 CLI 会话）。
+`edgessh logout` 仅清理 CLI 的站点、令牌和指纹配置，**不撤销服务端令牌，也不删除 cloudflared 共享缓存或撤销已签发 Access 令牌**。GitHub 模式需要立即撤销单个令牌时，在网页「安全与审计 → CLI 令牌」撤销；撤销全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。Access 模式使用 Cloudflare Access 会话撤销。
 
 ## 限制与资源
 
 | 项目 | 行为 |
 | --- | --- |
-| 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
+| 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`；CLI 0.25.0+ 使用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明令牌，默认令牌 30 天有效、全部主机与操作，单账号最多 50 个有效令牌）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
 | 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
 | 命令长度 | 可包含换行，UTF-8 最多 4096 字节且不含 NUL；较长脚本可先上传再执行 |
 | 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
@@ -284,7 +285,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 ### 网页能登录，但 CLI 认证失败
 
-确认使用同一正式 origin，并手动执行 `edgessh login --url ...`。GitHub OAuth 模式由 `/api/health` 自动识别；若在非交互环境，可先由已登录浏览器访问 `/api/cli-token` 获取 CLI JWT，再通过 `--token` 或 `EDGESSH_TOKEN` 传入。Cloudflare Access 模式需确认 Access 应用覆盖整个域名及 `/api/*` 和 WebSocket；不要为修复 CLI 而放开 Bypass。
+确认使用同一正式 origin 与配套 CLI 版本（命名/受限令牌需要 CLI 0.25.0+），再手动执行 `edgessh login --url ...`。GitHub OAuth 模式由 `/api/health` 的 JSON `authProvider` 自动识别；网络失败、超时或 5xx 会直接报 `remote` 错误并说明 health 检查失败，不会静默回退到 cloudflared。令牌过期、被撤销、退出登录或权限/主机范围不足时，重新登录或在网页「安全与审计 → CLI 令牌」创建新令牌，再通过 `--token` 或 `EDGESSH_TOKEN` 传入；`GET /api/cli-token` 已不再签发令牌。Cloudflare Access 模式若出现 `failed to find Access application`，确认 Access 应用覆盖整个域名及 `/api/*` 和 WebSocket；不要为修复 CLI 而放开 Bypass。
 
 ### 使用代理时 HTTP 成功、WebSocket 失败
 

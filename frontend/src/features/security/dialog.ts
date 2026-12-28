@@ -2,19 +2,42 @@ import {
   auditActionLabel, auditTargetLabel,
 } from './audit-format';
 import {
-  disableSecurityOtp, enableSecurityOtp, listAudit, securityOtpStatus, startSecurityOtpSetup,
-  type AuditEntry, type SecurityOtpStatus,
+  createCliToken, disableSecurityOtp, enableSecurityOtp, listAudit, listCliTokens, revokeCliToken,
+  securityOtpStatus, startSecurityOtpSetup,
+  type AuditEntry, type CliToken, type CliTokenAction, type SecurityOtpStatus,
 } from '../../shared/cloud-api';
 import { clearStepUpToken } from '../../shared/step-up';
 import '../../shared/security.css';
 import { securityDialogTemplate } from './view';
 
 type TargetResolver = (targetType: string, targetId: string | null) => string | null;
+interface HostOption { id: string; name: string }
+export interface SecurityDialogOptions {
+  provider?: () => string;
+  hosts?: () => HostOption[];
+}
+
+const CLI_ACTION_LABELS: Record<CliTokenAction, string> = {
+  read: '读取主机',
+  connect: '终端/转发',
+  exec: '命令执行',
+  sftp: '文件传输',
+  manage: '全部管理',
+};
 
 function formatAuditTime(createdAt: number): string {
   const date = new Date(createdAt);
   if (!Number.isFinite(date.getTime())) return '—';
   return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+function formatTokenTime(value: number): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '—';
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  });
 }
 
 function describeOtpStatus(status: SecurityOtpStatus): string {
@@ -26,13 +49,18 @@ function describeOtpStatus(status: SecurityOtpStatus): string {
 export class SecurityDialog {
   readonly root: HTMLDialogElement;
   private readonly resolveTarget: TargetResolver;
+  private readonly provider: () => string;
+  private readonly hosts: () => HostOption[];
   private generation = 0;
   private actionBusy = false;
   private otpEnabled = false;
   private setupSecret = '';
+  private createdToken = '';
 
-  constructor(resolveTarget: TargetResolver) {
+  constructor(resolveTarget: TargetResolver, options: SecurityDialogOptions = {}) {
     this.resolveTarget = resolveTarget;
+    this.provider = options.provider ?? (() => 'github');
+    this.hosts = options.hosts ?? (() => []);
     const root = document.createElement('dialog');
     this.root = root;
     root.id = 'security-dialog';
@@ -57,13 +85,15 @@ export class SecurityDialog {
     this.get('#security-otp-uri').textContent = '';
     this.input('#security-otp-enable-code').value = '';
     this.input('#security-otp-disable-code').value = '';
-    this.setStatus('#security-otp-status', '正在读取二次验证状态…');
+    this.resetCliTokenForm();
+    this.resetTokenDisplay();
     this.setStatus('#audit-status', '正在加载审计记录…');
     this.get('#audit-list').replaceChildren();
     this.root.showModal();
     const generation = this.generation;
     void this.loadOtpStatus(generation);
     void this.loadAudit(generation);
+    void this.loadCliTokens(generation);
   }
 
   close(): void {
@@ -88,6 +118,7 @@ export class SecurityDialog {
       this.get('#security-otp-uri').textContent = '';
       this.input('#security-otp-enable-code').value = '';
       this.input('#security-otp-disable-code').value = '';
+      this.resetTokenDisplay();
       this.resetMessages();
     });
     root.querySelector('#security-otp-setup-button')!.addEventListener('click', () => void this.startSetup());
@@ -95,6 +126,13 @@ export class SecurityDialog {
     root.querySelector('#security-otp-enable-button')!.addEventListener('click', () => void this.enable());
     root.querySelector('#security-otp-disable-button')!.addEventListener('click', () => void this.disable());
     root.querySelector('#audit-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadAudit(this.generation); });
+    root.querySelector('#cli-token-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.refreshCliTokens(); });
+    root.querySelector('#cli-token-form')!.addEventListener('submit', (event) => { event.preventDefault(); void this.createToken(); });
+    root.querySelector('#cli-token-copy')!.addEventListener('click', () => void this.copyCreatedToken());
+    root.querySelector('[data-cli-action="manage"]')!.addEventListener('change', () => this.applyManageConstraint());
+    for (const radio of root.querySelectorAll<HTMLInputElement>('input[name="cli-token-host-scope"]')) {
+      radio.addEventListener('change', () => this.updateHostScope());
+    }
     for (const input of root.querySelectorAll<HTMLInputElement>('#security-otp-enable-code, #security-otp-disable-code')) {
       input.addEventListener('input', () => { input.value = input.value.replace(/\D/g, '').slice(0, 6); });
     }
@@ -106,7 +144,15 @@ export class SecurityDialog {
   }
 
   private setMessage(message: string, tone?: 'success' | 'error'): void {
-    const node = this.get('#security-otp-message');
+    this.setMessageNode('#security-otp-message', message, tone);
+  }
+
+  private setTokenMessage(message: string, tone?: 'success' | 'error'): void {
+    this.setMessageNode('#cli-token-message', message, tone);
+  }
+
+  private setMessageNode(selector: string, message: string, tone?: 'success' | 'error'): void {
+    const node = this.get(selector);
     node.textContent = message;
     node.classList.toggle('is-success', tone === 'success');
     node.classList.toggle('is-error', tone === 'error');
@@ -115,19 +161,28 @@ export class SecurityDialog {
 
   private resetMessages(): void {
     this.setMessage('');
+    this.setTokenMessage('');
     const status = this.get('#security-otp-status');
     status.classList.remove('is-enabled');
     this.setStatus('#audit-status', '');
     const auditStatus = this.get('#audit-status');
     auditStatus.hidden = false;
+    this.setStatus('#cli-tokens-status', '');
   }
 
   private setActionBusy(disabled: boolean): void {
     this.actionBusy = disabled;
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(
-      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #audit-refresh',
+      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #audit-refresh, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
     )) button.disabled = disabled;
-    for (const input of this.root.querySelectorAll<HTMLInputElement>('#security-otp-enable-code, #security-otp-disable-code')) input.disabled = disabled;
+    for (const input of this.root.querySelectorAll<HTMLInputElement>(
+      '#security-otp-enable-code, #security-otp-disable-code, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
+    )) input.disabled = disabled;
+    if (!disabled) {
+      this.actionCheckbox('read').disabled = true;
+      this.applyManageConstraint();
+      this.updateHostScope();
+    }
   }
 
   private applyOtpStatus(status: SecurityOtpStatus): void {
@@ -285,6 +340,248 @@ export class SecurityDialog {
       if (entry.targetId) target.title = `${entry.targetType}:${entry.targetId}`;
       row.append(main, target);
       list.append(row);
+    }
+  }
+
+  private actionCheckbox(action: CliTokenAction): HTMLInputElement {
+    return this.root.querySelector<HTMLInputElement>(`[data-cli-action="${action}"]`)!;
+  }
+
+  private scopeRadio(value: 'all' | 'selected'): HTMLInputElement {
+    return this.root.querySelector<HTMLInputElement>(`input[name="cli-token-host-scope"][value="${value}"]`)!;
+  }
+
+  private resetCliTokenForm(): void {
+    this.input('#cli-token-name').value = '';
+    this.input('#cli-token-days').value = '30';
+    for (const checkbox of this.root.querySelectorAll<HTMLInputElement>('[data-cli-action]')) {
+      checkbox.checked = checkbox.dataset.cliAction === 'read';
+    }
+    this.scopeRadio('all').checked = true;
+    this.scopeRadio('selected').checked = false;
+    this.populateHosts();
+    this.applyManageConstraint();
+  }
+
+  private resetTokenDisplay(): void {
+    this.createdToken = '';
+    this.get('#cli-token-created-wrap').hidden = true;
+    this.get('#cli-token-created').textContent = '';
+  }
+
+  private populateHosts(): void {
+    const container = this.get('#cli-token-hosts');
+    container.replaceChildren();
+    const hosts = this.hosts();
+    for (const host of hosts) {
+      const label = document.createElement('label');
+      label.className = 'cli-token-host';
+      label.title = host.id;
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = host.id;
+      const name = document.createElement('span');
+      name.textContent = host.name;
+      label.append(input, name);
+      container.append(label);
+    }
+    this.get('#cli-token-hosts-empty').hidden = hosts.length > 0;
+  }
+
+  private applyManageConstraint(): void {
+    const manage = this.actionCheckbox('manage').checked;
+    if (manage) {
+      this.scopeRadio('all').checked = true;
+      this.scopeRadio('selected').checked = false;
+      for (const checkbox of this.root.querySelectorAll<HTMLInputElement>('#cli-token-hosts input')) checkbox.checked = false;
+    }
+    this.scopeRadio('selected').disabled = this.actionBusy || manage;
+    this.updateHostScope();
+  }
+
+  private updateHostScope(): void {
+    const selected = this.scopeRadio('selected').checked;
+    this.get('#cli-token-host-picker').hidden = !selected;
+    const manage = this.actionCheckbox('manage').checked;
+    for (const checkbox of this.root.querySelectorAll<HTMLInputElement>('#cli-token-hosts input')) {
+      checkbox.disabled = this.actionBusy || manage || !selected;
+    }
+  }
+
+  private async refreshCliTokens(): Promise<void> {
+    if (this.actionBusy) return;
+    this.setTokenMessage('');
+    this.populateHosts();
+    this.applyManageConstraint();
+    await this.loadCliTokens(this.generation);
+  }
+
+  private async loadCliTokens(generation: number): Promise<void> {
+    const provider = this.provider();
+    const access = this.get('#cli-token-access');
+    const github = this.get('#cli-token-github');
+    const refresh = this.root.querySelector<HTMLButtonElement>('#cli-token-refresh')!;
+    const status = this.get('#cli-tokens-status');
+    if (provider !== 'github') {
+      access.hidden = false;
+      github.hidden = true;
+      refresh.hidden = true;
+      this.resetTokenDisplay();
+      status.textContent = '当前站点使用 Cloudflare Access 登录，CLI 直接通过 Access 授权，不需要创建 CLI 令牌。';
+      return;
+    }
+    access.hidden = true;
+    github.hidden = false;
+    refresh.hidden = false;
+    status.textContent = '正在加载 CLI 令牌…';
+    try {
+      const tokens = await listCliTokens();
+      if (generation !== this.generation || !this.root.open) return;
+      this.renderTokens(tokens);
+      status.textContent = tokens.length
+        ? `已有 ${tokens.length} 个有效令牌（每个账号最多 50 个）`
+        : '暂无有效的 CLI 令牌。';
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      status.textContent = error instanceof Error ? error.message : 'CLI 令牌加载失败，请重试。';
+    }
+  }
+
+  private renderTokens(tokens: CliToken[]): void {
+    const list = this.get('#cli-token-list');
+    list.replaceChildren();
+    if (!tokens.length) {
+      const empty = document.createElement('p');
+      empty.className = 'audit-empty';
+      empty.textContent = '暂无有效的 CLI 令牌。';
+      list.append(empty);
+      return;
+    }
+    const hosts = this.hosts();
+    for (const token of tokens) {
+      const row = document.createElement('div');
+      row.className = 'cli-token-entry';
+      row.setAttribute('role', 'listitem');
+      row.dataset.id = token.id;
+      const head = document.createElement('div');
+      head.className = 'cli-token-entry-head';
+      const name = document.createElement('strong');
+      name.textContent = token.name;
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'home-text-button cli-token-revoke';
+      revoke.textContent = '撤销';
+      revoke.title = `撤销 CLI 令牌「${token.name}」`;
+      revoke.disabled = this.actionBusy;
+      revoke.addEventListener('click', () => void this.revokeToken(token));
+      head.append(name, revoke);
+      const meta = document.createElement('div');
+      meta.className = 'cli-token-entry-meta';
+      const actions = token.actions.map((action) => CLI_ACTION_LABELS[action] ?? action).join(' / ');
+      const scope = token.hostIds === null
+        ? '全部主机'
+        : `指定 ${token.hostIds.length} 台主机`;
+      meta.textContent = `权限：${actions} · 主机：${scope} · 到期：${formatTokenTime(token.expiresAt)}`;
+      if (token.hostIds !== null) {
+        meta.title = token.hostIds.map((id) => hosts.find((host) => host.id === id)?.name ?? id).join('、');
+      }
+      const created = document.createElement('div');
+      created.className = 'cli-token-entry-created';
+      created.textContent = `创建于 ${formatTokenTime(token.createdAt)}`;
+      row.append(head, meta, created);
+      list.append(row);
+    }
+  }
+
+  private async createToken(): Promise<void> {
+    if (this.actionBusy) return;
+    const nameInput = this.input('#cli-token-name');
+    const daysInput = this.input('#cli-token-days');
+    const name = nameInput.value.trim();
+    if (!name) {
+      this.setTokenMessage('请输入令牌名称，便于识别使用场景。', 'error');
+      nameInput.focus();
+      return;
+    }
+    if (name.length > 80) {
+      this.setTokenMessage('令牌名称不能超过 80 个字符。', 'error');
+      nameInput.focus();
+      return;
+    }
+    const days = Number(daysInput.value.trim());
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      this.setTokenMessage('有效期需为 1 到 365 天的整数。', 'error');
+      daysInput.focus();
+      return;
+    }
+    const actions: CliTokenAction[] = [];
+    for (const checkbox of this.root.querySelectorAll<HTMLInputElement>('[data-cli-action]')) {
+      if (checkbox.checked) actions.push(checkbox.dataset.cliAction as CliTokenAction);
+    }
+    if (!actions.includes('read')) actions.unshift('read');
+    const scopeSelected = this.scopeRadio('selected').checked;
+    let hostIds: string[] | null = null;
+    if (!actions.includes('manage') && scopeSelected) {
+      hostIds = [...new Set(
+        [...this.root.querySelectorAll<HTMLInputElement>('#cli-token-hosts input:checked')].map((input) => input.value),
+      )];
+      if (!hostIds.length) {
+        this.setTokenMessage('请至少选择一台可访问的主机。', 'error');
+        return;
+      }
+    }
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setTokenMessage('');
+    this.setStatus('#cli-tokens-status', '正在创建 CLI 令牌…');
+    try {
+      const created = await createCliToken({ name, actions, hostIds, expiresInDays: days });
+      if (generation !== this.generation || !this.root.open) return;
+      this.createdToken = created.token;
+      this.get('#cli-token-created').textContent = created.token;
+      this.get('#cli-token-created-wrap').hidden = false;
+      nameInput.value = '';
+      this.setTokenMessage(`CLI 令牌「${created.name}」已创建。请立即复制保存，关闭对话框后无法再次查看完整令牌。`, 'success');
+      await this.loadCliTokens(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setTokenMessage(error instanceof Error ? error.message : '创建 CLI 令牌失败，请重试。', 'error');
+      await this.loadCliTokens(generation);
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async revokeToken(token: CliToken): Promise<void> {
+    if (this.actionBusy) return;
+    if (!window.confirm(`撤销 CLI 令牌「${token.name}」？使用它的 CLI 请求会立即失效。`)) return;
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setTokenMessage('');
+    this.setStatus('#cli-tokens-status', '正在撤销 CLI 令牌…');
+    try {
+      await revokeCliToken(token.id);
+      if (generation !== this.generation || !this.root.open) return;
+      this.setTokenMessage(`CLI 令牌「${token.name}」已撤销。`, 'success');
+      await this.loadCliTokens(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setTokenMessage(error instanceof Error ? error.message : '撤销 CLI 令牌失败，请重试。', 'error');
+      await this.loadCliTokens(generation);
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async copyCreatedToken(): Promise<void> {
+    if (!this.createdToken) return;
+    try {
+      await navigator.clipboard.writeText(this.createdToken);
+      if (!this.root.open) return;
+      this.setTokenMessage('完整令牌已复制到剪贴板。', 'success');
+    } catch {
+      if (!this.root.open) return;
+      this.setTokenMessage('无法访问剪贴板，请手动选中并复制。', 'error');
     }
   }
 }

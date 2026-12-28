@@ -12,8 +12,19 @@ import { JumpPromptController } from './jump-prompts';
 import { ConnectionPipeline, closePendingSocket, type PendingConnection } from './connection-pipeline';
 import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
+import {
+  assertSessionAuthorized, decodeSessionTargetBinding, isSessionMode, isValidSessionTargetBinding,
+  type SessionMode, type SessionTargetBinding,
+} from './session-target';
 
-interface StoredTicket { secret: number[]; expiresAt: number; ip: string }
+interface StoredTicket {
+  secret: number[];
+  expiresAt: number;
+  ip: string;
+  allowedMode?: SessionMode;
+  binding?: SessionTargetBinding;
+}
+interface TicketAuthorization { allowedMode?: SessionMode; binding?: SessionTargetBinding }
 const TICKET_STORAGE_KEY = 'session-ticket';
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
 
@@ -74,11 +85,25 @@ export class SSHSessionDO implements DurableObject {
     if (url.pathname === '/ticket' && request.method === 'POST') {
       const ip = request.headers.get('x-client-ip') ?? 'unknown';
       if (!/^[0-9a-f:.]{2,64}$|^local$|^unknown$/i.test(ip)) return Response.json({ error: 'Invalid client address' }, { status: 400 });
+      const rawMode = request.headers.get('x-session-mode');
+      const rawBinding = request.headers.get('x-session-binding');
+      let allowedMode: SessionMode | undefined;
+      let binding: SessionTargetBinding | undefined;
+      if (rawMode || rawBinding) {
+        if (!rawMode || !rawBinding || !isSessionMode(rawMode)) return Response.json({ error: 'Invalid session scope' }, { status: 400 });
+        const decoded = decodeSessionTargetBinding(rawBinding);
+        if (!decoded) return Response.json({ error: 'Invalid session scope' }, { status: 400 });
+        allowedMode = rawMode;
+        binding = decoded;
+      }
       const secret = crypto.getRandomValues(new Uint8Array(32));
       const created = await createTicket(secret, ip);
       const stored = await this.state.storage.transaction(async (tx) => {
         if (await tx.get(TICKET_STORAGE_KEY)) return false;
-        await tx.put(TICKET_STORAGE_KEY, { secret: Array.from(secret), expiresAt: created.expiresAt, ip } satisfies StoredTicket);
+        await tx.put(TICKET_STORAGE_KEY, {
+          secret: Array.from(secret), expiresAt: created.expiresAt, ip,
+          ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
+        } satisfies StoredTicket);
         await tx.put('account-id', accountId);
         await tx.setAlarm(created.expiresAt);
         return true;
@@ -131,14 +156,19 @@ export class SSHSessionDO implements DurableObject {
     }
     const ticket = request.headers.get('x-session-ticket');
     const ip = request.headers.get('x-client-ip') ?? 'unknown';
-    if (!ticket || !await this.consumeTicket(ticket, ip)) {
+    const authorization = ticket ? await this.consumeTicket(ticket, ip) : null;
+    if (!authorization) {
       return Response.json({ error: 'Invalid session ticket' }, { status: 401 });
     }
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
     this.state.acceptWebSocket(server);
-    server.serializeAttachment({ role: 'main', phase: 'waiting' } satisfies MainAttachment);
+    server.serializeAttachment({
+      role: 'main', phase: 'waiting',
+      ...(authorization.allowedMode ? { allowedMode: authorization.allowedMode } : {}),
+      ...(authorization.binding ? { binding: authorization.binding } : {}),
+    } satisfies MainAttachment);
     this.sftpAttachments.registerToken(sftpAttachToken, sftpAttachUrl, server);
     this.processAttachments.registerToken(processAttachToken, processAttachUrl, server);
     const deadline = setTimeout(() => this.reject(server, 'Connect message timeout'), 10_000);
@@ -198,6 +228,10 @@ export class SSHSessionDO implements DurableObject {
       let decoded: unknown;
       try { decoded = JSON.parse(message); } catch { throw new Error('Invalid connect JSON'); }
       const config = parseConnectMessage(decoded);
+      const attachment = ws.deserializeAttachment() as MainAttachment | null;
+      if (attachment?.role === 'main' && attachment.phase === 'waiting') {
+        assertSessionAuthorized(config, attachment.allowedMode, attachment.binding);
+      }
       const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet() };
       this.pendingConnections.set(ws, pending);
       ws.serializeAttachment({ role: 'main', phase: 'connecting' } satisfies MainAttachment);
@@ -238,10 +272,10 @@ export class SSHSessionDO implements DurableObject {
     }
   }
 
-  private async consumeTicket(ticket: string, ip: string): Promise<boolean> {
+  private async consumeTicket(ticket: string, ip: string): Promise<TicketAuthorization | null> {
     return this.state.storage.transaction(async (tx) => {
       const stored = await tx.get<StoredTicket>(TICKET_STORAGE_KEY);
-      if (!stored) return false;
+      if (!stored) return null;
       // A presented ticket is one-shot even when malformed, which closes the
       // replay race without retaining authorization material after an attempt.
       await tx.delete(TICKET_STORAGE_KEY);
@@ -251,13 +285,23 @@ export class SSHSessionDO implements DurableObject {
       // 不校验 stored.ip !== ip：反代/CDN（如腾讯云 EdgeOne）多节点回源会让
       // CF-Connecting-IP 在签发与使用两次请求间不一致，导致 ticket 误判失效
       // （概率性 "WebSocket 传输错误"）。详见 verifyTicket 注释。stored.ip 保留用于审计。
-      if (stored.expiresAt < Date.now() || stored.secret.length !== 32) return false;
+      if (stored.expiresAt < Date.now() || stored.secret.length !== 32) return null;
       const secret = new Uint8Array(stored.secret);
+      let valid = false;
       try {
-        return await verifyTicket(secret, ticket, ip);
+        valid = await verifyTicket(secret, ticket, ip);
       } finally {
         secret.fill(0);
       }
+      if (!valid) return null;
+      let allowedMode: SessionMode | undefined;
+      let binding: SessionTargetBinding | undefined;
+      if (stored.allowedMode !== undefined || stored.binding !== undefined) {
+        if (!isSessionMode(stored.allowedMode) || !isValidSessionTargetBinding(stored.binding)) return null;
+        allowedMode = stored.allowedMode;
+        binding = stored.binding;
+      }
+      return { ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}) };
     });
   }
 

@@ -16,6 +16,7 @@ export class AgentCliPage {
       login: `edgessh login --url ${location.origin}\nedgessh status\nedgessh hosts`,
       agent: `Use EdgeSSH CLI for this workspace: ${location.origin}\n` +
         'List hosts with edgessh hosts. Run commands with edgessh exec HOST_ID --json -- \'command\'.\n' +
+        'Only use hosts and actions allowed by your CLI token.\n' +
         'Use edgessh ls/get/put for files. Keep output small and check exit codes.\n' +
         'Ask the user to sign in when authentication expires. Never read or display Access tokens, CLI tokens or SSH private keys.\n' +
         'Ask the user to verify unknown/changed host keys; do not use --accept-new on your own.\n' +

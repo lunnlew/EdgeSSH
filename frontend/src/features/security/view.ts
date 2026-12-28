@@ -26,6 +26,47 @@ export function securityDialogTemplate(): string {
         </div>
         <p class="credential-help">验证码连续错误 5 次将锁定 5 分钟。TOTP 密钥由 Worker 加密后保存在 D1；验证状态仅缓存在当前页面内存中，不会增加定时任务或日志写入。</p>
       </section>
+      <section class="security-section" aria-labelledby="cli-tokens-title">
+        <div class="security-section-head"><h3 id="cli-tokens-title">CLI 令牌</h3><button type="button" class="home-text-button" id="cli-token-refresh">刷新 ↻</button></div>
+        <p id="cli-tokens-status" class="security-status" role="status">正在加载 CLI 令牌…</p>
+        <p id="cli-token-message" class="backup-status" role="status" hidden></p>
+        <div id="cli-token-access" hidden>
+          <p class="credential-help">当前站点使用 Cloudflare Access 登录，CLI 通过 cloudflared 获取和刷新 Access 令牌，不需要单独创建或管理 CLI 令牌。</p>
+        </div>
+        <div id="cli-token-github">
+          <p class="credential-help">GitHub 登录模式的 CLI 令牌按名称管理，可限制允许的主机与操作并独立设置到期时间。创建后明文只显示一次；服务端仅保存 SHA-256 摘要，撤销立即生效，退出登录也会作废全部令牌。</p>
+          <form id="cli-token-form" class="cli-token-form">
+            <div class="host-form-grid">
+              <label>令牌名称<input id="cli-token-name" maxlength="80" autocomplete="off" placeholder="例如：Agent CI" required></label>
+              <label>有效期（天，1–365）<input id="cli-token-days" type="number" min="1" max="365" step="1" value="30" inputmode="numeric" required></label>
+            </div>
+            <fieldset class="cli-token-fieldset">
+              <legend>允许的操作</legend>
+              <label class="cli-token-check"><input type="checkbox" data-cli-action="read" checked disabled> read：读取主机列表与状态（所有令牌自动包含）</label>
+              <label class="cli-token-check"><input type="checkbox" data-cli-action="connect"> connect：打开终端与本地转发</label>
+              <label class="cli-token-check"><input type="checkbox" data-cli-action="exec"> exec：执行远程命令与 git-ssh</label>
+              <label class="cli-token-check"><input type="checkbox" data-cli-action="sftp"> sftp：列举、上传、下载与修改文件</label>
+              <label class="cli-token-check"><input type="checkbox" data-cli-action="manage"> manage：管理工作区（TOTP、审计、密钥链、主机与转发配置，仅限全部主机）</label>
+            </fieldset>
+            <fieldset class="cli-token-fieldset">
+              <legend>允许的主机</legend>
+              <label class="cli-token-check"><input type="radio" name="cli-token-host-scope" value="all" checked> 全部主机（含以后新增的主机）</label>
+              <label class="cli-token-check"><input type="radio" name="cli-token-host-scope" value="selected"> 指定主机</label>
+              <div id="cli-token-host-picker" hidden>
+                <div id="cli-token-hosts" class="cli-token-hosts" role="group" aria-label="选择允许的主机"></div>
+                <p class="credential-help" id="cli-token-hosts-empty" hidden>暂无可选主机。</p>
+              </div>
+            </fieldset>
+            <div class="dialog-actions"><button type="submit" class="home-button primary" id="cli-token-create-button">创建令牌</button></div>
+          </form>
+          <div id="cli-token-created-wrap" hidden>
+            <p class="security-status">新令牌（仅显示一次，请立即复制）：</p>
+            <div class="cli-token-created-row"><code class="security-secret" id="cli-token-created"></code><button type="button" class="home-button" id="cli-token-copy">复制</button></div>
+          </div>
+          <div id="cli-token-list" class="cli-token-list" role="list"></div>
+          <p class="credential-help">每个账户最多保留 50 个有效令牌；验证在每次 Worker 请求入口做一次只读 D1 查询，不会在 WebSocket 每帧查库，也不增加后台任务或审计写入。</p>
+        </div>
+      </section>
       <section class="security-section" aria-labelledby="audit-log-title">
         <div class="security-section-head"><h3 id="audit-log-title">敏感操作审计</h3><button type="button" class="home-text-button" id="audit-refresh">刷新 ↻</button></div>
         <p id="audit-status" class="security-status" role="status">正在加载审计记录…</p>

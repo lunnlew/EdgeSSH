@@ -212,7 +212,7 @@ export async function connect(client, host, options, mode, command, agentIdentit
   }
   const wantsExecInput = mode === 'exec' && (options.stdin === true || options['stdin-file'] !== undefined);
   const execEnv = mode === 'exec' && options.env && Object.keys(options.env).length ? options.env : undefined;
-  const ticket = await client.request('/api/session', { hostId: host.id });
+  const ticket = await client.request('/api/session', { hostId: host.id, mode: mode ?? 'connect' });
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
     type: 'connect', host: host.host, port: host.port, username: host.username,

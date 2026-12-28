@@ -11,6 +11,7 @@ import { forwardRulesRoute } from './accounts/forward-rules';
 import { meshRoute } from './accounts/mesh';
 import { securityRoute } from './accounts/security';
 import { auditRoute } from './accounts/audit';
+import { assertCliTokenAction, assertCliTokenConnection, cliTokensRoute } from './accounts/cli-tokens';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
 import { clientAddress, issueSessionTicket } from './backend/session-ticket';
@@ -157,34 +158,64 @@ export default {
       // 转发返回目标网站自己的 CSP，不套主应用 CSP；此路径仍必须先通过管理员认证。
       if (isForwardRequest) return await trustedForwardRoute(request, env, account!.id);
       if (url.pathname === '/api/auth/me' && request.method === 'GET') return json({ account, provider: authProvider(env) });
-      if (url.pathname.startsWith('/api/security/')) return corsResponse(await securityRoute(request, env, account!.id, url.pathname));
-      if (url.pathname === '/api/audit') return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
-      if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname);
-      if (url.pathname.startsWith('/api/snippets')) return await snippetsRoute(request, env, account!.id, url.pathname);
-      if (url.pathname.startsWith('/api/keychain')) return await keychainRoute(request, env, account!.id, url.pathname);
-      if (url.pathname.startsWith('/api/forward-rules')) return await forwardRulesRoute(request, env, account!.id, url.pathname);
-      if (url.pathname.startsWith('/api/mesh/')) return corsResponse(await meshRoute(request, env, url.pathname));
-      if (url.pathname === '/api/forwarding') return await forwardingRoute(request, env, account!.id);
+      const cliToken = account?.cliToken;
+      if (url.pathname === '/api/cli-tokens' || url.pathname.startsWith('/api/cli-tokens/')) {
+        return corsResponse(await cliTokensRoute(request, env, account!, url.pathname));
+      }
+      if (url.pathname.startsWith('/api/security/')) {
+        // 二次验证兑换只要求有效令牌；其余安全设置只能由 manage 令牌或浏览器会话修改。
+        if (url.pathname !== '/api/security/step-up') assertCliTokenAction(cliToken, 'manage');
+        return corsResponse(await securityRoute(request, env, account!.id, url.pathname));
+      }
+      if (url.pathname === '/api/audit') {
+        assertCliTokenAction(cliToken, 'manage');
+        return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
+      }
+      if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken);
+      if (url.pathname.startsWith('/api/snippets')) {
+        assertCliTokenAction(cliToken, 'manage');
+        return await snippetsRoute(request, env, account!.id, url.pathname);
+      }
+      if (url.pathname.startsWith('/api/keychain')) {
+        assertCliTokenAction(cliToken, 'manage');
+        return await keychainRoute(request, env, account!.id, url.pathname);
+      }
+      if (url.pathname.startsWith('/api/forward-rules')) {
+        assertCliTokenAction(cliToken, 'manage');
+        return await forwardRulesRoute(request, env, account!.id, url.pathname);
+      }
+      if (url.pathname.startsWith('/api/mesh/')) {
+        assertCliTokenAction(cliToken, 'manage');
+        return corsResponse(await meshRoute(request, env, url.pathname));
+      }
+      if (url.pathname === '/api/forwarding') {
+        assertCliTokenAction(cliToken, 'manage');
+        return await forwardingRoute(request, env, account!.id);
+      }
       if (url.pathname === '/api/session') {
         if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
-        return corsResponse(await issueSessionTicket(request, env, account!.id));
+        return corsResponse(await issueSessionTicket(request, env, account!.id, cliToken));
       }
       if (url.pathname === '/api/ssh') {
         if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
+        assertCliTokenConnection(cliToken);
         // 成功时 sshUpgrade 返回 101 WebSocket 升级响应，corsResponse 内部会原样
         // 放行（不重新包装）；失败时返回 JSON 错误，正常附加 CORS 头。
         return corsResponse(await sshUpgrade(request, env, account!.id));
       }
       if (url.pathname === '/api/sftp') {
         if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
+        assertCliTokenAction(cliToken, 'sftp');
         return corsResponse(await sftpUpgrade(request, env, account!.id));
       }
       if (url.pathname === '/api/sftp-download') {
         if (request.method !== 'GET') return jsonError('Method not allowed', 405);
+        assertCliTokenAction(cliToken, 'sftp');
         return await sftpDownload(request, env, account!.id);
       }
       if (url.pathname === '/api/processes') {
         if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
+        assertCliTokenAction(cliToken, 'manage');
         return corsResponse(await processUpgrade(request, env, account!.id));
       }
       if (isApiRequest) return corsResponse(jsonError('Not found', 404));

@@ -1,7 +1,13 @@
 import { ATTACH_TOKEN_PATTERN, type AuxiliaryAttachRegistry } from './attach-registry';
 import { DOWNLOAD_REQUEST_ID_PATTERN, downloadContentDisposition } from './download-response';
+import type { SessionMode, SessionTargetBinding } from './session-target';
 
-export interface MainAttachment { role: 'main'; phase: 'waiting' | 'connecting' | 'connected' }
+export interface MainAttachment {
+  role: 'main';
+  phase: 'waiting' | 'connecting' | 'connected';
+  allowedMode?: SessionMode;
+  binding?: SessionTargetBinding;
+}
 export interface SFTPAttachment { role: 'sftp'; phase: 'connected' }
 export interface ProcessAttachment { role: 'process'; phase: 'connected' }
 export type Attachment = MainAttachment | SFTPAttachment | ProcessAttachment;

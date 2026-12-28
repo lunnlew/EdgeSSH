@@ -307,7 +307,7 @@ remote = true
 
 CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh 与多跳 ProxyJump 主机均可直接执行 `exec` / `connect` / `ls` / `get` / `put`。
 
-- **GitHub OAuth 模式**：`/api/health` 返回 `authProvider: "github"`；`GET /api/cli-token` 由已登录浏览器签发 30 天有效的 CLI 专属 JWT（与 Cookie 会话 audience 隔离，随退出提升 `authRevision` 一并撤销）。`edgessh login` 通过 `/cli-auth?redirect=http://127.0.0.1:<port>/callback&state=...&challenge=...` 在本机回环接收 60 秒一次性授权码，再用本地 PKCE verifier `POST /api/cli-token` 兑换令牌；仅允许 `127.0.0.1` / `localhost` 回调与随机 state，避免长效令牌出现在 URL。非交互环境可用 `edgessh login --token <JWT>` 或 `EDGESSH_TOKEN`。
+- **GitHub OAuth 模式**：`/api/health` 返回 `authProvider: "github"`；CLI（0.25.0+）使用不透明 CLI 令牌，D1 `cli_tokens`（迁移 `0009_cli_tokens.sql`）仅保存 SHA-256 摘要、名称、操作/主机范围、`authRevision` 与到期时间，每账号最多 50 个有效令牌，创建时清理过期/旧 revision 行。`edgessh login` 通过 `/cli-auth?redirect=http://127.0.0.1:<port>/callback&state=...&challenge=...` 在本机回环接收 60 秒一次性授权码，再用本地 PKCE verifier `POST /api/cli-token` 兑换默认令牌（30 天、全部主机与操作，可用 `--name` 命名）；仅允许 `127.0.0.1` / `localhost` 回调与随机 state，避免长效令牌出现在 URL。`GET /api/cli-token` 不再签发令牌；命名、按主机/操作限制、独立有效期（1–365 天）和撤销通过已登录浏览器「安全与审计 → CLI 令牌」或 `/api/cli-tokens` 管理，管理接口拒绝 CLI bearer 令牌。每个 Worker 请求入口做一次只读 D1 校验，不在 WebSocket 每帧查库，撤销立即生效，退出登录提升 `authRevision` 作废旧令牌。非交互环境用新令牌执行 `edgessh login --token <TOKEN>` 或 `EDGESSH_TOKEN`；旧版 CLI 0.24.0 及更早的签名 JWT 不再接受，需成对升级。
 - **Cloudflare Access 模式**：沿用 `cloudflared access login` / `token` 与既有 Access 请求头，CLI 不变。
 - **ProxyJump**：CLI 读取 `host.jump` 链并逐跳调用 `/api/hosts/{id}/jump-credentials?hop=N`（第一跳不带查询参数），在 connect 报文携带嵌套 `jump`；每跳与目标主机密钥按 `hop` / 1 起始 `hopIndex` 分别确认与固化，第一跳指纹写入 `${origin}|jump|${host}:${port}`，后续写入 `${origin}|jump2|...`、`jump3` 等（`--jump-fingerprint` 可显式固定第一跳指纹；后续跳使用已保存指纹、主机证书或 `--accept-new`）。
 
@@ -373,7 +373,8 @@ Cloudflare 模式仍可用 `ACCESS_IDP_IDS` 为新 Access 应用选择现成 IdP
 - `npm run check`：类型检查、测试、前端构建与部署 dry-run。
 - 空账户 bootstrap 与重复部署：只创建一次应用/OTP/D1，密钥不轮换，不覆盖 GitHub IdP。
 - Cloudflare 模式未登录跳 Access；GitHub 模式点击首页「登录」前往 GitHub，未授权账号不可进入。
-- 登录后 `/api/auth/me` 与主机列表可用；无 JWT、伪造/过期 JWT 不可访问主机、票据或 WebSocket。
+- 登录后 `/api/auth/me` 与主机列表可用；无令牌、伪造/过期/已撤销 JWT 或 CLI 令牌不可访问主机、票据或 WebSocket。
+- GitHub 模式安全面板可创建命名、限定主机与操作、独立有效期的 CLI 令牌；列表与撤销生效，CLI 令牌访问 `/api/cli-tokens` 被拒（403）；受限令牌连接范围外主机、越权操作或使用不匹配模式被拒；撤销后新请求立即被拒；退出登录作废全部 CLI 令牌。
 - 加密资料跨部署保持可解密；测试不得清空生产 D1。
 - 真实 SSH、SFTP 与进程面板必须使用已获授权目标；未提供目标和登录会话时不声称验收完成。
 - 文件管理浏览器回归：`npx playwright install chromium` 后运行 `npm run test:browser`，覆盖桌面/375px 手机的入口、目录导航、上传/下载字节、新建/重命名/删除、主机切换、指纹确认与传输期间导航。测试只模拟 API 和 WebSocket，不替代真实服务器验收。

@@ -9,7 +9,7 @@ Cloudflare Access 或 GitHub OAuth（二选一）
   │ 验证外部身份
   ▼
 Worker
-  ├─ 校验所选方式的 JWT / 签名 Cookie
+  ├─ 校验 Access JWT / GitHub 签名 Cookie / CLI 令牌摘要
   ├─ API：按固定管理员 ID 读取同一份资料
   ├─ D1：读取或写入 AES-256-GCM 密文
   └─ 一次性会话票据
@@ -40,9 +40,11 @@ Cloudflare 模式不信任单独的邮箱请求头。Worker 使用 `jose` 验证
 
 GitHub 模式使用随机 state 与 PKCE S256，向 GitHub 核验当前用户，匹配部署时解析的管理员数字 ID，再签发 Secure/HttpOnly/SameSite=Lax Cookie（30 天）。会话校验签名、issuer、audience、有效期与管理员 ID；不信任 Access Cookie，也不保存 GitHub access token。Cloudflare 模式不接受 GitHub 会话。
 
-CLI 使用与浏览器 Cookie audience 隔离的 `cli-session` JWT（30 天），同样绑定管理员 ID 与 `authRevision`。`GET /api/cli-token` 仅服务已登录浏览器；`GET /cli-auth` 仅允许随机 `state`、S256 `challenge` 与 `127.0.0.1` / `localhost` 回环回调，回环地址只收到 60 秒有效的一次性授权码而非长效令牌。CLI 用本地 PKCE verifier `POST /api/cli-token` 兑换令牌，授权码哈希记入 D1 `cli_auth_codes` 防止重复兑换，因此浏览器历史、代理日志或 Referer 中的授权码不能单独换得令牌。网页退出会提升 `authRevision`，同时撤销浏览器与 CLI 会话。
+CLI（GitHub 模式）使用不透明令牌 `edgessh_cli_<43 位 base64url>`（32 字节随机数），D1 `cli_tokens` 仅保存其 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID 列表、`authRevision`、创建与到期时间（毫秒），不保存完整令牌，也不写入审计。`POST /api/cli-token` 仍只接受 PKCE 兑换：`GET /cli-auth` 仅允许随机 `state`、S256 `challenge` 与 `127.0.0.1` / `localhost` 回环回调，回环地址只收到 60 秒有效的一次性授权码而非长效令牌；授权码哈希记入 D1 `cli_auth_codes` 防止重复兑换，CLI 用本地 verifier 兑换后获得默认令牌（名称「CLI 登录」、30 天有效、全部主机与操作，可用 `--name` 命名），完整令牌只返回一次。`GET /api/cli-token` 不再签发令牌。
 
-会话是无服务端存储的签名 Cookie。退出清除当前浏览器 Cookie；若 Cookie 被窃取，单次退出不会远程吊销副本，它会在到期后失效。请保护浏览器和部署凭据。
+浏览器会话可在「安全与审计 → CLI 令牌」或 `GET/POST /api/cli-tokens`、`DELETE /api/cli-tokens/:id` 查看、创建、撤销令牌；这些管理接口和 `/api/auth/logout` 拒绝 CLI bearer 令牌（403），Cloudflare Access 模式直接返回 404。令牌名称限 1–80 字符，操作集合为 `read`/`connect`/`exec`/`sftp`/`manage`（本地转发使用 `connect`；非 `read` 操作自动包含 `read`；`manage` 仅允许配全部主机并覆盖所有操作），可选主机范围为非空且不重复的主机 UUID（最多 200 台），有效期独立设置为 1–365 天，每账号最多 50 个有效令牌（仅在创建时清理过期与旧 revision 行，无后台任务或 cron）。每个 Worker 请求入口最多做一次只读 D1 校验，不在 WebSocket 每帧查库；撤销直接删除 D1 行立即生效，网页退出提升 `authRevision` 同时作废该账号全部 CLI 令牌。非 `manage` 令牌按操作和主机范围限制 `/api/hosts`（列表 SQL 分块过滤且只解密允许主机）、`/api/ssh`、`/api/sftp`、`/api/sftp-download` 等路由。`POST /api/session` 对 CLI 令牌强制传入 `hostId` 与 `mode`（`connect`/`exec`/`sftp`/`forward`），Worker 校验操作与主机范围后把目标绑定（主机/端口/用户名与跳板机链摘要）和模式随票据发给 Durable Object，首个 `connect` 帧再断言模式与目标一致，防止用其他主机的票据绕过范围；浏览器登录与 Cloudflare Access 会话不受此绑定限制。
+
+Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建 CLI 令牌。浏览器 GitHub 会话仍是无服务端存储的签名 Cookie。退出清除当前浏览器 Cookie；若 Cookie 被窃取，单次退出不会远程吊销副本，它会在到期后失效。请保护浏览器和部署凭据。
 
 ## 数据加密
 

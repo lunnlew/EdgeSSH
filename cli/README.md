@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 与 0.24.0 沿用相同 `exec` 协议。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
+服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 至 0.25.0 沿用相同 `exec` 协议。CLI **0.25.0+** 改用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`）；旧 CLI 专属 JWT 不再接受，需成对升级 CLI 与服务端并重新登录或创建令牌。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -18,9 +18,9 @@ edgessh hosts
 
 这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。
 
-GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换 CLI 专属 JWT（独立签名用途，30 天有效，退出登录即随工作区 `authRevision` 一并撤销）。令牌保存在 CLI 配置（0600），不会打印到标准输出。非交互环境可在浏览器打开 `${origin}/api/cli-token` 获取令牌后执行 `edgessh login --url <site> --token <JWT>`，或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌。
+GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名）。服务端仅保存令牌的 SHA-256 摘要，完整令牌只在创建时返回一次并保存在 CLI 配置（0600），不会打印到标准输出。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机与操作（读取、终端/转发、命令执行、文件传输、管理）限制、独立设置 1–365 天有效期的令牌；`manage` 仅允许配合全部主机，每个账号最多 50 个有效令牌。非交互环境可把新令牌交给 `edgessh login --url <site> --token <TOKEN>` 或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌；Cloudflare Access 模式不使用 CLI 令牌。
 
-令牌到期时命令直接报错，用户重新执行 `edgessh login`。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
+令牌在每次 Worker 请求入口只做一次只读 D1 验证，不在 WebSocket 每帧查询、不新增后台任务或审计写入；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
 
 需要 HTTP(S) 环境代理时，使用 Node.js 24.5+，设置 `HTTPS_PROXY`（以及按需设置 `HTTP_PROXY`、`NO_PROXY`），再启用 `NODE_USE_ENV_PROXY=1`。也可从源码运行 `node --use-env-proxy cli/bin.mjs <命令>`；HTTP 和 WebSocket 均沿用 Node 全局代理，不会自行改变系统网络配置。只使用可信代理。
 
@@ -170,9 +170,9 @@ edgessh exec "内网 NAS" --jump-fingerprint 'SHA256:跳板机指纹' --fingerpr
 
 CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点、按 origin 隔离的登录令牌和主机/跳板机指纹，文件权限为 0600（Unix）。可用 `EDGESSH_CONFIG` 指定路径。
 
-`edgessh logout` 清除 CLI 站点、令牌和指纹配置，**不删除 cloudflared 的共享令牌缓存，也不撤销已签发的 Access 令牌**。GitHub 模式下要立即撤销 CLI 令牌，在网页执行退出登录（提升 `authRevision`，同时作废浏览器与 CLI 令牌）。
+`edgessh logout` 清除 CLI 站点、令牌和指纹配置，**不撤销服务端令牌，也不删除 cloudflared 的共享令牌缓存或撤销 Access 令牌**。GitHub 模式下撤销单个令牌到网页「安全与审计 → CLI 令牌」，撤销立即生效；要作废全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。
 
-自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式）注入有效 JWT；它们只在进程内使用。CLI 和网页进入同一个管理员工作区，拥有相同的远端权限。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
+自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式，使用不透明 CLI 令牌）注入令牌；它们只在进程内使用。CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，网页「安全与审计 → CLI 令牌」可创建受限令牌并在请求入口校验主机范围与模式（`connect`/`exec`/`sftp`/`forward`）；`manage` 允许管理工作区 API，且只能配全部主机，令牌管理接口本身仅限浏览器使用。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
 
 ## 资源消耗与连接释放
 
@@ -205,7 +205,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 在 Agent 项目指令中加入：
 
-> 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/get/put` 处理文件。先缩小输出范围，按需查询。认证失效时提示用户手动执行 `edgessh login --url <site>`。未知指纹（含跳板机指纹）交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access / CLI 令牌。修改和删除远端内容遵循用户当前授权范围。
+> 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/get/put` 处理文件。只访问当前 CLI 令牌允许的主机和操作。先缩小输出范围，按需查询。认证失效或权限不足时提示用户手动执行 `edgessh login --url <site>` 或更新令牌。未知指纹（含跳板机指纹）交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access / CLI 令牌。修改和删除远端内容遵循用户当前授权范围。
 
 CLI 本身不带 MCP Server，也不内置 AI。Agent 使用它已有的本地命令执行工具调用即可。
 
@@ -228,4 +228,4 @@ npx wrangler deploy --dry-run
 
 ## 发布 npm 包
 
-`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.23.0`）。
+`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.25.0`）。

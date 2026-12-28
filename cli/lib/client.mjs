@@ -167,7 +167,9 @@ export class Client {
     }
     if (response.status >= 300 && response.status < 400 || response.status === 401 || response.status === 403) {
       this.stepUpToken = null;
-      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+      const message = typeof result.error === 'string' && result.error
+        ? result.error : 'Login is required or expired; run edgessh login --url <site>';
+      throw cliError('auth', message);
     }
     if (!response.ok) throw cliError('remote', result.error || `HTTP ${response.status}`);
     return result;

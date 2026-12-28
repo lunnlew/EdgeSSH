@@ -71,24 +71,52 @@ export async function accessToken(origin, signal) {
   if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)) throw cliError('auth', 'Invalid Access token');
   return token;
 }
-function jwtToken(value, message) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value)) throw cliError('auth', message);
+const cliTokenPattern = /^edgessh_cli_[A-Za-z0-9_-]{43}$/;
+function cliTokenValue(value, message) {
+  if (typeof value !== 'string' || !cliTokenPattern.test(value)) throw cliError('auth', message);
   return value;
 }
+const HEALTH_TIMEOUT_MS = 15_000;
 export async function health(origin, signal) {
+  const timeout = AbortSignal.timeout(HEALTH_TIMEOUT_MS);
+  let response;
   try {
-    const response = await fetch(`${origin}/api/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]) });
-    if (!response.ok) return { authProvider: 'cloudflare' };
-    const value = await response.json();
-    return value && typeof value === 'object' ? value : { authProvider: 'cloudflare' };
-  } catch { return { authProvider: 'cloudflare' }; }
+    response = await fetch(`${origin}/api/health`, {
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw withErrorKind(signal.reason || error, 'remote');
+    if (timeout.aborted) throw cliError('remote', `Health check timed out: ${origin}/api/health`);
+    const detail = error instanceof Error ? error.message : String(error);
+    throw cliError('remote', `Unable to reach ${origin}/api/health: ${detail}`);
+  }
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    await response.body?.cancel().catch(() => {});
+    // Cloudflare Access 会把未认证的 /api/health 重定向到 Access 登录页（HTML 或 401/403）。
+    // 其他 HTML 响应（例如边缘 5xx 错误页）不能当作 Access 模式，否则会误调用 cloudflared。
+    if (response.redirected || response.status === 401 || response.status === 403) return { authProvider: 'cloudflare' };
+    throw cliError('remote', `Unexpected health response (HTTP ${response.status}): ${origin}/api/health`);
+  }
+  let value;
+  try {
+    value = await response.json();
+  } catch (error) {
+    throw withErrorKind(error, 'remote');
+  }
+  if (!response.ok) throw cliError('remote', `Health check failed (HTTP ${response.status}): ${origin}/api/health`);
+  const authProvider = value && typeof value === 'object' ? value.authProvider : undefined;
+  if (authProvider !== 'github' && authProvider !== 'cloudflare') {
+    throw cliError('remote', `Invalid auth provider in health response: ${origin}/api/health`);
+  }
+  return value;
 }
 export async function cliToken(origin) {
-  return jwtToken(process.env.EDGESSH_TOKEN || (await loadConfig()).tokens?.[origin], 'Run edgessh login --url <site> first');
+  return cliTokenValue(process.env.EDGESSH_TOKEN || (await loadConfig()).tokens?.[origin], 'Run edgessh login --url <site> first');
 }
 export async function saveToken(origin, token) {
   const config = await loadConfig();
-  await saveConfig({ ...config, origin, tokens: { ...config.tokens, [origin]: jwtToken(token, 'Invalid CLI token') } });
+  await saveConfig({ ...config, origin, tokens: { ...config.tokens, [origin]: cliTokenValue(token, 'Invalid CLI token') } });
 }
 export async function authFor(origin, signal) {
   const { authProvider } = await health(origin, signal);
@@ -97,7 +125,7 @@ export async function authFor(origin, signal) {
 }
 // GitHub OAuth 模式：在本机回环端口接收管理员浏览器授权下发的一次性授权码，
 // 再用本地 PKCE verifier 兑换 CLI 令牌；长效令牌不经过 URL 或第三方服务。
-export async function githubBrowserLogin(origin, signal, timeout = 300_000) {
+export async function githubBrowserLogin(origin, signal, timeout = 300_000, name) {
   const state = randomBytes(24).toString('base64url');
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -129,14 +157,14 @@ export async function githubBrowserLogin(origin, signal, timeout = 300_000) {
       });
       if (!exchanged.ok) throw cliError('auth', 'CLI 登录换取令牌失败，请在终端重新运行 edgessh login');
       const value = await exchanged.json();
-      finish(null, jwtToken(value?.token, 'CLI 登录未返回有效令牌'));
+      finish(null, cliTokenValue(value?.token, 'CLI 登录未返回有效令牌'));
     } catch (error) {
       finish(hasErrorKind(error) ? error : cliError('auth', 'CLI 登录换取令牌失败，请在终端重新运行 edgessh login'));
     }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const redirect = `http://127.0.0.1:${server.address().port}/callback`;
-  const authUrl = `${origin}/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${encodeURIComponent(state)}&challenge=${encodeURIComponent(challenge)}`;
+  const authUrl = `${origin}/cli-auth?redirect=${encodeURIComponent(redirect)}&state=${encodeURIComponent(state)}&challenge=${encodeURIComponent(challenge)}${name ? `&name=${encodeURIComponent(name)}` : ''}`;
   const finish = (error, token) => {
     if (settled) return;
     settled = true;
@@ -156,6 +184,6 @@ export async function githubBrowserLogin(origin, signal, timeout = 300_000) {
     child.once('error', () => {});
     child.unref();
   }
-  try { return jwtToken(await result, 'CLI 登录未返回有效令牌'); }
+  try { return cliTokenValue(await result, 'CLI 登录未返回有效令牌'); }
   finally { finish(cliError('auth', 'CLI 登录已取消或超时')); }
 }

@@ -8,8 +8,9 @@ import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { Client, messageError } from '../lib/client.mjs';
-import { siteOrigin } from '../lib/config.mjs';
+import { authFor, health, siteOrigin } from '../lib/config.mjs';
 
 async function server(handler, run) {
   const http = createServer(handler); http.listen(0, '127.0.0.1'); await once(http, 'listening');
@@ -17,6 +18,65 @@ async function server(handler, run) {
   finally { http.closeAllConnections(); await new Promise(resolve => http.close(resolve)); }
 }
 
+test('health distinguishes GitHub, Access interception, and network or server failures', async () => {
+  const signal = new AbortController().signal;
+  await server((request, response) => {
+    if (request.url === '/api/health') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"authProvider":"github"}');
+    }
+  }, async origin => {
+    assert.deepEqual(await health(origin, signal), { authProvider: 'github' });
+  });
+  await server((request, response) => {
+    if (request.url === '/api/health') {
+      response.writeHead(302, { location: '/cdn-cgi/access/login' });
+      response.end();
+    } else if (request.url === '/cdn-cgi/access/login') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end('<html>Access sign-in</html>');
+    }
+  }, async origin => {
+    assert.deepEqual(await health(origin, signal), { authProvider: 'cloudflare' });
+  });
+  await server((request, response) => {
+    if (request.url === '/api/health') {
+      response.writeHead(503, { 'content-type': 'application/json' });
+      response.end('{"error":"unavailable"}');
+    }
+  }, async origin => {
+    await assert.rejects(health(origin, signal), error => error.kind === 'remote' && /HTTP 503/.test(error.message));
+  });
+  await server((request, response) => {
+    if (request.url === '/api/health') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end('<html>edge error</html>');
+    }
+  }, async origin => {
+    await assert.rejects(health(origin, signal), error => error.kind === 'remote' && /Unexpected health response \(HTTP 200\)/.test(error.message));
+  });
+  await server((request, response) => {
+    if (request.url === '/api/health') request.socket.destroy();
+    else { response.writeHead(200); response.end(); }
+  }, async origin => {
+    await assert.rejects(health(origin, signal), error => error.kind === 'remote' && /Unable to reach .*\/api\/health/.test(error.message));
+    await assert.rejects(authFor(origin, signal), error => error.kind === 'remote' && /Unable to reach/.test(error.message));
+  });
+  await assert.rejects(authFor('http://127.0.0.1:1', signal), error => error.kind === 'remote' && /Unable to reach/.test(error.message));
+});
+test('import --dry-run is accepted by the CLI option parser', async () => {
+  const child = spawn(process.execPath, [
+    fileURLToPath(new URL('../bin.mjs', import.meta.url)),
+    '--url', 'http://127.0.0.1:1',
+    'import', '/nonexistent.edgessh', '--dry-run', '--passphrase-file', '/nonexistent-passphrase',
+  ], { env: { ...process.env, EDGESSH_CONFIG: join(tmpdir(), 'edgessh-missing-config.json') } });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 4);
+  assert.doesNotMatch(stderr, /Unknown option '--dry-run'/);
+  assert.match(stderr, /Unable to reach .*\/api\/health/);
+});
 test('only HTTPS origins and loopback development URLs are accepted', () => {
   assert.equal(siteOrigin('https://ssh.example.com'), 'https://ssh.example.com');
   assert.equal(siteOrigin('http://localhost:8787'), 'http://localhost:8787');
@@ -134,7 +194,21 @@ test('login invokes cloudflared, saves only origin, and never prints the token',
     const [code] = await once(child, 'close'); return { code, stdout, stderr };
   }
   try {
-    await server((_request, response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"provider":"cloudflare","account":{"id":"fixture"}}'); }, async origin => {
+    await server((request, response) => {
+      if (request.url === '/api/health') {
+        // Access 网关拦截健康检查并重定向到浏览器登录页。
+        response.writeHead(302, { location: '/cdn-cgi/access/login' });
+        response.end();
+        return;
+      }
+      if (request.url === '/cdn-cgi/access/login') {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end('<html>Access sign-in</html>');
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{"provider":"cloudflare","account":{"id":"fixture"}}');
+    }, async origin => {
       const login = await cli(origin, 'login'); assert.equal(login.code, 0, login.stderr);
       assert.ok(!login.stdout.includes(token)); assert.ok(!login.stderr.includes(token));
       const stored = await readFile(config, 'utf8'); assert.ok(!stored.includes(token)); assert.equal(JSON.parse(stored).origin, origin);

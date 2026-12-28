@@ -12,6 +12,7 @@ import { WebSocketServer } from 'ws';
 import { Client } from '../lib/client.mjs';
 import { connect } from '../lib/operations.mjs';
 
+const cliToken = 'edgessh_cli_' + 'A'.repeat(43);
 const jumpFingerprint = `SHA256:${'A'.repeat(43)}`;
 const targetFingerprint = `SHA256:${'B'.repeat(43)}`;
 const innerJumpFingerprint = `SHA256:${'D'.repeat(43)}`;
@@ -110,7 +111,7 @@ async function fixture(run, options = {}) {
 
 test('Bearer mode attaches Authorization header instead of Access cookies', async () => {
   await fixture(async ({ origin }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     let headers;
     const server = createServer((request, response) => {
       headers = request.headers;
@@ -122,7 +123,7 @@ test('Bearer mode attaches Authorization header instead of Access cookies', asyn
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     try {
       assert.deepEqual(await client.request('/api/hosts'), { ok: true });
-      assert.equal(headers.authorization, 'Bearer cli.jwt.token');
+      assert.equal(headers.authorization, `Bearer ${cliToken}`);
       assert.equal(headers.cookie, undefined);
       assert.equal(headers['cf-access-token'], undefined);
       assert.equal(headers.origin, origin);
@@ -137,11 +138,11 @@ test('Bearer mode attaches Authorization header instead of Access cookies', asyn
 
 test('ProxyJump host fetches jump credentials, confirms both host keys and pins them separately', async () => {
   await fixture(async ({ origin, seen, configPath }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
     try {
-      assert.deepEqual(seen.sessionRequest, { hostId: 'h1' });
+      assert.deepEqual(seen.sessionRequest, { hostId: 'h1', mode: 'exec' });
       assert.equal(seen.connect.host, '172.30.0.50');
       assert.equal(seen.connect.port, 2222);
       assert.equal(seen.connect.privateKey, 'target-key');
@@ -163,7 +164,7 @@ test('ProxyJump host fetches jump credentials, confirms both host keys and pins 
 
 test('connect sends exec limits, env, and stdin opt-in only for exec', async () => {
   await fixture(async ({ origin, seen }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     const channel = await connect(client, host, {
       timeout: 10, 'accept-new': true, 'max-output': 5_000_000, stdin: true, 'max-stdin': 6_000_000, env: { LANG: 'C.UTF-8' },
@@ -176,9 +177,23 @@ test('connect sends exec limits, env, and stdin opt-in only for exec', async () 
     } finally { channel.close(); client.close(); }
   });
 });
+test('connect requests explicit session modes for terminal and file transfer', async () => {
+  await fixture(async ({ origin, seen }) => {
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    try {
+      for (const [mode, expected] of [[undefined, 'connect'], ['sftp', 'sftp'], ['forward', 'forward']]) {
+        const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, mode);
+        channel.close();
+        assert.deepEqual(seen.sessionRequest, { hostId: 'h1', mode: expected });
+      }
+    } finally { client.close(); }
+  });
+});
+
 test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins each hop', async () => {
   await fixture(async ({ origin, seen, configPath }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
     try {
@@ -201,7 +216,7 @@ test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins 
 
 test('ProxyJump target can use local SSH agent while jumps keep saved credentials', async () => {
   await fixture(async ({ origin, seen, requests }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     const publicKey = Buffer.from('agent-public-key-blob').toString('base64');
     const agentIdentity = {
@@ -224,7 +239,7 @@ test('ProxyJump target can use local SSH agent while jumps keep saved credential
 
 test('non-interactive CLI operations reject keyboard-interactive prompts with actionable guidance', async () => {
   await fixture(async ({ origin }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     await assert.rejects(
       connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname'),
@@ -236,7 +251,7 @@ test('non-interactive CLI operations reject keyboard-interactive prompts with ac
 
 test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
   await fixture(async ({ origin }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     await assert.rejects(
       connect(client, host, { timeout: 10, 'jump-fingerprint': `SHA256:${'C'.repeat(43)}`, 'accept-new': true }, 'exec', 'hostname'),
@@ -248,7 +263,7 @@ test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
 
 test('CA-verified host certificates connect without accept-new and are not auto-pinned', async () => {
   await fixture(async ({ origin, seen, configPath }) => {
-    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
     const host = (await client.request('/api/hosts')).hosts[0];
     const channel = await connect(client, host, { timeout: 10 }, 'exec', 'hostname');
     try {
@@ -267,7 +282,7 @@ test('GitHub browser login exchanges a one-time code with a local PKCE verifier'
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-login-'));
   const configPath = join(directory, 'config.json');
   const code = 'code.jwt.token';
-  const token = 'cli.jwt.token';
+  const token = cliToken;
   let challenge = '';
   let exchanged = null;
   const server = createServer((request, response) => {
@@ -303,7 +318,7 @@ test('GitHub browser login exchanges a one-time code with a local PKCE verifier'
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../bin.mjs', import.meta.url)), '--url', origin, 'login'], {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../bin.mjs', import.meta.url)), '--url', origin, 'login', '--name', 'Agent CI'], {
     env: { ...process.env, EDGESSH_CONFIG: configPath },
   });
   let stdout = '', stderr = '';
@@ -323,6 +338,7 @@ test('GitHub browser login exchanges a one-time code with a local PKCE verifier'
     const authorization = new URL(authUrl);
     assert.equal(authorization.pathname, '/cli-auth');
     assert.ok(/^[A-Za-z0-9_-]{43}$/.test(authorization.searchParams.get('challenge')));
+    assert.equal(authorization.searchParams.get('name'), 'Agent CI');
     const callback = await fetch(authUrl);
     assert.equal(callback.status, 200);
     const [exitCode] = await once(child, 'close');
@@ -347,7 +363,7 @@ test('GitHub login --token persists the token and status reads it back', async (
     const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
     if (request.url === '/api/health') return json({ status: 'ok', authProvider: 'github' });
     if (request.url === '/api/auth/me') {
-      assert.equal(request.headers.authorization, 'Bearer cli.jwt.token');
+      assert.equal(request.headers.authorization, `Bearer ${cliToken}`);
       return json({ provider: 'github', account: { id: 'admin', username: 'lunnlew' } });
     }
     response.writeHead(404); response.end();
@@ -365,12 +381,12 @@ test('GitHub login --token persists the token and status reads it back', async (
     child.once('close', code => resolve({ code, stdout, stderr }));
   });
   try {
-    const login = await run('login', '--token', 'cli.jwt.token');
+    const login = await run('login', '--token', cliToken);
     assert.equal(login.code, 0, login.stderr);
     assert.equal(JSON.parse(login.stdout).provider, 'github');
-    assert.ok(!login.stdout.includes('cli.jwt.token'));
+    assert.ok(!login.stdout.includes(cliToken));
     const stored = JSON.parse(await readFile(configPath, 'utf8'));
-    assert.equal(stored.tokens[origin], 'cli.jwt.token');
+    assert.equal(stored.tokens[origin], cliToken);
     const status = await run('status');
     assert.equal(status.code, 0, status.stderr);
     assert.equal(JSON.parse(status.stdout).account.username, 'lunnlew');

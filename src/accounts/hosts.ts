@@ -7,6 +7,9 @@ import { hostMetadata, validate, systemInfo, connectionTrustSnapshot, type HostP
 import { readKeychainKey } from './keychain';
 import { requireStepUp } from './security';
 import { recordAudit } from './audit';
+import {
+  assertCliTokenAction, assertCliTokenConnection, cliTokenAllowsHost, type CliTokenContext,
+} from './cli-tokens';
 
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
 
@@ -20,14 +23,34 @@ async function refreshLocation(payload: HostPayload): Promise<void> {
   payload.locationCheckedAt = Date.now();
 }
 
-export async function hostsRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
+export async function hostsRoute(
+  request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext,
+): Promise<Response> {
   const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
+  if (cliToken && id && !cliTokenAllowsHost(cliToken, id)) throw new APIError('主机不存在。', 404);
   if (!id && request.method === 'GET') {
-    const rows = await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? ORDER BY updated_at DESC')
-      .bind(accountId).all<HostRow>();
-    const records = await Promise.all(rows.results.map(async (row) => ({
+    assertCliTokenAction(cliToken, 'read');
+    let rows: HostRow[];
+    const allowedHosts = cliToken?.hostIds ?? null;
+    if (allowedHosts) {
+      const results: HostRow[] = [];
+      // D1 单条语句绑定参数有限；主机范围最多 200 台，按小批次查询并只解密允许的主机。
+      for (let offset = 0; offset < allowedHosts.length; offset += 90) {
+        const chunk = allowedHosts.slice(offset, offset + 90);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const page = await env.DB.prepare(
+          `SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? AND id IN (${placeholders}) ORDER BY updated_at DESC`,
+        ).bind(accountId, ...chunk).all<HostRow>();
+        results.push(...page.results);
+      }
+      rows = results.sort((a, b) => b.updated_at - a.updated_at);
+    } else {
+      rows = (await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? ORDER BY updated_at DESC')
+        .bind(accountId).all<HostRow>()).results;
+    }
+    const records = await Promise.all(rows.map(async (row) => ({
       row, payload: await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id),
     })));
     const retryBefore = Date.now() - LOCATION_RETRY_MS;
@@ -52,6 +75,7 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     if (!row) throw new APIError('主机不存在。', 404);
     previousRow = row;
     if (request.method === 'DELETE' && !action) {
+      assertCliTokenAction(cliToken, 'manage');
       await requireStepUp(request, env, accountId);
       await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
       await recordAudit(env, accountId, 'host.delete', 'host', id);
@@ -59,17 +83,20 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
     }
     previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
     if (!action && request.method === 'GET') {
+      assertCliTokenAction(cliToken, 'read');
       // 新标签页 /connect/:hostId 直达只需解密目标主机，避免拉取并解密整个主机列表，
       // 也不触发列表上的位置回填与在线状态探测。
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'credentials' && request.method === 'POST') {
+      assertCliTokenConnection(cliToken);
       await requireStepUp(request, env, accountId);
       await recordAudit(env, accountId, 'host.credentials.read', 'host', id);
       return json({ password: previous.password, privateKey: previous.privateKey, certificate: previous.certificate,
         keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
     if (action === 'jump-credentials' && request.method === 'POST') {
+      assertCliTokenConnection(cliToken);
       await requireStepUp(request, env, accountId);
       const hopParam = new URL(request.url).searchParams.get('hop');
       let jump = previous.jump;
@@ -84,6 +111,7 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
         : {});
     }
     if (action === 'location' && request.method === 'POST') {
+      assertCliTokenAction(cliToken, 'manage');
       await refreshLocation(previous);
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
       const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
@@ -92,6 +120,7 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'system' && request.method === 'POST') {
+      assertCliTokenAction(cliToken, 'manage');
       previous.system = systemInfo(await readJSON(request));
       const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
       const result = await env.DB.prepare('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
@@ -100,10 +129,12 @@ export async function hostsRoute(request: Request, env: Env, accountId: string, 
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'status' && request.method === 'GET') {
+      assertCliTokenAction(cliToken, 'read');
       return json(await probeHostTarget(env, hostProbeTarget(previous)));
     }
   }
   if (action || (id ? request.method !== 'PUT' : request.method !== 'POST')) throw new APIError('不支持此请求方法。', 405);
+  assertCliTokenAction(cliToken, 'manage');
   const payload = validate(await readJSON(request), previous);
   // 修改既有主机的目标、身份、凭据、指纹、主机 CA 或跳板机链可能让 Worker 把已保存凭据发往新目标，
   // 与读取凭据同属敏感操作，启用二次验证后必须携带短期令牌；只改名称/分组等展示字段不拦截。

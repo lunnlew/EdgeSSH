@@ -32,6 +32,7 @@ export class HomePage {
   private rotation: 'initial' | 'paused' | 'resumed' | 'forced' = 'initial';
   private get paused(): boolean { return this.rotation === 'paused'; }
   private authenticated = false;
+  private authProvider = 'github';
   private readonly editor: HostEditorHandle;
   private backup: BackupDialog | null = null;
   private backupLoading: Promise<BackupDialog> | null = null;
@@ -155,6 +156,7 @@ export class HomePage {
 
   setAccount(account: { username: string }, provider: string): void {
     this.authenticated = true;
+    this.authProvider = provider;
     this.get('#account-label').textContent = account.username;
     this.get('.account-avatar').textContent = account.username.slice(0, 1).toUpperCase();
     this.get('#auth-provider-label').textContent = provider === 'github' ? 'GitHub' : 'Access';
@@ -265,6 +267,7 @@ export class HomePage {
     this.alerts.reset();
     if (this.securityDialog?.open) this.securityDialog.close();
     this.authenticated = false;
+    this.authProvider = 'github';
     this.get('#account-label').textContent = '未登录';
     const action = this.get<HTMLAnchorElement>('#account-action');
     action.href = '/auth/login'; action.textContent = '登录'; action.title = '管理员登录';
@@ -348,6 +351,9 @@ export class HomePage {
       if (targetType === 'host') return this.hosts.find((host) => host.id === targetId)?.name ?? null;
       if (targetType === 'keychain') return keychain.keys.find((key) => key.id === targetId)?.name ?? null;
       return null;
+    }, {
+      provider: () => this.authProvider,
+      hosts: () => this.hosts.map((host) => ({ id: host.id, name: host.name })),
     });
     this.root.append(dialog.root);
     this.securityDialog = dialog;

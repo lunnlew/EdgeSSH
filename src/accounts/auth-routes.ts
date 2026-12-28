@@ -1,7 +1,7 @@
 import type { Env } from '../types.ts';
 import { authProvider } from './auth-provider.ts';
-import { githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenExchange, cliTokenResponse } from './github-auth.ts';
-import { json } from './http.ts';
+import { githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenExchange } from './github-auth.ts';
+import { APIError, json } from './http.ts';
 import { currentAccount } from './auth.ts';
 import { revokeWorkspaceSessions, workspaceState } from './workspace.ts';
 import { recordAudit } from './audit.ts';
@@ -12,7 +12,8 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
   const provider = authProvider(env);
   if (path === '/api/auth/logout') {
     if (request.method !== 'POST') return json({ error: '请使用 POST 退出登录。' }, 405);
-    await currentAccount(request, env);
+    const account = await currentAccount(request, env);
+    if (account.cliToken) throw new APIError('CLI 令牌不能退出浏览器会话。', 403);
     const workspace = await workspaceState(env);
     await revokeWorkspaceSessions(env, workspace);
     await recordAudit(env, workspace.accountId, 'auth.logout', 'auth', provider);
@@ -20,10 +21,9 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
   }
   if (path === '/api/cli-token') {
     if (provider !== 'github') return json({ error: '当前未启用 GitHub 登录。' }, 404);
-    // POST 用一次性授权码与 PKCE verifier 换取 CLI 令牌；GET 由已登录浏览器直接签发。
-    if (request.method === 'POST') return await cliTokenExchange(request, env);
-    if (request.method !== 'GET') return json({ error: 'Method not allowed' }, 405);
-    return await cliTokenResponse(request, env);
+    // 只能用一次性授权码与 PKCE verifier 兑换 CLI 令牌；令牌创建与撤销由浏览器管理界面负责。
+    if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    return await cliTokenExchange(request, env);
   }
   if (request.method !== 'GET') return json({ error: 'Method not allowed' }, 405);
   if (provider === 'github') {

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { gitHostSelector, validateGitRemoteCommand } from '../lib/operations.mjs';
 
+const cliToken = 'edgessh_cli_' + 'B'.repeat(43);
 const bin = fileURLToPath(new URL('../bin.mjs', import.meta.url));
 
 test('gitHostSelector derives a saved-host selector and validateGitRemoteCommand allows only pack commands', () => {
@@ -54,6 +55,12 @@ test('git-ssh argument validation happens before login and rejects unsafe or inc
     assert.equal(result.status, 2); assert.match(result.stderr, /--max-output must be/);
     result = run(['git-ssh', '--host', '', 'git@host', "git-upload-pack 'repo.git'"]);
     assert.equal(result.status, 2); assert.match(result.stderr, /--host requires/);
+    result = run(['hosts', '--name', 'CI']);
+    assert.equal(result.status, 2); assert.match(result.stderr, /--name is only valid with login/);
+    result = run(['login', '--name', 'CI', '--token', cliToken]);
+    assert.equal(result.status, 2); assert.match(result.stderr, /--name cannot be used with --token/);
+    result = run(['login', '--name', '   ']);
+    assert.equal(result.status, 2); assert.match(result.stderr, /--name must be/);
     result = run(['git-ssh', '--host', 'prod', '--max-output', '1048576', '--max-stdin', '1048576', '--timeout', '30', 'git@host', "git-upload-pack 'repo.git'"]);
     assert.equal(result.status, 3); assert.match(result.stderr, /Run edgessh login/);
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -112,7 +119,7 @@ test('git-ssh streams raw binary stdin/stdout/stderr through bounded exec and pr
   });
   listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
   const origin = `http://127.0.0.1:${listener.address().port}`;
-  await writeFile(configPath, JSON.stringify({ origin, tokens: { [origin]: 'cli.jwt.token' }, knownHosts: {} }), { mode: 0o600 });
+  await writeFile(configPath, JSON.stringify({ origin, tokens: { [origin]: cliToken }, knownHosts: {} }), { mode: 0o600 });
   const env = { ...process.env, EDGESSH_CONFIG: configPath };
   delete env.EDGESSH_TOKEN;
   delete env.EDGESSH_ACCESS_TOKEN;
@@ -137,7 +144,7 @@ test('git-ssh streams raw binary stdin/stdout/stderr through bounded exec and pr
     assert.equal(seen.connect.maxOutputBytes, 64 * 1024 * 1024);
     assert.equal(seen.connect.maxStdinBytes, 64 * 1024 * 1024);
     assert.equal(seen.connect.timeoutMs, 600_000);
-    assert.deepEqual(seen.sessionRequest, { hostId: 'h1' });
+    assert.deepEqual(seen.sessionRequest, { hostId: 'h1', mode: 'exec' });
   } finally {
     for (const socket of wss.clients) socket.terminate();
     await new Promise(resolve => wss.close(resolve));

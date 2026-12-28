@@ -55,7 +55,7 @@
 
 ## CLI / Agent 调用
 
-本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，支持直连公网、Cloudflare Mesh 与多跳 ProxyJump（最多 4 跳）主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权签发 CLI 令牌，`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
+本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，支持直连公网、Cloudflare Mesh 与多跳 ProxyJump（最多 4 跳）主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权创建命名、可按主机/操作限制、独立有效期且可撤销的不透明 CLI 令牌（CLI 0.25.0+），`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
 
 ```sh
 npm --prefix cli ci
@@ -615,7 +615,7 @@ Random Encryption Key
 | 断点续传与自动重试 | ✅ 网页上传与 CLI `get/put` 中断后按已确认偏移自动续传；CLI `get/put` 默认重试 3 次（`--retries`）；网页下载由浏览器原生流直接保存，断线后需重新发起 |
 | 目录递归传输（网页） | ✅ 网页文件管理器上传目录、目录由服务端流式打包为 ZIP 下载；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
 | 加密备份/恢复 | ✅ CLI `export/import <file>` 与网页端「备份 / 恢复」格式互通；本地 scrypt + AES-256-GCM 加密全部主机凭据/跳板凭据/密钥链私钥；网页端口令不发给服务端、可仅校验，CLI 支持 `--dry-run`；非事务、最多 200 主机/100 密钥链/32 MiB |
-| 安全与审计 | ✅ 可选 TOTP（RFC 6238，6 位/30 秒）二次验证：查看主机/跳板机凭据、导出私钥、删除主机或密钥、修改主机连接目标/凭据/信任配置时要求动态验证码（每个验证码仅能成功使用一次），通过后 5 分钟内免重复输入；连续 5 次错误锁定 5 分钟；Cloudflare 模式固定校验部署的管理员邮箱；每账号保留最近 200 条敏感操作审计（仅操作/目标/时间，不含凭据、命令或 IP） |
+| 安全与审计 | ✅ 可选 TOTP（RFC 6238，6 位/30 秒）二次验证：查看主机/跳板机凭据、导出私钥、删除主机或密钥、修改主机连接目标/凭据/信任配置时要求动态验证码（每个验证码仅能成功使用一次），通过后 5 分钟内免重复输入；连续 5 次错误锁定 5 分钟；CLI 令牌（GitHub 模式）命名、按主机/操作限制、1–365 天独立有效期、可随时撤销，单账号最多 50 个，入口一次只读 D1 校验；Cloudflare 模式固定校验部署的管理员邮箱；每账号保留最近 200 条敏感操作审计（仅操作/目标/时间，不含凭据、命令或 IP） |
 | 主机新标签页打开 | ✅ 主机行链接使用 `?hostId=<ID>` 在新标签页进独立会话；只含主机 ID，自动清理地址栏参数，主机不存在时只提示 |
 | Recursive Delete | ✅ 网页文件管理器确认后递归删除，单次最多 10,000 项 / 64 层，不跟随符号链接 |
 | Process Monitor | ✅ |

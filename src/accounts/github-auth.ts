@@ -6,6 +6,10 @@ import { authProvider } from './auth-provider.ts';
 import { workspaceState } from './workspace.ts';
 import { encryptionKeyBytes } from './crypto.ts';
 import { recordAudit } from './audit.ts';
+import {
+  CLI_TOKEN_ACTIONS, CLI_TOKEN_DEFAULT_DAYS, createCliToken, normalizeCliTokenName, verifyCliToken,
+  type CliTokenContext,
+} from './cli-tokens.ts';
 
 const sessionCookie = '__Host-edgessh-session';
 const flowCookie = '__Host-edgessh-oauth';
@@ -139,20 +143,17 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
   return response;
 }
 
-export async function githubAccount(request: Request, env: Env, authRevision: number): Promise<{ username: string }> {
+export async function githubAccount(
+  request: Request, env: Env, authRevision: number, accountId: string,
+): Promise<{ username: string; cliToken?: CliTokenContext }> {
   const settings = config(env);
   const authorization = request.headers.get('Authorization');
   if (authorization) {
-    const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(authorization);
-    if (!match) throw new APIError('CLI 登录凭据无效，请重新运行 edgessh login。', 401);
-    try {
-      const payload = await verify(settings, 'cli-session', match[1]);
-      if (payload.sub !== settings.GH_ADMIN_ID || typeof payload.username !== 'string'
-        || payload.revision !== authRevision) throw new Error('Invalid identity');
-      return { username: payload.username };
-    } catch {
-      throw new APIError('CLI 登录已过期，请重新运行 edgessh login。', 401);
-    }
+    const match = /^Bearer (edgessh_cli_[A-Za-z0-9_-]{43})$/.exec(authorization);
+    if (!match) throw new APIError('CLI 令牌无效、已过期或已撤销，请重新运行 edgessh login。', 401);
+    const verified = await verifyCliToken(env, accountId, authRevision, match[1]);
+    if (!verified) throw new APIError('CLI 令牌无效、已过期或已撤销，请重新运行 edgessh login。', 401);
+    return { username: verified.username, cliToken: verified.token };
   }
   const token = cookie(request, sessionCookie);
   if (!token) throw new APIError('请先使用 GitHub 登录。', 401);
@@ -166,20 +167,6 @@ export async function githubAccount(request: Request, env: Env, authRevision: nu
   }
 }
 
-// 已登录的管理员可签发独立的 CLI 令牌；退出登录会提升 authRevision，同时作废浏览器与 CLI 令牌。
-export async function cliTokenResponse(request: Request, env: Env): Promise<Response> {
-  const settings = config(env);
-  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
-  if (new URL(request.url).origin !== settings.APP_ORIGIN) throw new APIError('请从配置的正式入口登录。', 400);
-  const workspace = await workspaceState(env);
-  const identity = await githubAccount(request, env, workspace.authRevision);
-  const token = await sign(settings, 'cli-session', {
-    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision,
-  }, sessionSeconds);
-  await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
-  return json({ token, username: identity.username, expiresIn: sessionSeconds });
-}
-
 // 浏览器授权页：只允许把短时一次性 CLI 授权码回传到本机回环回调地址，避免开放重定向。
 export async function cliAuthPage(request: Request, env: Env): Promise<Response> {
   const settings = config(env);
@@ -187,19 +174,24 @@ export async function cliAuthPage(request: Request, env: Env): Promise<Response>
   const url = new URL(request.url);
   if (url.origin !== settings.APP_ORIGIN) throw new APIError('请从配置的正式入口登录。', 400);
   const workspace = await workspaceState(env);
-  const identity = await githubAccount(request, env, workspace.authRevision);
+  const identity = await githubAccount(request, env, workspace.authRevision, workspace.accountId);
   const redirect = url.searchParams.get('redirect') ?? '';
   const state = url.searchParams.get('state') ?? '';
   const challenge = url.searchParams.get('challenge') ?? '';
   const match = /^http:\/\/(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})\/callback$/.exec(redirect);
+  let tokenName = 'CLI 登录';
+  if (url.searchParams.has('name')) {
+    try { tokenName = normalizeCliTokenName(url.searchParams.get('name')); } catch { tokenName = ''; }
+  }
   if (!match || Number(match[1]) > 65535 || !/^[A-Za-z0-9_-]{16,128}$/.test(state)
-    || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
+    || !/^[A-Za-z0-9_-]{43}$/.test(challenge) || !tokenName) {
     return secureResponse(new Response('<h1>CLI 授权链接无效</h1><p>请在终端重新运行 edgessh login 获取新链接。</p>', {
       status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
     }));
   }
   const code = await sign(settings, 'cli-code', {
     sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision, challenge,
+    name: tokenName,
   }, cliCodeSeconds);
   const target = new URL(redirect);
   target.searchParams.set('state', state);
@@ -242,11 +234,17 @@ export async function cliTokenExchange(request: Request, env: Env): Promise<Resp
     'INSERT OR IGNORE INTO cli_auth_codes (code_hash, account_id, expires_at) VALUES (?, ?, ?)',
   ).bind(codeHash, workspace.accountId, now + cliCodeSeconds).run();
   if (stored.meta.changes !== 1) throw new APIError('CLI 授权码已使用，请重新运行 edgessh login。', 401);
-  const token = await sign(settings, 'cli-session', {
-    sub: String(settings.GH_ADMIN_ID), username: payload.username, revision: workspace.authRevision,
-  }, sessionSeconds);
+  let name = 'CLI 登录';
+  if (payload.name !== undefined) {
+    try { name = normalizeCliTokenName(payload.name); }
+    catch { throw new APIError('CLI 授权已失效，请重新运行 edgessh login。', 401); }
+  }
+  const created = await createCliToken(env, {
+    accountId: workspace.accountId, username: payload.username, authRevision: workspace.authRevision,
+    name, actions: [...CLI_TOKEN_ACTIONS], hostIds: null, expiresInDays: CLI_TOKEN_DEFAULT_DAYS,
+  });
   await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
-  return json({ token, username: payload.username, expiresIn: sessionSeconds });
+  return json({ token: created.token, username: payload.username, expiresIn: CLI_TOKEN_DEFAULT_DAYS * 24 * 60 * 60 });
 }
 
 export function clearGithubCookies(response: Response): Response {

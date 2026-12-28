@@ -178,3 +178,26 @@ export const disableSecurityOtp = (code: string): Promise<SecurityOtpStatus> => 
 
 export interface AuditEntry { id: string; action: string; targetType: string; targetId: string | null; createdAt: number }
 export const listAudit = (): Promise<{ entries: AuditEntry[]; limit: number }> => api('/api/audit');
+
+export type CliTokenAction = 'read' | 'connect' | 'exec' | 'sftp' | 'manage';
+export interface CliToken {
+  id: string;
+  name: string;
+  actions: CliTokenAction[];
+  hostIds: string[] | null;
+  expiresAt: number;
+  createdAt: number;
+}
+export interface CliTokenCreated extends CliToken { token: string }
+export interface CreateCliTokenInput {
+  name: string;
+  actions: CliTokenAction[];
+  hostIds: string[] | null;
+  expiresInDays: number;
+}
+export const listCliTokens = async (): Promise<CliToken[]> =>
+  (await api<{ tokens: CliToken[] }>('/api/cli-tokens')).tokens;
+export const createCliToken = (input: CreateCliTokenInput): Promise<CliTokenCreated> =>
+  api('/api/cli-tokens', 'POST', input);
+export const revokeCliToken = (id: string): Promise<{ ok: boolean }> =>
+  api(`/api/cli-tokens/${encodeURIComponent(id)}`, 'DELETE');
