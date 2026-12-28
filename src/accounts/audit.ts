@@ -5,6 +5,7 @@ export const AUDIT_LIMIT = 200;
 export const AUDIT_ACTIONS = [
   'auth.login',
   'auth.logout',
+  'auth.session_revoke',
   'host.create',
   'host.update',
   'host.delete',
@@ -17,6 +18,8 @@ export const AUDIT_ACTIONS = [
   'session.create',
   'security.otp.enable',
   'security.otp.disable',
+  'cli_token.create',
+  'cli_token.revoke',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];
 

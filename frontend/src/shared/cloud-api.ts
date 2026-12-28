@@ -187,6 +187,7 @@ export interface CliToken {
   hostIds: string[] | null;
   expiresAt: number;
   createdAt: number;
+  lastUsedAt: number | null;
 }
 export interface CliTokenCreated extends CliToken { token: string }
 export interface CreateCliTokenInput {
@@ -201,3 +202,5 @@ export const createCliToken = (input: CreateCliTokenInput): Promise<CliTokenCrea
   api('/api/cli-tokens', 'POST', input);
 export const revokeCliToken = (id: string): Promise<{ ok: boolean }> =>
   api(`/api/cli-tokens/${encodeURIComponent(id)}`, 'DELETE');
+export const revokeCurrentSession = (): Promise<{ ok: boolean; redirect?: string }> =>
+  api('/api/auth/session', 'DELETE');

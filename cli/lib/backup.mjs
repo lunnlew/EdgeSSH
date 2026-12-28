@@ -362,6 +362,45 @@ export async function createBackup(client, file, passphrase, options = {}) {
   return { file: filePath, hosts: hosts.length, keychain: keychain.length, createdAt };
 }
 
+export const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
+
+function collectHostKeychainIds(host) {
+  const ids = new Set();
+  for (let hop = host; hop; hop = hop.jump) {
+    if (typeof hop.keychainId === 'string' && hop.keychainId) ids.add(hop.keychainId);
+  }
+  return ids;
+}
+
+function uniqueImportedName(base, taken) {
+  for (let attempt = 1; attempt < 10000; attempt++) {
+    const suffix = attempt === 1 ? ' (imported)' : ` (imported ${attempt})`;
+    const name = `${base.slice(0, Math.max(1, 80 - suffix.length))}${suffix}`;
+    if (!taken.has(name)) return name;
+  }
+  throw new Error(`Unable to allocate a unique host name for ${base}`);
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function hostResultsSummary(results) {
+  return {
+    created: results.filter((entry) => entry.item === 'host' && entry.action === 'created').length,
+    overwritten: results.filter((entry) => entry.item === 'host' && entry.action === 'overwritten').length,
+    renamed: results.filter((entry) => entry.item === 'host' && entry.action === 'renamed').length,
+    skipped: results.filter((entry) => entry.item === 'host' && entry.action === 'skipped').length,
+    failed: results.filter((entry) => entry.item === 'host' && entry.action === 'failed').length,
+  };
+}
+
+/**
+ * 恢复备份。默认 onConflict=create 保持原有行为（总是新建密钥与主机、不覆盖）。
+ * 其他策略按主机名匹配目标工作区已有主机：skip 跳过、overwrite 用 PUT 更新该主机的完整配置
+ * （旧密钥链条目保留不删除）、rename 自动追加 "(imported)" 后缀。导入不是事务：逐项执行并记录结果，
+ * 单项失败不会中止其余项目（认证/网络等读取阶段错误仍直接抛出）。
+ */
 export async function restoreBackup(client, file, passphrase, options = {}) {
   validatePassphrase(passphrase);
   if (typeof file !== 'string' || file.length === 0 || file.includes('\0')) throw new Error('Invalid backup file path');
@@ -371,17 +410,114 @@ export async function restoreBackup(client, file, passphrase, options = {}) {
   if (info.size > MAX_BACKUP_BYTES) throw new Error('Backup file is too large');
   const text = await readFile(filePath, 'utf8');
   const data = decryptBackupText(text, passphrase);
-  const summary = { file: filePath, dryRun: options.dryRun === true, hosts: data.hosts.length, keychain: data.keychain.length };
+  const onConflict = options.onConflict ?? 'create';
+  if (!IMPORT_CONFLICT_STRATEGIES.includes(onConflict)) {
+    throw new Error(`Invalid --on-conflict strategy: ${onConflict}`);
+  }
+  const summary = {
+    file: filePath, dryRun: options.dryRun === true, hosts: data.hosts.length, keychain: data.keychain.length, onConflict,
+  };
   if (options.dryRun === true) return summary;
+
+  // 非默认策略需要读取已有主机列表来做同名校验；只在真正导入（非 dry-run）时调用 API。
+  const existingByName = new Map();
+  if (onConflict !== 'create') {
+    const response = await client.request('/api/hosts');
+    if (!isRecord(response) || !Array.isArray(response.hosts)) throw new Error('Invalid hosts response');
+    for (const host of response.hosts) {
+      if (isRecord(host) && typeof host.id === 'string' && typeof host.name === 'string' && !existingByName.has(host.name)) {
+        existingByName.set(host.name, host.id);
+      }
+    }
+  }
+  const takenNames = new Set(existingByName.keys());
+  const hostPlans = data.hosts.map((host) => {
+    const existingId = existingByName.get(host.name);
+    if (onConflict === 'create') {
+      takenNames.add(host.name);
+      return { host, action: 'create', name: host.name };
+    }
+    if (onConflict === 'rename') {
+      if (!takenNames.has(host.name)) {
+        takenNames.add(host.name);
+        return { host, action: 'create', name: host.name };
+      }
+      const name = uniqueImportedName(host.name, takenNames);
+      takenNames.add(name);
+      return { host, action: 'rename', name, originalName: host.name };
+    }
+    if (!existingId) {
+      takenNames.add(host.name);
+      return { host, action: 'create', name: host.name };
+    }
+    if (onConflict === 'skip') return { host, action: 'skip', name: host.name, existingId };
+    return { host, action: 'overwrite', name: host.name, existingId };
+  });
+
+  // skip 模式下仅导入仍然需要的主机所引用的密钥链条目；其他模式保持原有行为（全部重建）。
+  const neededKeychainIds = new Set();
+  if (onConflict === 'skip') {
+    for (const plan of hostPlans) {
+      if (plan.action === 'skip') continue;
+      for (const id of collectHostKeychainIds(plan.host)) neededKeychainIds.add(id);
+    }
+  }
+  const results = [];
+  let failed = 0;
   const keyMapping = new Map();
   for (const entry of data.keychain) {
-    const response = await client.request('/api/keychain', entry.payload);
-    if (!isRecord(response) || !isRecord(response.key) || typeof response.key.id !== 'string') throw new Error('Invalid keychain import response');
-    keyMapping.set(entry.id, response.key.id);
+    if (onConflict === 'skip' && !neededKeychainIds.has(entry.id)) {
+      results.push({ item: 'keychain', name: entry.payload.name, action: 'skipped' });
+      continue;
+    }
+    try {
+      const response = await client.request('/api/keychain', entry.payload);
+      if (!isRecord(response) || !isRecord(response.key) || typeof response.key.id !== 'string') throw new Error('Invalid keychain import response');
+      keyMapping.set(entry.id, response.key.id);
+      results.push({ item: 'keychain', name: entry.payload.name, action: 'created', id: response.key.id });
+    } catch (error) {
+      failed++;
+      results.push({ item: 'keychain', name: entry.payload.name, action: 'failed', error: errorText(error), ...(error?.kind ? { errorKind: error.kind } : {}) });
+    }
   }
-  for (const host of data.hosts) {
-    const mapped = remapKeychainReferences(host, keyMapping);
-    await client.request('/api/hosts', mapped);
+  for (const plan of hostPlans) {
+    if (plan.action === 'skip') {
+      results.push({ item: 'host', name: plan.host.name, action: 'skipped', ...(plan.existingId ? { id: plan.existingId } : {}) });
+      continue;
+    }
+    let mapped;
+    try {
+      mapped = remapKeychainReferences(plan.host, keyMapping);
+    } catch (error) {
+      failed++;
+      results.push({ item: 'host', name: plan.host.name, action: 'failed', error: errorText(error) });
+      continue;
+    }
+    const payload = { ...mapped, name: plan.name };
+    try {
+      if (plan.action === 'overwrite') {
+        await client.request(`/api/hosts/${plan.existingId}`, payload);
+        results.push({ item: 'host', name: plan.name, action: 'overwritten', id: plan.existingId });
+      } else {
+        const response = await client.request('/api/hosts', payload);
+        const id = isRecord(response) && isRecord(response.host) && typeof response.host.id === 'string' ? response.host.id : undefined;
+        results.push({
+          item: 'host', name: plan.name,
+          action: plan.action === 'rename' ? 'renamed' : 'created',
+          ...(plan.action === 'rename' ? { originalName: plan.originalName } : {}),
+          ...(id ? { id } : {}),
+        });
+      }
+    } catch (error) {
+      failed++;
+      results.push({ item: 'host', name: plan.name, action: 'failed', error: errorText(error), ...(error?.kind ? { errorKind: error.kind } : {}) });
+    }
   }
-  return summary;
+  return {
+    ...summary,
+    ok: failed === 0,
+    failed,
+    counts: hostResultsSummary(results),
+    results,
+  };
 }

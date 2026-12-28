@@ -151,6 +151,7 @@ Token 只选择实际部署账户。默认需要 Account Settings Read 来自动
 - state 与当前浏览器绑定，PKCE 使用 S256，临时 Cookie 有效期 10 分钟。
 - 正式 Cookie 与签名令牌有效期均为 **30 天**，使用 Secure、HttpOnly、SameSite=Lax。
 - 退出会撤销本实例已有管理员会话并清除本浏览器 Cookie，不退出 GitHub 网站账号；同时提升 `authRevision`，该账号全部 CLI 令牌立即失效。`edgessh logout` 只清理本地配置，不撤销服务端令牌。
+- 浏览器会话 Cookie 携带唯一 `jti`。在网页「安全与审计 → 当前会话」点击「退出此设备」或调用 `DELETE /api/auth/session` 只吊销当前浏览器的登录会话并清除本机 Cookie，不提升 `authRevision`，其他设备与 CLI 令牌保持有效；接口仍需已认证且受同源/Origin 校验保护，CLI 令牌不能调用。被吊销的 `jti` 写入 D1 `revoked_sessions` 直到该 Cookie 到期，校验与 `workspace_state` 合并为同一次 D1 查询且不缓存，下一次请求立即生效（不会主动断开已建立的 SSH/WebSocket 会话）。升级前签发、不带 `jti` 的旧 Cookie 继续受 `authRevision` 约束，但不能单独吊销，无法使用该接口（返回 409），重新登录后即可使用；Cloudflare Access 模式由网关管理会话，只支持退出登录。
 - GitHub access token 只用于当前身份验证，不写数据库、Cookie 或日志。
 - 更新 OAuth Client Secret 后，在 Actions 更新 `GH_CLIENT_SECRET` 并重跑 Deploy；不要更换 `ENCRYPTION_KEY`。
 - **CLI 登录（CLI 0.25.0+）**：`edgessh login` 识别 GitHub 模式后打开 `${origin}/cli-auth`，经本机 `127.0.0.1`/`localhost` 回环回调下发 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 兑换不透明 CLI 令牌（默认 30 天、全部主机与操作，可用 `--name` 命名）。服务端仅保存 SHA-256 摘要；也可在网页「安全与审计 → CLI 令牌」创建命名、可按主机/操作限制、独立 1–365 天有效期的令牌，每账号最多 50 个有效令牌，撤销立即生效。旧版 CLI 0.24.0 及更早的签名 JWT 不再接受；`GET /api/cli-token` 不再签发令牌，管理接口拒绝 CLI bearer 令牌。

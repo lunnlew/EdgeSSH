@@ -1,4 +1,5 @@
 import { api } from '../../shared/cloud-api';
+import { applyLanguageAttributes } from '../../app/language';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { HostStatusController, HOST_STATUS_POLL_MS } from '../hosts/status';
 import type { HostGlobe } from './globe';
@@ -356,6 +357,7 @@ export class HomePage {
       hosts: () => this.hosts.map((host) => ({ id: host.id, name: host.name })),
     });
     this.root.append(dialog.root);
+    applyLanguageAttributes();
     this.securityDialog = dialog;
     return dialog;
   }

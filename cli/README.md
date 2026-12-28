@@ -20,7 +20,7 @@ Cloudflare Access 模式下，`login` 调用 `cloudflared access login`，自动
 
 GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名）。服务端仅保存令牌的 SHA-256 摘要，完整令牌只在创建时返回一次并保存在 CLI 配置（0600），不会打印到标准输出。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机与操作（读取、终端/转发、命令执行、文件传输、管理）限制、独立设置 1–365 天有效期的令牌；`manage` 仅允许配合全部主机，每个账号最多 50 个有效令牌。非交互环境可把新令牌交给 `edgessh login --url <site> --token <TOKEN>` 或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌；Cloudflare Access 模式不使用 CLI 令牌。
 
-令牌在每次 Worker 请求入口只做一次只读 D1 验证，不在 WebSocket 每帧查询、不新增后台任务或审计写入；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
+令牌在每次 Worker 请求入口只做一次 D1 验证，不在 WebSocket 每帧查询，验证成功时最后使用时间最多每 60 秒条件更新一次；网页创建/撤销令牌写入审计（仅令牌 ID，不含明文或摘要），不新增后台任务；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
 
 需要 HTTP(S) 环境代理时，使用 Node.js 24.5+，设置 `HTTPS_PROXY`（以及按需设置 `HTTP_PROXY`、`NO_PROXY`），再启用 `NODE_USE_ENV_PROXY=1`。也可从源码运行 `node --use-env-proxy cli/bin.mjs <命令>`；HTTP 和 WebSocket 均沿用 Node 全局代理，不会自行改变系统网络配置。只使用可信代理。
 
@@ -33,6 +33,7 @@ edgessh hosts
 edgessh export ./hosts-backup.json
 EDGESSH_BACKUP_PASSPHRASE='…' edgessh import ./hosts-backup.json --dry-run
 edgessh exec "日本服务器" --json -- 'uname -a; df -h'
+edgessh exec "日本服务器" --json-stream -- 'tail -n +1 /var/log/app.log'
 edgessh exec "日本服务器" --agent -- 'uname -a'
 edgessh exec "日本服务器" -- 'systemctl status nginx'
 edgessh exec "日本服务器" --env LANG=C.UTF-8 -- 'printenv LANG'
@@ -49,8 +50,14 @@ edgessh rm "日本服务器" /tmp/new.txt
 edgessh rmdir "日本服务器" /opt/app/new-directory
 GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
 edgessh forward "日本服务器" --local 8080:127.0.0.1:80 --socks 1080
+edgessh forward save web "日本服务器" --local 8080:127.0.0.1:80 --socks 1080
+edgessh forward list
+edgessh forward check web
+edgessh forward run web
+edgessh forward remove web
 sftp -S edgessh-sftp 主机名
 EDGESSH_HOST=HOST_ID scp -S edgessh-sftp ./file.txt user@host:/tmp/file.txt
+edgessh completions bash > ~/.local/share/bash-completion/completions/edgessh
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。命令可包含换行（不含 NUL，最多 4096 UTF-8 字节），按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要管道输入时显式使用 `--stdin` 读取本机标准输入，或用 `--stdin-file <file>` 读取本地文件。输入按 64 KiB 分块以原始二进制帧透传，默认上限 16 MiB，可用 `--max-stdin` 调高（最高 64 MiB）；服务端确认写入 SSH 后最多 512 KiB 在途，本地 EOF 后发送远端 EOF，远端命令先退出时停止读取本地输入。`--env KEY=VALUE` 可重复指定 SSH `env` 请求（最多 32 项、单值 4096 字节、合计 8192 字节），是否传入远端进程由 sshd 的 `AcceptEnv` 等策略决定；不要在命令行里放置长期秘密。`--json` 的 stdout/stderr 仍是 UTF-8 文本字段，二进制输出请不用 `--json` 并重定向 CLI 标准输出。适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内，长任务仍应交给远端 `tmux`/`systemd`。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
@@ -60,6 +67,22 @@ EDGESSH_HOST=HOST_ID scp -S edgessh-sftp ./file.txt user@host:/tmp/file.txt
 ```json
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
 ```
+
+`exec --json-stream` 在保持 `--json` 行为不变的前提下，按 NDJSON 逐行输出流式事件（每行一个 JSON 对象，stdout 只写事件）：
+
+```sh
+edgessh exec HOST_ID --json-stream -- 'long-running-command'
+```
+
+```json
+{"type":"start","host":"prod","hostId":"…","command":"long-running-command"}
+{"type":"stdout","encoding":"base64","data":"aGVsbG8K"}
+{"type":"stderr","encoding":"base64","data":"d2Fybgo="}
+{"type":"exit","exitCode":0,"signal":null,"bytes":{"stdout":6,"stderr":4}}
+```
+
+- `start` 在已建立 SSH 会话、即将执行命令时输出一次，包含解析后的主机名/ID 和完整命令字符串。`stdout`/`stderr` 事件按到达顺序逐帧输出，负载是原始字节的 base64（二进制安全），事件之间不合并、不重排；每条事件写入后若 stdout 返回背压会先等待 `drain`，再继续消费下一帧并按 512 KiB 窗口发送 `exec_output_ack`，因此下游处理慢时不会无限堆积内存。`exit` 是正常结束时的最后一条事件，携带进程退出码（缺失退出码或远端信号为 `255`）、信号与累计字节数。
+- CLI 自身失败（连接/认证失败、输出超限、`usage` 等）时，stdout 最后一行是 `{"type":"error","error":"...","kind":"usage|auth|remote|transfer"}`，进程退出码沿用 `errors.mjs` 的分类（2/3/4/5）；此时不再向 stderr 另写错误行。`--json-stream` 与 `--json` 互斥，且只能用于 `exec`（不支持 `git-ssh`/`get`/`put` 等）。`--stdin`/`--stdin-file`/`--env`/`--max-output`/`--max-stdin` 可照常组合使用。
 
 CLI 进程退出码与错误输出约定：
 
@@ -71,7 +94,7 @@ CLI 进程退出码与错误输出约定：
   - `5`（`transfer`）：`get`/`put` 的文件检查、覆盖冲突、权限应用、SFTP 传输错误或续传重试耗尽；传输命令中的服务端 API 错误仍为 `4`，认证错误仍为 `3`。
   - `exec` 的远端退出码范围是 0..255，可能与 CLI 类别码 2/3/4/5 重合；可用 stderr 是否出现 `edgessh: [kind]` / `--json` 时 stderr 是否有错误对象，以及 `--json` 时 stdout 是否输出完整结果对象来区分（本地失败时 stdout 为空，远端非零退出仍有结果对象）。
 - `--json` 时 CLI 自身错误在 stderr 输出单行 `{"error":"...","kind":"usage|auth|remote|transfer"}`；不带 `--json` 时为 `edgessh: [kind] ...`。`get ... -` 的 stdout 只写文件字节，CLI 错误仍只写 stderr。
-- stdout 只承载命令结果或远程命令输出；进度、登录浏览器 URL、传输重试提示和错误只写 stderr（`--json` 时省略传输重试提示）。`exec` 不用 `--json` 时远端 stdout/stderr 分别透传；`exec --json` 仅在远端命令结束并取得退出状态后一次性写结果对象，本地失败时不写结果对象，非 `--json` 时错误前可能已有部分远端 stdout，需以退出码判断。
+- stdout 只承载命令结果或远程命令输出；进度、登录浏览器 URL、传输重试提示和错误只写 stderr（`--json` 时省略传输重试提示；`--json-stream` 时以 stdout 末行 `error` 事件代替）。`exec` 不用 `--json` 时远端 stdout/stderr 分别透传；`exec --json` 仅在远端命令结束并取得退出状态后一次性写结果对象，本地失败时不写结果对象；`exec --json-stream` 逐行输出开始/数据/结束事件，数据事件在到达时即时输出，本地失败时前序事件可能已输出，并以末行 `error` 事件与退出码判断。
 - 除 `login` 的浏览器流程与交互式 `connect` 外，非交互命令不会等待终端输入；SSH 认证提示会直接以 `auth` 错误失败并提示改用 `connect` 或网页终端。SIGINT/SIGTERM 返回 130/143，并关闭本地连接。主机列表、文件列表和文件操作成功结果始终是 JSON。
 
 ## 加密备份与恢复（export/import）
@@ -81,12 +104,21 @@ export EDGESSH_BACKUP_PASSPHRASE='a-long-unique-passphrase'
 edgessh export ./hosts-backup.json
 edgessh import ./hosts-backup.json --dry-run
 edgessh import ./hosts-backup.json
+edgessh import ./hosts-backup.json --on-conflict skip
+edgessh import ./hosts-backup.json --on-conflict overwrite
+edgessh import ./hosts-backup.json --on-conflict rename
 ```
 
 - `export <file>` 通过现有 API 读取当前工作区的全部主机（含凭据）、每跳跳板机凭据与全部密钥链私钥，在本地用口令派生密钥后加密写入备份文件；文件已存在时必须 `--force` 才覆盖。输入/输出文件上限 32 MiB、最多 200 台主机/100 个密钥链条目。备份文件 JSON envelope 含 `format:"edgessh-backup"`, `version:1`，KDF 固定 `scrypt(N=32768,r=8,p=1,salt)`，使用 `AES-256-GCM`（随机 12 字节 IV、AAD `edgessh-backup:v1`）认证加密，主文件在 POSIX 上以 0600 权限原子落位。
 - 口令必须 12..1024 字节（不含 NUL），通过环境变量 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file <file>` 提供（文件只去掉末尾一个换行，优先于环境变量）；**不会发送到服务端或写入备份文件**。备份包含所有明文凭据/私钥（仅本地加密），请与口令分开保存、限制文件访问；弱口令可被离线暴力破解。
-- `import <file>` 验证格式/KDF/密文认证、主机/跳板字段与 keychain 引用后，先通过现有 `/api/keychain` 重新创建密钥链（记录旧 ID → 新 ID），再通过 `/api/hosts` 创建主机并重映射 `keychainId`（包括嵌套跳板机链）。`--dry-run` 只做解密/结构/引用校验并输出数量，不写入任何主机或密钥。导入不覆盖已有主机，不修改已有主机；不是事务，中途 API/额度错误可能留下已创建的部分密钥或主机，需要人工核对。恢复时服务端仍会用 D1 的 `ENCRYPTION_KEY` 重新加密保存。
-- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总 `{ file, hosts, keychain }`（export 另含 `createdAt`，import 另含 `dryRun`）。`--agent`、SFTP 等主机选项不适用于备份命令；网页端首页「备份 / 恢复」提供同格式的本地加密导出、恢复与「仅校验」界面。
+- `import <file>` 验证格式/KDF/密文认证、主机/跳板字段与 keychain 引用后，先通过现有 `/api/keychain` 重新创建密钥链（记录旧 ID → 新 ID），再通过 `/api/hosts` 创建/更新主机并重映射 `keychainId`（包括嵌套跳板机链）。`--on-conflict` 控制与目标工作区已有主机（按**主机名完全匹配**）冲突时的策略，仅改导入映射，不改变 scrypt + AES-256-GCM 备份格式：
+  - `create`（默认，向后兼容）：总是新建密钥链条目与主机，不读取已有主机列表，也不覆盖已有主机（与旧版本行为一致）。
+  - `skip`：同名主机不导入（不发起主机写入，也不为该主机创建主机）；仅被跳过主机引用、或未被任何待导入主机引用的密钥链条目同样跳过，其余密钥链与主机正常创建。
+  - `overwrite`：对同名已有主机发送 `PUT /api/hosts/:id`，用备份中的完整主机配置（含凭据、跳板链、指纹等，keychainId 指向本次新建的密钥链条目）覆盖；主机 ID 保留，**不会删除旧密钥链条目**（可能留下不再被引用的密钥，需要时在网页清理）。启用 TOTP 二次验证时修改连接目标/凭据同样需要 `EDGESSH_STEP_UP_CODE`。
+  - `rename`：同名主机以新名称创建，依次尝试 `<原名> (imported)`、`<原名> (imported 2)` …（总长不超过 80 字符），同时避开已有名称与本次导入已分配的名称；原主机不变。
+- `--dry-run` 只做解密/结构/引用校验并输出数量，不写入任何主机或密钥，也不发任何 API 请求（因此不预演冲突策略结果）。
+- 导入**不是事务**：先逐项创建所需密钥链，再逐项创建/更新主机并记录每项结果。单项 API/校验错误不会中止其余项目，最终汇总 `{ file, dryRun, hosts, keychain, onConflict, ok, failed, counts, results }`：`results` 逐项给出 `{ item: "keychain"|"host", name, action: "created"|"overwritten"|"renamed"|"skipped"|"failed", id?, originalName?, error?, errorKind? }`，`counts` 汇总主机各动作数量。存在失败项时 CLI 仍输出完整汇总（已成功的项目保留），stderr 打印 `[remote]`（含认证类失败时为 `[auth]`）提示，并以退出码 4（或 3）结束；失败原因如密钥链创建失败（引用它的主机随之失败）、额度已满、同名冲突下的服务端拒绝等。中途失败可能留下已创建的部分密钥或主机，需要人工核对。恢复时服务端仍会用 D1 的 `ENCRYPTION_KEY` 重新加密保存。
+- `export`/`import` 不建立 SSH 会话、不消耗 Durable Object，只产生主机/凭据/密钥链 API 请求；输出始终是 JSON 汇总（export 为 `{ file, hosts, keychain, createdAt }`，import 为 `{ file, hosts, keychain, dryRun, onConflict, ok?, failed?, counts?, results? }`，dry-run 不含逐项结果）。`--agent`、SFTP 等主机选项不适用于备份命令；网页端首页「备份 / 恢复」提供同格式的本地加密导出、恢复与「仅校验」界面（网页端不提供冲突策略，始终新建）。
 
 ## 加密备份的安全边界
 
@@ -158,10 +190,28 @@ edgessh forward HOST_ID --local 0:db.internal:5432 --local 8443:[::1]:443 --sock
 ```
 
 - `--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 至少提供一个，均可重复；本地端口 `0` 表示由系统分配，非 0 本地端口不能重复；远端主机拒绝空白/控制字符（IPv6 用方括号），远端端口 1..65535。`--bind` 仅允许 `127.0.0.1`（默认）、`::1` 或 `localhost`，不接受 `0.0.0.0` 等非回环地址。
-- 监听器就绪后在 stderr 输出 `Forwarding ...` / `SOCKS5 ...` 行（含实际本地端口）；stdout 不输出内容。命令前台运行，Ctrl+C（SIGINT/SIGTERM）干净退出；`--timeout` 默认 600、范围 1..600 秒，到期自动关闭全部本地连接和 SSH 会话。`forward` 不支持 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与认证规则和其他主机命令一致（非交互认证/MFA 失败会直接报错）。
+- 监听器就绪后在 stderr 输出 `Forwarding ...` / `SOCKS5 ...` 行（含实际本地端口）；stdout 不输出内容。命令前台运行，Ctrl+C（SIGINT/SIGTERM）干净退出；`--timeout` 默认 600、范围 1..600 秒，到期自动关闭全部本地连接和 SSH 会话。`forward` 不支持 `--json`（直接转发与 `forward run` 会拒绝；`save`/`list`/`check`/`remove` 输出始终是 JSON）、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与认证规则和其他主机命令一致（非交互认证/MFA 失败会直接报错）。
 - 所有本地连接复用同一条 forward 模式 SSH 会话，每个本地 TCP 连接映射为一个远端 `direct-tcpip` 通道；同时在途通道最多 24 个，超过时新连接立即关闭。每个方向使用 256 KiB 确认/信用窗口，单条二进制帧最多 64 KiB；本地关闭写方向时发送 SSH `CHANNEL_EOF`，远端关闭时半关闭并清理本地 socket。服务端仅在内存中转发，不落盘、不写审计、不创建后台任务或 Cron/DO alarm。
 - SOCKS5 仅支持无认证 `CONNECT`（IPv4、域名与 IPv6 目标）；`BIND`/`UDP ASSOCIATE` 以 reply code `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝，握手超时 10 秒；不转发 UDP。`forward` 也不实现远程端口转发（`-R`）、SOCKS5 用户名/密码认证或非回环监听。
 - 目标主机和端口由远端 SSH 服务器解析/连接（Worker 不直接拨号这些目标），实际可达性、权限和日志由目标 SSH 服务器的 `AllowTcpForwarding` / `PermitOpen` 等策略决定；本机回环监听不会暴露到局域网。GitHub 模式的受限 CLI 令牌需要 `connect` 操作并允许所选主机。
+
+### 转发配置持久化与健康检查（forward save/list/run/check/remove）
+
+`forward` 可把常用转发映射保存为本地命名配置（写入 CLI 配置文件 `forwards` 字段，不保存任何凭据/令牌，也不写服务端），随后直接启动或检查：
+
+```sh
+edgessh forward save web HOST_ID --local 8080:127.0.0.1:80 --socks 1080
+edgessh forward save db 日本服务器 --bind ::1 --local 15432:db.internal:5432
+edgessh forward list
+edgessh forward check web
+edgessh forward run web
+edgessh forward remove web
+```
+
+- 配置名 1..64 个字符，仅限字母、数字、`.`、`_`、`-`；`save <name> <host>` 中的 `<host>` 是主机 ID 或唯一名称（不是 `--host` 选项）；`--bind`/`--local`/`--socks` 规则与直接 `forward <host>` 相同并在保存时校验。保存的配置为 `{ host, bind, listeners, savedAt }`，`forward list` 按名称排序输出 `{ forwards: [...] }`。
+- `save`/`list`/`remove` 完全离线，不需要已登录站点，也不访问网络；`remove` 删除不存在的配置以 `usage`（退出码 2）报错。子命令保留字优先于主机名：若主机 ID/名称恰好是 `save`/`list`/`run`/`check`/`remove`，请使用该主机的 ID（或改名）后再直接 `forward`。
+- `forward run <name>` 读取配置后按保存的主机选择器解析主机，走与直接 `forward` 相同的 forward 模式 SSH 会话与全部限制（`--timeout` 等选项仍可用，但不接受 `--local`/`--socks`/`--bind` 覆盖）。**端口冲突**发生在建立 SSH 会话之后的监听阶段：任一本地端口被占用时以 `[usage]`（退出码 2）报错并释放已建立的会话与已监听端口，不会自动改用其他端口。**会话/令牌/主机失效**（token 过期或被撤销、主机被删除、凭据/指纹错误等）在监听前失败：认证类返回 `[auth]`（3），服务端/连接类返回 `[remote]`（4），不会留下任何本地监听。
+- `forward check <name>` 是轻量健康检查：验证配置结构、调用现有 `/api/hosts` 确认保存的主机仍可唯一解析，并逐个尝试绑定非 0 本地端口（绑定后立即释放；端口 0 视为运行时分配直接通过），**不建立 SSH/WebSocket 会话、不消耗 Durable Object**。stdout 输出 JSON 报告 `{ ok, name, host, bind, listeners, checks: [{ name: "host", ok, detail|error }, { name: "port", ok, kind, localPort, address, error? }] }`；全部通过退出 0，任一检查失败时 stderr 输出 `[remote]` 提示并以 4 退出（认证/令牌错误仍直接按 `[auth]` 3 抛出，配置不存在为 2）。检查通过不代表远端 SSH 转发策略允许目标，实际连接仍需由远端 SSH 服务器决定。
 
 ## 原生 sftp / scp -S 适配器（edgessh-sftp）
 
@@ -212,9 +262,24 @@ edgessh hosts
 edgessh exec "内网 NAS" --jump-fingerprint 'SHA256:跳板机指纹' --fingerprint 'SHA256:目标指纹' -- 'hostname'
 ```
 
-CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，仅保存站点、按 origin 隔离的登录令牌和主机/跳板机指纹，文件权限为 0600（Unix）。可用 `EDGESSH_CONFIG` 指定路径。
+CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的登录令牌、主机/跳板机指纹以及 `forward save` 保存的命名转发配置（`forwards` 映射，仅主机选择器/回环监听/远端目标，不含任何凭据），文件权限为 0600（Unix）。`logout` 会清除整个本地配置（包括已保存的转发配置）；可用 `EDGESSH_CONFIG` 指定路径。
 
 `edgessh logout` 清除 CLI 站点、令牌和指纹配置，**不撤销服务端令牌，也不删除 cloudflared 的共享令牌缓存或撤销 Access 令牌**。GitHub 模式下撤销单个令牌到网页「安全与审计 → CLI 令牌」，撤销立即生效；要作废全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。
+
+## Shell 补全（completions）
+
+`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward` 子命令以及 `--on-conflict` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
+
+```sh
+# bash
+eval "$(edgessh completions bash)"                # 当前会话临时启用
+edgessh completions bash > ~/.local/share/bash-completion/completions/edgessh
+# zsh（需启用 compinit）
+eval "$(edgessh completions zsh)"
+edgessh completions zsh > ~/.zfunc/_edgessh
+# fish
+edgessh completions fish > ~/.config/fish/completions/edgessh.fish
+```
 
 自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式，使用不透明 CLI 令牌）注入令牌；它们只在进程内使用。CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，网页「安全与审计 → CLI 令牌」可创建受限令牌并在请求入口校验主机范围与模式（`connect`/`exec`/`sftp`/`forward`）；`manage` 允许管理工作区 API，且只能配全部主机，令牌管理接口本身仅限浏览器使用。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
 
@@ -268,7 +333,7 @@ npm run build:web
 npx wrangler deploy --dry-run
 ```
 
-`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。`test:cli` 还覆盖 `forward` 参数校验、本地回环 TCP/SOCKS5 CONNECT、24 通道上限、双向流控与 CLI 会话集成；`sftp-adapter` 测试覆盖 OpenSSH `sftp`/`scp -S` 参数解析、原始 SFTP 信用/输出确认、stderr 与退出码，以及带假 HTTP/WebSocket 网关的适配器端到端运行，`sftp-raw-bridge`/`sftp-raw-controller` 覆盖原始子系统桥接与控制器流程。
+`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。`test:cli` 还覆盖 `forward` 参数校验、本地回环 TCP/SOCKS5 CONNECT、24 通道上限、双向流控与 CLI 会话集成，`forward-profiles` 覆盖命名配置保存/列出/删除、`forward check` 主机解析与端口占用检查以及保存配置的 `forward run` 会话；`exec-json-stream` 覆盖 NDJSON 事件顺序、base64 载荷、背压与确认窗口、错误分类以及 `--json` 兼容性；`completions` 覆盖三种 shell 脚本内容与无网络输出；`import-conflict` 覆盖 `--on-conflict` 各策略、密钥链重建/重映射、部分失败报告与 bin 退出码；`sftp-adapter` 测试覆盖 OpenSSH `sftp`/`scp -S` 参数解析、原始 SFTP 信用/输出确认、stderr 与退出码，以及带假 HTTP/WebSocket 网关的适配器端到端运行，`sftp-raw-bridge`/`sftp-raw-controller` 覆盖原始子系统桥接与控制器流程。
 
 生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 基础上支持 `stdin`、`maxOutputBytes`、`maxStdinBytes`、`env`、二进制输入帧、`exec_eof`/`exec_input_ack`、`exec_output_ack`、`agent_sign`/`agent_sign_response` 认证控制消息、SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等）以及 `forward` 模式的控制消息（`forward_open`/`forward_close`/`forward_eof`/`forward_ack`/`forward_credit`）和带 4 字节大端通道 ID 前缀的二进制数据帧，以及现有 `/api/sftp` 附件上的原始 SFTP 控制消息（`sftp_raw_init`/`sftp_raw_ready`/`sftp_raw_credit`/`sftp_raw_output_ack`/`sftp_raw_eof`/`sftp_raw_close`/`sftp_raw_stderr`）和原始二进制数据帧；`exec` 输出是带首字节标签（1=stdout，2=stderr）的原始二进制帧与 `exec_result`，不再使用 base64 JSON，也不提供旧协议兼容层。不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
 

@@ -1,6 +1,7 @@
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'auth.login': '登录',
   'auth.logout': '退出登录',
+  'auth.session_revoke': '退出此设备',
   'host.create': '新建主机',
   'host.update': '修改主机',
   'host.delete': '删除主机',
@@ -13,6 +14,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'session.create': '建立会话',
   'security.otp.enable': '启用二次验证',
   'security.otp.disable': '关闭二次验证',
+  'cli_token.create': '创建 CLI 令牌',
+  'cli_token.revoke': '撤销 CLI 令牌',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -21,6 +24,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   keychain: '密钥',
   session: '会话',
   security: '安全',
+  cli_token: 'CLI 令牌',
 };
 
 export function auditActionLabel(action: string): string {

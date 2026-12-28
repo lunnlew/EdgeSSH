@@ -34,8 +34,8 @@ class FakeDatabase implements RekeyDatabase {
   tables = new Map<string, FakeTable>();
   updateCalls = 0;
   /** 返回 true 时模拟写入前的并发篡改；返回字符串时以该值代替真实写入。 */
-  onUpdate?: (spec: RekeyTableSpec, row: RekeyRow, next: string) => 'skip' | 'corrupt' | { conflictCiphertext: string } | void;
-  onRead?: (spec: RekeyTableSpec, id: string) => { value: string | undefined } | 'throw' | void;
+  onUpdate?: (spec: RekeyTableSpec, row: RekeyRow, next: string) => 'skip' | 'corrupt' | { conflictCiphertext: string } | undefined;
+  onRead?: (spec: RekeyTableSpec, id: string) => { value: string | undefined } | 'throw' | undefined;
   readCalls = 0;
 
   ensureTable(name: string): FakeTable {
