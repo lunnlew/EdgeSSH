@@ -35,7 +35,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
 | 浏览器终端 | 交互式 Shell、窗口尺寸同步、全屏、会话日志、多种终端编码、本地搜索与可调字号（浏览器本地偏好） |
 | SFTP | 浏览、筛选与本地排序目录（名称/大小/类型/修改时间，偏好仅存浏览器）、上传/下载（单文件上限 2 GiB；网页上传与 CLI 传输连接中断后自动续传与重试，网页下载由浏览器原生流式保存）、网页递归上传/下载目录（上传目录/服务端流式生成 ZIP 下载，目录 ZIP 合计上限 64 MiB）、新建目录（网页支持多级路径）、重命名、删除空目录与递归删除、网页文件管理器修改权限 |
 | 进程面板 | 查看 CPU、负载、内存、Swap 与进程列表 |
-| 端口转发 | 网页 HTTP 端口转发提供 Trusted（主 Worker 同源，需风险确认）与 Isolated（独立预览 Worker，需跨 site）预览；CLI 0.26.0+ `forward` 提供仅本机回环监听的 TCP 与 SOCKS5 CONNECT-only 转发 |
+| 端口转发 | 网页端口转发提供 Trusted（主 Worker 同源，需风险确认）与 Isolated（独立预览 Worker，需跨 site）预览，支持 HTTP/SSE 与同源 WebSocket（严格 Origin 校验、4 MiB 消息上限、上游仅 HTTP，不支持 HTTPS/TLS 上游与 CONNECT/Service Worker）；CLI 0.26.0+ `forward` 提供仅本机回环监听的 TCP 与 SOCKS5 CONNECT-only 转发 |
 | 系统识别 | 通过 SSH 探测操作系统、版本与架构 |
 | PWA 离线外壳 | 可安装到桌面 / 主屏；Service Worker 仅缓存同源静态界面外壳，离线时显示离线提示，不缓存 API、认证、SSH/SFTP 或云端数据，新版本由用户点击后切换 |
 

@@ -120,3 +120,32 @@ test('ForwardingState reports restorable metadata and applies the retention dead
   state.stop();
   assert.deepEqual(state.status(), { active: false });
 });
+
+
+test('trusted forwarding passes WebSocket upgrade headers without binding the long-lived request signal', async () => {
+  const state = makeEnv();
+  const controller = new AbortController();
+  controller.abort();
+  const request = new Request(`https://main.test/_forward/${sessionId}/ws?x=1`, {
+    headers: {
+      Upgrade: 'websocket', Connection: 'Upgrade',
+      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13',
+    },
+    signal: controller.signal,
+  });
+  assert.equal((await trustedForwardRoute(request, state.env, 'acct')).status, 200);
+  const forwarded = state.calls[0].request;
+  assert.equal(forwarded.headers.get('upgrade'), 'websocket');
+  assert.equal(forwarded.headers.get('connection'), 'Upgrade');
+  assert.equal(forwarded.headers.get('x-preview-path'), '/ws?x=1');
+  assert.equal(forwarded.signal.aborted, false);
+  assert.equal(forwarded.body, null);
+
+  const plainController = new AbortController();
+  plainController.abort();
+  const plain = await trustedForwardRoute(new Request(`https://main.test/_forward/${sessionId}/page`, {
+    signal: plainController.signal,
+  }), state.env, 'acct');
+  assert.equal(plain.status, 200);
+  assert.equal(state.calls[1].request.signal.aborted, true);
+});

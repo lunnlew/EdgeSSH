@@ -1,4 +1,6 @@
 import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump } from '../../shared/cloud-api';
+import { applyLanguageAttributes } from '../../app/language';
+import { bilingual } from '../../shared/i18n';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
 import './page.css';
@@ -47,6 +49,10 @@ export class ForwardPage {
     this.root.className = 'forward-page';
     this.root.hidden = true;
     this.root.innerHTML = forwardPageTemplate();
+    applyLanguageAttributes();
+    document.getElementById('language-toggle')?.addEventListener('click', () => {
+      queueMicrotask(() => { applyLanguageAttributes(); if (!this.root.hidden) this.render(); });
+    });
     this.select = this.get('[name="host"]');
     this.port = this.get('[name="port"]');
     this.trust = this.get('[name="trusted"]');
@@ -119,7 +125,7 @@ export class ForwardPage {
   }
 
   show(): void {
-    this.root.hidden = false; this.get('h1').focus();
+    this.root.hidden = false; applyLanguageAttributes(); this.get('h1').focus();
     void this.rulesController.load();
     void api<{ previewAvailable: boolean }>('/api/forwarding').then((config) => {
       this.previewAvailable = config.previewAvailable === true; this.render();
@@ -158,8 +164,10 @@ export class ForwardPage {
     this.get('[data-preview-setup]').hidden = !isolated || this.previewAvailable;
     this.get('[data-mode-badge]').textContent = isolated ? '跨站隔离预览' : '标准路径转发';
     this.get('#forward-mode-help').textContent = isolated
-      ? (this.previewAvailable ? '独立 Worker 已启用，网站在另一个站点打开。' : '需要先部署独立预览 Worker；未启用时无法连接。')
-      : '通过当前 Worker 打开可信网站；与 EdgeSSH 主站同源。';
+      ? (this.previewAvailable
+        ? bilingual('独立 Worker 已启用，网站在另一个站点打开，支持 HTTP 与 WebSocket。', 'Isolated Worker enabled; the site opens on another origin with HTTP and WebSocket support.')
+        : bilingual('需要先部署独立预览 Worker；未启用时无法连接。', 'Deploy the isolated preview Worker first; connections are disabled until it is enabled.'))
+      : bilingual('通过当前 Worker 打开可信网站；与 EdgeSSH 主站同源，支持 HTTP 与 WebSocket。', 'Opens a trusted site through this Worker on the EdgeSSH origin, with HTTP and WebSocket support.');
     this.startButton.disabled = this.busy || this.ready || !host || (isolated ? !this.previewAvailable : !this.trust.checked);
     this.startButton.textContent = this.busy ? '正在连接…' : '连接并打开网站 ↗';
     this.stopButton.disabled = !this.busy && !this.ready;
