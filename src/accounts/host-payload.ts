@@ -3,6 +3,7 @@ import { isInternalTarget, isMeshAddress, isPrivateAddress } from '../backend/se
 import { APIError } from './http';
 import type { CloudHost, CloudHostJump, HostLocation, HostSystemInfo, SessionPlacement } from '../shared/host-contracts';
 import { isSessionPlacement } from './session-placement';
+import { parseHostCaKey } from '../ssh/host-certificate';
 
 export interface JumpPayload {
   host: string;
@@ -36,6 +37,7 @@ export interface HostPayload {
   encoding: string;
   fingerprint: string;
   hostCaKey?: string;
+  hostPublicKey?: string;
   location: HostLocation | null;
   sessionPlacement?: SessionPlacement;
   locationHost?: string;
@@ -84,6 +86,7 @@ export function publicHostMetadata(payload: HostPayload): HostDisplayMetadata {
     encoding: payload.encoding,
     fingerprint: payload.fingerprint,
     ...(payload.hostCaKey ? { hostCaKey: payload.hostCaKey } : {}),
+    ...(payload.hostPublicKey ? { hostPublicKey: payload.hostPublicKey } : {}),
     location: payload.location ?? null,
     sessionPlacement: payload.sessionPlacement ?? 'auto',
     ...(payload.locationHost ? { locationHost: payload.locationHost } : {}),
@@ -101,6 +104,52 @@ function text(body: Record<string, unknown>, key: string, max: number, fallback 
   const value = body[key] ?? fallback;
   if (typeof value !== 'string' || value.length > max) throw new APIError(`${key} 格式无效。`);
   return value;
+}
+
+export const MAX_HOST_PUBLIC_KEY_BYTES = 8192;
+
+/** 校验并规范化单行主机/CA 公钥；空字符串表示清除。 */
+export function parseHostPublicKeyValue(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > MAX_HOST_PUBLIC_KEY_BYTES || /[\r\n\0]/.test(trimmed)) {
+    throw new APIError(`${label}格式无效，请填写单行 OpenSSH 公钥。`);
+  }
+  try {
+    parseHostCaKey(trimmed);
+  } catch {
+    throw new APIError(`${label}格式无效，请填写单行 OpenSSH 公钥。`);
+  }
+  return trimmed;
+}
+
+export interface HostTrustUpdate {
+  fingerprint?: string;
+  hostCaKey?: string;
+  hostPublicKey?: string;
+}
+
+/** 仅更新主机信任元数据（指纹 / CA 公钥 / 主机公钥），不触碰任何凭据。 */
+export function validateHostTrustUpdate(body: Record<string, unknown>): HostTrustUpdate {
+  const updates: HostTrustUpdate = {};
+  if (body.fingerprint !== undefined) {
+    if (typeof body.fingerprint !== 'string') throw new APIError('主机指纹必须使用 SHA256:base64 格式。');
+    const fingerprint = body.fingerprint.trim();
+    if (fingerprint && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)) {
+      throw new APIError('主机指纹必须使用 SHA256:base64 格式。');
+    }
+    updates.fingerprint = fingerprint;
+  }
+  if (body.hostCaKey !== undefined) {
+    if (typeof body.hostCaKey !== 'string') throw new APIError('主机 CA 公钥格式无效。');
+    updates.hostCaKey = parseHostPublicKeyValue(body.hostCaKey, '主机 CA 公钥');
+  }
+  if (body.hostPublicKey !== undefined) {
+    if (typeof body.hostPublicKey !== 'string') throw new APIError('主机公钥格式无效。');
+    updates.hostPublicKey = parseHostPublicKeyValue(body.hostPublicKey, '主机公钥');
+  }
+  if (Object.keys(updates).length === 0) throw new APIError('没有需要更新的主机密钥信息。');
+  return updates;
 }
 
 export function systemInfo(body: Record<string, unknown>): HostSystemInfo {
@@ -229,6 +278,10 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
   if (body.hostCaKey !== undefined && typeof body.hostCaKey !== 'string') throw new APIError('主机 CA 公钥格式无效。');
   const submittedHostCaKey = typeof body.hostCaKey === 'string' ? body.hostCaKey.trim() || undefined : undefined;
   const hostCaKey = typeof body.hostCaKey === 'string' ? submittedHostCaKey : previous?.hostCaKey;
+  if (body.hostPublicKey !== undefined && typeof body.hostPublicKey !== 'string') throw new APIError('主机公钥格式无效。');
+  const hostPublicKey = body.hostPublicKey === undefined
+    ? previous?.hostPublicKey
+    : parseHostPublicKeyValue(body.hostPublicKey, '主机公钥') || undefined;
   const jumpConfig = parseJumpInput(body.jump);
   let connection;
   try {
@@ -275,6 +328,7 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
     initialCommand: text(body, 'initialCommand', 4096), termType: connection.term,
     encoding, fingerprint: connection.expectedFingerprint ?? '',
     ...(hostCaKey !== undefined ? { hostCaKey } : {}),
+    ...(hostPublicKey !== undefined ? { hostPublicKey } : {}),
     location: previous?.location ?? null,
     sessionPlacement,
     ...(locationHost ? { locationHost } : {}),

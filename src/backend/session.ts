@@ -114,7 +114,7 @@ export class SSHSession {
     this.client = new SSHClient(socket, config, {
       status: (event, message) => this.status(event, message),
       notifyHostKey: (notice) => this.notifyHostKey(notice),
-      confirmHostKey: (fingerprint, keyType, expectedFingerprint) => this.confirmHostKey(fingerprint, keyType, expectedFingerprint),
+      confirmHostKey: (fingerprint, keyType, expectedFingerprint, publicKey) => this.confirmHostKey(fingerprint, keyType, expectedFingerprint, publicKey),
       promptKeyboardInteractive: (challenge) => this.promptKeyboardInteractive(challenge),
       requestAgentSignature: (algorithm, dataToSign) => this.requestAgentSignature(algorithm, dataToSign),
       authenticated: () => this.handleAuthenticated(),
@@ -381,10 +381,10 @@ export class SSHSession {
     }
   }
 
-  private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string): Promise<boolean> {
+  private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string, publicKey?: string): Promise<boolean> {
     this.status('host_key_confirmation', 'Confirm this host key before credentials are sent');
     if (this.hooks?.confirmHostKey) {
-      return await this.hooks.confirmHostKey(fingerprint, keyType, expectedFingerprint);
+      return await this.hooks.confirmHostKey(fingerprint, keyType, expectedFingerprint, publicKey);
     }
     return new Promise<boolean>((resolve) => {
       let settled = false;
@@ -398,7 +398,7 @@ export class SSHSession {
       const timeout = setTimeout(() => finish(false), 30_000);
       this.pendingHostConfirmation = { fingerprint, resolve: finish };
       // Register the decision handler before notifying the browser.
-      this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint });
+      this.sendJson({ type: 'host_key', fingerprint, keyType, trusted: false, expectedFingerprint, ...(publicKey ? { publicKey } : {}) });
     });
   }
 

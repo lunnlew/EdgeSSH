@@ -17,6 +17,7 @@ export interface HostJumpHost {
   dom: HostEditorDom;
   editing(): CloudHost | undefined;
   keychain: Keychain;
+  refreshCertificateHints?(): void;
 }
 
 /** 跳板机链表单：静态首跳、上游跳列表、凭据回填与嵌套 JumpHostInput 构建。 */
@@ -278,6 +279,7 @@ export class HostJumpEditor {
         this.setHopField(row, 'certificate', saved.certificate ?? '');
         if (saved.keychainId) this.setHopField(row, 'keychainId', saved.keychainId);
       });
+      this.host.refreshCertificateHints?.();
     } catch { /* 凭据取回失败时保持表单为空，由用户重新填写 */ }
   }
 }

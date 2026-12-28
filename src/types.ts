@@ -91,7 +91,7 @@ export interface SSHSessionHooks {
   label?: 'jump' | 'target';
   hopIndex?: number;
   status?: (event: string, message: string) => void;
-  confirmHostKey?: (fingerprint: string, keyType: string, expectedFingerprint?: string) => Promise<boolean>;
+  confirmHostKey?: (fingerprint: string, keyType: string, expectedFingerprint?: string, publicKey?: string) => Promise<boolean>;
   promptKeyboardInteractive?: (challenge: KeyboardInteractiveChallenge) => Promise<string[] | null>;
 }
 

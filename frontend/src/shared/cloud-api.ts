@@ -150,6 +150,10 @@ export const updateHostSystem = async (id: string, system: HostSystemInfo): Prom
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/system`, 'POST', system)).host;
 export const saveHost = async (input: HostInput, id?: string): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(id ? `/api/hosts/${id}` : '/api/hosts', id ? 'PUT' : 'POST', input)).host;
+export interface HostTrustInput { fingerprint?: string; hostCaKey?: string; hostPublicKey?: string }
+/** 仅更新主机信任元数据（known_hosts 导入应用），不提交也不改动凭据。 */
+export const updateHostTrust = async (id: string, input: HostTrustInput): Promise<CloudHost> =>
+  (await api<{ host: CloudHost }>(`/api/hosts/${encodeURIComponent(id)}/host-key`, 'POST', input)).host;
 export const removeHost = (id: string): Promise<{ ok: boolean }> => api(`/api/hosts/${id}`, 'DELETE');
 
 export interface KeychainKey { id: string; name: string; publicKey: string; fingerprint: string; certificate?: string; updatedAt: number }

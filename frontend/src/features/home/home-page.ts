@@ -5,6 +5,7 @@ import type { HostGlobe } from './globe';
 import type { Keychain } from '../keychain/page';
 import { LazyHostEditor, type HostEditorHandle } from '../hosts/editor-loader';
 import type { BackupDialog } from '../hosts/backup/dialog';
+import type { KnownHostsDialog } from '../hosts/known-hosts-dialog';
 import { HostAlertsController } from '../hosts/alerts';
 import { HostListView } from '../hosts/list';
 import { PalettePicker } from './palette-picker';
@@ -36,6 +37,8 @@ export class HomePage {
   private readonly editor: HostEditorHandle;
   private backup: BackupDialog | null = null;
   private backupLoading: Promise<BackupDialog> | null = null;
+  private knownHosts: KnownHostsDialog | null = null;
+  private knownHostsLoading: Promise<KnownHostsDialog> | null = null;
   private securityDialog: SecurityDialog | null = null;
   private securityLoading: Promise<SecurityDialog> | null = null;
   private readonly statusController: HostStatusController;
@@ -92,6 +95,7 @@ export class HomePage {
       openEditor: () => this.editor.open(),
       openSecurity: () => { void this.openSecurityDialog(); },
       openBackup: () => { void this.openBackup(); },
+      openKnownHosts: () => { void this.openKnownHosts(); },
       toggleStatusAlerts: () => { void this.alerts.toggle(); },
       quickConnect: () => { void this.quickConnect(); },
       refreshHosts: () => { void this.refresh(true); },
@@ -99,6 +103,7 @@ export class HomePage {
 
     this.get('#open-security').addEventListener('click', () => { void this.openSecurityDialog(); });
     this.get('#open-backup').addEventListener('click', () => { void this.openBackup(); });
+    this.get('#open-known-hosts').addEventListener('click', () => { void this.openKnownHosts(); });
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
       event.preventDefault();
@@ -240,6 +245,7 @@ export class HomePage {
 
   prepareWorkspace(): void {
     if (this.backup?.isOpen && !this.backup.isBusy) this.backup.close();
+    if (this.knownHosts?.isOpen && !this.knownHosts.isBusy) this.knownHosts.close();
     if (this.securityDialog?.open) this.securityDialog.close();
     this.commandMenu.close();
     this.palettePicker.close();
@@ -266,6 +272,7 @@ export class HomePage {
     this.statusController.clear();
     this.alerts.reset();
     if (this.securityDialog?.open) this.securityDialog.close();
+    if (this.knownHosts?.isOpen && !this.knownHosts.isBusy) this.knownHosts.close();
     this.authenticated = false;
     this.authProvider = 'github';
     this.get('#account-label').textContent = '未登录';
@@ -318,6 +325,40 @@ export class HomePage {
     const backup = new BackupDialog(this.root, { refresh: () => this.refresh() });
     this.backup = backup;
     return backup;
+  }
+
+  private async openKnownHosts(): Promise<void> {
+    if (!this.authenticated || this.knownHosts?.isBusy || this.knownHosts?.isOpen || this.securityDialog?.open || this.backup?.isOpen) return;
+    this.commandMenu.close();
+    let dialog = this.knownHosts;
+    if (!dialog) {
+      if (this.knownHostsLoading) return;
+      const loading = this.loadKnownHostsDialog();
+      this.knownHostsLoading = loading;
+      try {
+        dialog = await loading;
+      } catch {
+        this.notice('known_hosts 对话框加载失败，请刷新页面重试。');
+        return;
+      } finally {
+        if (this.knownHostsLoading === loading) this.knownHostsLoading = null;
+      }
+    }
+    if (!this.authenticated || dialog.isOpen || dialog.isBusy || this.securityDialog?.open || this.backup?.isOpen) return;
+    dialog.open();
+  }
+
+  private async loadKnownHostsDialog(): Promise<KnownHostsDialog> {
+    const { KnownHostsDialog, knownHostsDialogTemplate } = await import('../hosts/known-hosts-dialog');
+    if (!this.root.querySelector('#known-hosts-dialog')) this.root.insertAdjacentHTML('beforeend', knownHostsDialogTemplate());
+    const dialog = new KnownHostsDialog(this.root, {
+      hosts: () => this.hosts,
+      visibleHostIds: () => [...this.root.querySelectorAll<HTMLElement>('#host-list .host-row[data-host-id]')]
+        .map((row) => row.dataset.hostId ?? '').filter(Boolean),
+      refresh: () => this.refresh(),
+    });
+    this.knownHosts = dialog;
+    return dialog;
   }
 
   private async openSecurityDialog(): Promise<void> {

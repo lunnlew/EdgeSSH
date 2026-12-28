@@ -66,6 +66,7 @@ export interface CloudHost {
   encoding: string;
   fingerprint: string;
   hostCaKey?: string;
+  hostPublicKey?: string;
   location: HostLocation | null;
   sessionPlacement: SessionPlacement;
   system: HostSystemInfo | null;
