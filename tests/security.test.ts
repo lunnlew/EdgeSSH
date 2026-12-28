@@ -27,7 +27,7 @@ const {
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql']) {
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0012_audit_retention.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   const prepare = (sql: string) => {
@@ -239,6 +239,30 @@ test('审计日志按账户隔离并截断为最近 200 条', async (context) =>
   assert.equal(entries[0].targetId, 'host-202');
   assert.equal(entries.some((entry: { targetId: string }) => entry.targetId === 'host-0'), false);
   assert.deepEqual((await listAudit(f.env, 'other')).map((entry: { targetId: string }) => entry.targetId), ['other-host']);
+});
+
+test('审计写入只执行单条 INSERT，不再附带 DELETE 清理语句', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const executed: string[] = [];
+  const wrappedEnv = {
+    ...f.env,
+    DB: {
+      prepare(sql: string) {
+        executed.push(sql);
+        return f.prepare(sql);
+      },
+    },
+  } as unknown as Env;
+  for (let index = 0; index < 205; index++) {
+    await recordAudit(wrappedEnv, 'owner', 'session.create', 'host', `host-${index}`);
+  }
+  assert.equal(executed.length, 205);
+  assert.equal(executed.every((sql) => /^\s*INSERT INTO audit_log\b/i.test(sql)), true);
+  assert.equal(executed.some((sql) => /\bDELETE\b/i.test(sql)), false);
+  const entries = await listAudit(wrappedEnv, 'owner');
+  assert.equal(entries.length, AUDIT_LIMIT);
+  assert.equal(entries[0].targetId, 'host-204');
+  assert.equal(entries[entries.length - 1].targetId, 'host-5');
 });
 
 test('已启用时禁止覆盖 TOTP，重新启用会使旧二次验证令牌失效', async (context) => {
