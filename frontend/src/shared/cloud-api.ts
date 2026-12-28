@@ -187,6 +187,7 @@ export interface CliToken {
   hostIds: string[] | null;
   expiresAt: number;
   createdAt: number;
+  lastUsedAt: number | null;
 }
 export interface CliTokenCreated extends CliToken { token: string }
 export interface CreateCliTokenInput {

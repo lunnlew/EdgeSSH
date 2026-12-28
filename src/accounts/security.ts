@@ -1,11 +1,10 @@
 import { jwtVerify, SignJWT } from 'jose';
 import type { Env } from '../types.ts';
 import { APIError, json, readJSON } from './http.ts';
-import { decryptHost, encryptHost, encryptionKeyBytes } from './crypto.ts';
+import { decryptHost, deriveSigningKey, encryptHost } from './crypto.ts';
 import { recordAudit } from './audit.ts';
 import { base32Decode, generateTotpSecret, totpUri, verifyTotpCode } from './totp.ts';
 
-const encoder = new TextEncoder();
 const STEP_UP_SECONDS = 300;
 const MAX_OTP_FAILURES = 5;
 const OTP_LOCK_MS = 5 * 60_000;
@@ -21,12 +20,9 @@ interface SecurityPayload {
   lockedUntil?: number;
 }
 
-async function signingKey(secret: string): Promise<Uint8Array> {
-  const material = await crypto.subtle.importKey('raw', encryptionKeyBytes(secret), 'HKDF', false, ['deriveBits']);
-  return new Uint8Array(await crypto.subtle.deriveBits({
-    name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('edgessh:v1'),
-    info: encoder.encode('step-up-token'),
-  }, material, 256));
+// 与资料加密共用 ENCRYPTION_KEY，经 HKDF 做用途隔离；派生结果按源密钥内容缓存于 crypto.ts。
+function signingKey(secret: string): Promise<CryptoKey> {
+  return deriveSigningKey(secret, 'step-up-token');
 }
 
 function stepUpAudience(accountId: string): string {

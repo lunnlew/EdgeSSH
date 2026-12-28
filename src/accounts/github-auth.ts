@@ -4,7 +4,7 @@ import { APIError, apiFailure, json, readJSON } from './http.ts';
 import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { workspaceState } from './workspace.ts';
-import { encryptionKeyBytes } from './crypto.ts';
+import { deriveSigningKey } from './crypto.ts';
 import { recordAudit } from './audit.ts';
 import {
   CLI_TOKEN_ACTIONS, CLI_TOKEN_DEFAULT_DAYS, createCliToken, normalizeCliTokenName, verifyCliToken,
@@ -38,14 +38,11 @@ function setCookie(name: string, value: string, maxAge: number): string {
 }
 
 // 使用 HKDF 做用途隔离，不直接把资料加密密钥用于签名，也不新增用户需要维护的密钥。
-async function signingKey(secret: string): Promise<Uint8Array> {
+// 派生与导入结果按源密钥内容缓存在 crypto.ts 中，每次请求不再重复 HKDF 派生与 importKey。
+function signingKey(secret: string): Promise<CryptoKey> {
   // 部署生成的是标准 Base64（可能含 +、/），不是 OAuth/JWT 使用的 Base64URL。
   // 与资料加密共用解码，保留原始密钥字节，修复登录时无需轮换密钥或重加密数据。
-  const material = await crypto.subtle.importKey('raw', encryptionKeyBytes(secret), 'HKDF', false, ['deriveBits']);
-  return new Uint8Array(await crypto.subtle.deriveBits({
-    name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('edgessh:v1'),
-    info: encoder.encode('github-oauth-cookie'),
-  }, material, 256));
+  return deriveSigningKey(secret, 'github-oauth-cookie');
 }
 
 function audience(env: GitHubConfig, purpose: string): string {
@@ -243,6 +240,7 @@ export async function cliTokenExchange(request: Request, env: Env): Promise<Resp
     accountId: workspace.accountId, username: payload.username, authRevision: workspace.authRevision,
     name, actions: [...CLI_TOKEN_ACTIONS], hostIds: null, expiresInDays: CLI_TOKEN_DEFAULT_DAYS,
   });
+  // CLI 授权码登录创建的默认令牌由 auth.login 覆盖，不重复记录 cli_token.create。
   await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
   return json({ token: created.token, username: payload.username, expiresIn: CLI_TOKEN_DEFAULT_DAYS * 24 * 60 * 60 });
 }

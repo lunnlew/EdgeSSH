@@ -9,9 +9,10 @@ import type { Env } from '../src/types.ts';
 const bundle = await build({
   stdin: {
     contents: `export {
-        CLI_TOKEN_ACTIONS, cliTokensRoute, createCliToken, verifyCliToken, listCliTokens, revokeCliToken,
-        cliTokenAllows, cliTokenAllowsHost, normalizeCliTokenName,
+        CLI_TOKEN_ACTIONS, CLI_TOKEN_LAST_USED_THROTTLE_MS, cliTokensRoute, createCliToken, verifyCliToken,
+        listCliTokens, revokeCliToken, cliTokenAllows, cliTokenAllowsHost, normalizeCliTokenName,
       } from './src/accounts/cli-tokens.ts';
+      export { AUDIT_ACTIONS, AUDIT_LIMIT, listAudit, recordAudit } from './src/accounts/audit.ts';
       export { currentAccount } from './src/accounts/auth.ts';
       export { apiFailure } from './src/accounts/http.ts';
       export { hostsRoute } from './src/accounts/hosts.ts';
@@ -38,8 +39,9 @@ const bundle = await build({
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const {
-  CLI_TOKEN_ACTIONS, cliTokensRoute, createCliToken, verifyCliToken, listCliTokens, revokeCliToken,
-  cliTokenAllows, cliTokenAllowsHost, normalizeCliTokenName, currentAccount, apiFailure, issueSessionTicket,
+  CLI_TOKEN_ACTIONS, CLI_TOKEN_LAST_USED_THROTTLE_MS, cliTokensRoute, createCliToken, verifyCliToken,
+  listCliTokens, revokeCliToken, cliTokenAllows, cliTokenAllowsHost, normalizeCliTokenName,
+  AUDIT_ACTIONS, AUDIT_LIMIT, listAudit, recordAudit, currentAccount, apiFailure, issueSessionTicket,
   assertSessionAuthorized, decodeSessionTargetBinding, encodeSessionTargetBinding, sessionTargetBinding,
   parseConnectMessage, encryptHost, decryptHost, worker,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
@@ -70,7 +72,8 @@ function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   for (const name of ['0001_accounts.sql', '0002_workspace_state.sql', '0005_keychain.sql',
     '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql',
-    '0010_host_metadata.sql', '0011_rate_limits.sql']) {
+    '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
+    '0013_cli_token_last_used.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   sqlite.prepare(`UPDATE workspace_state SET account_id = 'owner', auth_provider = 'github',
@@ -190,7 +193,8 @@ test('CLI 令牌创建只存摘要、自动包含 read、列表不泄露明文�
   assert.equal(listed.status, 200);
   const listBody = await listed.json() as any;
   assert.equal(listBody.tokens.length, 1);
-  assert.deepEqual(Object.keys(listBody.tokens[0]).sort(), ['actions', 'createdAt', 'expiresAt', 'hostIds', 'id', 'name']);
+  assert.deepEqual(Object.keys(listBody.tokens[0]).sort(), ['actions', 'createdAt', 'expiresAt', 'hostIds', 'id', 'lastUsedAt', 'name']);
+  assert.equal(listBody.tokens[0].lastUsedAt, null);
   assert.equal(JSON.stringify(listBody).includes(body.token), false);
   assert.equal(JSON.stringify(listBody).includes(row.token_hash), false);
 
@@ -452,4 +456,107 @@ test('session ticket 在没有绑定要求的场景下仍接受合法 hostId 并
   assert.equal((await issue({}, 'owner', verified.token)).status, 400);
   assert.equal((await issue({ hostId: hostA }, 'owner', verified.token)).status, 400);
   assert.equal((await issue({ hostId: hostA, mode: 'exec' }, 'owner', verified.token)).status, 200);
+});
+
+test('CLI 令牌创建与撤销写入不含令牌或摘要的审计，并受 200 条保留上限约束', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  assert.ok(AUDIT_ACTIONS.includes('cli_token.create'));
+  assert.ok(AUDIT_ACTIONS.includes('cli_token.revoke'));
+  const created = await f.callRoute('POST', '/api/cli-tokens', {
+    name: 'Audit token', actions: ['exec'], hostIds: [hostA], expiresInDays: 7,
+  });
+  assert.equal(created.status, 201);
+  const body = await created.json() as any;
+  const stored = f.sqlite.prepare('SELECT token_hash FROM cli_tokens WHERE id = ?').get(body.id) as any;
+  const revoked = await f.callRoute('DELETE', `/api/cli-tokens/${body.id}`);
+  assert.equal(revoked.status, 200);
+  // 撤销不存在的令牌不产生审计记录。
+  const missing = await f.callRoute('DELETE', `/api/cli-tokens/${'0'.repeat(8)}-0000-4000-8000-${'0'.repeat(12)}`);
+  assert.equal(missing.status, 404);
+
+  const entries = await listAudit(f.env, 'owner');
+  assert.deepEqual(entries.map((entry: any) => entry.action), ['cli_token.revoke', 'cli_token.create']);
+  assert.deepEqual(entries.map((entry: any) => entry.targetType), ['cli_token', 'cli_token']);
+  assert.deepEqual(entries.map((entry: any) => entry.targetId), [body.id, body.id]);
+  const serialized = JSON.stringify(entries);
+  assert.equal(serialized.includes(body.token), false);
+  assert.equal(serialized.includes(stored.token_hash), false);
+
+  // 超过 AUDIT_LIMIT 时由 0012 触发器裁剪，新写入的 cli_token.create 仍保留。
+  for (let index = 0; index < 205; index++) await recordAudit(f.env, 'owner', 'host.update', 'host', `host-${index}`);
+  const latest = await f.callRoute('POST', '/api/cli-tokens', {
+    name: 'Latest token', actions: ['read'], hostIds: null, expiresInDays: 7,
+  });
+  assert.equal(latest.status, 201);
+  const latestBody = await latest.json() as any;
+  const trimmed = await listAudit(f.env, 'owner');
+  assert.equal(trimmed.length, AUDIT_LIMIT);
+  assert.equal(trimmed[0].action, 'cli_token.create');
+  assert.equal(trimmed[0].targetId, latestBody.id);
+});
+
+test('verifyCliToken 仅在首次或节流窗口外条件更新 last_used_at，列表返回 lastUsedAt', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const base = 1_800_000_000_000;
+  const created = await f.create(['read'], null, { now: base, expiresInDays: 365 });
+  const columns = (f.sqlite.prepare('PRAGMA table_info(cli_tokens)').all() as Array<{ name: string }>).map((column) => column.name);
+  assert.ok(columns.includes('last_used_at'));
+
+  const executed: string[] = [];
+  const env = {
+    ...f.env,
+    DB: {
+      prepare(sql: string) { executed.push(sql); return f.env.DB.prepare(sql); },
+      batch: (f.env.DB as any).batch,
+    },
+  } as unknown as Env;
+  const updates = () => executed.filter((sql) => /UPDATE\s+cli_tokens\s+SET\s+last_used_at/i.test(sql));
+
+  const before = await listCliTokens(env, 'owner', 1, base + 1000);
+  assert.equal(before[0].lastUsedAt, null);
+
+  // 首次成功验证写入 last_used_at。
+  assert.ok(await verifyCliToken(env, 'owner', 1, created.token, base + 1000));
+  assert.equal(updates().length, 1);
+  assert.match(updates()[0], /last_used_at IS NULL OR last_used_at <= \?/);
+  let row = f.sqlite.prepare('SELECT last_used_at FROM cli_tokens WHERE id = ?').get(created.id) as any;
+  assert.equal(row.last_used_at, base + 1000);
+  const listed = await listCliTokens(env, 'owner', 1, base + 1000);
+  assert.equal(listed[0].lastUsedAt, base + 1000);
+  const routeList = await (await f.callRoute('GET', '/api/cli-tokens')).json() as any;
+  assert.equal(routeList.tokens[0].lastUsedAt, base + 1000);
+
+  // 窗口内（60 秒内）不再追加写入。
+  assert.ok(await verifyCliToken(env, 'owner', 1, created.token,
+    base + 1000 + CLI_TOKEN_LAST_USED_THROTTLE_MS - 1));
+  assert.equal(updates().length, 1);
+  row = f.sqlite.prepare('SELECT last_used_at FROM cli_tokens WHERE id = ?').get(created.id) as any;
+  assert.equal(row.last_used_at, base + 1000);
+
+  // 到达窗口边界后再次更新。
+  const nextAt = base + 1000 + CLI_TOKEN_LAST_USED_THROTTLE_MS;
+  assert.ok(await verifyCliToken(env, 'owner', 1, created.token, nextAt));
+  assert.equal(updates().length, 2);
+  row = f.sqlite.prepare('SELECT last_used_at FROM cli_tokens WHERE id = ?').get(created.id) as any;
+  assert.equal(row.last_used_at, nextAt);
+
+  // 无效令牌不更新 last_used_at。
+  assert.equal(await verifyCliToken(env, 'owner', 1, `${created.token}x`, nextAt + 10 * 60_000), null);
+  assert.equal(updates().length, 2);
+
+  // last_used_at 写入失败不影响鉴权结果。
+  const writeFailingEnv = {
+    ...f.env,
+    DB: {
+      prepare(sql: string) {
+        if (/UPDATE\s+cli_tokens\s+SET\s+last_used_at/i.test(sql)) {
+          return { bind() { return this; }, async run() { throw new Error('D1 write failed'); } };
+        }
+        return f.env.DB.prepare(sql);
+      },
+      batch: (f.env.DB as any).batch,
+    },
+  } as unknown as Env;
+  const verified = await verifyCliToken(writeFailingEnv, 'owner', 1, created.token, nextAt + 10 * 60_000);
+  assert.equal(verified?.token.id, created.id);
 });
