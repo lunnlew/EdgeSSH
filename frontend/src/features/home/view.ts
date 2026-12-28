@@ -47,7 +47,7 @@ export function dashboardTemplate(): string {
               <div class="home-section-heading"><div><p class="home-eyebrow">YOUR INFRASTRUCTURE</p><h1 id="hosts-heading">我的主机</h1><p>安全保存，随处连接。</p></div><button class="home-button" data-add>＋ 添加主机</button></div>
               <div class="host-filters" id="host-filters" aria-label="按分组筛选"></div>
               <div id="host-list" class="host-list" aria-live="polite"><p class="home-empty">正在从云端加载主机…</p></div>
-              <div class="host-list-footer"><span id="host-total">0 台主机</span><div class="host-list-footer-actions"><button class="home-text-button" id="open-security">安全 / 审计</button><button class="home-text-button" id="open-backup">备份 / 恢复</button><button class="home-text-button" id="status-alerts-toggle" aria-pressed="false">离线提醒：关</button><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div></div>
+              <div class="host-list-footer"><span id="host-total">0 台主机</span><div class="host-list-footer-actions"><button class="home-text-button" id="open-security">安全 / 审计</button><button class="home-text-button" id="open-backup">备份 / 恢复</button><button class="home-text-button" id="open-known-hosts">known_hosts 导入/导出</button><button class="home-text-button" id="status-alerts-toggle" aria-pressed="false">离线提醒：关</button><button class="home-text-button" id="refresh-hosts">刷新列表 ↻</button></div></div>
             </section>
             <section class="globe-pane" aria-labelledby="globe-heading">
               <div class="globe-heading"><p class="home-eyebrow">A SMALLER WORLD</p><h2 id="globe-heading">散布全球，<br><span>就在手边。</span></h2><p>点击国旗，即刻连接。</p></div>

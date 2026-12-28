@@ -89,6 +89,8 @@ export interface SSHHostKeyNotice {
   trusted: boolean;
   verifiedBy?: 'certificate';
   expectedFingerprint?: string;
+  /** 仅用于展示/导出 known_hosts 的规范化单行主机公钥（不含证书外层）。 */
+  publicKey?: string;
 }
 
 export interface NegotiatedAlgorithms {
@@ -106,7 +108,7 @@ export interface NegotiatedAlgorithms {
 export interface SSHClientHost {
   status(event: string, message: string): void;
   notifyHostKey(notice: SSHHostKeyNotice): void;
-  confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string): Promise<boolean>;
+  confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string, publicKey?: string): Promise<boolean>;
   promptKeyboardInteractive(challenge: KeyboardInteractiveChallenge): Promise<string[] | null>;
   requestAgentSignature(algorithm: string, dataToSign: Uint8Array): Promise<string>;
   authenticated(): Promise<void> | void;
@@ -119,6 +121,22 @@ const MAX_VERSION_BYTES = 8192;
 const MAX_DEFERRED_OUTBOUND_BYTES = 8 * 1024 * 1024;
 const MAX_KEYBOARD_INTERACTIVE_ROUNDS = 16;
 const KEEPALIVE_NAME = new TextEncoder().encode('keepalive@openssh.com');
+
+/** 把已验签的主机公钥 blob 规范化为 known_hosts 单行格式（标准 Base64，带填充）。 */
+function formatHostPublicKeyLine(blob: Uint8Array): string | undefined {
+  if (blob.length < 8) return undefined;
+  const typeLength = readUint32(blob, 0);
+  if (typeLength === 0 || typeLength > 128 || typeLength + 4 >= blob.length) return undefined;
+  try {
+    const type = new TextDecoder('utf-8', { fatal: true }).decode(blob.subarray(4, 4 + typeLength));
+    if (!/^[A-Za-z0-9@._+-]{1,128}$/.test(type)) return undefined;
+    let binary = '';
+    for (const byte of blob) binary += String.fromCharCode(byte);
+    return `${type} ${btoa(binary)}`;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * RFC 4251-4253 client transport. It handles version exchange, KEX (including strict
@@ -518,6 +536,7 @@ export class SSHClient {
       throw new Error(`Server used ${keyType}, but negotiated ${this.hostKeyAlgorithm ?? 'no host key algorithm'}`);
     }
     const fingerprint = `SHA256:${base64Bytes(new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(signedKey))))}`;
+    const publicKey = formatHostPublicKeyLine(signedKey);
     if (!await verifyHostSignature(signedKey, signature, hash, expectedSignatureAlgorithm)) throw new SSHAuthDefectError('SSH host key signature verification failed');
     if (this.rekeying) {
       if (this.verifiedHostKeyFingerprint !== fingerprint) {
@@ -526,8 +545,8 @@ export class SSHClient {
     } else if (verifiedByCertificate) {
       const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
       if (trust === 'trusted' || trust === 'first-seen') {
-        this.host.notifyHostKey({ fingerprint, keyType, trusted: true, verifiedBy: 'certificate' });
-      } else if (!await this.confirmHostKey(fingerprint, keyType, this.config.expectedFingerprint)) {
+        this.host.notifyHostKey({ fingerprint, keyType, trusted: true, verifiedBy: 'certificate', ...(publicKey ? { publicKey } : {}) });
+      } else if (!await this.confirmHostKey(fingerprint, keyType, this.config.expectedFingerprint, publicKey)) {
         throw new SSHAuthDefectError('Host key was not accepted');
       }
       this.host.status('host_key_verified', `Host certificate verified (${keyType})`);
@@ -535,8 +554,8 @@ export class SSHClient {
     } else {
       const trust = classifyHostKey(this.config.expectedFingerprint, fingerprint);
       if (trust === 'trusted') {
-        this.host.notifyHostKey({ fingerprint, keyType, trusted: true });
-      } else if (!await this.confirmHostKey(fingerprint, keyType, trust === 'changed' ? this.config.expectedFingerprint : undefined)) {
+        this.host.notifyHostKey({ fingerprint, keyType, trusted: true, ...(publicKey ? { publicKey } : {}) });
+      } else if (!await this.confirmHostKey(fingerprint, keyType, trust === 'changed' ? this.config.expectedFingerprint : undefined, publicKey)) {
         throw new SSHAuthDefectError('Host key was not accepted');
       }
       this.host.status('host_key_verified', `Host key verified (${keyType})`);
@@ -572,9 +591,9 @@ export class SSHClient {
     this.clientPublic = null;
   }
 
-  private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string): Promise<boolean> {
+  private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string, publicKey?: string): Promise<boolean> {
     this.phase = 'host-confirm';
-    const accepted = await this.host.confirmHostKey(fingerprint, keyType, expectedFingerprint);
+    const accepted = await this.host.confirmHostKey(fingerprint, keyType, expectedFingerprint, publicKey);
     if (accepted && (this.phase as SSHClientPhase) !== 'closed') this.phase = 'kex';
     return accepted;
   }

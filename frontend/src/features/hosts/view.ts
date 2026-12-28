@@ -4,6 +4,7 @@ export function hostEditorTemplate(): string {
   return `
 <dialog id="host-editor-dialog" class="host-dialog" aria-labelledby="host-dialog-title">
         <form id="cloud-host-form" autocomplete="off">
+          <input name="hostPublicKey" type="hidden">
           <div class="dialog-heading"><div><p class="home-eyebrow">ENCRYPTED HOST</p><h2 id="host-dialog-title">添加主机</h2></div><button type="button" class="home-button close-dialog" aria-label="关闭">×</button></div>
           <p class="dialog-intro">保存到你的云端主机库，不会写入浏览器本地存储。</p>
           <details class="host-ssh-import" id="ssh-config-import">
@@ -31,7 +32,7 @@ export function hostEditorTemplate(): string {
             <label class="wide" id="cloud-key-field" hidden>私钥<textarea name="privateKey" rows="5" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea><small class="credential-help" data-credential-hint>OpenSSH、PEM、PKCS#8 私钥；若设了口令，请在下方填写。</small></label>
             <label class="wide" id="cloud-key-file-field" hidden>私钥文件<input name="privateKeyFile" type="file" accept=".pem,.key,.openssh,text/plain"></label>
             <label class="wide" id="cloud-keychain-field" hidden>已有密钥<select name="keychainId"><option value="">选择密钥</option></select></label>
-            <label class="wide" id="cloud-certificate-field" hidden>SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help" data-credential-hint>OpenSSH 用户证书（*.pub），需与私钥或密钥链中的私钥配对。</small></label>
+            <label class="wide" id="cloud-certificate-field" hidden>SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help" data-credential-hint>OpenSSH 用户证书（*.pub），需与私钥或密钥链中的私钥配对。</small><small class="credential-help cert-expiry-hint" data-cert-expiry hidden></small></label>
             <label class="wide" id="cloud-key-passphrase-field" hidden>私钥口令<input name="keyPassphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help" data-credential-hint>私钥带口令时填写，与凭据一起加密保存；未加密则留空。</small></label>
           </div>
           <div id="mesh-onboarding" hidden>
@@ -69,7 +70,7 @@ export function hostEditorTemplate(): string {
                 <label class="wide" id="jump-password-field" hidden><span class="sr-only">跳板机</span>密码<input name="jumpPassword" type="password" maxlength="4096" autocomplete="new-password"></label>
                 <label class="wide" id="jump-key-field" hidden><span class="sr-only">跳板机</span>私钥<textarea name="jumpPrivateKey" rows="4" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
                 <label class="wide" id="jump-keychain-field" hidden><span class="sr-only">跳板机</span>密钥<select name="jumpKeychainId"><option value="">选择密钥</option></select></label>
-                <label class="wide" id="jump-certificate-field" hidden><span class="sr-only">跳板机</span>SSH 证书（可选）<textarea name="jumpCertificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
+                <label class="wide" id="jump-certificate-field" hidden><span class="sr-only">跳板机</span>SSH 证书（可选）<textarea name="jumpCertificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help cert-expiry-hint" data-cert-expiry hidden></small></label>
                 <label class="wide" id="jump-key-passphrase-field" hidden><span class="sr-only">跳板机</span>私钥口令<input name="jumpKeyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
                 <label class="wide"><span class="sr-only">跳板机</span>主机指纹<input name="jumpFingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
                 <label class="wide"><span class="sr-only">跳板机</span>主机 CA 公钥（可选）<textarea name="jumpHostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea><small class="credential-help">配置后优先验证 OpenSSH 跳板机主机证书；仅支持 Ed25519、ECDSA 与 RSA SHA-2。</small></label>
@@ -96,7 +97,7 @@ export function hostEditorTemplate(): string {
                 <label class="wide" data-hop-field-wrap="password" hidden>密码<input data-hop-field="password" type="password" maxlength="4096" autocomplete="new-password"></label>
                 <label class="wide" data-hop-field-wrap="privateKey" hidden>私钥<textarea data-hop-field="privateKey" rows="3" maxlength="65536" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false"></textarea></label>
                 <label class="wide" data-hop-field-wrap="keychainId" hidden>密钥<select data-hop-field="keychainId"><option value="">选择密钥</option></select></label>
-                <label class="wide" data-hop-field-wrap="certificate" hidden>SSH 证书（可选）<textarea data-hop-field="certificate" rows="2" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea></label>
+                <label class="wide" data-hop-field-wrap="certificate" hidden>SSH 证书（可选）<textarea data-hop-field="certificate" rows="2" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help cert-expiry-hint" data-cert-expiry hidden></small></label>
                 <label class="wide" data-hop-field-wrap="keyPassphrase" hidden>私钥口令<input data-hop-field="keyPassphrase" type="password" maxlength="1024" autocomplete="off"></label>
                 <label class="wide">主机指纹<input data-hop-field="fingerprint" placeholder="SHA256:…，首次连接时确认" maxlength="128"></label>
                 <label class="wide">主机 CA 公钥（可选）<textarea data-hop-field="hostCaKey" rows="2" maxlength="8192" spellcheck="false" placeholder="ssh-ed25519 AAAA... / ecdsa-sha2-nistp256 AAAA... / ssh-rsa AAAA..."></textarea></label>
