@@ -55,16 +55,46 @@ function safeJumpMetadata(jump: JumpPayload): CloudHostJump {
   };
 }
 
-export function hostMetadata(id: string, payload: HostPayload, updatedAt: number): CloudHost {
-  const { password, privateKey, keyPassphrase, locationCheckedAt, jump, sessionPlacement, ...safe } = payload;
-  const safeJump = jump ? safeJumpMetadata(jump) : undefined;
+export type HostDisplayMetadata = Omit<CloudHost, 'id' | 'updatedAt'>;
+
+interface JumpReference { keychainId?: string; jump?: JumpReference }
+
+/** 收集主机会明文元数据中的密钥链引用 ID（含跳板机链）；只含标识符，不含任何凭据。 */
+export function collectKeychainRefs(payload: { keychainId?: string; jump?: JumpReference }): string[] {
+  const refs = new Set<string>();
+  for (let hop: JumpReference | undefined = payload; hop; hop = hop.jump) {
+    if (typeof hop.keychainId === 'string' && hop.keychainId) refs.add(hop.keychainId);
+  }
+  return [...refs];
+}
+
+/** 列表/展示用的公开元数据；显式白名单字段，绝不包含密码、私钥、口令或跳板凭据。 */
+export function publicHostMetadata(payload: HostPayload): HostDisplayMetadata {
   return {
-    ...safe,
-    ...(safeJump ? { jump: safeJump } : {}),
-    sessionPlacement: sessionPlacement ?? 'auto',
-    system: payload.system ?? null, id, updatedAt,
-    hasCredential: password !== undefined || Boolean(privateKey) || Boolean(payload.keychainId),
+    name: payload.name,
+    group: payload.group,
+    host: payload.host,
+    port: payload.port,
+    username: payload.username,
+    authMethod: payload.authMethod,
+    ...(payload.keychainId ? { keychainId: payload.keychainId } : {}),
+    ...(payload.certificate ? { certificate: payload.certificate } : {}),
+    initialCommand: payload.initialCommand,
+    termType: payload.termType,
+    encoding: payload.encoding,
+    fingerprint: payload.fingerprint,
+    ...(payload.hostCaKey ? { hostCaKey: payload.hostCaKey } : {}),
+    location: payload.location ?? null,
+    sessionPlacement: payload.sessionPlacement ?? 'auto',
+    ...(payload.locationHost ? { locationHost: payload.locationHost } : {}),
+    system: payload.system ?? null,
+    ...(payload.jump ? { jump: safeJumpMetadata(payload.jump) } : {}),
+    hasCredential: payload.password !== undefined || Boolean(payload.privateKey) || Boolean(payload.keychainId),
   };
+}
+
+export function hostMetadata(id: string, payload: HostPayload, updatedAt: number): CloudHost {
+  return { ...publicHostMetadata(payload), id, updatedAt };
 }
 
 function text(body: Record<string, unknown>, key: string, max: number, fallback = ''): string {
