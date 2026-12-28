@@ -43,8 +43,22 @@ export function jsonError(error: string, status: number, code?: string): Respons
   }, { status, headers: { 'Cache-Control': 'no-store' } }));
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const ipv6 = host.slice(1, -1);
+    if (ipv6 === '::1') return true;
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ipv6);
+    return mapped ? (Number.parseInt(mapped[1], 16) & 0xff00) === 0x7f00 : false;
+  }
+  return /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 export function isProductionHttp(request: Request): boolean {
-  return new URL(request.url).protocol === 'http:' && request.headers.has('CF-Connecting-IP');
+  const url = new URL(request.url);
+  return url.protocol === 'http:' && request.headers.has('CF-Connecting-IP')
+    && !isLoopbackHostname(url.hostname);
 }
 
 export function hasValidWebSocketOrigin(request: Request): boolean {
