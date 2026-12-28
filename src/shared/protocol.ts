@@ -134,6 +134,11 @@ export type SftpServerMessage =
   | { type: 'sftp_read_text_start'; requestId: string; path: string }
   | { type: 'sftp_read_text_result'; requestId: string; path: string; size: number; mtime: number | null }
   | {
+    /** 任务进入等待队列；position 从 1 开始，不含正在执行的活跃任务。 */
+    type: 'sftp_download_queued'; requestId: string; position: number; queueLength: number;
+  }
+  | { type: 'sftp_download_active'; requestId: string }
+  | {
     type: 'sftp_download_start'; requestId: string; filename: string; offset: number;
     size?: number; mtime?: number; permissions?: number;
   }

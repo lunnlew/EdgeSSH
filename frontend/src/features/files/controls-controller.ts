@@ -5,7 +5,9 @@ export interface FileControlsDeps {
   elements: FileManagerElements;
   isReady: () => boolean;
   hasTransfer: () => boolean;
+  canStartDownload: () => boolean;
   selectedEntry: () => SFTPEntry | null;
+  selectedEntries: () => SFTPEntry[];
   canGoBack: () => boolean;
   canGoUp: () => boolean;
   atHome: () => boolean;
@@ -87,7 +89,9 @@ export class FileControlsController {
   update(): void {
     const elements = this.elements;
     const ready = this.deps.isReady();
-    const selected = this.deps.selectedEntry();
+    const selectedEntries = this.deps.selectedEntries();
+    const selected = selectedEntries.length === 1 ? selectedEntries[0] : this.deps.selectedEntry();
+    const multi = selectedEntries.length > 1;
     const idle = ready && !this.deps.hasTransfer() && !this.deps.isUploadConfirmationPending();
     elements.path.disabled = !ready;
     elements.filter.disabled = !ready;
@@ -101,23 +105,27 @@ export class FileControlsController {
     elements.upload.disabled = !idle;
     elements.uploadFolder.disabled = !idle;
     elements.mkdir.disabled = !idle;
-    elements.chmod.disabled = !idle || !selected || (selected.type !== 'file' && selected.type !== 'directory');
-    const downloadable = selected && (selected.type === 'file' || selected.type === 'directory');
-    elements.download.disabled = !idle || !downloadable
-      || (selected?.type === 'file' && sizeExceedsLimit(selected.size));
-    const downloadHint = selected?.type === 'directory'
-      ? this.deps.localize({ zh: '下载目录（打包为 ZIP）', en: 'Download folder (as ZIP)' })
-      : this.deps.localize({ zh: '下载', en: 'Download' });
+    elements.chmod.disabled = !idle || multi || !selected || (selected.type !== 'file' && selected.type !== 'directory');
+    const downloadableEntries = selectedEntries.filter((entry) => (
+      entry.type === 'directory' || (entry.type === 'file' && !sizeExceedsLimit(entry.size))
+    ));
+    const downloadAllowed = ready && this.deps.canStartDownload() && !this.deps.isUploadConfirmationPending();
+    elements.download.disabled = !downloadAllowed || downloadableEntries.length === 0;
+    const downloadHint = multi
+      ? this.deps.localize({ zh: `下载所选 ${downloadableEntries.length} 项`, en: `Download ${downloadableEntries.length} selected items` })
+      : selected?.type === 'directory'
+        ? this.deps.localize({ zh: '下载目录（打包为 ZIP）', en: 'Download folder (as ZIP)' })
+        : this.deps.localize({ zh: '下载', en: 'Download' });
     elements.download.title = downloadHint;
     elements.download.setAttribute('aria-label', downloadHint);
     const editable = selected !== null && this.deps.canEdit(selected);
-    elements.edit.disabled = !idle || this.deps.hasEditorSession() || !editable;
+    elements.edit.disabled = !idle || multi || this.deps.hasEditorSession() || !editable;
     const editLabel = editable || !selected
       ? this.deps.localize({ zh: '编辑', en: 'Edit' })
       : this.deps.editHint(selected);
     elements.edit.title = editLabel;
     elements.edit.setAttribute('aria-label', editLabel);
-    elements.rename.disabled = !idle || !selected;
-    elements.delete.disabled = !idle || !selected;
+    elements.rename.disabled = !idle || multi || !selected;
+    elements.delete.disabled = !idle || multi || !selected;
   }
 }

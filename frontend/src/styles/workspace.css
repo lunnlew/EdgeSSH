@@ -1656,6 +1656,7 @@
 
 .file-statusbar {
   display: flex;
+  flex-wrap: wrap;
   min-width: 0;
   align-items: center;
   justify-content: space-between;
@@ -1716,6 +1717,65 @@
 }
 
 .file-progress-cancel:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+
+.file-download-queue {
+  display: flex;
+  flex: 1 0 100%;
+  min-width: 0;
+  max-height: 96px;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+  padding-bottom: 4px;
+  white-space: normal;
+}
+
+.file-download-queue-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--surface-2, var(--surface));
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.file-download-queue-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.file-download-queue-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-download-queue-cancel {
+  min-width: 42px;
+  height: 21px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 8px;
+}
+
+.file-download-queue-cancel:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
   background: var(--danger-dim);
   color: var(--danger);
