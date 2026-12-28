@@ -11,7 +11,7 @@ import ssh2 from '../cli/node_modules/ssh2/lib/index.js';
 const { Server, utils } = ssh2;
 const root = fileURLToPath(new URL('..', import.meta.url));
 const bundle = await build({
-  stdin: { contents: "export * from './src/backend/session.ts';", resolveDir: root, loader: 'ts' },
+  stdin: { contents: "export * from './src/backend/session.ts'; export { SSHAuthDefectError } from './src/ssh/client.ts';", resolveDir: root, loader: 'ts' },
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const { SSHSession, SSHAuthDefectError } = await import(
