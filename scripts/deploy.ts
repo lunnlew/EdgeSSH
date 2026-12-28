@@ -13,6 +13,7 @@ import { readWorkspaceState, updateWorkspaceState } from './workspace-state.ts';
 import { verifyGithubDeployment } from './deployment-health.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const CRYPTO_CPU_NOTE = '提示：带口令的 OpenSSH 新格式私钥（bcrypt KDF，ssh-keygen 默认 16/24 轮）单次解密约需 0.2–0.4 秒 CPU，超过 Workers Free 每请求 10ms 的 CPU 上限。使用此类私钥连接请改用 Workers Paid 计划，或改用无口令私钥（EdgeSSH 仍会用 ENCRYPTION_KEY 以 AES-256-GCM 加密存入 D1），也可用 ssh-keygen -a 降低导出轮数（仍受计划额度约束）；详见 docs/development/crypto-cpu.md。';
 const generatedConfig = '.wrangler.generated.toml';
 const previewGeneratedConfig = '.wrangler.preview.generated.toml';
 const wrangler = fileURLToPath(new URL('../node_modules/wrangler/bin/wrangler.js', import.meta.url));
@@ -38,6 +39,7 @@ async function main(): Promise<void> {
   const settings = readDeploymentSettings(template, process.env);
   if (process.argv.includes('--validate-only')) {
     console.log('部署配置校验通过。');
+    console.log(CRYPTO_CPU_NOTE);
     return;
   }
 
@@ -110,6 +112,7 @@ async function main(): Promise<void> {
     await runWrangler(['deploy'], undefined, previewGeneratedConfig);
   }
   console.log(`部署完成：https://${hostname}${settings.deployPreview ? `，预览：https://${previewHostname}` : '（仅主 Worker）'}`);
+  console.log(CRYPTO_CPU_NOTE);
   if (process.env.GITHUB_STEP_SUMMARY) {
     await appendFile(process.env.GITHUB_STEP_SUMMARY,
       `## EdgeSSH 部署完成\n\n入口：https://${hostname}\n\n${settings.deployPreview ? `预览：https://${previewHostname}\n\n` : ''}登录方式：${settings.authProvider}\n\n`

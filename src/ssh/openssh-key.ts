@@ -1,6 +1,7 @@
 import { readUint32 } from './utils.ts';
 import { bcryptPbkdf } from './bcrypt-pbkdf.ts';
 import { aes } from './aes.ts';
+import { aesCtrDecrypt } from './aes-webcrypto.ts';
 
 // OpenSSH 新格式私钥所用加密算法的密钥长度；IV 长度固定 16 字节。
 const PRIVATE_KEY_CIPHER_KEY_BYTES: Record<string, number> = {
@@ -48,8 +49,11 @@ function decodeText(data: Uint8Array, label: string): string {
  * kdfoptions 形如 `string salt; uint32 rounds;`（现已限定 bcrypt）。派生出
  * 的字节流前 `keyBytes` 字节是加密密钥、随后 16 字节是 IV。
  *
- * 注意这里刻意不使用 WebCrypto 的 AES-CBC：OpenSSH 使用递增计数器填充
- * （1,2,3,...,N）而非 PKCS#7，WebCrypto 会校验失败并直接抛错。
+ * CTR 模式使用 WebCrypto AES-CTR：counter 为 16 字节大端整数、`length: 128`
+ * 即整块 128 位递增（溢出回绕），与 RFC 4344 / OpenSSH CTR 语义一致。
+ *
+ * 注意 CBC 模式刻意不使用 WebCrypto 的 AES-CBC：OpenSSH 使用递增计数器填充
+ * （1,2,3,...,N）而非 PKCS#7，WebCrypto 会校验失败并直接抛错，故保留纯 TS 实现。
  */
 async function decryptOpenSSHPrivateSection(
   ciphertext: Uint8Array,
@@ -80,8 +84,7 @@ async function decryptOpenSSHPrivateSection(
   const iv = derived.slice(keyBytes, keyBytes + 16);
 
   if (cipher.endsWith('-ctr')) {
-    const ctr = new aes.ModeOfOperation.ctr(key, new aes.Counter(iv));
-    return new Uint8Array(ctr.decrypt(ciphertext));
+    return aesCtrDecrypt(key, iv, ciphertext);
   }
   const cbc = new aes.ModeOfOperation.cbc(key, iv);
   return new Uint8Array(cbc.decrypt(ciphertext));

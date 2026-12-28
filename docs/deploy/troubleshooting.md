@@ -92,6 +92,8 @@
 
 加密私钥口令错误会明确提示 `Incorrect private key passphrase`；先在受信任终端用同一账号和密钥验证目标，再核对私钥格式与口令。
 
+带口令的 OpenSSH 新格式私钥使用 bcrypt KDF（`ssh-keygen` 默认 16/24 轮），纯 JS 下单次解密约需 0.2–0.4 秒 CPU，会超过 Workers Free 每请求 10ms 的 CPU 上限并可能以 CPU 超限失败。请改用 Workers Paid 计划，或改用无口令私钥（EdgeSSH 仍会用 `ENCRYPTION_KEY` 以 AES-256-GCM 加密存入 D1）；降低 `ssh-keygen -a` 轮数也仍会超出 Free 额度。加密 PKCS#8 的耗时主要取决于 PBKDF2 迭代次数（默认 2048 次约 1ms；100000 次约 25ms），高迭代次数同样可能超限。实测数据与优化说明见[加密 CPU 实测与优化](/development/crypto-cpu)。
+
 ## CLI 登录、令牌与协议不匹配
 
 - GitHub 模式 `edgessh login` 通过浏览器完成授权并用本机回环回调兑换不透明 CLI 令牌；令牌过期、被网页撤销、退出登录（提升 `authRevision` 作废全部 CLI 令牌）或超出主机/操作范围时会报 `auth`。重新执行 `edgessh login --url <站点>` 或在网页「安全与审计 → CLI 令牌」创建新令牌，经 `--token` / `EDGESSH_TOKEN` 传入。旧版 CLI 0.24.0 及更早使用的签名 JWT 不再接受，CLI 与服务端需成对更新。
