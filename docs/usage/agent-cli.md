@@ -4,13 +4,13 @@ description: 安装 EdgeSSH Agent CLI，通过 GitHub OAuth 或 Cloudflare Acces
 
 # Agent CLI
 
-EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作与本地加密的主机库备份恢复，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
+EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
 
 ## 使用前准备
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI 与命名/受限/可撤销 CLI 令牌、Git `git-ssh` 流式 exec 适配器、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI 与命名/受限/可撤销 CLI 令牌、Git `git-ssh` 流式 exec 适配器、CLI `forward` 本地回环 TCP/SOCKS5 转发、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -58,6 +58,7 @@ edgessh hosts
 通过 EdgeSSH CLI 访问 https://ssh.example.com 的工作区。
 先执行 edgessh hosts 获取主机 ID；使用 edgessh exec HOST_ID --json -- 'command' 执行远端命令。
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
+需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；它只监听回环地址、SOCKS5 仅 CONNECT、最多 24 个并发连接且最长 600 秒，不支持 UDP 或远程 -R，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
 只访问当前 CLI 令牌允许的主机和操作。
 认证失效或权限不足时请用户手动运行 edgessh login --url https://ssh.example.com 或更新令牌，不自动重新登录。
 未知或变化的主机指纹交给用户核实，不自行使用 --accept-new。
@@ -129,6 +130,24 @@ git clone git@github.com:org/repo.git
 - 只接受单行 `git-upload-pack` 或 `git-receive-pack` 命令（UTF-8 ≤ 4096 字节，不含 NUL/换行）；其他命令（包括 `git-lfs-authenticate`、`git-upload-archive` 和自定义 `--receive-pack`/`--upload-pack`）在建立连接前以 `usage`（退出码 2）拒绝。Git 自动探测 SSH 变体时可能先用 `-G` 探测，本命令拒绝后会回落到 simple；仍推荐显式设置 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`。`git-ssh` 不接受 `--json`、`--stdin`/`--stdin-file`、`--env`、`--retries` 或 `--force`。
 - 远端命令不申请 PTY；stdin/stdout/stderr 以原始字节双向流式传输，输出沿用服务端 512 KiB 流控确认，退出码跟随远端 pack 命令（缺失退出码或远端信号为 255）。默认输入最多 **64 MiB**、stdout+stderr 输出合计最多 **64 MiB**（服务端硬上限同为 64 MiB），可分别用 `--max-stdin`、`--max-output` 调低；默认时限与最长时限均为 **600 秒**（`--timeout 1..600`）。任一侧超限、超时或连接中断会中止本次 Git 传输，**不自动重试、不续传**；pack 超过 64 MiB 的仓库请改用远端已有工具或其它传输方式。CLI 自身错误只写 stderr，按 `usage` 2 / `auth` 3 / `remote` 4 退出，不会污染 Git 正在读取的 stdout 协议流。
 - 不兼容本地 OpenSSH 命令行参数（`-p`/`-l`/`-o`、完整的 `GIT_PROTOCOL` 环境协商、ProxyCommand 或任意扩展命令），不实现 Git LFS 的 SSH 鉴权通道；HTTPS 等其他 Git transport 交由 Git 自己处理。Git 子模块或多仓库使用时需各自传入相同适配器配置。
+
+### 本地 TCP / SOCKS5 转发（forward）
+
+CLI **0.26.0+** 的 `forward` 子命令在单条 forward 模式 SSH 会话上复用 `direct-tcpip` 通道，把本机回环端口转发到远端 SSH 服务器可访问的目标；不新增 Worker、D1 表或后台任务，也不写审计。需要配套更新服务端。
+
+```sh
+# 本地 8080 -> 远端 127.0.0.1:80；同时提供本机 SOCKS5（CONNECT only）
+edgessh forward HOST_ID --local 8080:127.0.0.1:80 --socks 1080
+# 多条监听、系统分配本地端口与 IPv6 目标
+edgessh forward HOST_ID --local 0:db.internal:5432 --local 8443:[::1]:443 --socks 0
+# 仅本机 curl 使用 SOCKS5 时
+curl --socks5-hostname 127.0.0.1:1080 http://example.internal/
+```
+
+- `--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 至少指定一个，均可重复；本地端口 `0` 由系统分配，非 0 本地端口不可重复，远端 IPv6 主机用 `[::1]` 形式，远端端口 1..65535。`--bind` 只允许 `127.0.0.1`（默认）、`::1` 或 `localhost`，不提供非回环监听。就绪后只在 stderr 打印带实际端口的 `Forwarding ...` / `SOCKS5 ...` 行；stdout 不输出内容。
+- 前台运行，Ctrl+C / SIGINT / SIGTERM 干净退出并关闭本地监听与连接；`--timeout` 默认 600、范围 1..600 秒，超时结束整个会话。`forward` 不接受 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与其他主机命令一致，非交互认证/MFA 失败直接报错。
+- 所有本地连接复用同一 SSH forward 会话，每个连接对应一个远端 `direct-tcpip` 通道；最多 24 个并发通道，超过后新连接被关闭。每方向 256 KiB 流控窗口、单帧最多 64 KiB，本地关闭写方向发送 `CHANNEL_EOF`。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝；无 UDP 转发、无远程 `-R`、无 SOCKS5 用户名密码认证。
+- 转发的目标主机和端口由远端 SSH 服务器解析/连接，Worker 不直接拨号这些目标；具体可达性与权限由远端 SSH 的 `AllowTcpForwarding`/`PermitOpen` 等策略决定。GitHub 模式受限 CLI 令牌需要 `connect` 操作并允许所选主机。会话、通道、本地端口均在退出/断线/超时后释放，不落盘、不留后台任务；活跃会话会计入 DO 存活时间，用完应立即退出。
 
 ### 主机库加密备份（export/import）
 
@@ -209,6 +228,7 @@ edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
 | `scp` 文件传输 | `get`/`put` 只传单个普通文件，不提供递归目录、`-p` 保留 mtime/属主/ACL/xattr 或覆盖后删除旧目录语义；默认拒绝覆盖，确认后才加 `--force`；权限只按源普通位与接收端 umask 处理。目录和归档用 `tar` 等工具经 stdin/stdout 传输。 |
 | `rsync` 同步 | 不实现增量同步、校验和、`--delete`、硬链接/符号链接或 ACL/xattr 镜像。网页递归上传/下载是一次性传输，不删除目标中多余文件；需要同步策略时在目标机器运行已有工具或自行组合脚本。 |
 | `git` SSH 传输 | CLI 0.24.0+ 的 `git-ssh` 适配器通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）透传 `git-upload-pack`/`git-receive-pack` 原始二进制流；Git URL 的 host/user/port 被忽略，实际连接使用所选 EdgeSSH 主机；每次传输默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、最长 600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权与任意远端命令。 |
+| `ssh -L` / `ssh -D` 本地转发 | CLI 0.26.0+ `forward` 只监听回环地址，支持 TCP `--local` 与 SOCKS5 无认证 CONNECT `--socks`；单条 forward SSH 会话复用最多 24 个 `direct-tcpip` 通道，每方向 256 KiB 窗口、单帧 64 KiB，默认/最长 600 秒，不支持 UDP、SOCKS5 用户名密码、非回环监听或远程 `-R`；目标由远端 SSH 服务器连接并经其转发策略控制。 |
 | `mkdir -p` / `chmod` / `touch` | CLI 只保留单路径 `ls`/`mkdir`/`mv`/`rm`/`rmdir` 的便捷 SFTP 控制；递归目录、权限位和时间戳由远端现有命令或网页文件管理器处理。网页新建文件夹支持多级路径，但不负责保留或批量设置元数据。 |
 
 ### 大文件上传
@@ -271,9 +291,10 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
+| 本地转发（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local` 与 SOCKS5 CONNECT-only `--socks`，均可重复；最多 24 并发通道，每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `-R`、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接 |
 | 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |
 
@@ -285,7 +306,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 ### 网页能登录，但 CLI 认证失败
 
-确认使用同一正式 origin 与配套 CLI 版本（命名/受限令牌需要 CLI 0.25.0+），再手动执行 `edgessh login --url ...`。GitHub OAuth 模式由 `/api/health` 的 JSON `authProvider` 自动识别；网络失败、超时或 5xx 会直接报 `remote` 错误并说明 health 检查失败，不会静默回退到 cloudflared。令牌过期、被撤销、退出登录或权限/主机范围不足时，重新登录或在网页「安全与审计 → CLI 令牌」创建新令牌，再通过 `--token` 或 `EDGESSH_TOKEN` 传入；`GET /api/cli-token` 已不再签发令牌。Cloudflare Access 模式若出现 `failed to find Access application`，确认 Access 应用覆盖整个域名及 `/api/*` 和 WebSocket；不要为修复 CLI 而放开 Bypass。
+确认使用同一正式 origin 与配套 CLI 版本（命名/受限令牌需要 CLI 0.25.0+，`forward` 需要 CLI 0.26.0+），再手动执行 `edgessh login --url ...`。GitHub OAuth 模式由 `/api/health` 的 JSON `authProvider` 自动识别；网络失败、超时或 5xx 会直接报 `remote` 错误并说明 health 检查失败，不会静默回退到 cloudflared。令牌过期、被撤销、退出登录或权限/主机范围不足时，重新登录或在网页「安全与审计 → CLI 令牌」创建新令牌，再通过 `--token` 或 `EDGESSH_TOKEN` 传入；`GET /api/cli-token` 已不再签发令牌。Cloudflare Access 模式若出现 `failed to find Access application`，确认 Access 应用覆盖整个域名及 `/api/*` 和 WebSocket；不要为修复 CLI 而放开 Bypass。
 
 ### 使用代理时 HTTP 成功、WebSocket 失败
 

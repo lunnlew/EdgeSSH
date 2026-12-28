@@ -5,6 +5,7 @@ import { Client } from './lib/client.mjs';
 import { connect, execute, gitHostSelector, hostByName, sftp, terminal, validateGitRemoteCommand, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
+import { forward, parseForwardConfig } from './lib/forward.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
@@ -18,6 +19,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh import <file> [--dry-run]          Restore hosts/keychain from encrypted backup
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
+  edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080]  Local loopback TCP/SOCKS5 forwarding (Ctrl+C exits)
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (2 GiB max; '-' writes raw bytes to stdout)
@@ -51,12 +53,18 @@ Options:
   --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
   --url <origin>           Override saved site (credentials remain origin-bound)
   --host <host>            git-ssh: saved EdgeSSH host ID/name (default: Git remote hostname without user@)
+  --bind <address>         forward: loopback listener address 127.0.0.1|::1|localhost (default 127.0.0.1)
+  --local <port:host:port> forward: local TCP listener to remote target (repeatable; IPv6 host in brackets; port 0 = ephemeral)
+  --socks <port>           forward: loopback SOCKS5 listener (CONNECT only; repeatable; port 0 = ephemeral)
 
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 git-ssh is meant for GIT_SSH_COMMAND or core.sshCommand with GIT_SSH_VARIANT=simple (or git config ssh.variant simple):
   GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
 Git's remote host/user/port are ignored; only git-upload-pack and git-receive-pack run over raw binary exec.
 Its default exec limit is 64 MiB input and 64 MiB combined stdout+stderr output, with a 600 second timeout; no automatic retry or Git LFS authentication.
+forward listens only on loopback (never exposes a LAN port), reuses one SSH forward session for up to 24 concurrent
+local connections with 256 KiB per-direction flow-control windows, and exits with Ctrl+C or --timeout (max 600s).
+It supports TCP local forwards and SOCKS5 CONNECT only; UDP, binding remote ports (-R) and background operation are not supported.
 get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
 permissions, and timestamps are not preserved. Directories/special files and remote symlink overwrite targets are rejected.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
@@ -105,6 +113,7 @@ try {
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
+      bind: { type: 'string' }, local: { type: 'string', multiple: true }, socks: { type: 'string', multiple: true },
       'passphrase-file': { type: 'string' }, host: { type: 'string' },
       'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
       retries: { type: 'string' },
@@ -116,9 +125,15 @@ try {
   command = parsedCommand;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2], forward: [1, 1], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw usageError('Invalid command or arguments. Run edgessh --help');
     const gitSsh = command === 'git-ssh';
+    const forwardCommand = command === 'forward';
+    if (forwardCommand && options.json) throw usageError('--json is not valid with forward (it writes local addresses to stderr)');
+    if (forwardCommand && options.force) throw usageError('--force is not valid with forward');
+    if (!forwardCommand && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined)) {
+      throw usageError('--bind, --local and --socks are only valid with forward');
+    }
     if (options.name !== undefined && command !== 'login') throw usageError('--name is only valid with login');
     if (options.name !== undefined && options.token !== undefined) throw usageError('--name cannot be used with --token');
     let loginName;
@@ -160,7 +175,7 @@ try {
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand;
+    let gitHost, gitCommand, forwardConfig;
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -168,6 +183,7 @@ try {
       } else gitHost = gitHostSelector(args[0]);
       gitCommand = validateGitRemoteCommand(args[1]);
     }
+    if (forwardCommand) forwardConfig = parseForwardConfig(options);
     const config = await loadConfig();
     if (command === 'logout') {
       await saveConfig({ knownHosts: {} });
@@ -257,9 +273,13 @@ try {
             const execLikeHere = command === 'exec' || gitSsh;
             const connectionOptions = gitSsh ? { ...options, stdin: true } : options;
             const execCommand = command === 'exec' ? args[1] : gitSsh ? gitCommand : undefined;
-            const main = await connect(client, host, connectionOptions, execLikeHere ? 'exec' : command === 'connect' ? undefined : 'sftp', execCommand, agentIdentity);
+            const mode = execLikeHere ? 'exec' : command === 'connect' ? undefined : command === 'forward' ? 'forward' : 'sftp';
+            const main = await connect(client, host, connectionOptions, mode, execCommand, agentIdentity);
             if (execLikeHere) { const code = await execute(main, connectionOptions); process.exitCode ||= code; }
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
+            else if (forwardCommand) {
+              await forward(main, forwardConfig, { signal: controller.signal, stderr: process.stderr, label: host.name });
+            }
             else {
               const channel = await sftp(client, main);
               const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];

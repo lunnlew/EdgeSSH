@@ -55,7 +55,7 @@
 
 ## CLI / Agent 调用
 
-本地 Agent 可以通过 CLI 使用现有主机、SSH 和文件功能，支持直连公网、Cloudflare Mesh 与多跳 ProxyJump（最多 4 跳）主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权创建命名、可按主机/操作限制、独立有效期且可撤销的不透明 CLI 令牌（CLI 0.25.0+），`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
+本地 Agent 可以通过 CLI 使用现有主机、SSH、文件和本地回环转发功能，支持直连公网、Cloudflare Mesh 与多跳 ProxyJump（最多 4 跳）主机；`AUTH_PROVIDER=github` 通过本机回环浏览器授权创建命名、可按主机/操作限制、独立有效期且可撤销的不透明 CLI 令牌（CLI 0.25.0+），CLI 0.26.0+ 提供仅回环监听的 `forward` 本地 TCP/SOCKS5 转发，`AUTH_PROVIDER=cloudflare` 通过 Cloudflare Access 登录。需要先部署本次代码并安装 Node.js 22.12+（Access 模式另需 cloudflared）。
 
 ```sh
 npm --prefix cli ci
@@ -69,9 +69,10 @@ printf 'hello\n' | edgessh exec "主机名" --stdin -- 'cat'
 edgessh get "主机名" /var/log/app.log ./app.log
 edgessh get "主机名" /var/log/app.log - | tail -n 100
 GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host 主机名' git clone git@github.com:org/repo.git
+edgessh forward "主机名" --local 8080:127.0.0.1:80 --socks 1080
 ```
 
-支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、Git 智能传输（`git-ssh`）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。Git 智能传输通过 `git-ssh` 适配器（`GIT_SSH_COMMAND`/`core.sshCommand`，配 simple 变体）复用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`：每次默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、时限 600 秒，不重试/不续传，Git URL 的 host/user/port 被忽略而使用所选 EdgeSSH 主机；详见 [CLI 文档](cli/README.md)。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
+支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、Git 智能传输（`git-ssh`）、本地回环 TCP/SOCKS5 转发（`forward`）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。Git 智能传输通过 `git-ssh` 适配器（`GIT_SSH_COMMAND`/`core.sshCommand`，配 simple 变体）复用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`：每次默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、时限 600 秒，不重试/不续传，Git URL 的 host/user/port 被忽略而使用所选 EdgeSSH 主机。CLI 0.26.0+ 的 `forward` 在单条 forward 模式 SSH 会话上复用最多 24 个 `direct-tcpip` 通道，提供仅回环监听的本地 TCP（`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT`）与 SOCKS5 CONNECT-only（`--socks LOCAL_PORT`）转发，每方向 256 KiB 流控、默认/最长 600 秒，不支持 UDP 或远程 `-R`，服务端不落盘、不写审计、无后台任务；详见 [CLI 文档](cli/README.md)。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
 
 ## 为什么是 EdgeSSH？
 
@@ -631,6 +632,7 @@ Random Encryption Key
 | ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |
 | SSH Agent | ✅ CLI `--agent` 使用本机 SSH agent 公钥认证（私钥不离开本地）；ProxyJump 目标主机可用（跳板机链仍用已保存凭据）；暂不支持 agent 证书 key 与跳板机 hop 本身使用 agent，RSA 使用 SHA-2 签名 |
 | Git 智能传输 | ✅ CLI 0.24.0+ `git-ssh` 作为 `GIT_SSH_COMMAND`/`core.sshCommand` 适配器（配 simple 变体）经有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB、600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权或任意远端命令 |
+| 本地端口转发（CLI） | ✅ CLI 0.26.0+ `forward` 仅监听回环地址（默认 `127.0.0.1`，可选 `::1`/`localhost`），支持 TCP `--local` 与 SOCKS5 CONNECT-only `--socks`；单条 forward SSH 会话复用最多 24 个 `direct-tcpip` 通道，每方向 256 KiB 流控、单帧 64 KiB，默认/最长 600 秒；无 UDP、无远程 `-R`、无后台任务/审计 |
 | Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
 
 加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。CLI 可用 `--agent` 通过本机 SSH agent 完成公钥认证：Worker 只接收公钥并由 CLI 本地签名，私钥不发送到服务端；ProxyJump 目标主机可使用 agent（跳板机各跳继续使用已保存凭据），不支持 agent 中的证书 key，代理选择与签名数据范围校验见 CLI 文档。
@@ -650,6 +652,8 @@ SFTP 单文件上传与下载上限均为 **2 GiB**（网页与 CLI 均按 64 Ki
 ## 端口转发安全
 
 EdgeSSH 的 Port Forward 提供两种模式。
+
+> CLI 0.26.0+ 的 `edgessh forward` 是独立的本机回环 TCP/SOCKS5 转发：只监听 `127.0.0.1`/`::1`/`localhost`，SOCKS5 仅 CONNECT，最多 24 个并发连接、默认/最长 600 秒，不支持 UDP 或远程 `-R`；目标由远端 SSH 服务器连接并受其转发策略约束，详见 [CLI 文档](cli/README.md)。
 
 ### Trusted
 

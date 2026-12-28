@@ -23,7 +23,8 @@ export class AgentCliPage {
         'Only modify authorized paths. Back up before overwriting, verify changes, and clean up test files. Do not automatically retry remote commands.',
       commands: 'edgessh hosts\nedgessh exec HOST_ID --json -- \'uname -a; df -h\'\n' +
         'edgessh ls HOST_ID /var/log\nedgessh get HOST_ID /var/log/app.log ./app.log\n' +
-        'edgessh put HOST_ID ./config.json /tmp/config.json',
+        'edgessh put HOST_ID ./config.json /tmp/config.json\n' +
+        'edgessh forward HOST_ID --local 8080:127.0.0.1:80',
     };
     for (const [name, command] of Object.entries(commands)) {
       this.root.querySelector(`[data-command="${name}"]`)!.textContent = command;

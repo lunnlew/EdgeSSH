@@ -1,8 +1,8 @@
-import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
+import { SSHChannel, type ChannelDataChunk } from '../ssh/channel.ts';
 import {
   SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_OPEN_FAILURE, SSH_MSG_CHANNEL_DATA,
   SSH_MSG_CHANNEL_WINDOW_ADJUST, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_CLOSE,
-} from '../types';
+} from '../types.ts';
 
 interface Transport {
   send(payload: Uint8Array): Promise<void>;
@@ -14,9 +14,13 @@ export interface ForwardChannelOptions {
   openTimeoutMs?: number;
   /** 0 表示不设空闲超时，供长连接的 SSH-over-direct-tcpip 使用。 */
   idleTimeoutMs?: number;
+  /** 远端发送 SSH_MSG_CHANNEL_EOF；本地转发据此半关闭 TCP 写方向。 */
+  onRemoteEof?: () => void;
+  /** 远端发送 SSH_MSG_CHANNEL_CLOSE 并完成通道关闭。 */
+  onRemoteClose?: () => void;
 }
 
-/** 每个 HTTP 请求单独使用 direct-tcpip，避免连接复用带来的响应串线。 */
+/** 每个转发目标连接单独使用 direct-tcpip，避免连接复用带来的响应串线。 */
 export class ForwardChannel {
   readonly channel = new SSHChannel();
   readonly readable: ReadableStream<Uint8Array>;
@@ -27,11 +31,18 @@ export class ForwardChannel {
   private wakeWriter?: () => void;
   private failure?: Error;
   private ended = false;
+  private eofSent = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private readonly transport: Transport;
   private readonly idleTimeoutMs: number;
+  private readonly onRemoteEof?: () => void;
+  private readonly onRemoteClose?: () => void;
 
-  constructor(private readonly transport: Transport, options: ForwardChannelOptions = {}) {
+  constructor(transport: Transport, options: ForwardChannelOptions = {}) {
+    this.transport = transport;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
+    this.onRemoteEof = options.onRemoteEof;
+    this.onRemoteClose = options.onRemoteClose;
     this.opened = new Promise((resolve, reject) => { this.resolveOpen = resolve; this.rejectOpen = reject; });
     // 读者未就绪时最多保留 SSH 的接收窗口，不把慢客户端的数据无限堆在 DO 内。
     this.readable = new ReadableStream({
@@ -69,6 +80,7 @@ export class ForwardChannel {
     } else if (type === SSH_MSG_CHANNEL_EOF) {
       channel.handleEof(payload);
       if (!this.ended) { this.ended = true; this.controller.close(); }
+      this.onRemoteEof?.();
     } else if (type === SSH_MSG_CHANNEL_CLOSE) {
       channel.handleClose(payload);
       if (!this.ended) { this.ended = true; this.controller.close(); }
@@ -78,6 +90,7 @@ export class ForwardChannel {
       clearTimeout(this.timer);
       await this.sendClose();
       this.transport.remove();
+      this.onRemoteClose?.();
     }
   }
 
@@ -104,6 +117,13 @@ export class ForwardChannel {
     if (this.channel.hasSentClose()) return;
     try { this.channel.getRemoteChannelID(); } catch { return; }
     await this.transport.send(this.channel.buildClose());
+  }
+
+  /** 本地发送 FIN 时向远端发送 SSH_MSG_CHANNEL_EOF，同时保留反方向接收。 */
+  async end(): Promise<void> {
+    if (this.failure || this.eofSent || !this.channel.isOpen()) return;
+    this.eofSent = true;
+    await this.transport.send(this.channel.buildEof());
   }
 
   abort(error: Error): void {

@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 至 0.25.0 沿用相同 `exec` 协议。CLI **0.25.0+** 改用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`）；旧 CLI 专属 JWT 不再接受，需成对升级 CLI 与服务端并重新登录或创建令牌。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
+服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 至 0.25.0 沿用相同 `exec` 协议。CLI **0.25.0+** 改用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`）；旧 CLI 专属 JWT 不再接受，需成对升级 CLI 与服务端并重新登录或创建令牌。CLI **0.26.0+** 新增 `forward` 本地回环 TCP/SOCKS5 转发：复用单条 forward 模式 SSH 会话的 `direct-tcpip` 通道，最多 24 个并发通道、每方向 256 KiB 确认窗口、默认及最长 600 秒，仅回环监听、SOCKS5 仅 CONNECT，不支持 UDP 或远程 `-R`。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -48,6 +48,7 @@ edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh rm "日本服务器" /tmp/new.txt
 edgessh rmdir "日本服务器" /opt/app/new-directory
 GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
+edgessh forward "日本服务器" --local 8080:127.0.0.1:80 --socks 1080
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。命令可包含换行（不含 NUL，最多 4096 UTF-8 字节），按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要管道输入时显式使用 `--stdin` 读取本机标准输入，或用 `--stdin-file <file>` 读取本地文件。输入按 64 KiB 分块以原始二进制帧透传，默认上限 16 MiB，可用 `--max-stdin` 调高（最高 64 MiB）；服务端确认写入 SSH 后最多 512 KiB 在途，本地 EOF 后发送远端 EOF，远端命令先退出时停止读取本地输入。`--env KEY=VALUE` 可重复指定 SSH `env` 请求（最多 32 项、单值 4096 字节、合计 8192 字节），是否传入远端进程由 sshd 的 `AcceptEnv` 等策略决定；不要在命令行里放置长期秘密。`--json` 的 stdout/stderr 仍是 UTF-8 文本字段，二进制输出请不用 `--json` 并重定向 CLI 标准输出。适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内，长任务仍应交给远端 `tmux`/`systemd`。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
@@ -143,6 +144,23 @@ git clone git@github.com:org/repo.git
 - Git 通道固定使用双向流式 `exec` 与原始二进制帧：默认输入最多 **64 MiB**、stdout+stderr 输出合计最多 **64 MiB**（服务端硬上限同为 64 MiB），可用 `--max-stdin`/`--max-output` 调低；默认及最长时限均为 **600 秒**（`--timeout` 1..600）。超限、超时或连接中断会中止本次 Git 传输，**不自动重试、不续传**；大型仓库 pack 超过 64 MiB 时请改用服务器已有工具或分开传输。退出码跟随远端 pack 命令（无退出码/远端信号为 255），CLI 自身错误只写 stderr 并按 `usage` 2 / `auth` 3 / `remote` 4 分类。
 - 只实现 Git 智能协议外壳；不实现 SSH 协议本体的本地 `ssh` 兼容选项（`-p`/`-l`/`-o`、原样转发 ssh 的 `GIT_PROTOCOL` 环境协商、ProxyCommand 或扩展命令），也不支持 Git LFS 的 SSH 鉴权通道；HTTPS LFS 等由 Git 自身处理。Git 子模块/多仓库需要各自传入相同适配器配置。
 
+## 本地 TCP / SOCKS5 转发（forward）
+
+CLI **0.26.0+** 的 `forward` 子命令在单条 `forward` 模式 SSH 会话上复用现有 `direct-tcpip` 通道，把本机回环端口转发到远端 SSH 服务器可访问的目标；服务端不新增独立 Worker、D1 表或后台任务，也不写审计。
+
+```sh
+# 本地 8080 -> 远端 127.0.0.1:80；同时开启仅本机使用的 SOCKS5
+edgessh forward "日本服务器" --local 8080:127.0.0.1:80 --socks 1080
+# 多条 --local / --socks、临时本地端口（0 由系统分配）与 IPv6 远程目标
+edgessh forward HOST_ID --local 0:db.internal:5432 --local 8443:[::1]:443 --socks 0
+```
+
+- `--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 至少提供一个，均可重复；本地端口 `0` 表示由系统分配，非 0 本地端口不能重复；远端主机拒绝空白/控制字符（IPv6 用方括号），远端端口 1..65535。`--bind` 仅允许 `127.0.0.1`（默认）、`::1` 或 `localhost`，不接受 `0.0.0.0` 等非回环地址。
+- 监听器就绪后在 stderr 输出 `Forwarding ...` / `SOCKS5 ...` 行（含实际本地端口）；stdout 不输出内容。命令前台运行，Ctrl+C（SIGINT/SIGTERM）干净退出；`--timeout` 默认 600、范围 1..600 秒，到期自动关闭全部本地连接和 SSH 会话。`forward` 不支持 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与认证规则和其他主机命令一致（非交互认证/MFA 失败会直接报错）。
+- 所有本地连接复用同一条 forward 模式 SSH 会话，每个本地 TCP 连接映射为一个远端 `direct-tcpip` 通道；同时在途通道最多 24 个，超过时新连接立即关闭。每个方向使用 256 KiB 确认/信用窗口，单条二进制帧最多 64 KiB；本地关闭写方向时发送 SSH `CHANNEL_EOF`，远端关闭时半关闭并清理本地 socket。服务端仅在内存中转发，不落盘、不写审计、不创建后台任务或 Cron/DO alarm。
+- SOCKS5 仅支持无认证 `CONNECT`（IPv4、域名与 IPv6 目标）；`BIND`/`UDP ASSOCIATE` 以 reply code `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝，握手超时 10 秒；不转发 UDP。`forward` 也不实现远程端口转发（`-R`）、SOCKS5 用户名/密码认证或非回环监听。
+- 目标主机和端口由远端 SSH 服务器解析/连接（Worker 不直接拨号这些目标），实际可达性、权限和日志由目标 SSH 服务器的 `AllowTcpForwarding` / `PermitOpen` 等策略决定；本机回环监听不会暴露到局域网。GitHub 模式的受限 CLI 令牌需要 `connect` 操作并允许所选主机。
+
 ## 主机指纹和本地状态
 
 CLI 优先使用显式 `--fingerprint`、本地保存的指纹、网页已保存的指纹。首次未知指纹会报错并显示实际指纹；核对后指定：
@@ -178,6 +196,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 
 - CLI 是本地程序，不调用模型 API，不常驻、不轮询主机；除 `get/put` 在连接中断后自动重连续传外，不自动重连。
 - `git-ssh` 不启动常驻守护进程或额外通道；每次 Git 传输建立一条有界 `exec` SSH 会话，与 `exec` 共用 600 秒时限、输入 64 MiB、stdout+stderr 输出合计 64 MiB 硬上限和服务端流控确认，不重试、不落盘。Git 退出或终止子进程后本地 WebSocket/SSH 会话随 CLI 关闭清理。
+- `forward` 不启动常驻守护进程，每次运行只建立一条 `forward` 模式 SSH 会话（不打开 PTY、Shell 或系统信息探测），复用该会话的 `direct-tcpip` 通道；本地只监听回环地址，最多 24 个并发通道，每方向 256 KiB 流控窗口、单帧最多 64 KiB，默认/最长 600 秒。Ctrl+C、超时、SSH 断开或 CLI 退出都会关闭所有本地监听和连接并释放会话；不写 D1/审计、不留下后台转发或定时任务。每条活跃通道随 SSH 会话计入 Durable Object 存活时间，请按需设置 `--timeout` 或用完后立即 Ctrl+C。
 - `hosts` 只调用现有主机列表 API，不建立 SSH 连接。该接口原有的缺失地理信息回填逻辑保持不变。
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
@@ -222,10 +241,10 @@ npm run build:web
 npx wrangler deploy --dry-run
 ```
 
-`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
+`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。`test:cli` 还覆盖 `forward` 参数校验、本地回环 TCP/SOCKS5 CONNECT、24 通道上限、双向流控与 CLI 会话集成。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 基础上支持 `stdin`、`maxOutputBytes`、`maxStdinBytes`、`env`、二进制输入帧、`exec_eof`/`exec_input_ack`、`exec_output_ack`、`agent_sign`/`agent_sign_response` 认证控制消息与 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等）；`exec` 输出是带首字节标签（1=stdout，2=stderr）的原始二进制帧与 `exec_result`，不再使用 base64 JSON，也不提供旧协议兼容层。不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 基础上支持 `stdin`、`maxOutputBytes`、`maxStdinBytes`、`env`、二进制输入帧、`exec_eof`/`exec_input_ack`、`exec_output_ack`、`agent_sign`/`agent_sign_response` 认证控制消息、SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等）以及 `forward` 模式的控制消息（`forward_open`/`forward_close`/`forward_eof`/`forward_ack`/`forward_credit`）和带 4 字节大端通道 ID 前缀的二进制数据帧；`exec` 输出是带首字节标签（1=stdout，2=stderr）的原始二进制帧与 `exec_result`，不再使用 base64 JSON，也不提供旧协议兼容层。不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
 
 ## 发布 npm 包
 
-`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.25.0`）。
+`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.26.0`）。

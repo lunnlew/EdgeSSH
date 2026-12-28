@@ -21,6 +21,7 @@ import { base64Bytes } from '../ssh/utils';
 import { SystemProbeController } from './system-probe-controller';
 import { TerminalInputQueue } from './input-queue';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
+import { ForwardBridge } from './forward-bridge';
 import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch';
 import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
 
@@ -65,6 +66,7 @@ export class SSHSession {
   private nextChannelID = 1;
   private readonly systemProbe: SystemProbeController;
   private readonly inputFlow: TerminalInputQueue;
+  private readonly forwardBridge: ForwardBridge;
   private readonly channelDispatcher: ChannelMessageDispatcher;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private keepalivePending = 0;
@@ -140,6 +142,15 @@ export class SSHSession {
       sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
       sendEncrypted: (payload) => this.client.sendEncrypted(payload),
       reportExecInputFlushed: (bytes) => this.sendJson({ type: 'exec_input_ack', bytes }),
+    });
+    this.forwardBridge = new ForwardBridge({
+      isReady: () => this.state === 'ready' && this.config.mode === 'forward',
+      openForward: (port, host, options) => this.openForward(port, host, options),
+      canSend: () => this.ws?.readyState === WebSocket.OPEN,
+      sendJson: (value) => this.sendJson(value),
+      sendBinary: (frame) => {
+        if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame as Uint8Array<ArrayBuffer>);
+      },
     });
     this.channelDispatcher = new ChannelMessageDispatcher({
       forwards: this.forwards,
@@ -220,6 +231,10 @@ export class SSHSession {
         this.inputFlow.acceptExecBinary(new Uint8Array(message));
         return;
       }
+      if (this.config.mode === 'forward') {
+        await this.forwardBridge.handleBinary(new Uint8Array(message));
+        return;
+      }
       if (this.config.mode) throw new Error('Terminal input is disabled for this session');
       this.inputFlow.acceptTerminalBinary(new Uint8Array(message));
       return;
@@ -290,6 +305,7 @@ export class SSHSession {
       await this.client.sendEncrypted(this.shellChannel.buildWindowAdjust(amount));
       return;
     }
+    if (this.config.mode === 'forward' && await this.forwardBridge.handleMessage(value)) return;
     if (this.config.mode) throw new Error('Terminal input is disabled for this session');
     const resize = value.type === 'resize'
       ? [value.cols, value.rows]
@@ -330,6 +346,7 @@ export class SSHSession {
     this.keepaliveTimer = null;
     this.shellTimer = null;
     this.inputFlow.reset();
+    this.forwardBridge.dispose();
     this.sftp.shutdown(normal);
     this.process.shutdown(normal);
     this.systemProbe.dispose();

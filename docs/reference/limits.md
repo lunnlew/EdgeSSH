@@ -21,19 +21,20 @@
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；CLI 0.25.0+ 使用命名、可按主机/操作限制（`read`/`connect`/`exec`/`sftp`/`manage`）、独立 1–365 天有效期、网页可撤销的不透明 CLI 令牌（默认 30 天、全部主机与操作，单账号最多 50 个有效令牌；`manage` 仅限全部主机）；`exec` 支持可配置上限的 `--stdin`/`--stdin-file`、`--max-output`/`--max-stdin`（默认输出 1 MiB、输入 16 MiB，最高均为 64 MiB）、可重复 `--env` 与多行命令（最多 4096 UTF-8 字节）；`git-ssh` 子命令（CLI 0.24.0+）通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`，默认输入 64 MiB、输出合计 64 MiB、最长 600 秒，不重试/不续传 |
+| 本地转发（CLI `forward`） | CLI 0.26.0+：在单条 forward 模式 SSH 会话上复用 `direct-tcpip` 通道，仅监听回环地址 `127.0.0.1`（默认）/`::1`/`localhost`；`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 可重复，端 0 临时分配；最多 24 个并发通道，每方向 256 KiB 确认窗口、单帧 64 KiB，默认/最长 600 秒；SOCKS5 仅无认证 CONNECT（IPv4/域名/IPv6）；无 UDP、无 `-R`、无后台任务/审计 |
 | 加密备份/恢复 | CLI `export/import <file>` 与网页端「备份 / 恢复」：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥，格式互通；口令 12–1024 字节；CLI 支持 `--dry-run`，网页端支持「仅校验」；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链、4 跳 |
 | 安全与审计 | 可选 TOTP（RFC 6238，HMAC-SHA1，6 位/30 秒，±1 时间窗，每步验证码仅成功使用一次）二次验证；5 分钟内 `X-Step-Up-Token` 有效；连续 5 次错误锁定 5 分钟；Cloudflare 模式固定校验部署管理员邮箱；审计日志每账号最多 200 条、仅操作/目标/时间，无凭据/命令/IP |
 | 离线提醒 | 浏览器 `Notification` opt-in；连续 2 次探测离线提醒一次、恢复提醒一次；仅当前页面可见且现有按需探测运行时生效；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
 | PWA / 离线外壳 | 生产构建注册 ES Module Service Worker；预缓存同源 HTML 外壳、入口 JS/CSS、manifest 与图标，运行时静态资源缓存上限 120 个；仅缓存同源 GET 静态资源，离线打开只显示已缓存界面与提示，不提供离线 SSH / 文件管理 / Web Push，新版本需用户点击更新后重载 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
-| 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25 |
+| 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25；CLI `forward` 的目标由远端 SSH 服务器通过 `direct-tcpip` 连接，受该服务器转发策略约束 |
 
 ## 暂不支持
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
 
-- UDP 转发。
+- UDP 转发与远程端口转发（`-R`）；CLI `forward` 的 SOCKS5 仅支持无认证 CONNECT，BIND/UDP ASSOCIATE 与不支持的方法会被拒绝，监听仅限回环地址。
 - SCP 与原生 `ssh` / `scp` / `rsync` 命令；Git 仅通过 CLI `git-ssh` 适配器支持智能协议，不等于提供本地 `ssh` 兼容实现。
 - SSH 压缩。
 - 团队共享主机库。
@@ -61,6 +62,7 @@
 - CLI `exec` 输出默认最多接收 1 MiB；`--max-output` 与连接字段 `maxOutputBytes` 可在 1..64 MiB 配置（服务端省略字段时默认 16 MiB，绝对上限 64 MiB）。输出由 SSH 通道经带首字节标签（1=stdout，2=stderr）的原始二进制 WebSocket 帧透传，不再使用 base64；服务端在客户端处理并确认 512 KiB 后才补充 SSH 本地窗口（`exec_output_ack`），在途输出受通道本地窗口约束。超限会报错并断开，不把截断结果标成成功。
 - CLI `exec` 标准输入默认立即 EOF；显式 `--stdin` 或 `--stdin-file` 时默认最多发送 16 MiB，可用 `--max-stdin` 提高到 64 MiB（服务端字段 `maxStdinBytes` 同理，默认 16 MiB、绝对上限 64 MiB）；CLI 按 64 KiB 分块且最多 512 KiB 在途，服务端每帧最多 64 KiB、输入队列最多 1 MiB，并只在写入 SSH 通道后回传确认。读取失败、超限或连接中断会中止本次 `exec`，不重试也不截断后当作成功；该输入不是 PTY，也不能用于响应 keyboard-interactive/MFA 提示。
 - CLI `git-ssh`（0.24.0+）是 Git 的 `GIT_SSH_COMMAND`/`core.sshCommand` 适配器，推荐同时设置 `GIT_SSH_VARIANT=simple` 或 `git config ssh.variant simple`。它只接受单行 `git-upload-pack` 或 `git-receive-pack` 命令（UTF-8 ≤4096 字节、不含 NUL/换行；其余命令与自定义 `--receive-pack`/`--upload-pack` 在连接前以 `usage` 拒绝），并把 stdin/stdout/stderr 以原始二进制流经上述有界 `exec` 透传，不申请 PTY、不重试、不续传。默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB（可用 `--max-stdin`/`--max-output` 调低，服务端硬上限 64 MiB），默认及最长时限 600 秒。`--host` 指定已保存的 EdgeSSH 主机，省略时取 Git 远端主机名去掉 `user@`；Git URL 中的 host/user/port 被忽略，凭据、指纹/主机 CA、ProxyJump/Mesh 与 `--agent` 均沿用所选 EdgeSSH 主机。不接受 `--json`、`--stdin`/`--stdin-file`、`--env`、`--retries` 或 `--force`；不支持 Git LFS 的 SSH 鉴权通道和 `git-upload-archive`。
+- CLI `forward`（0.26.0+）在一条 forward 模式 SSH 会话上复用现有 `direct-tcpip` 通道，执行器只在内存中桥接本地回环 TCP 与 SOCKS5：`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT`、`--socks LOCAL_PORT` 至少一个且可重复（本地端口 0 为临时分配，非 0 端口不可重复；远端主机拒绝空白/控制字符，IPv6 用方括号，远端端口 1..65535），`--bind` 仅允许 `127.0.0.1`/`::1`/`localhost`。就绪行只写 stderr；前台运行，SIGINT/SIGTERM 或 `--timeout`（默认 600、范围 1..600 秒）结束会话并关闭全部本地监听/socket。每会话最多 24 个并发通道，服务端到客户端采用累计确认的 256 KiB 窗口、客户端到服务端采用 256 KiB 信用窗口，单帧最多 64 KiB；本地 EOF 发送 SSH `CHANNEL_EOF`，远端 EOF/close 半关闭并清理 socket。SOCKS5 仅无认证 CONNECT（ATYP IPv4/域名/IPv6），BIND/UDP ASSOCIATE 返回 `0x07`，无方法返回 `0xFF`；不支持 UDP、远程 `-R`、SOCKS5 用户名密码或非回环监听。不接受 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env`、`--retries`；不写 D1 或审计、不创建后台任务/Cron/DO alarm，目标解析与连接由远端 SSH 服务器完成并受其 `AllowTcpForwarding`/`PermitOpen` 约束。
 - keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 - CLI 退出码与 stderr：`exec` 跟随远端 0..255（无退出码、收到远端信号或越界为 255，远程非零退出仍输出结果 JSON）；CLI 自身错误按 `usage`/`auth`/`remote`/`transfer` 分别返回 2/3/4/5，只写 stderr（`--json` 时单行 `{"error":"...","kind":"..."}`，否则 `edgessh: [kind] ...`）。除 `login` 与交互式 `connect` 外不提示输入，非交互 MFA/agent 错误直接归为 `auth`。stdout 只承载结果/远程输出：`exec --json` 本地失败不写结果对象，`get ... -` 只写文件字节，进度、浏览器 URL、重试提示和错误不进入 stdout；SIGINT/SIGTERM 返回 130/143。
 - 配置主机 CA 公钥后，KEX 会优先协商主机证书算法；若服务器未提供主机证书，仍按普通主机密钥流程确认指纹。主机证书验证只在 KEX/Rekey 时执行一次签名、有效期、主机名与 critical options 检查，不增加会话时长或长期通道，适合 Workers Free 配额。
