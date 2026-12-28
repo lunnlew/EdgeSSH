@@ -20,7 +20,8 @@ function isInternalCookie(name: string): boolean {
     || /^__host-edgessh-session$/i.test(name);
 }
 
-export function upstreamHeaders(request: Request, port: number, origin: string, base = ''): Headers {
+/** 复制并过滤请求头中的逐跳、内部与代理元数据，供 HTTP/WebSocket 上游请求共用。 */
+export function sanitizeUpstreamHeaders(request: Request): Headers {
   const headers = new Headers(request.headers);
   stripHopHeaders(headers);
   const headerNames: string[] = [];
@@ -29,10 +30,12 @@ export function upstreamHeaders(request: Request, port: number, origin: string, 
     if (/^(cf-|x-preview-|x-forwarded-|sec-fetch-)/i.test(name)
       || ['x-account-id', 'forwarded', 'x-real-ip', 'expect'].includes(name)) headers.delete(name);
   }
+  return headers;
+}
+
+/** 重写 Host、Cookie、Origin、Referer 与 X-Forwarded-*；同一套边界用于 HTTP 与 WebSocket 升级。 */
+export function rewriteUpstreamRequestHeaders(headers: Headers, port: number, origin: string, base = ''): void {
   headers.set('Host', `127.0.0.1:${port}`);
-  headers.set('Connection', 'close');
-  // 不压缩便于 HTML 属性中的绝对 localhost 地址重写；二进制响应仍保持原始字节。
-  headers.set('Accept-Encoding', 'identity');
   const cookies = base ? upstreamCookies(headers.get('Cookie') ?? '', base) : (headers.get('Cookie') ?? '').split(';').filter((part) => {
     const index = part.indexOf('=');
     return index > 0 && !isInternalCookie(part.slice(0, index).trim());
@@ -47,6 +50,14 @@ export function upstreamHeaders(request: Request, port: number, origin: string, 
     headers.set('X-Forwarded-Host', new URL(origin).host);
     headers.set('X-Forwarded-Proto', 'https');
   }
+}
+
+export function upstreamHeaders(request: Request, port: number, origin: string, base = ''): Headers {
+  const headers = sanitizeUpstreamHeaders(request);
+  headers.set('Connection', 'close');
+  // 不压缩便于 HTML 属性中的绝对 localhost 地址重写；二进制响应仍保持原始字节。
+  headers.set('Accept-Encoding', 'identity');
+  rewriteUpstreamRequestHeaders(headers, port, origin, base);
   return headers;
 }
 
@@ -195,6 +206,20 @@ export class HTTPReader {
   async bytes(max: number): Promise<Uint8Array | null> {
     if (!this.total && !await this.fill()) return null;
     return this.take(Math.max(0, Math.min(max, this.total)));
+  }
+  /** 取走已读入但尚未消费的字节；用于 101 升级后与响应头同一块到达的首批 WebSocket 帧。 */
+  drain(): Uint8Array {
+    return this.take(this.total);
+  }
+  /** 读取底层通道的下一个非空数据块；通道结束返回 null。 */
+  async readChunk(): Promise<Uint8Array | null> {
+    while (true) {
+      if (this.total > 0) return this.take(this.total);
+      if (!await this.fill()) return null;
+    }
+  }
+  release(): void {
+    try { this.reader.releaseLock(); } catch { /* already released */ }
   }
   async headers(): Promise<{ status: number; headers: Headers }> {
     let total = 0;

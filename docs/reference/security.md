@@ -110,13 +110,17 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 
 协议握手、认证状态机与数据包分帧位于 `src/ssh/client.ts`；会话编排、SFTP 与进程面板分别位于 `src/backend/session.ts`、`src/backend/sftp-controller.ts` 与 `src/backend/process-controller.ts`。各层通过注入的主机回调通信，跨层主机字段统一来自 `src/shared/host-contracts.ts`，SFTP/进程控制消息契约位于 `src/shared/protocol.ts`。模块职责、算法支持矩阵、禁止降级规则与加固测试见[模块边界与协议约定](/development/architecture)。
 
-## 网页 HTTP 端口转发
+## 网页 HTTP / WebSocket 端口转发
 
 网页「端口转发」只在 Durable Object 内存中保存转发授权，不写 D1 或审计、不创建后台任务；同一 DO 同时只允许一个有效授权。授权最长 1 小时，管理页断开或刷新后保留 8 分钟，超时、点击停止、SSH 断线或 DO 重启即失效。
 
 - **Trusted**：代理入口位于主 Worker 的 `/_forward/<session>/`，与 EdgeSSH 管理界面同源。**同源不是沙箱**，恶意页面脚本仍可能借浏览器会话调用主站 API；主站 Cookie 不会转发给远端，但不阻止同源脚本主动发请求。界面会显示风险警告并要求用户确认，仅用于自己信任的网页；连接期间禁用模式切换，需先停止再切换。
 - **Isolated**：代理入口由独立预览 Worker 提供，必须与主站跨 site：自定义主站可搭配独立的预览域名或默认 `workers.dev` 预览；主站仅使用 `workers.dev` 时，预览必须使用独立自定义域名；同账户的两个 `workers.dev` 地址不满足跨 site 要求。主站提交一次性启动票据到 URL fragment，60 秒内仅可兑换一次，兑换后的转发授权 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/，最长 1 小时。预览 Worker 只绑定 `SSH_SESSIONS`，不绑定 D1、加密密钥或主站 API，因此减少被代理页面直接调用管理 API 的风险；但同一预览 origin 内同时打开的不同目标站点不相互隔离，切换前应关闭旧预览窗口。未部署预览 Worker 时明确拒绝 isolated，不会回退到 trusted。
-- 转发入口校验 Origin/Sec-Fetch-Site 等跨站条件，拒绝 Upgrade/WebSocket/CONNECT；请求 Host 被强制为 `127.0.0.1:<port>` 并过滤敏感头。仅支持 HTTP/SSE、相对资源、表单、目标 Cookie、重定向和 HTTP Basic 鉴权；HTTP 上游仅 `127.0.0.1`，上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、通道闲置 60 秒。HTTPS 上游、WebSocket、Service Worker、写死的 `localhost` 与固定 OAuth callback 不支持，也不承诺任意网站透明代理。
+- 转发入口校验 Origin/Sec-Fetch-Site 等跨站条件，拒绝 CONNECT、Service Worker 与非 WebSocket 的 Upgrade；请求 Host 被强制为 `127.0.0.1:<port>` 并过滤敏感头。支持 HTTP/SSE、相对资源、表单、目标 Cookie、重定向、HTTP Basic 鉴权与同源 WebSocket：
+  - **WebSocket 握手与跨站防护**：仅接受 `GET`、`Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Version: 13` 与合法 16 字节 `Sec-WebSocket-Key`；浏览器 WebSocket 握手必须携带与当前预览 origin 完全一致的 `Origin`，且拒绝 `Sec-Fetch-Site: cross-site`，防止跨站 WebSocket 劫持（CSWSH）。缺少或不匹配 Origin 的升级请求返回 403，错误版本返回 426，非法握手/路径返回 400。
+  - **上游头与响应校验**：升级请求复用 HTTP 转发的 Host/Cookie/Origin/Referer 重写与敏感头过滤（主站 Cookie 不转发，只保留目标 Cookie），Worker 为上游生成新的随机 `Sec-WebSocket-Key` 并校验上游 `101`、`Upgrade`/`Connection` 与 `Sec-WebSocket-Accept`；上游返回任何 WebSocket 扩展即拒绝，`Sec-WebSocket-Protocol` 只能在浏览器请求列表内选择。转发帧由 Worker 自行解析/编码（客户端帧必须掩码、校验控制帧/分片/UTF-8/关闭码），WebSocket 不设空闲超时但受 1 小时授权上限约束，授权停止或 SSH 断开时活动连接以 1001 关闭；单条消息上限 4 MiB、待写队列上限 8 MiB，超限以 1009 关闭。
+  - **CSP 与页面边界**：`101 Switching Protocols` 响应本身不附加 CSP，但同一预览下后续 HTTP 页面继续应用原有 CSP 叠加与资源重写；WebSocket 不能用于绕过页面同源策略。
+  - 普通 HTTP 上游仅 `127.0.0.1`，上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、普通 HTTP 通道闲置 60 秒。HTTPS 上游不支持：SSH `direct-tcpip` 只是透明字节流，Workers 运行时没有可在任意 `DuplexStream` 上发起 TLS 客户端握手的 API（`cloudflare:sockets` 的 `startTls` 仅适用于 `connect()` 创建的 socket，无法用于 DO 内的 SSH 通道），因此不做明文降级或跳过证书校验；需要访问远端 TLS 服务时请转发其本地 HTTP 端口，或使用 CLI `edgessh forward` 建立本地隧道。Service Worker、写死的 `localhost` 与固定 OAuth callback 不支持，也不承诺任意网站透明代理。
 
 ## 会话边界
 

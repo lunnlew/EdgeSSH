@@ -3,6 +3,9 @@ import { FORWARD_TTL_MS, LAUNCH_TTL_MS, PREVIEW_PREFIX, previewError } from './s
 import { proxyHTTP } from './http.ts';
 import { trustedBase, RUNTIME_PATH } from './mount.ts';
 import { pathRuntime } from './runtime.ts';
+import {
+  proxyWebSocket, validateWebSocketHandshake, WebSocketUpgradeRejected, type WebSocketBridge,
+} from './websocket.ts';
 
 interface Grant {
   session: SSHSession;
@@ -28,12 +31,17 @@ export class ForwardingState {
   private grant?: Grant;
   private timer?: ReturnType<typeof setTimeout>;
   private revision = 0;
+  private readonly activeWebSockets = new Set<WebSocketBridge>();
 
   clear(): void {
     this.revision++;
     clearTimeout(this.timer);
     this.timer = undefined;
     this.grant = undefined;
+    // 授权失效时主动关闭仍在转发的 WebSocket，不依赖远端或浏览器先断开。
+    const bridges = [...this.activeWebSockets];
+    this.activeWebSockets.clear();
+    for (const bridge of bridges) bridge.terminate(1001, 'forwarding stopped');
   }
 
   stop(): void {
@@ -75,7 +83,7 @@ export class ForwardingState {
       base: mode === 'trusted' ? trustedBase(sessionId) : '', mode,
     };
     this.grant = grant;
-    this.timer = setTimeout(() => this.stop(), FORWARD_TTL_MS);
+    this.timer = setTimeout(() => this.stop(), Math.max(0, grant.expires - Date.now()));
     return Response.json({
       url: grant.base ? `${origin}${grant.base}/` : `${origin}${PREVIEW_PREFIX}start#${sessionId}.${grant.launchToken}`,
       expiresAt: grant.expires,
@@ -114,8 +122,20 @@ export class ForwardingState {
   }
 
   private async serve(request: Request, grant: Grant): Promise<Response> {
-    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(request.method)
-      || request.headers.has('Upgrade')) return previewError('此预览只支持 HTTP 请求，不支持 WebSocket 或 CONNECT。', 405);
+    if (request.headers.has('Service-Worker')) {
+      return previewError('Service workers are disabled in forwarding pages', 403);
+    }
+    if (request.method === 'CONNECT') return previewError('此预览不支持 CONNECT 隧道。', 405);
+    const upgrade = request.headers.has('Upgrade');
+    if (upgrade) {
+      if (request.headers.get('Upgrade')?.trim().toLowerCase() !== 'websocket') {
+        return previewError('此预览仅支持 HTTP 与 WebSocket，不支持其他协议升级。', 405);
+      }
+      return this.serveWebSocket(request, grant);
+    }
+    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(request.method)) {
+      return previewError('此预览只支持 HTTP 与 WebSocket 请求。', 405);
+    }
     const origin = request.headers.get('Origin');
     if ((origin && origin !== grant.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site'
       || (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && origin !== grant.origin)) {
@@ -126,5 +146,35 @@ export class ForwardingState {
       if (this.grant !== grant) { await channel.close(); return previewError('转发已停止。', 410); }
       return await proxyHTTP(channel, request, grant.port, grant.origin, grant.base);
     } catch { return previewError('无法访问远端 HTTP 服务，请检查端口、服务状态和 SSH 转发权限。', 502); }
+  }
+
+  private async serveWebSocket(request: Request, grant: Grant): Promise<Response> {
+    if (request.method !== 'GET') return previewError('WebSocket 升级必须使用 GET。', 405);
+    // 浏览器在 WebSocket 握手中总会发送 Origin；必须与当前预览 origin 完全一致，防止跨站劫持。
+    const origin = request.headers.get('Origin');
+    if (origin !== grant.origin || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+      return previewError('不允许跨站访问预览。', 403);
+    }
+    const validation = validateWebSocketHandshake(request);
+    if (!validation.ok) return previewError(validation.message, validation.status);
+    const path = request.headers.get('x-preview-path') ?? '/';
+    if (!path.startsWith('/') || /[\s\0]/.test(path) || path.startsWith(PREVIEW_PREFIX)) {
+      return previewError('Invalid request path', 400);
+    }
+    try {
+      // WebSocket 是长连接：不设 60 秒空闲超时，生命周期由转发授权 TTL 与两端关闭事件约束。
+      const channel = await grant.session.openForward(grant.port, '127.0.0.1', { idleTimeoutMs: 0 });
+      if (this.grant !== grant) { await channel.close(); return previewError('转发已停止。', 410); }
+      return await proxyWebSocket(channel, request, grant.port, grant.origin, grant.base, validation.handshake, {
+        onOpen: (bridge) => {
+          this.activeWebSockets.add(bridge);
+          void bridge.closed.finally(() => { this.activeWebSockets.delete(bridge); });
+          if (this.grant !== grant) bridge.terminate(1001, 'forwarding stopped');
+        },
+      });
+    } catch (error) {
+      if (error instanceof WebSocketUpgradeRejected) return previewError(error.message, error.status);
+      return previewError('无法访问远端 WebSocket 服务，请检查端口、服务状态和 SSH 转发权限。', 502);
+    }
   }
 }

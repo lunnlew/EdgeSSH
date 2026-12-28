@@ -215,6 +215,17 @@ test('刷新后可从短期会话句柄恢复正在保持的转发', async ({ pa
   await page.locator('[data-stop]').click();
 });
 
+test('转发页帮助说明支持 WebSocket 且上游仅支持 HTTP，可切换英文', async ({ page }) => {
+  await forwardingFixture(page);
+  const hint = page.locator('[data-forward-capabilities]');
+  await expect(hint).toContainText('WebSocket');
+  await expect(hint).toContainText('HTTPS/TLS 上游');
+  await expect(page.locator('.forward-rule-dialog')).toContainText('上游仅支持 HTTP');
+  await page.evaluate(() => document.getElementById('language-toggle')?.click());
+  await expect(hint).toContainText('Upstream is HTTP only');
+  await expect(page.locator('#forward-mode-help')).toContainText('WebSocket');
+});
+
 test('空主机禁用连接按钮且桌面与 375px 手机布局没有横向溢出', async ({ page }, testInfo) => {
   await forwardingFixture(page, false, true);
   await expect(page.locator('.forward-page')).toBeVisible();

@@ -70,7 +70,10 @@ export async function trustedForwardRoute(request: Request, env: Env, accountId:
   headers.set('x-preview-origin', url.origin);
   headers.set('x-preview-path', match[2] + url.search);
   headers.delete('x-preview-token');
+  // WebSocket 升级不转发浏览器请求体与 signal：101 响应返回后原请求即结束，长连接由 DO 侧桥接持有。
+  const upgrade = request.headers.has('Upgrade');
   return env.SSH_SESSIONS.get(env.SSH_SESSIONS.idFromString(match[1])).fetch(new Request('https://session.internal/forward-http', {
-    method: request.method, headers, body: request.body, signal: request.signal,
+    method: request.method, headers,
+    ...(upgrade ? {} : { body: request.body, signal: request.signal }),
   }));
 }
