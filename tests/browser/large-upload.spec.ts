@@ -19,7 +19,7 @@ async function chooseVirtualFile(page: Page, size: number, failRead = false) {
   }, { size, failRead });
 }
 
-test('网页分块完成超过 64 MiB 的上传，不整体读取文件', async ({ page }) => {
+test('网页分块完成超过 64 MiB 的上传，不整体读取文件', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(60_000);
   const fixture = await fileFixture(page, { uploadWindow: 8, discardUploadBody: true });
   await connectFiles(page);
@@ -32,7 +32,7 @@ test('网页分块完成超过 64 MiB 的上传，不整体读取文件', async 
   expect(fixture.calls.filter(call => call.type === 'sftp_upload_end')).toHaveLength(1);
 });
 
-test('2 GiB 文件只预读八块，ACK 推进窗口，取消后停止读取', async ({ page }) => {
+test('2 GiB 文件只预读八块，ACK 推进窗口，取消后停止读取', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page, { uploadWindow: 8, holdUploadAcks: true });
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
@@ -48,7 +48,7 @@ test('2 GiB 文件只预读八块，ACK 推进窗口，取消后停止读取', a
   expect(fixture.calls.some(call => call.type === 'sftp_upload_end')).toBe(false);
 });
 
-test('超过 2 GiB 在发起请求前拒绝，读取失败会取消远端上传', async ({ page }) => {
+test('超过 2 GiB 在发起请求前拒绝，读取失败会取消远端上传', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page, { uploadWindow: 8 });
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
@@ -61,7 +61,7 @@ test('超过 2 GiB 在发起请求前拒绝，读取失败会取消远端上传'
   expect(fixture.calls.some(call => call.type === 'sftp_upload_end')).toBe(false);
 });
 
-test('旧服务端保留单块背压，错误 ACK 不会被当成成功', async ({ page }) => {
+test('旧服务端保留单块背压，错误 ACK 不会被当成成功', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page, { holdUploadAcks: true });
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();

@@ -2,36 +2,10 @@ import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
 import type { CloudHost, CloudHostJump, HostStatusResult, HostSystemInfo } from '../../../src/shared/host-contracts';
+import type { JumpHostInput } from './jump';
 
-export interface JumpHostInput {
-  host: string;
-  port: number;
-  username: string;
-  authMethod: 'password' | 'publickey';
-  password?: string;
-  privateKey?: string;
-  certificate?: string;
-  keychainId?: string;
-  keyPassphrase?: string;
-  fingerprint?: string;
-  hostCaKey?: string;
-  jump?: JumpHostInput;
-}
-
-/** 前端表单字段与 Worker 的 SSH 连接报文字段对齐。 */
-export function toWireJump(jump: JumpHostInput): Record<string, unknown> {
-  return {
-    host: jump.host, port: jump.port, username: jump.username, authMethod: jump.authMethod,
-    ...(jump.password !== undefined ? { password: jump.password } : {}),
-    ...(jump.privateKey !== undefined ? { privateKey: jump.privateKey } : {}),
-    ...(jump.certificate !== undefined ? { certificate: jump.certificate } : {}),
-    ...(jump.keychainId !== undefined ? { keychainId: jump.keychainId } : {}),
-    ...(jump.keyPassphrase !== undefined ? { keyPassphrase: jump.keyPassphrase } : {}),
-    ...(jump.fingerprint ? { expectedFingerprint: jump.fingerprint } : {}),
-    ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
-    ...(jump.jump ? { jump: toWireJump(jump.jump) } : {}),
-  };
-}
+export { jumpAtHop, jumpHopCount, toWireJump } from './jump';
+export type { JumpHostInput } from './jump';
 
 export interface Credentials { password?: string; privateKey?: string; certificate?: string; keychainId?: string; keyPassphrase?: string }
 export type HostInput = Omit<CloudHost, 'id' | 'location' | 'system' | 'hasCredential' | 'updatedAt' | 'jump'> & Credentials & {
@@ -111,19 +85,6 @@ export async function resolveJumpHostInput(id: string, jump: CloudHostJump, hop 
     ...(jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
     ...(jump.jump ? { jump: await resolveJumpHostInput(id, jump.jump, hop + 1) } : {}),
   };
-}
-
-export function jumpAtHop<T extends { jump?: T }>(jump: T | undefined, hopIndex = 1): T | undefined {
-  if (!Number.isInteger(hopIndex) || hopIndex < 1) return undefined;
-  let current = jump;
-  for (let index = 1; current && index < hopIndex; index++) current = current.jump;
-  return current;
-}
-
-export function jumpHopCount(jump?: CloudHostJump): number {
-  let count = 0;
-  for (let hop = jump; hop; hop = hop.jump) count++;
-  return count;
 }
 
 export const refreshHostLocation = async (id: string): Promise<CloudHost> =>

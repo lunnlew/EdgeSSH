@@ -71,7 +71,7 @@ async function fixture(page: Page, credentials: Credentials = { keychainId: keyI
   return { connections, decisions, writes };
 }
 
-test('从密钥链切换到填写私钥后，测试与保存使用同一份新凭据', async ({ page }) => {
+test('从密钥链切换到填写私钥后，测试与保存使用同一份新凭据', { tag: ['@connection', '@critical'] }, async ({ page }) => {
   const f = await fixture(page);
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
@@ -89,7 +89,7 @@ test('从密钥链切换到填写私钥后，测试与保存使用同一份新�
 });
 
 for (const credential of [{ privateKey }, { keychainId: keyId }]) {
-  test(`编辑${credential.keychainId ? '密钥链' : '直接私钥'}主机时，留空测试沿用已保存的口令`, async ({ page }) => {
+  test(`编辑${credential.keychainId ? '密钥链' : '直接私钥'}主机时，留空测试沿用已保存的口令`, { tag: '@connection' }, async ({ page }) => {
     const f = await fixture(page, { ...credential, keyPassphrase: passphrase });
     await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
     const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
@@ -100,7 +100,7 @@ for (const credential of [{ privateKey }, { keychainId: keyId }]) {
   });
 }
 
-test('快速连接成功后保存私钥口令，改用无口令私钥时明确清除旧口令', async ({ page }) => {
+test('快速连接成功后保存私钥口令，改用无口令私钥时明确清除旧口令', { tag: '@connection' }, async ({ page }) => {
   const f = await fixture(page);
   await page.locator('#quick-connect').click();
   await page.locator('#host').fill('192.0.2.20');
@@ -122,7 +122,7 @@ test('快速连接成功后保存私钥口令，改用无口令私钥时明确�
   expect(f.writes[1].keyPassphrase).toBe('');
 });
 
-test('主机与快速连接都支持附加 SSH 用户证书，编辑时回填并随测试/保存提交', async ({ page }) => {
+test('主机与快速连接都支持附加 SSH 用户证书，编辑时回填并随测试/保存提交', { tag: '@connection' }, async ({ page }) => {
   const certificate = 'ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnly-cert test';
   const f = await fixture(page, { keychainId: keyId, certificate });
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
@@ -146,7 +146,7 @@ test('主机与快速连接都支持附加 SSH 用户证书，编辑时回填并
   expect(f.writes[1]).toMatchObject({ privateKey, certificate });
 });
 
-test('连接测试拒绝与填写指纹不符的主机，不继续认证', async ({ page }) => {
+test('连接测试拒绝与填写指纹不符的主机，不继续认证', { tag: '@connection' }, async ({ page }) => {
   const f = await fixture(page, { keychainId: keyId }, 'changed-key');
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
@@ -156,7 +156,7 @@ test('连接测试拒绝与填写指纹不符的主机，不继续认证', async
   expect(f.decisions.some((message) => message.accept)).toBe(false);
 });
 
-test('主机与快速连接支持主机 CA 公钥并接受 CA 验证的主机证书', async ({ page }) => {
+test('主机与快速连接支持主机 CA 公钥并接受 CA 验证的主机证书', { tag: '@connection' }, async ({ page }) => {
   const hostCaKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnlyhostca';
   const f = await fixture(page, { keychainId: keyId }, 'certificate-key', { hostCaKey });
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
@@ -184,7 +184,7 @@ test('主机与快速连接支持主机 CA 公钥并接受 CA 验证的主机证
   await expect(page.locator('#host-key-dialog')).not.toHaveAttribute('open', '');
 });
 
-test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增并在保存时保持嵌套结构', async ({ page }) => {
+test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增并在保存时保持嵌套结构', { tag: '@connection' }, async ({ page }) => {
   const outerFingerprint = `SHA256:${'D'.repeat(43)}`;
   const innerFingerprint = `SHA256:${'E'.repeat(43)}`;
   const jump = {
@@ -242,7 +242,7 @@ test('主机编辑支持多跳 ProxyJump 链：回填每跳凭据、逐跳新增
   expect(f.writes[0].jump.jump.jump.jump).toBeUndefined();
 });
 
-test('连接测试在认证前正常关闭时立即报告失败并恢复按钮', async ({ page }) => {
+test('连接测试在认证前正常关闭时立即报告失败并恢复按钮', { tag: '@connection' }, async ({ page }) => {
   await fixture(page, { keychainId: keyId }, 'closed');
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
@@ -251,7 +251,7 @@ test('连接测试在认证前正常关闭时立即报告失败并恢复按钮',
   await expect(dialog.getByRole('button', { name: '测试连接', exact: true })).toBeEnabled();
 });
 
-test('复制连接链接只含预填参数，打开后停留在工作台表单且不自动连接', async ({ page }) => {
+test('复制连接链接只含预填参数，打开后停留在工作台表单且不自动连接', { tag: '@connection' }, async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,

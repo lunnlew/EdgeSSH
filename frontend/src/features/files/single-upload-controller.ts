@@ -4,7 +4,7 @@ import {
   MAX_SFTP_UPLOAD_SIZE, SFTP_UPLOAD_CHUNK_SIZE,
   normalizePath, joinPath, numberValue,
   type JsonRecord, type LocalizedText,
-} from './model';
+} from './model.ts';
 import type { FileTransferDeps, TransferHost, UploadState } from './transfer-types';
 
 /** 单文件与编辑器保存共用的上传状态机：分块窗口、确认进度、续传与取消。 */

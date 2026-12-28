@@ -50,7 +50,7 @@ async function openPanel(page: Page): Promise<void> {
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
 }
 
-test('未登录的主机显示“连接”，而不是复用他人会话的“断开”', async ({ page }) => {
+test('未登录的主机显示“连接”，而不是复用他人会话的“断开”', { tag: ['@session', '@critical'] }, async ({ page }) => {
   const f = await fixture(page);
   const button = page.locator('#connect-button');
 
@@ -76,7 +76,7 @@ test('未登录的主机显示“连接”，而不是复用他人会话的“�
   await expect(button).toHaveAttribute('data-action', 'disconnect');
 });
 
-test('已连接主机重新选中仍显示“断开”且不会重复拨号', async ({ page }) => {
+test('已连接主机重新选中仍显示“断开”且不会重复拨号', { tag: ['@session', '@critical'] }, async ({ page }) => {
   const f = await fixture(page);
   const button = page.locator('#connect-button');
 

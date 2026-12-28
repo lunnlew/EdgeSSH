@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 
-test('未登录访问功能页会被保护并回到首页登录入口', async ({ page }) => {
+test('未登录访问功能页会被保护并回到首页登录入口', { tag: ['@routing', '@critical'] }, async ({ page }) => {
   const requests: string[] = [];
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -19,7 +19,7 @@ test('未登录访问功能页会被保护并回到首页登录入口', async ({
   expect(requests.some((item) => /\/api\/(snippets|keychain|forward)/.test(item))).toBe(false);
 });
 
-test('首页进入后后台预加载管理页，点击主导航不再加载页面模块', async ({ page }) => {
+test('首页进入后后台预加载管理页，点击主导航不再加载页面模块', { tag: ['@routing', '@critical'] }, async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await page.route('**/api/**', (route) => {
@@ -71,7 +71,7 @@ test('首页进入后后台预加载管理页，点击主导航不再加载页�
   expect(moduleRequestsAfterClick()).toEqual([]);
 });
 
-test('直达工作台与转发页按路由加载，不执行首页后台预加载', async ({ page }) => {
+test('直达工作台与转发页按路由加载，不执行首页后台预加载', { tag: ['@routing', '@critical'] }, async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await page.route('**/api/**', (route) => {
@@ -102,7 +102,7 @@ test('直达工作台与转发页按路由加载，不执行首页后台预加�
   await expect(page.locator('.files-page')).toHaveCount(0);
 });
 
-test('首页主机编辑、备份与安全对话框仅在首次打开时加载', async ({ page }) => {
+test('首页主机编辑、备份与安全对话框仅在首次打开时加载', { tag: '@routing' }, async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await page.route('**/api/**', (route) => {
@@ -142,7 +142,7 @@ test('首页主机编辑、备份与安全对话框仅在首次打开时加载',
   expect(lazyDialogRequested('hosts/editor.ts')).toBe(true);
 });
 
-test('工作台与片段页不提前加载文件及进程管理器', async ({ page }) => {
+test('工作台与片段页不提前加载文件及进程管理器', { tag: '@routing' }, async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await page.route('**/api/**', (route) => {

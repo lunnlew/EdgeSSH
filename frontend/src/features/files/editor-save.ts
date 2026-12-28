@@ -1,7 +1,7 @@
-import { MAX_EDITOR_FILE_SIZE } from './language';
+import { MAX_EDITOR_FILE_SIZE } from './language.ts';
 import type { FileEditor } from './editor';
 import type { EditorDocument, EditorSaveResult, EditorUploadRequest } from './editor-types';
-import { expectedMtimeFor, nextMtimeBaseline } from './mtime';
+import { expectedMtimeFor, nextMtimeBaseline } from './mtime.ts';
 import type { LocalizedText } from './model';
 
 export interface EditorSaveDeps {

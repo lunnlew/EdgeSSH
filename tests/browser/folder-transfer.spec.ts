@@ -67,7 +67,7 @@ function parseZip(buf: Buffer): ParsedZipEntry[] {
   return entries;
 }
 
-test('网页上传目录保留层级、创建远端目录并在结束后刷新列表', async ({ page }) => {
+test('网页上传目录保留层级、创建远端目录并在结束后刷新列表', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page);
   await connectFiles(page);
@@ -92,7 +92,7 @@ test('网页上传目录保留层级、创建远端目录并在结束后刷新�
   await expect(page.locator('.files-list')).toContainText('folder');
 });
 
-test('网页上传目录默认拒绝覆盖，确认后覆盖同名文件，取消则保留远端旧内容', async ({ page }) => {
+test('网页上传目录默认拒绝覆盖，确认后覆盖同名文件，取消则保留远端旧内容', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page);
   const base = fixture.directories.get('/root')![2];
@@ -148,7 +148,7 @@ test('网页上传目录默认拒绝覆盖，确认后覆盖同名文件，取�
   expect(fixture.calls.filter((call) => call.type === 'sftp_upload_start')).toHaveLength(before + 1);
 });
 
-test('网页上传目录在本地校验层级和总大小限制，不发起远端请求', async ({ page }) => {
+test('网页上传目录在本地校验层级和总大小限制，不发起远端请求', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(15_000);
   const fixture = await fileFixture(page);
   await connectFiles(page);
@@ -169,7 +169,7 @@ test('网页上传目录在本地校验层级和总大小限制，不发起远�
   expect(fixture.calls.slice(before).some((call) => call.type === 'sftp_upload_start')).toBe(false);
 });
 
-test('网页下载目录打包为 ZIP，保留空目录并跳过符号链接', async ({ page }) => {
+test('网页下载目录打包为 ZIP，保留空目录并跳过符号链接', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page);
   const base = fixture.directories.get('/root')![2];
@@ -224,7 +224,7 @@ test('网页下载目录打包为 ZIP，保留空目录并跳过符号链接', a
   await expect(page.locator('#file-manager-progress')).toBeHidden();
 });
 
-test('网页目录下载走服务端流式 ZIP，不经过浏览器分块协议', async ({ page }) => {
+test('网页目录下载走服务端流式 ZIP，不经过浏览器分块协议', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdDownload: true });
   const base = fixture.directories.get('/root')![2];
@@ -252,7 +252,7 @@ test('网页目录下载走服务端流式 ZIP，不经过浏览器分块协议'
   expect(fixture.calls.filter((call) => call.type === 'sftp_download')).toHaveLength(0);
 });
 
-test('网页上传目录中途断线后续传当前文件并继续剩余文件', async ({ page }) => {
+test('网页上传目录中途断线后续传当前文件并继续剩余文件', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdUploadAcks: true });
   await connectFiles(page);

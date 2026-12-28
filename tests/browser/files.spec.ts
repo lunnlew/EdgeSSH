@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('独立入口、空状态与移动端布局', async ({ page }, testInfo) => {
+test('独立入口、空状态与移动端布局', { tag: ['@files', '@critical'] }, async ({ page }, testInfo) => {
   await fileFixture(page, { noHosts: true });
   await expect(page.locator('#files-heading')).toBeVisible();
   await expect(page.locator('#rail-files')).toHaveAttribute('aria-current', 'page');
@@ -15,7 +15,7 @@ test('独立入口、空状态与移动端布局', async ({ page }, testInfo) =>
   await expect(page.locator('#hosts-heading')).toBeVisible();
 });
 
-test('文件管理全屏在独立页与工作台保留目录、选择和共享连接', async ({ page }, testInfo) => {
+test('文件管理全屏在独立页与工作台保留目录、选择和共享连接', { tag: '@files' }, async ({ page }, testInfo) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const fixture = await fileFixture(page);
@@ -69,7 +69,7 @@ test('文件管理全屏在独立页与工作台保留目录、选择和共享�
   await expect(page.locator('#fullscreen-files')).toBeDisabled();
 });
 
-test('连接、目录导航与共享终端会话不重复附着', async ({ page }, testInfo) => {
+test('连接、目录导航与共享终端会话不重复附着', { tag: ['@files', '@critical'] }, async ({ page }, testInfo) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-manager-path')).toHaveValue('/root');
@@ -107,7 +107,7 @@ test('连接、目录导航与共享终端会话不重复附着', async ({ page 
   await expect(page.locator('#file-manager-tab')).toHaveAttribute('aria-selected', 'true');
 });
 
-test('常用文件图标、键盘选择和 Enter 导航', async ({ page }, testInfo) => {
+test('常用文件图标、键盘选择和 Enter 导航', { tag: '@files' }, async ({ page }, testInfo) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const fixture = await fileFixture(page);
@@ -145,7 +145,7 @@ test('常用文件图标、键盘选择和 Enter 导航', async ({ page }, testI
   expect(errors).toEqual([]);
 });
 
-test('大目录虚拟化、首尾键盘导航与滚动选择', async ({ page }) => {
+test('大目录虚拟化、首尾键盘导航与滚动选择', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   const base = fixture.directories.get('/root')![2];
   fixture.directories.set('/root', Array.from({ length: 2000 }, (_, index) => ({
@@ -170,7 +170,7 @@ test('大目录虚拟化、首尾键盘导航与滚动选择', async ({ page }) 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
-test('独立文件页不加载终端引擎，打开终端后才装载', async ({ page }) => {
+test('独立文件页不加载终端引擎，打开终端后才装载', { tag: '@files' }, async ({ page }) => {
   const xtermRequests: string[] = [];
   page.on('request', (request) => {
     if (/xterm/i.test(request.url())) xtermRequests.push(request.url());
@@ -184,7 +184,7 @@ test('独立文件页不加载终端引擎，打开终端后才装载', async ({
   await expect.poll(() => xtermRequests.length).toBeGreaterThan(0);
 });
 
-test('复用新建文件夹、重命名和删除协议', async ({ page }) => {
+test('复用新建文件夹、重命名和删除协议', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-mkdir')).toBeEnabled();
@@ -223,7 +223,7 @@ test('复用新建文件夹、重命名和删除协议', async ({ page }) => {
   ]));
 });
 
-test('新建文件夹支持多级路径并拒绝上跳段', async ({ page }) => {
+test('新建文件夹支持多级路径并拒绝上跳段', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   page.once('dialog', (dialog) => dialog.accept('nested/a/b'));
@@ -251,7 +251,7 @@ test('新建文件夹支持多级路径并拒绝上跳段', async ({ page }) => 
   await expect(page.locator('#file-manager-error')).toBeHidden();
 });
 
-test('当前目录筛选保留可见选择、键盘与空结果', async ({ page }) => {
+test('当前目录筛选保留可见选择、键盘与空结果', { tag: '@files' }, async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const fixture = await fileFixture(page);
@@ -314,7 +314,7 @@ test('当前目录筛选保留可见选择、键盘与空结果', async ({ page 
   expect(errors).toEqual([]);
 });
 
-test('英文界面筛选占位、状态与空结果同步本地化', async ({ page }) => {
+test('英文界面筛选占位、状态与空结果同步本地化', { tag: '@files' }, async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('workers-webssh.language', 'en'));
   await fileFixture(page);
   await connectFiles(page);
@@ -326,7 +326,7 @@ test('英文界面筛选占位、状态与空结果同步本地化', async ({ pa
   await expect(page.locator('#file-manager-status')).toHaveText('0 of 4 items match');
 });
 
-test('工作台表格筛选支持可见行键盘导航与选择', async ({ page }) => {
+test('工作台表格筛选支持可见行键盘导航与选择', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   const base = fixture.directories.get('/root')![2];
   fixture.directories.get('/root')!.push(
@@ -375,7 +375,7 @@ test('工作台表格筛选支持可见行键盘导航与选择', async ({ page 
   await expect(page.locator('#file-manager-empty')).toHaveText('没有匹配的项目');
 });
 
-test('上传与下载校验实际字节', async ({ page }) => {
+test('上传与下载校验实际字节', { tag: ['@files', '@critical'] }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
@@ -391,7 +391,7 @@ test('上传与下载校验实际字节', async ({ page }) => {
   expect(await readFile((await download.path())!, 'utf8')).toBe('hello files\n');
 });
 
-test('更换主机清理旧会话，文件页继续可操作', async ({ page }) => {
+test('更换主机清理旧会话，文件页继续可操作', { tag: ['@files', '@critical'] }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
@@ -404,7 +404,7 @@ test('更换主机清理旧会话，文件页继续可操作', async ({ page }) 
   expect(fixture.calls.filter((call) => call.type === 'sftp_close')).toHaveLength(1);
 });
 
-test('文件页仍需指纹确认', async ({ page }) => {
+test('文件页仍需指纹确认', { tag: '@files' }, async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('workers-webssh.dashboardPalette', 'blue');
     localStorage.setItem('workers-webssh.theme', 'light');
@@ -420,14 +420,14 @@ test('文件页仍需指纹确认', async ({ page }) => {
   await expect(page.locator('#file-upload')).toBeEnabled();
 });
 
-test('凭据和目录错误显示在文件页', async ({ page }) => {
+test('凭据和目录错误显示在文件页', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page, { credentialError: true });
   await connectFiles(page);
   await expect(page.locator('#files-notice')).toContainText('读取凭据失败');
   await expect(page.locator('#files-connect')).toBeEnabled();
 });
 
-test('目录权限错误可恢复', async ({ page }) => {
+test('目录权限错误可恢复', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
@@ -441,7 +441,7 @@ test('目录权限错误可恢复', async ({ page }) => {
   await expect(page.locator('#file-manager-error')).toBeHidden();
 });
 
-test('传输时离开需确认，切换终端不打断传输', async ({ page }) => {
+test('传输时离开需确认，切换终端不打断传输', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page, { holdUpload: true });
   await connectFiles(page);
   await expect(page.locator('#file-upload')).toBeEnabled();
@@ -459,7 +459,7 @@ test('传输时离开需确认，切换终端不打断传输', async ({ page }) 
   await expect(page.locator('#file-manager-progress')).toBeHidden();
 });
 
-test('读取凭据期间禁止切换终端，避免无反馈取消连接', async ({ page }) => {
+test('读取凭据期间禁止切换终端，避免无反馈取消连接', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page);
   let finish!: () => void;
   const pending = new Promise<void>((resolve) => { finish = resolve; });
@@ -475,7 +475,7 @@ test('读取凭据期间禁止切换终端，避免无反馈取消连接', async
   await expect(page.locator('#files-terminal')).toBeEnabled();
 });
 
-test('离开再返回文件页，迟到的凭据不会启动已取消会话', async ({ page }) => {
+test('离开再返回文件页，迟到的凭据不会启动已取消会话', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   let finish!: () => void;
   const pending = new Promise<void>((resolve) => { finish = resolve; });
@@ -493,7 +493,7 @@ test('离开再返回文件页，迟到的凭据不会启动已取消会话', as
   expect(fixture.sshSockets).toHaveLength(0);
 });
 
-test('会话授权失败后可重试，文件操作保持禁用', async ({ page }) => {
+test('会话授权失败后可重试，文件操作保持禁用', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page);
   await page.route('**/api/session', (route) => route.fulfill({ status: 403, json: { error: '会话授权失败，请重新登录。' } }));
   await connectFiles(page);
@@ -504,7 +504,7 @@ test('会话授权失败后可重试，文件操作保持禁用', async ({ page 
   await expect(page.locator('#files-host')).toBeEnabled();
 });
 
-test('面板导航与目录树共享目录请求，祖先预取不重复也不串行', async ({ page }) => {
+test('面板导航与目录树共享目录请求，祖先预取不重复也不串行', { tag: ['@files', '@critical'] }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-manager-path')).toHaveValue('/root');
@@ -529,7 +529,7 @@ test('面板导航与目录树共享目录请求，祖先预取不重复也不�
   }
 });
 
-test('工作台原生表格大目录只渲染视口附近的行并支持首尾键盘导航', async ({ page }) => {
+test('工作台原生表格大目录只渲染视口附近的行并支持首尾键盘导航', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   const base = fixture.directories.get('/root')![2];
   fixture.directories.set('/root', Array.from({ length: 2000 }, (_, index) => ({
@@ -569,7 +569,7 @@ test('工作台原生表格大目录只渲染视口附近的行并支持首尾�
   await expect(page.locator('#file-manager-status')).toHaveText('匹配 1 / 2000 个项目');
 });
 
-test('文件列表本地排序在独立页与工作台同步并记忆偏好', async ({ page }) => {
+test('文件列表本地排序在独立页与工作台同步并记忆偏好', { tag: '@files' }, async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const fixture = await fileFixture(page);
@@ -622,7 +622,7 @@ test('文件列表本地排序在独立页与工作台同步并记忆偏好', as
   expect(errors).toEqual([]);
 });
 
-test('进程监控管理器和面板在进程通道附着时按需加载', async ({ page }) => {
+test('进程监控管理器和面板在进程通道附着时按需加载', { tag: '@files' }, async ({ page }) => {
   const processRequests: string[] = [];
   page.on('request', (request) => {
     if (request.url().includes('/src/features/processes/manager.ts')) processRequests.push(request.url());

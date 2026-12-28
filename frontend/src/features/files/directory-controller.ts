@@ -2,12 +2,12 @@ import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import {
   normalizePath, parentPath, parseSftpEntry,
   type JsonRecord, type LocalizedText, type SFTPEntry,
-} from './model';
+} from './model.ts';
 import type { FileManagerElements } from './elements';
 import type { PendingRequest } from './request-tracker';
-import { DirectoryListingCache, type DirectoryListing } from './directory-cache';
-import { PathHistory } from './path-history';
-import { DirectoryPathMemory } from './directory-path-memory';
+import { DirectoryListingCache, type DirectoryListing } from './directory-cache.ts';
+import { PathHistory } from './path-history.ts';
+import { DirectoryPathMemory } from './directory-path-memory.ts';
 
 /** Listener invoked whenever the FileManager's current working directory changes. */
 export type CwdChangeListener = (cwd: string) => void;

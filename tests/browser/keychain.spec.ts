@@ -48,7 +48,7 @@ async function fixture(page: Page, empty = false) {
   return { writes, connections, sockets };
 }
 
-test('默认直接导入，生成填入公私钥后单独保存、复制、编辑与删除', async ({ page }, testInfo) => {
+test('默认直接导入，生成填入公私钥后单独保存、复制、编辑与删除', { tag: '@keychain' }, async ({ page }, testInfo) => {
   const f = await fixture(page, true);
   await page.locator('#rail-keychain').click();
   await expect(page.locator('.keychain-list')).toHaveText('暂无密钥');
@@ -85,7 +85,7 @@ test('默认直接导入，生成填入公私钥后单独保存、复制、编�
 
 // 口令留空的语义分两种：换私钥时是「新私钥未加密」，不换私钥时是「沿用原口令」。
 // 后端用「字段存在与否」区分二者（不发送＝沿用原值），所以这一条必须锁住请求体。
-test('编辑密钥时的口令语义：换私钥清空、沿用则为原值、填写则更新', async ({ page }) => {
+test('编辑密钥时的口令语义：换私钥清空、沿用则为原值、填写则更新', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page);
   await page.locator('#rail-keychain').click();
   const editor = page.getByRole('dialog', { name: '编辑密钥', exact: true });
@@ -114,7 +114,7 @@ test('编辑密钥时的口令语义：换私钥清空、沿用则为原值、�
   expect(lastBody().passphrase).toBe('test-only-passphrase');
 });
 
-test('导入私钥文件与公钥，导出需用户确认', async ({ page }, testInfo) => {
+test('导入私钥文件与公钥，导出需用户确认', { tag: '@keychain' }, async ({ page }, testInfo) => {
   const f = await fixture(page, true);
   await page.locator('#rail-keychain').click();
   await page.getByRole('button', { name: '新建密钥', exact: true }).click();
@@ -133,7 +133,7 @@ test('导入私钥文件与公钥，导出需用户确认', async ({ page }, tes
   expect((await downloaded).suggestedFilename()).toBe('Production_Ed25519.key');
 });
 
-test('新建密钥时可附带 SSH 用户证书并随保存提交', async ({ page }) => {
+test('新建密钥时可附带 SSH 用户证书并随保存提交', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page, true);
   const certificate = 'ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnly-cert test';
   await page.locator('#rail-keychain').click();
@@ -147,7 +147,7 @@ test('新建密钥时可附带 SSH 用户证书并随保存提交', async ({ pag
   expect(f.writes.find((call) => call.path === '/api/keychain')!.body.certificate).toBe(certificate);
 });
 
-test('保存错误保持输入，关联删除错误在页面显示', async ({ page }) => {
+test('保存错误保持输入，关联删除错误在页面显示', { tag: '@keychain' }, async ({ page }) => {
   await fixture(page);
   await page.route('**/api/keychain', (route) => route.request().method() === 'POST'
     ? route.fulfill({ status: 400, json: { error: '公钥与私钥不匹配。' } }) : route.fallback());
@@ -165,7 +165,7 @@ test('保存错误保持输入，关联删除错误在页面显示', async ({ pa
   await expect(dialog.getByLabel('名称', { exact: true })).toHaveValue('保留输入');
 });
 
-test('超大私钥文件不提交，取消后可正常生成密钥', async ({ page }) => {
+test('超大私钥文件不提交，取消后可正常生成密钥', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page, true);
   await page.locator('#rail-keychain').click();
   await page.getByRole('button', { name: '新建密钥', exact: true }).click();
@@ -185,7 +185,7 @@ test('超大私钥文件不提交，取消后可正常生成密钥', async ({ pa
   await expect(page.locator('.keychain-row strong')).toHaveText('valid');
 });
 
-test('生成失败保留草稿，替换已有公私钥需要确认', async ({ page }) => {
+test('生成失败保留草稿，替换已有公私钥需要确认', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page, true);
   await page.locator('#rail-keychain').click();
   await page.getByRole('button', { name: '新建密钥', exact: true }).click();
@@ -216,7 +216,7 @@ test('生成失败保留草稿，替换已有公私钥需要确认', async ({ pa
   await expect(dialog.getByLabel('公钥', { exact: true })).toHaveValue('');
 });
 
-test('生成期间禁止保存，登录失效后丢弃迟到的密钥', async ({ page }) => {
+test('生成期间禁止保存，登录失效后丢弃迟到的密钥', { tag: '@keychain' }, async ({ page }) => {
   await fixture(page, true);
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
@@ -234,7 +234,7 @@ test('生成期间禁止保存，登录失效后丢弃迟到的密钥', async ({
   await expect(page.locator('.keychain-dialog [name="publicKey"]')).toHaveValue('');
 });
 
-test('主机编辑可从密钥链切换到上传私钥或密码', async ({ page }) => {
+test('主机编辑可从密钥链切换到上传私钥或密码', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page);
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
@@ -256,7 +256,7 @@ test('主机编辑可从密钥链切换到上传私钥或密码', async ({ page 
   expect(f.writes.at(-1)!.body.keychainId).toBeUndefined();
 });
 
-test('快速连接只发送密钥 ID，成功后主机仍保存引用', async ({ page }, testInfo) => {
+test('快速连接只发送密钥 ID，成功后主机仍保存引用', { tag: ['@keychain', '@critical'] }, async ({ page }, testInfo) => {
   const f = await fixture(page);
   await page.locator('#quick-connect').click();
   await page.locator('#host').fill('192.0.2.20');
@@ -272,7 +272,7 @@ test('快速连接只发送密钥 ID，成功后主机仍保存引用', async ({
   await expect.poll(() => f.writes.some((call) => call.path.startsWith('/api/hosts') && call.body?.keychainId === keyId)).toBe(true);
 });
 
-test('自动重连继续使用密钥引用', async ({ page }) => {
+test('自动重连继续使用密钥引用', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page);
   await page.locator('.connect-host').click();
   await expect(page.locator('#connect-button')).toHaveAttribute('data-action', 'disconnect');
@@ -282,7 +282,7 @@ test('自动重连继续使用密钥引用', async ({ page }) => {
   expect(f.connections[1].privateKey).toBeUndefined(); expect(f.connections[1].password).toBeUndefined();
 });
 
-test('管理密钥后返回终端保留连接草稿且不打断活动连接', async ({ page }) => {
+test('管理密钥后返回终端保留连接草稿且不打断活动连接', { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page);
   await page.locator('#quick-connect').click();
   await page.locator('#host').fill('192.0.2.20');
@@ -303,7 +303,7 @@ test('管理密钥后返回终端保留连接草稿且不打断活动连接', as
   expect(f.connections).toHaveLength(1);
 });
 
-for (const view of ['terminal', 'files']) test(`已有主机在 ${view} 连接复用密钥引用`, async ({ page }) => {
+for (const view of ['terminal', 'files']) test(`已有主机在 ${view} 连接复用密钥引用`, { tag: '@keychain' }, async ({ page }) => {
   const f = await fixture(page);
   if (view === 'files') {
     await page.locator('#rail-files').click(); await page.locator('#files-host').selectOption(savedHost.id); await page.locator('#files-connect').click();
@@ -312,7 +312,7 @@ for (const view of ['terminal', 'files']) test(`已有主机在 ${view} 连接�
   expect(f.connections[0].keychainId).toBe(keyId); expect(f.connections[0].privateKey).toBeUndefined();
 });
 
-test('密钥链响应式布局与登录失效清理', async ({ page }, testInfo) => {
+test('密钥链响应式布局与登录失效清理', { tag: '@keychain' }, async ({ page }, testInfo) => {
   await fixture(page);
   await page.locator('#rail-keychain').click();
   await expect(page.locator('.keychain-row')).toHaveCount(1);

@@ -1,7 +1,7 @@
 import { test, expect, type Download } from '@playwright/test';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('多选批量下载展示队列，可取消排队任务并聚合结果', async ({ page }) => {
+test('多选批量下载展示队列，可取消排队任务并聚合结果', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdDownload: true, queueDownloads: true });
   await connectFiles(page);
@@ -51,7 +51,7 @@ test('多选批量下载展示队列，可取消排队任务并聚合结果', as
   expect(fixture.calls.filter((call) => call.type === 'sftp_download')).toHaveLength(0);
 });
 
-test('取消活跃下载后自动推进队列中的下一个任务', async ({ page }) => {
+test('取消活跃下载后自动推进队列中的下一个任务', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdDownload: true, queueDownloads: true });
   await connectFiles(page);
@@ -91,7 +91,7 @@ test('取消活跃下载后自动推进队列中的下一个任务', async ({ pa
   await expect(queue).toBeHidden();
 });
 
-test('多选顺序下载全部完成并显示批量聚合状态', async ({ page }) => {
+test('多选顺序下载全部完成并显示批量聚合状态', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { queueDownloads: true });
   const downloads: Download[] = [];

@@ -1,6 +1,6 @@
 import type { StorageLike } from './paths';
 
-type FilePathsModule = typeof import('./paths');
+type FilePathsModule = typeof import('./paths.ts');
 
 /** localStorage 在隐私模式 / 被禁用时可能直接抛错，这里统一降级为「不记录」。 */
 function resolvePathStorage(): Pick<StorageLike, 'getItem' | 'setItem'> | null {
@@ -47,7 +47,7 @@ export class DirectoryPathMemory {
   }
 
   private loadPathModule(): Promise<FilePathsModule | null> {
-    this.pathsLoading ??= import('./paths').then(
+    this.pathsLoading ??= import('./paths.ts').then(
       (module) => {
         this.paths = module;
         return module;

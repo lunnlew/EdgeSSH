@@ -46,7 +46,7 @@ async function terminalFixture(page: Page, onMessage: (ws: WebSocketRoute, messa
   return { connections, responses, sockets };
 }
 
-test('主终端通过共享对话框完成多轮 keyboard-interactive 验证', async ({ page }) => {
+test('主终端通过共享对话框完成多轮 keyboard-interactive 验证', { tag: '@auth' }, async ({ page }) => {
   const f = await terminalFixture(page, (ws, message) => {
     if (message.type === 'connect') {
       ws.send(JSON.stringify({ type: 'status', event: 'auth_interactive' }));
@@ -92,7 +92,7 @@ test('主终端通过共享对话框完成多轮 keyboard-interactive 验证', a
   await expect(page.locator('#connect-button')).toHaveAttribute('data-action', 'disconnect');
 });
 
-test('取消主终端交互验证会向服务端发送 cancelled 并显示失败原因', async ({ page }) => {
+test('取消主终端交互验证会向服务端发送 cancelled 并显示失败原因', { tag: '@auth' }, async ({ page }) => {
   const f = await terminalFixture(page, (ws, message) => {
     if (message.type === 'connect') {
       ws.send(JSON.stringify({
@@ -119,7 +119,7 @@ test('取消主终端交互验证会向服务端发送 cancelled 并显示失败
   await expect(page.locator('#connect-button')).toHaveAttribute('data-action', 'connect');
 });
 
-test('连接测试在共享对话框中提交交互验证后报告认证成功', async ({ page }) => {
+test('连接测试在共享对话框中提交交互验证后报告认证成功', { tag: '@auth' }, async ({ page }) => {
   const responses: any[] = [];
   const connections: any[] = [];
   const keychainId = '00000000-0000-4000-8000-000000000099';
@@ -156,7 +156,7 @@ test('连接测试在共享对话框中提交交互验证后报告认证成功',
   await expect(prompt).toBeHidden();
 });
 
-test('取消连接测试的交互验证后恢复按钮并提示已取消', async ({ page }) => {
+test('取消连接测试的交互验证后恢复按钮并提示已取消', { tag: '@auth' }, async ({ page }) => {
   const responses: any[] = [];
   const keychainId = '00000000-0000-4000-8000-000000000099';
   const target = host({ authMethod: 'publickey', keychainId });
@@ -186,7 +186,7 @@ test('取消连接测试的交互验证后恢复按钮并提示已取消', async
   await expect(prompt).toBeHidden();
 });
 
-test('端口转发连接在启动预览前通过共享对话框完成交互验证', async ({ page }) => {
+test('端口转发连接在启动预览前通过共享对话框完成交互验证', { tag: '@auth' }, async ({ page }) => {
   const sessionId = 'a'.repeat(64);
   const rule = { id: 'rule-trusted', name: '开发服务', hostId: 'alpha', port: 8080, mode: 'trusted', updatedAt: 1 };
   const calls: Array<Record<string, any>> = [];

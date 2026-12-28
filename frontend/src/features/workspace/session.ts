@@ -8,6 +8,18 @@ import type { ConnectionState } from './connection-types';
 import { buildConnectionConfig, createSshSocketUrl } from './session-connection';
 import { handleSessionMessage, type SessionMessageHost } from './session-messages';
 import { SessionPromptController } from './session-prompts';
+import {
+  canSendTerminalInput,
+  classifyCloseReason,
+  classifyConnectFailure,
+  classifySocketClose,
+  isActiveConnectionState,
+  isConnectedConnectionState,
+  isCurrentSessionAttempt,
+  routeConnectRequest,
+  shouldSendInitialCommand,
+  shouldSettleDisconnect,
+} from './session-state';
 import type { ReconnectParams, SessionDeps, SessionElements, SessionMessage } from './session-types';
 
 const CLIENT_CLOSE_SESSION_ERROR = 4000;
@@ -137,11 +149,11 @@ export class SshSession {
   }
 
   isActive(): boolean {
-    return this.connectionState === 'connecting' || this.connectionState === 'connected' || this.connectionState === 'disconnecting';
+    return isActiveConnectionState(this.connectionState);
   }
 
   isConnected(): boolean {
-    return this.connectionState === 'connected';
+    return isConnectedConnectionState(this.connectionState);
   }
 
   setActiveJump(jump: JumpHostInput | undefined): void {
@@ -149,8 +161,8 @@ export class SshSession {
   }
 
   sendResize(cols: number, rows: number, send: boolean): void {
-    if (send && this.connectionState === 'connected' && this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify({ type: 'resize', cols, rows }));
+    if (send && canSendTerminalInput(this.connectionState, this.socket?.readyState === WebSocket.OPEN, 'resize')) {
+      this.socket!.send(JSON.stringify({ type: 'resize', cols, rows }));
     }
   }
 
@@ -175,7 +187,7 @@ export class SshSession {
     this.status.updateConnectionStatus(messageTranslation(message));
     this.deps.filePage()?.setMessage('');
     this.deps.chrome.event(message, 'ready');
-    if (this.currentInitialCommand && !this.initialCommandSent) {
+    if (shouldSendInitialCommand(this.currentInitialCommand, this.initialCommandSent)) {
       this.initialCommandSent = true;
       const command = this.currentInitialCommand;
       const activeSocket = this.socket;
@@ -195,7 +207,7 @@ export class SshSession {
   }
 
   async handleSocketData(data: string | ArrayBuffer | Blob, activeSocket: WebSocket, generation: number): Promise<void> {
-    if (this.socket !== activeSocket || generation !== this.connectGeneration) return;
+    if (!isCurrentSessionAttempt(activeSocket, this.socket, generation, this.connectGeneration)) return;
     if (typeof data === 'string') {
       let parsed: unknown;
       try {
@@ -219,14 +231,14 @@ export class SshSession {
       return;
     }
     const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data);
-    if (this.socket !== activeSocket || generation !== this.connectGeneration) return;
+    if (!isCurrentSessionAttempt(activeSocket, this.socket, generation, this.connectGeneration)) return;
     if (this.decoder.encoding === 'utf-8') this.deps.terminal.write(bytes);
     else this.deps.terminal.write(this.decoder.decode(bytes, { stream: true }));
   }
 
   sendTerminalData(data: string): boolean {
-    if (this.socket?.readyState !== WebSocket.OPEN || this.connectionState !== 'connected' || !data) return false;
-    this.socket.send(JSON.stringify({ type: 'input', data }));
+    if (!canSendTerminalInput(this.connectionState, this.socket?.readyState === WebSocket.OPEN, data)) return false;
+    this.socket!.send(JSON.stringify({ type: 'input', data }));
     return true;
   }
 
@@ -253,17 +265,17 @@ export class SshSession {
   async connect(): Promise<void> {
     if (this.deps.form.historyPasswordLoading) return;
     this.deps.form.applyFormDefaults();
-    if (this.connectionState === 'connecting' || this.connectionState === 'connected' || this.connectionState === 'disconnecting') {
+    if (isActiveConnectionState(this.connectionState)) {
       // Repeat clicks for the host already online stay a no-op (this also keeps
       // the reconnect manager from dialling twice).
-      if (this.deps.form.targetKey() === this.currentTargetKey) return;
+      if (routeConnectRequest(true, this.deps.form.targetKey() === this.currentTargetKey) === 'noop') return;
       // A different target means "switch session": this page carries one session
       // at a time. Validate before tearing down, so a typo never drops the live
       // session, then retire it instead of silently doing nothing.
       if (this.deps.form.validateConnectForm()) return;
       if (!(await this.disconnect(bilingual('已切换到新的主机目标', 'Switched to a new host target')))) return;
       await this.status.waitForIdle();
-      if (this.connectionState === 'connecting' || this.connectionState === 'connected' || this.connectionState === 'disconnecting') return;
+      if (isActiveConnectionState(this.connectionState)) return;
     }
     if (this.socket || this.authorizationAbort) return;
     this.deps.form.historyPasswordLoadGeneration++;
@@ -350,7 +362,7 @@ export class SshSession {
       this.reconnect.start(connectionParams, activeSocket);
 
       activeSocket.addEventListener('open', () => {
-        if (this.socket !== activeSocket || generation !== this.connectGeneration) {
+        if (!isCurrentSessionAttempt(activeSocket, this.socket, generation, this.connectGeneration)) {
           activeSocket.close(1000, 'Connection attempt superseded');
           return;
         }
@@ -379,10 +391,14 @@ export class SshSession {
         this.deps.form.pendingHistory = null;
         this.currentExpectedFingerprint = '';
         this.currentRememberedFingerprint = '';
-        const wasActive = this.connectionState === 'connected';
-        const isUnexpected = closeEvent.code !== 1000 && closeEvent.code !== 1005;
+        const outcome = classifySocketClose({
+          code: closeEvent.code,
+          reason: closeEvent.reason,
+          wasActive: this.connectionState === 'connected',
+          reconnectActive: this.reconnect.isActive(),
+        });
 
-        if (isUnexpected && this.reconnect.isActive()) {
+        if (outcome.kind === 'reconnect') {
           // The reconnect manager will attempt reconnection autonomously.
           // Skip tearing down child connections — they each have their own
           // reconnect logic that fires independently.
@@ -394,7 +410,7 @@ export class SshSession {
           this.deps.chrome.event(reason, 'disconnect', true);
           this.status.updateConnectionStatus(messageTranslation(reason));
           this.status.setState('connecting');
-          if (wasActive) this.deps.chrome.toast(reason, 'error');
+          if (outcome.wasActive) this.deps.chrome.toast(reason, 'error');
           return;
         }
 
@@ -405,15 +421,16 @@ export class SshSession {
         this.deps.networkMetrics.reset();
         this.prompts.clearHostKeyPrompt();
         this.deps.form.invalidateHistoryPasswordLoad();
-        const reason = closeEvent.reason
+        const reasonKind = classifyCloseReason(outcome.code, closeEvent.reason);
+        const reason = reasonKind.kind === 'server'
           ? bilingualServerMessage(closeEvent.reason)
-          : closeEvent.code === 1000
+          : reasonKind.kind === 'normal'
             ? bilingual('会话已关闭。', 'Session closed.')
-            : bilingual(`会话已关闭（${closeEvent.code}）。`, `Session closed (${closeEvent.code}).`);
-        this.deps.chrome.event(reason, 'disconnect', isUnexpected);
+            : bilingual(`会话已关闭（${reasonKind.code}）。`, `Session closed (${reasonKind.code}).`);
+        this.deps.chrome.event(reason, 'disconnect', outcome.unexpected);
         this.status.updateConnectionStatus(messageTranslation(reason));
-        this.status.setState(isUnexpected ? 'error' : 'idle');
-        if (wasActive) this.deps.chrome.toast(reason, isUnexpected ? 'error' : 'info');
+        this.status.setState(outcome.nextState);
+        if (outcome.wasActive) this.deps.chrome.toast(reason, outcome.unexpected ? 'error' : 'info');
       });
     } catch (error) {
       if (this.authorizationAbort === abortController) this.authorizationAbort = null;
@@ -421,7 +438,7 @@ export class SshSession {
       this.deps.form.pendingHistory = null;
       this.deps.form.invalidateHistoryPasswordLoad();
       this.prompts.clearHostKeyPrompt();
-      const message = error instanceof DOMException && error.name === 'AbortError'
+      const message = classifyConnectFailure(error) === 'cancelled'
         ? bilingual('连接授权已取消。', 'Connection authorization was cancelled.')
         : error instanceof Error
           ? bilingualServerMessage(error.message, undefined, undefined, '连接失败')
@@ -465,7 +482,7 @@ export class SshSession {
     const finish = (): void => {
       if (settled) return;
       settled = true;
-      if (generation === this.connectGeneration && this.connectionState === 'disconnecting') this.status.setState('idle');
+      if (shouldSettleDisconnect(generation, this.connectGeneration, this.connectionState)) this.status.setState('idle');
     };
     if (activeSocket && activeSocket.readyState < WebSocket.CLOSED) {
       activeSocket.addEventListener('close', finish, { once: true });

@@ -26,7 +26,7 @@ async function answerConfirm(page: Page, answer: boolean): Promise<void> {
 }
 
 
-test('在线编辑器：打开、markdown 预览消毒、编辑并 Ctrl+S 保存', async ({ page }, testInfo) => {
+test('在线编辑器：打开、markdown 预览消毒、编辑并 Ctrl+S 保存', { tag: ['@editor', '@critical'] }, async ({ page }, testInfo) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const fixture = await fileFixture(page);
@@ -67,7 +67,7 @@ test('在线编辑器：打开、markdown 预览消毒、编辑并 Ctrl+S 保存
   expect(errors).toEqual([]);
 });
 
-test('mtime 冲突：先阻止覆盖，取消保留草稿，确认后才强制保存', async ({ page }) => {
+test('mtime 冲突：先阻止覆盖，取消保留草稿，确认后才强制保存', { tag: ['@editor', '@critical'] }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).click();
@@ -108,7 +108,7 @@ test('mtime 冲突：先阻止覆盖，取消保留草稿，确认后才强制�
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('# Conflict draft\n');
 });
 
-test('全屏：同一个容器切换，内容与 undo 栈保留，Esc 先退全屏', async ({ page }) => {
+test('全屏：同一个容器切换，内容与 undo 栈保留，Esc 先退全屏', { tag: '@editor' }, async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await fileFixture(page);
@@ -160,7 +160,7 @@ test('全屏：同一个容器切换，内容与 undo 栈保留，Esc 先退全�
   expect(errors).toEqual([]);
 });
 
-test('自动保存：停止输入 3 秒后写入远端，连续输入合并为一次', async ({ page }) => {
+test('自动保存：停止输入 3 秒后写入远端，连续输入合并为一次', { tag: ['@editor', '@critical'] }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).dblclick();
@@ -188,7 +188,7 @@ test('自动保存：停止输入 3 秒后写入远端，连续输入合并为�
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('autosave-one-two');
 });
 
-test('关闭编辑器前自动保存未提交的修改', async ({ page }) => {
+test('关闭编辑器前自动保存未提交的修改', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).dblclick();
@@ -208,7 +208,7 @@ test('关闭编辑器前自动保存未提交的修改', async ({ page }) => {
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('saved on close');
 });
 
-test('自动保存冲突：暂停并提示，选择以远端为准后重新载入并恢复', async ({ page }) => {
+test('自动保存冲突：暂停并提示，选择以远端为准后重新载入并恢复', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await stubConfirm(page);
   await connectFiles(page);
@@ -241,7 +241,7 @@ test('自动保存冲突：暂停并提示，选择以远端为准后重新载�
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('after remote reload');
 });
 
-test('自动保存冲突：强制覆盖成功后自动保存恢复', async ({ page }) => {
+test('自动保存冲突：强制覆盖成功后自动保存恢复', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await stubConfirm(page);
   await connectFiles(page);
@@ -276,7 +276,7 @@ test('自动保存冲突：强制覆盖成功后自动保存恢复', async ({ pa
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('second autosave');
 });
 
-test('预览态下 Ctrl/Cmd+S 仍然保存', async ({ page }) => {
+test('预览态下 Ctrl/Cmd+S 仍然保存', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).dblclick();
@@ -302,7 +302,7 @@ test('预览态下 Ctrl/Cmd+S 仍然保存', async ({ page }) => {
   expect(fixture.textFiles.get('/root/README.md')!.content).toBe('# Saved from preview\n');
 });
 
-test('missing save mtime pauses autosave and requires explicit overwrite', async ({ page }) => {
+test('missing save mtime pauses autosave and requires explicit overwrite', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page, { omitUploadMtime: true });
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).dblclick();
@@ -323,7 +323,7 @@ test('missing save mtime pauses autosave and requires explicit overwrite', async
   expect(starts.map((call) => call.expectedMtime)).toEqual([READ_MTIME, null]);
 });
 
-test('非全屏 Esc 关闭编辑器，连接面板不被连带关掉', async ({ page }) => {
+test('非全屏 Esc 关闭编辑器，连接面板不被连带关掉', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   // 在工作台里打开文件 dock 与编辑器。

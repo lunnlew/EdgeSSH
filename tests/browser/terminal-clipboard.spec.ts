@@ -49,7 +49,7 @@ async function selectAll(page: Page) {
 
 const clipboard = (page: Page) => page.evaluate(() => (window as any).__clipboardTest);
 
-test('终端不同位置右键均可复制，输出及焦点变化不丢失菜单选区', async ({ page }) => {
+test('终端不同位置右键均可复制，输出及焦点变化不丢失菜单选区', { tag: '@terminal' }, async ({ page }) => {
   const fixture = await terminalFixture(page);
   await selectAll(page);
   const screen = page.locator('.xterm-screen');
@@ -66,7 +66,7 @@ test('终端不同位置右键均可复制，输出及焦点变化不丢失菜�
   expect(fixture.calls.filter((call) => call.type === 'input')).toEqual([]);
 });
 
-test('鼠标拖选文本后右键一次即可复制', async ({ page }) => {
+test('鼠标拖选文本后右键一次即可复制', { tag: '@terminal' }, async ({ page }) => {
   await terminalFixture(page);
   const row = page.locator('.xterm-rows > div').filter({ hasText: 'clipboard-regression-output' }).first();
   const bounds = (await row.boundingBox())!;
@@ -80,7 +80,7 @@ test('鼠标拖选文本后右键一次即可复制', async ({ page }) => {
   expect((await clipboard(page)).writes.at(-1)).toMatch(/^clipboard/);
 });
 
-test('Ctrl+C/Ctrl+Insert 复制选区，无选区 Ctrl+C 保留中断', async ({ page }) => {
+test('Ctrl+C/Ctrl+Insert 复制选区，无选区 Ctrl+C 保留中断', { tag: ['@terminal', '@critical'] }, async ({ page }) => {
   const fixture = await terminalFixture(page);
   await page.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Control+c');
@@ -94,7 +94,7 @@ test('Ctrl+C/Ctrl+Insert 复制选区，无选区 Ctrl+C 保留中断', async ({
   expect(fixture.calls.filter((call) => call.type === 'input').map((call) => call.data)).toEqual(['\x03']);
 });
 
-test('右键粘贴支持换行归一化、括号粘贴模式及空值/拒绝权限提示', async ({ page }) => {
+test('右键粘贴支持换行归一化、括号粘贴模式及空值/拒绝权限提示', { tag: '@terminal' }, async ({ page }) => {
   const fixture = await terminalFixture(page);
   const inputs = () => fixture.calls.filter((call) => call.type === 'input').map((call) => call.data);
 
@@ -135,7 +135,7 @@ test('右键粘贴支持换行归一化、括号粘贴模式及空值/拒绝权�
   await expect(page.getByText('粘贴失败，请检查浏览器剪贴板权限，或使用快捷键粘贴。', { exact: true })).toBeVisible();
 });
 
-test('粘贴快捷键拦截 Ctrl+V 控制字节，支持原生 paste 与回退且不重复粘贴', async ({ page }) => {
+test('粘贴快捷键拦截 Ctrl+V 控制字节，支持原生 paste 与回退且不重复粘贴', { tag: '@terminal' }, async ({ page }) => {
   const fixture = await terminalFixture(page);
   const inputs = () => fixture.calls.filter((call) => call.type === 'input').map((call) => call.data);
   const textarea = page.locator('.xterm-helper-textarea');
@@ -178,7 +178,7 @@ test('粘贴快捷键拦截 Ctrl+V 控制字节，支持原生 paste 与回退�
   expect(inputs().some((data) => data.includes('\x16'))).toBe(false);
 });
 
-test('剪切支持命令行光标处退格删除，历史输出仅复制清选，无选区 Ctrl+X 保留', async ({ page }) => {
+test('剪切支持命令行光标处退格删除，历史输出仅复制清选，无选区 Ctrl+X 保留', { tag: '@terminal' }, async ({ page }) => {
   const fixture = await terminalFixture(page);
   const inputs = () => fixture.calls.filter((call) => call.type === 'input').map((call) => call.data);
   const textarea = page.locator('.xterm-helper-textarea');
@@ -252,7 +252,7 @@ test('剪切支持命令行光标处退格删除，历史输出仅复制清选�
   expect(inputs().length).toBe(beforeMovedCut);
 });
 
-test('选择操作支持全选快捷键、取消选择、Ctrl+A 保留与菜单键盘导航', async ({ page }) => {
+test('选择操作支持全选快捷键、取消选择、Ctrl+A 保留与菜单键盘导航', { tag: '@terminal' }, async ({ page }) => {
   const fixture = await terminalFixture(page);
   const inputs = () => fixture.calls.filter((call) => call.type === 'input').map((call) => call.data);
   const textarea = page.locator('.xterm-helper-textarea');
@@ -297,7 +297,7 @@ test('选择操作支持全选快捷键、取消选择、Ctrl+A 保留与菜单�
   await page.keyboard.press('Escape');
 });
 
-test('全屏终端的菜单在全屏容器内可见', async ({ page }) => {
+test('全屏终端的菜单在全屏容器内可见', { tag: '@terminal' }, async ({ page }) => {
   await terminalFixture(page);
   await page.locator('#fullscreen-terminal').click();
   await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id)).toBe('terminal-card');
@@ -308,7 +308,7 @@ test('全屏终端的菜单在全屏容器内可见', async ({ page }) => {
   expect((await clipboard(page)).writes.at(-1)).toContain('clipboard-regression-output');
 });
 
-test('菜单边缘定位、关闭及剪贴板降级和失败提示', async ({ page }) => {
+test('菜单边缘定位、关闭及剪贴板降级和失败提示', { tag: '@terminal' }, async ({ page }) => {
   await terminalFixture(page);
   await selectAll(page);
   await page.evaluate(() => { (window as any).__clipboardTest.deny = true; });
@@ -333,7 +333,7 @@ test('菜单边缘定位、关闭及剪贴板降级和失败提示', async ({ pa
   await expect(page.getByText('复制失败，请检查浏览器剪贴板权限。', { exact: true })).toBeVisible();
 });
 
-test('远端鼠标模式下普通右键传给 PTY，Shift+右键打开本地菜单', async ({ page }, testInfo) => {
+test('远端鼠标模式下普通右键传给 PTY，Shift+右键打开本地菜单', { tag: '@terminal' }, async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'desktop', 'Physical mouse interaction');
   const fixture = await terminalFixture(page);
   const screen = page.locator('.xterm-screen');

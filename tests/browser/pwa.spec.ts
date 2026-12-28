@@ -21,7 +21,7 @@ async function mockApi(page: Page) {
   });
 }
 
-test('PWA 元数据可读取，安装提示与离线横幅在首页和工作台均可触达', async ({ page, context }) => {
+test('PWA 元数据可读取，安装提示与离线横幅在首页和工作台均可触达', { tag: '@pwa' }, async ({ page, context }) => {
   await mockApi(page);
   await page.goto('/');
   await expect(page.locator('.home-brand')).toBeVisible();
@@ -80,7 +80,7 @@ test('PWA 元数据可读取，安装提示与离线横幅在首页和工作台�
 test.describe('PWA 离线外壳（生产构建）', () => {
   test.use({ baseURL: 'http://127.0.0.1:4173' });
 
-  test('生产构建注册 Service Worker 并预缓存外壳，离线重载仍能展示界面且 API 不进入缓存', async ({ page, context }) => {
+  test('生产构建注册 Service Worker 并预缓存外壳，离线重载仍能展示界面且 API 不进入缓存', { tag: ['@pwa', '@critical'] }, async ({ page, context }) => {
     await mockApi(page);
     await page.goto('/');
     await expect(page.locator('.home-brand')).toBeVisible();

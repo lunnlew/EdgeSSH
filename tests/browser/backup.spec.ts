@@ -127,7 +127,7 @@ function restoredBackup(passphrase: string): string {
   }, passphrase);
 }
 
-test('网页端加密导出与恢复：本地加解密、顺序写入、重映射密钥链且不上传备份口令', async ({ page }) => {
+test('网页端加密导出与恢复：本地加解密、顺序写入、重映射密钥链且不上传备份口令', { tag: '@backup' }, async ({ page }) => {
   const writes: WriteCapture[] = [];
   const requests: string[] = [];
   await backupFixture(page, writes, requests);

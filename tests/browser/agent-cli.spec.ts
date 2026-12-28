@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('Agent CLI 页面提供站点专属接入命令，可复制且不会读取凭据', async ({ page, baseURL }) => {
+test('Agent CLI 页面提供站点专属接入命令，可复制且不会读取凭据', { tag: '@agent-cli' }, async ({ page, baseURL }) => {
   const copied: string[] = [];
   await page.exposeFunction('recordCliCopy', (value: string) => copied.push(value));
   await page.addInitScript(() => {
@@ -28,7 +28,7 @@ test('Agent CLI 页面提供站点专属接入命令，可复制且不会读取�
   await expect(page.locator('.agent-cli-page')).toBeHidden();
 });
 
-test('切换到 Agent CLI 不断开 SSH，返回文件页仍使用原会话', async ({ page }) => {
+test('切换到 Agent CLI 不断开 SSH，返回文件页仍使用原会话', { tag: '@agent-cli' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#files-connection-state')).toHaveText('SSH 已连接');
@@ -41,7 +41,7 @@ test('切换到 Agent CLI 不断开 SSH，返回文件页仍使用原会话', as
   expect(fixture.calls.some((call) => call.type === 'sftp_close')).toBe(false);
 });
 
-test('文件传输期间拒绝离页会保留当前视图', async ({ page }) => {
+test('文件传输期间拒绝离页会保留当前视图', { tag: '@agent-cli' }, async ({ page }) => {
   await fileFixture(page, { holdUpload: true });
   await connectFiles(page);
   // 文件输入不会等待 SFTP 就绪，需先等上传按钮启用，避免上传被直接忽略。
@@ -54,7 +54,7 @@ test('文件传输期间拒绝离页会保留当前视图', async ({ page }) => 
   await expect(page.locator('.agent-cli-page')).toBeHidden();
 });
 
-test('查看接入办法再返回文件页，不丢失未保存的编辑器草稿', async ({ page }) => {
+test('查看接入办法再返回文件页，不丢失未保存的编辑器草稿', { tag: '@agent-cli' }, async ({ page }) => {
   const fixture = await fileFixture(page, { saveError: true });
   await connectFiles(page);
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).dblclick();
@@ -70,7 +70,7 @@ test('查看接入办法再返回文件页，不丢失未保存的编辑器草�
   expect(fixture.calls.filter((call) => call.type === 'connect')).toHaveLength(1);
 });
 
-test('GitHub 登录站点说明 CLI 可用且无需 cloudflared，剪贴板失败可手动复制', async ({ page }) => {
+test('GitHub 登录站点说明 CLI 可用且无需 cloudflared，剪贴板失败可手动复制', { tag: '@agent-cli' }, async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('denied'); } } });
   });
@@ -87,7 +87,7 @@ test('GitHub 登录站点说明 CLI 可用且无需 cloudflared，剪贴板失�
   await expect(page.locator('.agent-cli-copy-status')).toContainText('剪贴板不可用');
 });
 
-test('英文首屏正确，语言切换后仍可访问 Agent CLI', async ({ page }) => {
+test('英文首屏正确，语言切换后仍可访问 Agent CLI', { tag: '@agent-cli' }, async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('workers-webssh.language', 'en'));
   await fileFixture(page);
   await page.locator('#rail-agent-cli').click();

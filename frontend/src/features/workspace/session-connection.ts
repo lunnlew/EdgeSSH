@@ -1,4 +1,4 @@
-import { toWireJump } from '../../shared/cloud-api';
+import { toWireJump } from '../../shared/jump.ts';
 import type { ConnectionConfig, ConnectionParams, ReconnectParams } from './session-types';
 
 export function buildConnectionConfig(params: ConnectionParams, cols: number, rows: number): ConnectionConfig {

@@ -1,5 +1,7 @@
 import { defineConfig } from '@playwright/test';
 
+// 浏览器用例按领域（@files/@editor/@forwarding/...）与关键性（@critical）打标签：
+// PR 的 ci.yml 只跑 desktop 的 @critical 子集；main 部署前由 deploy.yml 跑 desktop+mobile 全量。
 export default defineConfig({
   testDir: './tests/browser',
   fullyParallel: true,

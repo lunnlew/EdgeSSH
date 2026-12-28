@@ -20,7 +20,7 @@ async function fixture(page: Page) {
   return files;
 }
 
-test('主页片段库支持十条默认命令、搜索、新建、多行编辑、删除及刷新持久化', async ({ page }, testInfo) => {
+test('主页片段库支持十条默认命令、搜索、新建、多行编辑、删除及刷新持久化', { tag: ['@snippets', '@critical'] }, async ({ page }, testInfo) => {
   await fixture(page);
   await page.locator('#rail-snippets').click();
   const library = page.locator('#snippets-page');
@@ -50,7 +50,7 @@ test('主页片段库支持十条默认命令、搜索、新建、多行编辑�
   await page.screenshot({ path: testInfo.outputPath('snippet-library.png'), fullPage: true });
 });
 
-test('终端浮窗折叠、拖动与键盘复位；填入草稿而不执行，编辑与管理页同步', async ({ page }, testInfo) => {
+test('终端浮窗折叠、拖动与键盘复位；填入草稿而不执行，编辑与管理页同步', { tag: '@snippets' }, async ({ page }, testInfo) => {
   const files = await fixture(page);
   await connectFiles(page);
   await page.locator('#files-terminal').click();
@@ -94,7 +94,7 @@ test('终端浮窗折叠、拖动与键盘复位；填入草稿而不执行，�
   await page.screenshot({ path: testInfo.outputPath('snippet-terminal.png'), fullPage: true });
 });
 
-test('浮窗片段使用两行紧凑布局、可访问图标和完整命令，触屏按钮可点击', async ({ page }, testInfo) => {
+test('浮窗片段使用两行紧凑布局、可访问图标和完整命令，触屏按钮可点击', { tag: '@snippets' }, async ({ page }, testInfo) => {
   await fixture(page);
   const longName = '部署前检查磁盘空间与服务状态 deployment preflight check';
   const longCommand = `echo ${'deployment-check-'.repeat(30)}\nprintf 'first\\nsecond\\n'\npwd`;
@@ -158,7 +158,7 @@ test('浮窗片段使用两行紧凑布局、可访问图标和完整命令，�
   await panel.screenshot({ path: testInfo.outputPath('snippet-compact-light.png') });
 });
 
-test('加载与保存错误可重试，不丢失草稿；空列表不补回默认命令', async ({ page }) => {
+test('加载与保存错误可重试，不丢失草稿；空列表不补回默认命令', { tag: '@snippets' }, async ({ page }) => {
   await fixture(page);
   await page.route('**/api/snippets', (route) => route.fulfill({ status: 500, json: { error: '片段服务暂时不可用' } }));
   await page.locator('#rail-snippets').click();
@@ -184,7 +184,7 @@ test('加载与保存错误可重试，不丢失草稿；空列表不补回默�
   await expect(library.locator('.snippet-card')).toHaveCount(0);
 });
 
-test('多行片段保留换行且不直接发送；取消覆盖保留旧草稿，登出清空片段', async ({ page }) => {
+test('多行片段保留换行且不直接发送；取消覆盖保留旧草稿，登出清空片段', { tag: '@snippets' }, async ({ page }) => {
   const files = await fixture(page);
   await page.locator('#rail-snippets').click();
   await page.locator('#snippets-page').getByRole('button', { name: '＋ 新建片段' }).click();
@@ -206,7 +206,7 @@ test('多行片段保留换行且不直接发送；取消覆盖保留旧草稿�
   await expect(page.locator('#snippets-page .snippet-card')).toHaveCount(0);
 });
 
-test('浮窗在调整尺寸后仍可触达，并适配浅色及减少动态效果', async ({ page }, testInfo) => {
+test('浮窗在调整尺寸后仍可触达，并适配浅色及减少动态效果', { tag: '@snippets' }, async ({ page }, testInfo) => {
   await fixture(page);
   await connectFiles(page);
   await page.locator('#files-terminal').click();

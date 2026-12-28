@@ -4,7 +4,7 @@ import { connectFiles, fileFixture } from './file-fixture';
 
 const chunkSize = 64 * 1024;
 
-test('上传中断后 SFTP 自动重连并从服务端已落盘偏移续传', async ({ page }) => {
+test('上传中断后 SFTP 自动重连并从服务端已落盘偏移续传', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdUploadAcks: true });
   await connectFiles(page);
@@ -42,7 +42,7 @@ test('上传中断后 SFTP 自动重连并从服务端已落盘偏移续传', as
   await expect(page.locator('.files-list')).toContainText('resume.bin');
 });
 
-test('浏览器原生下载不随 SFTP 断线续传，重连后需重新发起', async ({ page }) => {
+test('浏览器原生下载不随 SFTP 断线续传，重连后需重新发起', { tag: '@files' }, async ({ page }) => {
   test.setTimeout(30_000);
   const fixture = await fileFixture(page, { holdDownload: true });
   await connectFiles(page);
