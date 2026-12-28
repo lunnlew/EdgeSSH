@@ -32,7 +32,7 @@ CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌�
 npm install --global @karoy/edgessh
 ```
 
-不希望全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。若 npm 上的发布版本落后于本仓库功能，可直接使用本仓库 `cli/` 目录：`node cli/bin.mjs <命令>`。
+不希望全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。若 npm 上的发布版本落后于本仓库功能，可直接使用本仓库 `cli/` 目录：`node cli/bin.mjs <命令>`。本仓库 CLI 还提供 `edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态、零额外依赖、不读配置不联网，覆盖主命令、常用选项与 `forward`/`--on-conflict` 取值），可用 `eval "$(edgessh completions bash)"` 临时启用或写入对应 shell 的补全目录。
 
 ### 2. 由用户完成登录
 
@@ -99,6 +99,8 @@ edgessh exec HOST_ID --json --stdin-file ./input.tar -- 'tar -tzf -'
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
 ```
 
+需要边执行边消费输出时，使用 `edgessh exec HOST_ID --json-stream -- '长任务命令'`：按 NDJSON 逐行输出事件，且不影响原有 `--json` 行为。正常流程为 `{"type":"start","host","hostId","command"}` → 若干 `{"type":"stdout"|"stderr","encoding":"base64","data":"..."}`（按到达顺序、原始字节 base64 编码，每帧写入后遵循 stdout 背压再发送 512 KiB `exec_output_ack`）→ 最后 `{"type":"exit","exitCode","signal","bytes":{"stdout","stderr"}}`。CLI 自身失败时 stdout 末行为 `{"type":"error","error","kind"}`（退出码仍按 2/3/4/5，不再另写 stderr 错误行）；`--json-stream` 与 `--json` 互斥且只可用于 `exec`。
+
 CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`）示例：
 
 ```json
@@ -107,7 +109,7 @@ CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`�
 
 - CLI 进程退出码跟随远端命令（0..255）；缺失 SSH 退出码或收到远端信号时返回 255。远程命令非零退出仍输出完整结果对象，不写 `edgessh:` 错误行。
 - CLI 自身失败按类别返回固定退出码并只写 stderr：`2`（`usage`，参数/本地输入错误，含本地 stdin 文件读取失败、stdin 超过 `--max-stdin` 或默认 16 MiB）、`3`（`auth`，登录/令牌失效、主机指纹未知或变化、SSH 认证失败、非交互 MFA、agent 选择/签名失败）、`4`（`remote`，服务/远端会话/`exec` 超时或输出上限/远端文件操作失败）、`5`（`transfer`，`get`/`put` 的文件检查、覆盖冲突、权限、SFTP 传输或重试耗尽）。`--json` 时 stderr 为 `{"error":"...","kind":"usage|auth|remote|transfer"}`。
-- `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
+- `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出；`--json-stream` 以 NDJSON 逐行输出开始/数据/结束事件（失败时以 stdout 末行 `error` 事件代替 stderr 错误行）。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`exec --json-stream` 本地失败前可能已输出部分事件；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
 - 除 `login` 与交互式 `connect` 外，非交互命令不会提示读取终端输入；SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
 ### Git 智能传输（git-ssh）
@@ -149,6 +151,7 @@ curl --socks5-hostname 127.0.0.1:1080 http://example.internal/
 - 前台运行，Ctrl+C / SIGINT / SIGTERM 干净退出并关闭本地监听与连接；`--timeout` 默认 600、范围 1..600 秒，超时结束整个会话。`forward` 不接受 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与其他主机命令一致，非交互认证/MFA 失败直接报错。
 - 所有本地连接复用同一 SSH forward 会话，每个连接对应一个远端 `direct-tcpip` 通道；最多 24 个并发通道，超过后新连接被关闭。每方向 256 KiB 流控窗口、单帧最多 64 KiB，本地关闭写方向发送 `CHANNEL_EOF`。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝；无 UDP 转发、无远程 `-R`、无 SOCKS5 用户名密码认证。
 - 转发的目标主机和端口由远端 SSH 服务器解析/连接，Worker 不直接拨号这些目标；具体可达性与权限由远端 SSH 的 `AllowTcpForwarding`/`PermitOpen` 等策略决定。GitHub 模式受限 CLI 令牌需要 `connect` 操作并允许所选主机。会话、通道、本地端口均在退出/断线/超时后释放，不落盘、不留后台任务；活跃会话会计入 DO 存活时间，用完应立即退出。
+- **本地命名配置与健康检查**：`edgessh forward save <name> <host> --local ... [--socks ...] [--bind ...]` 把映射保存到本地 CLI 配置的 `forwards` 映射（仅主机选择器与回环监听/远端目标，不含凭据）；`forward list` 列出（离线）、`forward remove <name>` 删除（离线）；`forward run <name>` 按保存配置启动（`--timeout` 等仍可用，但不能用 `--local`/`--socks`/`--bind` 覆盖）。`forward check <name>` 做轻量健康检查：确认主机仍可经 `/api/hosts` 唯一解析，并逐个尝试绑定非 0 本地端口后立即释放，不建立 SSH/WebSocket 会话；stdout 输出 JSON 报告 `{ ok, name, host, bind, listeners, checks }`，全部通过退出 0，失败项（如端口被占用 `port already in use` 或主机不存在）列出在 `checks` 中并以 `[remote]` 退出 4（认证失败仍为 `[auth]` 3，配置不存在为 2）。`forward run` 遇到端口冲突时在会话建立后以 `[usage]` 2 退出并清理；令牌失效/主机被删/凭据或指纹错误在监听前以 `[auth]` 3 或 `[remote]` 4 失败，不留下本地监听。保存配置会随 `edgessh logout` 一并清除。
 
 ### 原生 sftp / scp -S 适配器（edgessh-sftp）
 
@@ -182,11 +185,13 @@ export EDGESSH_BACKUP_PASSPHRASE='a-long-unique-passphrase'
 edgessh export ./hosts-backup.json
 edgessh import ./hosts-backup.json --dry-run
 edgessh import ./hosts-backup.json
+edgessh import ./hosts-backup.json --on-conflict skip
 ```
 
 - `export <file>` 导出全部主机（含凭据）、每跳跳板机凭据和全部密钥链私钥；本地用口令 `scrypt(N=32768,r=8,p=1)` + `AES-256-GCM` 加密后写入 `format:"edgessh-backup", version:1` JSON（POSIX 0600；已存在需 `--force`）。文件 ≤32 MiB、最多 200 主机/100 密钥链；备份文件含全部敏感凭据，必须与口令分开保存。
 - 口令必须 12..1024 字节且不能含 NUL，通过 `EDGESSH_BACKUP_PASSPHRASE` 环境变量或 `--passphrase-file <file>`（优先、去末尾一个换行）提供；不会发送给服务端或写入文件。不要放进命令行参数或提交到仓库。
-- `import <file>` 解密并校验 envelope/KDF/密文认证/字段/密钥链引用；`--dry-run` 只校验并输出数量，不写入。实际导入先重建密钥链并把主机/跳板链的 `keychainId` 重映射到新 ID，再创建主机（不覆盖已有主机）；不是事务，中途 API/额度错误可能留下部分新密钥/主机。服务端会重新校验并加密存储；不导出 CLI 令牌/cookie，也不建立 SSH/DO 会话，只计入 API 请求配额；网页端首页「备份 / 恢复」提供同格式的本地加密导出、恢复与「仅校验」界面。
+- `import <file>` 解密并校验 envelope/KDF/密文认证/字段/密钥链引用；`--dry-run` 只校验并输出数量，不写入也不发 API 请求。实际导入先重建密钥链并把主机/跳板链的 `keychainId` 重映射到新 ID，再创建/更新主机。`--on-conflict create|skip|overwrite|rename` 控制按主机名匹配到目标工作区已有主机时的策略：`create`（默认）保持原有行为，总是新建密钥链与主机，不读取已有列表；`skip` 跳过同名主机（仅被跳过或未被待导入主机引用的密钥链也不创建）；`overwrite` 通过 `PUT /api/hosts/:id` 覆盖同名主机并保留其 ID（旧密钥链条目不会删除）；`rename` 以 `<原名> (imported)`、`(imported 2)` … 唯一名称新建。备份加密格式不变。
+- 导入不是事务：逐项执行并返回 `results`（每项密钥链/主机的 created/overwritten/renamed/skipped/failed 与错误）及 `counts`、`ok`、`failed`；单个项目失败不会中止其余项目，已成功的项目保留，存在失败时 stdout 仍输出完整汇总，stderr 打印提示并以 4（认证类失败为 3）退出，可能留下部分新密钥/主机需要人工核对。服务端会重新校验并加密存储；不导出 CLI 令牌/cookie，也不建立 SSH/DO 会话，只计入 API 请求配额；网页端首页「备份 / 恢复」提供同格式的本地加密导出、恢复与「仅校验」界面（网页端无冲突策略，始终新建）。
 
 ### SSH Agent 认证（--agent）
 
@@ -317,7 +322,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
-| 本地转发（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local` 与 SOCKS5 CONNECT-only `--socks`，均可重复；最多 24 并发通道，每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `-R`、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接 |
+| 本地转发（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local` 与 SOCKS5 CONNECT-only `--socks`，均可重复；最多 24 并发通道，每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `-R`、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 只查主机解析与本地端口占用、不建 SSH 会话 |
 | 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放；`edgessh-sftp` 每次 OpenSSH 调用复用一条 sftp 模式会话与附件，退出/超时/断线释放 |

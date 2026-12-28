@@ -5,8 +5,9 @@ import { Client } from './lib/client.mjs';
 import { connect, execute, gitHostSelector, hostByName, sftp, terminal, validateGitRemoteCommand, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
-import { forward, parseForwardConfig } from './lib/forward.mjs';
-import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
+import { checkForwardPorts, forward, parseForwardConfig, parseSavedForwardProfile, validateForwardProfileName } from './lib/forward.mjs';
+import { createBackup, IMPORT_CONFLICT_STRATEGIES, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
+import { completionsScript } from './lib/completions.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -16,10 +17,16 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh logout                             Forget local CLI configuration
   edgessh hosts                              List hosts (JSON, no credentials)
   edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
-  edgessh import <file> [--dry-run]          Restore hosts/keychain from encrypted backup
+  edgessh import <file> [--dry-run] [--on-conflict create|skip|overwrite|rename]
+                                             Restore hosts/keychain from encrypted backup
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080]  Local loopback TCP/SOCKS5 forwarding (Ctrl+C exits)
+  edgessh forward save <name> <host> --local ... [--socks ...]  Save a named forwarding profile locally
+  edgessh forward list                       List saved forwarding profiles
+  edgessh forward run <name>                 Run a saved forwarding profile
+  edgessh forward check <name>               Check saved profile host resolution and local port availability
+  edgessh forward remove <name>              Delete a saved forwarding profile
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (2 GiB max; '-' writes raw bytes to stdout)
@@ -28,10 +35,12 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh rm <host> <path>                    Remove file
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
+  edgessh completions <bash|zsh|fish>         Print a shell completion script (eval or install it)
 
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
+  --json-stream            Exec: NDJSON events on stdout (start/stdout/stderr/exit/error; data is base64)
   --stdin                  Exec: stream local stdin to the remote command (16 MiB default max)
   --stdin-file <file>      Exec: stream a local file to the remote command's stdin
   --timeout <seconds>      Lifetime including connection (exec:60, get/put:21600, others:600)
@@ -44,6 +53,7 @@ Options:
   --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file; export: overwrite backup file
   --dry-run                import: validate backup without creating hosts/keys
+  --on-conflict <mode>     import: create (default, always new hosts) | skip | overwrite | rename
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
   --token <token>          GitHub mode: use an existing CLI token (non-interactive)
   --name <label>           GitHub login: name the issued CLI token (1-80 chars, default "CLI 登录")
@@ -65,12 +75,23 @@ Its default exec limit is 64 MiB input and 64 MiB combined stdout+stderr output,
 forward listens only on loopback (never exposes a LAN port), reuses one SSH forward session for up to 24 concurrent
 local connections with 256 KiB per-direction flow-control windows, and exits with Ctrl+C or --timeout (max 600s).
 It supports TCP local forwards and SOCKS5 CONNECT only; UDP, binding remote ports (-R) and background operation are not supported.
+Named profiles are stored in the local CLI config (forwards map, no secrets); forward run reconnects using the saved
+host selector and fails with [auth]/[remote] if the session token or saved host is no longer valid, and with [usage]
+if a saved local port is already in use (listeners are bound only after the SSH session is ready).
+forward check verifies saved host resolution and whether each local port can be bound, prints a JSON report on stdout,
+and exits 0 when healthy or 4 when a check fails (auth errors still exit 3).
 get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
 permissions, and timestamps are not preserved. Directories/special files and remote symlink overwrite targets are rejected.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
 export/import (never sent to the server). Backups contain decrypted host credentials and keychain
 private keys encrypted locally with scrypt + AES-256-GCM; keep the file and passphrase separate.
-Import is non-transactional and creates new hosts/keys; use --dry-run to validate without writing.
+Import is non-transactional; the default --on-conflict create always creates new hosts/keys (legacy behavior).
+skip/overwrite/rename match existing hosts by name; overwrite sends PUT /api/hosts/:id (old keychain entries are kept),
+rename appends " (imported)"/" (imported N)". Per-item results are reported in JSON; failed items do not stop the rest
+(exit 4, or 3 on auth failures) and can leave partial hosts/keychain entries. Use --dry-run to validate without writing.
+--json-stream emits one JSON object per line on stdout: {"type":"start",host,hostId,command}, stdout/stderr chunks as
+{"type":"stdout|stderr","encoding":"base64","data":"..."} in arrival order with backpressure, {"type":"exit",exitCode,signal,bytes},
+or a final {"type":"error","error","kind"} with the usual CLI error kind/exit code. --json and --json-stream are mutually exclusive.
 --agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
 ProxyJump hops keep using their saved credentials while the target host can use --agent. Pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
@@ -101,38 +122,62 @@ function parseEnvOptions(values) {
   return env;
 }
 
+function configForwards(config) {
+  return config.forwards && typeof config.forwards === 'object' && !Array.isArray(config.forwards) ? config.forwards : {};
+}
+
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
-let client, timer, agentIdentity = null, command;
-let json = false;
+let client, timer, agentIdentity = null, command, json = false, jsonStream = false;
 try {
   let parsed;
   try {
     parsed = parseArgs({ allowPositionals: true, options: {
-      url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      url: { type: 'string' }, json: { type: 'boolean' }, 'json-stream': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
       bind: { type: 'string' }, local: { type: 'string', multiple: true }, socks: { type: 'string', multiple: true },
       'passphrase-file': { type: 'string' }, host: { type: 'string' },
       'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+      'on-conflict': { type: 'string' },
       retries: { type: 'string' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
   const options = parsed.values;
   json = options.json || false;
+  const wantsJsonStream = options['json-stream'] === true;
   const [parsedCommand, ...args] = parsed.positionals;
   command = parsedCommand;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2], forward: [1, 1], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
+    const forwardSubcommands = new Set(['save', 'list', 'run', 'check', 'remove']);
+    const forwardSub = command === 'forward' && args.length > 0 && forwardSubcommands.has(args[0]) ? args[0] : null;
+    const arity = {
+      login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
+      connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], completions: [1, 1],
+    }[command] ?? (command === 'forward'
+      ? (forwardSub === 'save' ? [3, 3] : forwardSub === 'list' ? [1, 1] : forwardSub === null ? [1, 1] : [2, 2])
+      : null);
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw usageError('Invalid command or arguments. Run edgessh --help');
+    if (wantsJsonStream && command !== 'exec') throw usageError('--json-stream is only valid with exec');
+    if (wantsJsonStream && json) throw usageError('Use either --json or --json-stream, not both');
+    jsonStream = wantsJsonStream;
     const gitSsh = command === 'git-ssh';
     const forwardCommand = command === 'forward';
-    if (forwardCommand && options.json) throw usageError('--json is not valid with forward (it writes local addresses to stderr)');
+    const legacyForward = forwardCommand && forwardSub === null;
+    const forwardSave = forwardCommand && forwardSub === 'save';
+    const forwardList = forwardCommand && forwardSub === 'list';
+    const forwardRun = forwardCommand && forwardSub === 'run';
+    const forwardCheck = forwardCommand && forwardSub === 'check';
+    const forwardRemove = forwardCommand && forwardSub === 'remove';
+    if ((legacyForward || forwardRun) && options.json) throw usageError('--json is not valid with forward (it writes local addresses to stderr)');
     if (forwardCommand && options.force) throw usageError('--force is not valid with forward');
     if (!forwardCommand && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined)) {
       throw usageError('--bind, --local and --socks are only valid with forward');
+    }
+    if (forwardCommand && !(legacyForward || forwardSave) && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined)) {
+      throw usageError('--bind, --local and --socks are only valid with forward or forward save');
     }
     if (options.name !== undefined && command !== 'login') throw usageError('--name is only valid with login');
     if (options.name !== undefined && options.token !== undefined) throw usageError('--name cannot be used with --token');
@@ -147,6 +192,9 @@ try {
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
     if (gitSsh && options.force) throw usageError('--force is not valid with git-ssh');
     if (options['dry-run'] && command !== 'import') throw usageError('--dry-run is only valid with import');
+    if (options['on-conflict'] !== undefined && command !== 'import') throw usageError('--on-conflict is only valid with import');
+    const onConflict = options['on-conflict'] ?? 'create';
+    if (!IMPORT_CONFLICT_STRATEGIES.includes(onConflict)) throw usageError('--on-conflict must be create, skip, overwrite or rename');
     if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw usageError('--stdin and --stdin-file are only valid with exec');
     if (options.stdin && options['stdin-file'] !== undefined) throw usageError('Use either --stdin or --stdin-file, not both');
     const execLike = command === 'exec' || gitSsh;
@@ -175,7 +223,7 @@ try {
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand, forwardConfig;
+    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost;
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -183,12 +231,41 @@ try {
       } else gitHost = gitHostSelector(args[0]);
       gitCommand = validateGitRemoteCommand(args[1]);
     }
-    if (forwardCommand) forwardConfig = parseForwardConfig(options);
+    if (legacyForward || forwardSave) forwardConfig = parseForwardConfig(options);
+    if (forwardSave) {
+      forwardName = validateForwardProfileName(args[1]);
+      savedForwardHost = args[2].trim();
+      if (!savedForwardHost || savedForwardHost.length > 255 || /[\s\u0000-\u001f\u007f]/.test(savedForwardHost)) throw usageError('Host must be a non-empty host ID or name');
+    } else if (forwardRun || forwardCheck || forwardRemove) {
+      forwardName = validateForwardProfileName(args[1]);
+    }
     const config = await loadConfig();
     if (command === 'logout') {
       await saveConfig({ knownHosts: {} });
       process.stdout.write(`${JSON.stringify({ ok: true, message: 'CLI settings removed. cloudflared shared token cache is unchanged.' })}\n`);
+    } else if (command === 'completions') {
+      process.stdout.write(completionsScript(args[0]));
+    } else if (forwardSave) {
+      const profile = { host: savedForwardHost, bind: forwardConfig.bind, listeners: forwardConfig.listeners, savedAt: new Date().toISOString() };
+      const forwards = { ...configForwards(config), [forwardName]: profile };
+      await saveConfig({ ...config, forwards });
+      process.stdout.write(`${JSON.stringify({ ok: true, name: forwardName, ...profile })}\n`);
+    } else if (forwardList) {
+      const rawForwards = configForwards(config);
+      const forwards = Object.keys(rawForwards).sort().map(name => parseSavedForwardProfile(name, rawForwards[name]));
+      process.stdout.write(`${JSON.stringify({ forwards })}\n`);
+    } else if (forwardRemove) {
+      const rawForwards = { ...configForwards(config) };
+      if (!Object.hasOwn(rawForwards, forwardName)) throw usageError(`Forward profile not found: ${forwardName}`);
+      delete rawForwards[forwardName];
+      await saveConfig({ ...config, forwards: rawForwards });
+      process.stdout.write(`${JSON.stringify({ ok: true, name: forwardName })}\n`);
     } else {
+      let forwardProfile;
+      if (forwardRun || forwardCheck) {
+        forwardProfile = parseSavedForwardProfile(forwardName, configForwards(config)[forwardName]);
+        forwardConfig = { bind: forwardProfile.bind, listeners: forwardProfile.listeners };
+      }
       const origin = siteOrigin(options.url || config.origin || (() => { throw cliError('auth', 'Run edgessh login --url https://ssh.example.com first'); })());
       timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), options.timeout * 1000);
       const { authProvider } = await health(origin, controller.signal);
@@ -224,10 +301,35 @@ try {
           const passphrase = await resolveBackupPassphrase({ passphraseFile: options['passphrase-file'] });
           const summary = command === 'export'
             ? await createBackup(client, args[0], passphrase, { force: options.force === true })
-            : await restoreBackup(client, args[0], passphrase, { dryRun: options['dry-run'] === true });
+            : await restoreBackup(client, args[0], passphrase, { dryRun: options['dry-run'] === true, onConflict });
           process.stdout.write(`${JSON.stringify(summary)}\n`);
+          if (command === 'import' && summary.failed > 0) {
+            const failedResults = summary.results.filter(result => result.action === 'failed');
+            const kind = failedResults.some(result => result.errorKind === 'auth') ? 'auth' : 'remote';
+            process.stderr.write(`edgessh: [${kind}] Import finished with ${summary.failed} failed item(s); see results for details\n`);
+            process.exitCode ||= exitCodeForKind(kind);
+          }
+        } else if (forwardCheck) {
+          const checks = [];
+          try {
+            const checkedHost = await hostByName(client, forwardProfile.host);
+            checks.push({ name: 'host', ok: true, detail: `${checkedHost.name} (${checkedHost.id})` });
+          } catch (error) {
+            if (!error || error.kind !== 'usage') throw error;
+            checks.push({ name: 'host', ok: false, error: error.message });
+          }
+          checks.push(...await checkForwardPorts(forwardConfig));
+          const ok = checks.every(check => check.ok);
+          process.stdout.write(`${JSON.stringify({
+            ok, name: forwardName, host: forwardProfile.host, bind: forwardConfig.bind, listeners: forwardConfig.listeners, checks,
+          })}\n`);
+          if (!ok) {
+            process.stderr.write(`edgessh: [remote] Forward health check failed for ${forwardName}\n`);
+            process.exitCode ||= 4;
+          }
         } else {
-          const host = await hostByName(client, gitSsh ? gitHost : args[0]);
+          const hostSelector = gitSsh ? gitHost : forwardProfile ? forwardProfile.host : args[0];
+          const host = await hostByName(client, hostSelector);
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw usageError('connect requires an interactive terminal; agents should use exec');
           if (options.agent) {
             try { agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] }); }
@@ -275,7 +377,11 @@ try {
             const execCommand = command === 'exec' ? args[1] : gitSsh ? gitCommand : undefined;
             const mode = execLikeHere ? 'exec' : command === 'connect' ? undefined : command === 'forward' ? 'forward' : 'sftp';
             const main = await connect(client, host, connectionOptions, mode, execCommand, agentIdentity);
-            if (execLikeHere) { const code = await execute(main, connectionOptions); process.exitCode ||= code; }
+            if (execLikeHere) {
+              if (jsonStream) process.stdout.write(`${JSON.stringify({ type: 'start', host: host.name, hostId: host.id, command: execCommand })}\n`);
+              const code = await execute(main, connectionOptions);
+              process.exitCode ||= code;
+            }
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else if (forwardCommand) {
               await forward(main, forwardConfig, { signal: controller.signal, stderr: process.stderr, label: host.name });
@@ -295,7 +401,8 @@ try {
 } catch (error) {
   const kind = commandErrorKind(error, command);
   const message = error instanceof Error ? error.message : String(error);
-  if (json) process.stderr.write(`${JSON.stringify({ error: message, kind })}\n`);
+  if (jsonStream) process.stdout.write(`${JSON.stringify({ type: 'error', error: message, kind })}\n`);
+  else if (json) process.stderr.write(`${JSON.stringify({ error: message, kind })}\n`);
   else process.stderr.write(`edgessh: [${kind}] ${message}\n`);
   process.exitCode ||= exitCodeForKind(kind);
 } finally { clearTimeout(timer); try { agentIdentity?.client.close(); } catch { /* best-effort close */ } client?.close(); }
