@@ -31,6 +31,9 @@ interface AuditRow {
 /**
  * 仅记录敏感操作的类型与资源 ID；不记录凭据、命令内容、IP 或请求体。
  * 审计写入失败不应破坏已经完成的主操作，仅输出不含秘密的服务端日志。
+ *
+ * 每账户最多保留最近 AUDIT_LIMIT 条：写入只执行单条 INSERT，由迁移 0012 的
+ * audit_log_trim 触发器仅在超过上限时按需裁剪，避免每次写入都附带 DELETE 子查询。
  */
 export async function recordAudit(
   env: Pick<Env, 'DB'>,
@@ -44,12 +47,6 @@ export async function recordAudit(
     await env.DB.prepare(
       'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).bind(crypto.randomUUID(), accountId, action, targetType.slice(0, 32), safeTargetId, Date.now()).run();
-    // 每个账户最多保留最近 200 条，避免免费 D1 存储与列表响应无限增长。
-    await env.DB.prepare(
-      `DELETE FROM audit_log WHERE account_id = ? AND id NOT IN (
-         SELECT id FROM audit_log WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
-       )`,
-    ).bind(accountId, accountId, AUDIT_LIMIT).run();
   } catch (error) {
     console.error('[audit] 写入审计日志失败', action, error instanceof Error ? error.message : 'unknown');
   }

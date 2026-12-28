@@ -5,6 +5,7 @@ import { readBoundedText } from './body.ts';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('latin1');
+const EMPTY_CHUNK = new Uint8Array(0);
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
@@ -92,36 +93,108 @@ export function previewHeaders(source: Headers, port: number, origin: string, ba
   return headers;
 }
 
-/** 增量 HTTP/1.1 帧解析；响应体不整体缓存，下载和 SSE 能沿 SSH 窗口反压。 */
-class HTTPReader {
-  private buffer = new Uint8Array(0);
+/**
+ * 增量 HTTP/1.1 帧解析；响应体不整体缓存，下载和 SSE 能沿 SSH 窗口反压。
+ * 缓冲区为分块队列：读入只追加 chunk，消费只在跨 chunk 时复制一次，整体线性复杂度，
+ * 避免每次 fill/slice 都重建并拷贝整个缓冲区导致的 O(n²) 拷贝。
+ */
+export class HTTPReader {
+  private chunks: Uint8Array[] = [];
+  private start = 0;
+  private head = 0;
+  private total = 0;
   private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
   constructor(reader: ReadableStreamDefaultReader<Uint8Array>) { this.reader = reader; }
+
   private async fill(): Promise<boolean> {
     const { value, done } = await this.reader.read();
     if (done) return false;
-    const merged = new Uint8Array(this.buffer.length + value.length);
-    merged.set(this.buffer); merged.set(value, this.buffer.length); this.buffer = merged;
+    if (value.length > 0) {
+      this.chunks.push(value);
+      this.total += value.length;
+    }
     return true;
   }
-  async line(limit = MAX_HEADER_BYTES): Promise<string> {
-    while (true) {
-      for (let index = 0; index + 1 < this.buffer.length; index++) {
-        if (this.buffer[index] === 13 && this.buffer[index + 1] === 10) {
-          if (index > limit) throw new Error('HTTP line too long');
-          const line = decoder.decode(this.buffer.subarray(0, index));
-          this.buffer = this.buffer.slice(index + 2);
-          return line;
-        }
+
+  private advance(count: number): void {
+    let remaining = count;
+    while (remaining > 0) {
+      const available = this.chunks[this.start].length - this.head;
+      if (remaining < available) {
+        this.head += remaining;
+        remaining = 0;
+      } else {
+        remaining -= available;
+        this.chunks[this.start] = EMPTY_CHUNK;
+        this.start += 1;
+        this.head = 0;
       }
-      if (this.buffer.length > limit + 1 || !await this.fill()) throw new Error('Invalid HTTP headers');
+    }
+    this.total -= count;
+    if (this.start === this.chunks.length) {
+      this.chunks = [];
+      this.start = 0;
+    } else if (this.start >= 256 && this.start * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.start);
+      this.start = 0;
     }
   }
+
+  /** 取走队首 count 字节：单 chunk 内直接返回零拷贝视图，跨 chunk 时只复制一次。 */
+  private take(count: number): Uint8Array {
+    if (count === 0) return new Uint8Array(0);
+    const first = this.chunks[this.start];
+    const available = first.length - this.head;
+    if (count <= available) {
+      const view = first.subarray(this.head, this.head + count);
+      this.advance(count);
+      return view;
+    }
+    const out = new Uint8Array(count);
+    let copied = 0;
+    while (copied < count) {
+      const chunk = this.chunks[this.start];
+      const offset = this.head;
+      const take = Math.min(chunk.length - offset, count - copied);
+      out.set(chunk.subarray(offset, offset + take), copied);
+      copied += take;
+      this.advance(take);
+    }
+    return out;
+  }
+
+  async line(limit = MAX_HEADER_BYTES): Promise<string> {
+    let chunkIndex = this.start;
+    let offsetInChunk = this.chunks.length ? this.head : 0;
+    let scanned = 0;
+    let previousWasCR = false;
+    while (true) {
+      const chunk = this.chunks[chunkIndex];
+      if (chunk) {
+        // 增量扫描记录位置，分块到达的长行也只扫描一次。
+        for (; offsetInChunk < chunk.length; offsetInChunk++) {
+          const byte = chunk[offsetInChunk];
+          if (previousWasCR && byte === 10) {
+            const crIndex = scanned - 1;
+            if (crIndex > limit) throw new Error('HTTP line too long');
+            const bytes = this.take(crIndex);
+            this.advance(2);
+            return decoder.decode(bytes);
+          }
+          previousWasCR = byte === 13;
+          scanned++;
+        }
+        chunkIndex += 1;
+        offsetInChunk = 0;
+        continue;
+      }
+      if (this.total > limit + 1 || !await this.fill()) throw new Error('Invalid HTTP headers');
+    }
+  }
+
   async bytes(max: number): Promise<Uint8Array | null> {
-    if (!this.buffer.length && !await this.fill()) return null;
-    const chunk = this.buffer.subarray(0, max);
-    this.buffer = this.buffer.slice(chunk.length);
-    return chunk;
+    if (!this.total && !await this.fill()) return null;
+    return this.take(Math.max(0, Math.min(max, this.total)));
   }
   async headers(): Promise<{ status: number; headers: Headers }> {
     let total = 0;

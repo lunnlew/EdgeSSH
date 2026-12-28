@@ -60,3 +60,49 @@ test('URL rewrite preserves relative nested links and fragments', () => {
   assert.equal(rewriteLocalURL('../next#part', 2222, 'https://p.test'), '../next#part');
   assert.equal(rewriteLocalURL('#part', 2222, 'https://p.test'), '#part');
 });
+
+class ChunkedFakeChannel {
+  writes: Uint8Array[] = [];
+  closed = 0;
+  aborted = 0;
+  constructor(chunks: Uint8Array[]) {
+    let index = 0;
+    this.readable = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < chunks.length) controller.enqueue(chunks[index++]);
+        else controller.close();
+      },
+    });
+  }
+  readable: ReadableStream<Uint8Array>;
+  async write(value: Uint8Array) { this.writes.push(value.slice()); }
+  async close() { this.closed++; }
+  abort() { this.aborted++; }
+}
+
+test('proxyHTTP parses headers and chunk framing split into tiny stream chunks', async () => {
+  const wire = bytes('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n');
+  const chunks = [...wire].map((byte) => Uint8Array.of(byte));
+  const channel = new ChunkedFakeChannel(chunks);
+  const response = await proxyHTTP(channel as never, new Request('https://p.test', { headers: { 'x-preview-path': '/' } }), 2222, 'https://p.test');
+  assert.equal(await text(response), 'hello world');
+  assert.equal(channel.closed, 1);
+});
+
+test('proxyHTTP streams large chunked responses without quadratic buffering', async () => {
+  const total = 512 * 1024;
+  const body = new Uint8Array(total);
+  for (let index = 0; index < total; index++) body[index] = (index * 17 + 3) & 0xff;
+  const encode = (value: string) => bytes(value);
+  const parts: Uint8Array[] = [encode('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n')];
+  for (let offset = 0; offset < total; offset += 1021) {
+    const piece = body.subarray(offset, Math.min(total, offset + 1021));
+    parts.push(encode(`${piece.length.toString(16)}\r\n`), piece, encode('\r\n'));
+  }
+  parts.push(encode('0\r\n\r\n'));
+  const channel = new ChunkedFakeChannel(parts);
+  const response = await proxyHTTP(channel as never, new Request('https://p.test', { headers: { 'x-preview-path': '/' } }), 2222, 'https://p.test');
+  const received = new Uint8Array(await response.arrayBuffer());
+  assert.equal(received.length, total);
+  assert.deepEqual(received, body);
+});
