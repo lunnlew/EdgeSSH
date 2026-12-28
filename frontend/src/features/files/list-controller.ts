@@ -22,6 +22,9 @@ export class FileBrowserController {
   private items: SFTPEntry[] = [];
   private fileSort: FileSort = loadFileSort();
   private selectedIndex = -1;
+  private selectedIndices = new Set<number>();
+  private anchorIndex = -1;
+  private pointerDownRow = false;
   private filterQuery = '';
   private visibleIndices: number[] = [];
   private listTruncated = false;
@@ -66,18 +69,36 @@ export class FileBrowserController {
         this.renderEntries();
       });
     }, { signal, passive: true });
+    this.deps.elements.tableBody.addEventListener('pointerdown', (event) => {
+      if (this.table.rowFromEvent(event)) this.pointerDownRow = true;
+    }, { signal });
+    const clearPointer = (): void => { this.pointerDownRow = false; };
+    this.deps.elements.tableBody.addEventListener('pointerup', clearPointer, { signal });
+    this.deps.elements.tableBody.addEventListener('pointercancel', clearPointer, { signal });
     this.deps.elements.tableBody.addEventListener('click', (event) => {
       const target = this.table.rowFromEvent(event);
-      if (target) this.selectRow(target, true);
+      if (!target) return;
+      this.pointerDownRow = false;
+      const index = Number(target.dataset.index);
+      if (!Number.isInteger(index) || !this.items[index]) return;
+      this.selectIndex(index, { toggle: event.ctrlKey || event.metaKey, range: event.shiftKey }, true);
     }, { signal });
     this.deps.elements.tableBody.addEventListener('focusin', (event) => {
+      if (this.pointerDownRow) return;
       const target = this.table.rowFromEvent(event);
-      if (target) this.selectRow(target, false);
+      if (!target) return;
+      const index = Number(target.dataset.index);
+      if (!Number.isInteger(index) || !this.items[index]) return;
+      if (this.selectedIndices.has(index)) return;
+      this.selectIndex(index, {}, false);
     }, { signal });
     this.deps.elements.tableBody.addEventListener('dblclick', (event) => {
       const target = this.table.rowFromEvent(event);
       if (!target) return;
-      const entry = this.selectRow(target, true);
+      const index = Number(target.dataset.index);
+      if (!Number.isInteger(index)) return;
+      this.selectIndex(index, {}, true);
+      const entry = this.items[index];
       if (entry) this.deps.activate(entry);
     }, { signal });
     this.deps.elements.tableBody.addEventListener('keydown', (event) => {
@@ -85,7 +106,10 @@ export class FileBrowserController {
       if (!target) return;
       if (event.key === 'Enter') {
         event.preventDefault();
-        const entry = this.selectRow(target, false);
+        const index = Number(target.dataset.index);
+        if (!Number.isInteger(index)) return;
+        this.selectEntry(index, {});
+        const entry = this.items[index];
         if (entry) this.deps.activate(entry);
         return;
       }
@@ -130,22 +154,71 @@ export class FileBrowserController {
     const next = nextFileSort(this.fileSort, key);
     this.fileSort = next;
     saveFileSort(next);
-    const selectedName = this.selectedEntry()?.name;
+    const selectedNames = new Set(this.selectedEntries().map((entry) => entry.name));
+    const primaryName = this.selectedEntry()?.name;
+    const anchorName = this.anchorIndex >= 0 ? this.items[this.anchorIndex]?.name : undefined;
     this.items = sortFileEntries(this.items, next, isChineseLanguage(this.deps.getLanguage()) ? 'zh-CN' : 'en');
     this.updateFilteredEntries();
-    this.selectedIndex = selectedName === undefined
+    this.selectedIndices = new Set<number>();
+    this.items.forEach((entry, index) => {
+      if (selectedNames.has(entry.name) && this.visibleIndices.includes(index)) this.selectedIndices.add(index);
+    });
+    this.selectedIndex = primaryName === undefined
       ? -1
-      : this.items.findIndex((entry, index) => entry.name === selectedName && this.visibleIndices.includes(index));
+      : this.items.findIndex((entry, index) => entry.name === primaryName && this.visibleIndices.includes(index));
+    this.anchorIndex = anchorName === undefined
+      ? this.selectedIndex
+      : this.items.findIndex((entry, index) => entry.name === anchorName && this.visibleIndices.includes(index));
     this.deps.elements.tableWrap.scrollTop = 0;
     this.renderEntries();
     this.updateSortHeaders();
     this.deps.updateControls();
   }
 
-  selectEntry(index: number): void {
+  selectEntry(index: number, modifiers: { toggle?: boolean; range?: boolean } = {}): void {
     const selectable = Number.isInteger(index) && this.items[index] !== undefined
       && (!this.filterQuery || this.visibleIndices.includes(index));
-    this.selectedIndex = selectable ? index : -1;
+    if (!selectable) {
+      this.selectedIndices = new Set();
+      this.selectedIndex = -1;
+      this.anchorIndex = -1;
+      this.syncSelectionDom();
+      this.deps.updateControls();
+      return;
+    }
+    if (modifiers.range && this.anchorIndex >= 0 && this.visibleIndices.includes(this.anchorIndex)) {
+      const from = this.visibleIndices.indexOf(this.anchorIndex);
+      const to = this.visibleIndices.indexOf(index);
+      if (from >= 0 && to >= 0) {
+        const [start, end] = from <= to ? [from, to] : [to, from];
+        this.selectedIndices = new Set(this.visibleIndices.slice(start, end + 1));
+        this.selectedIndex = index;
+        this.syncSelectionDom();
+        this.deps.updateControls();
+        return;
+      }
+    }
+    if (modifiers.toggle) {
+      if (this.selectedIndices.has(index)) {
+        this.selectedIndices.delete(index);
+        if (this.selectedIndex === index) {
+          const remaining = this.visibleIndices.filter((candidate) => this.selectedIndices.has(candidate));
+          this.selectedIndex = remaining.length ? remaining[remaining.length - 1] : -1;
+        }
+        this.anchorIndex = index;
+      } else {
+        this.selectedIndices.add(index);
+        this.selectedIndex = index;
+        this.anchorIndex = index;
+      }
+      this.syncSelectionDom();
+      this.deps.updateControls();
+      return;
+    }
+    this.selectedIndices = new Set([index]);
+    this.selectedIndex = index;
+    this.anchorIndex = index;
+    this.syncSelectionDom();
     this.deps.updateControls();
   }
 
@@ -166,6 +239,8 @@ export class FileBrowserController {
       this.deps.elements.tableWrap.scrollTop = 0;
     }
     this.selectedIndex = -1;
+    this.selectedIndices = new Set();
+    this.anchorIndex = -1;
     this.listTruncated = isTruncated;
     this.listResetRevision++;
     this.updateFilteredEntries();
@@ -177,6 +252,8 @@ export class FileBrowserController {
   resetListing(): void {
     this.items = [];
     this.selectedIndex = -1;
+    this.selectedIndices = new Set();
+    this.anchorIndex = -1;
     this.clearFilterInput();
     this.visibleIndices = [];
     this.listTruncated = false;
@@ -196,6 +273,19 @@ export class FileBrowserController {
 
   selectedEntry(): SFTPEntry | null {
     return this.selectedIndex >= 0 ? this.items[this.selectedIndex] ?? null : null;
+  }
+
+  /** 多选条目按当前可见顺序返回；无多选时回退到主选中项。 */
+  selectedEntries(): SFTPEntry[] {
+    const entries: SFTPEntry[] = [];
+    for (const index of this.visibleIndices) {
+      if (this.selectedIndices.has(index) && this.items[index]) entries.push(this.items[index]);
+    }
+    if (entries.length === 0) {
+      const primary = this.selectedEntry();
+      return primary ? [primary] : [];
+    }
+    return entries;
   }
 
   private updateSortHeaders(): void {
@@ -237,7 +327,16 @@ export class FileBrowserController {
       if (!query || entry.name.toLocaleLowerCase().includes(query)) visible.push(index);
     });
     this.visibleIndices = visible;
-    if (this.selectedIndex >= 0 && !this.visibleIndices.includes(this.selectedIndex)) this.selectedIndex = -1;
+    const visibleSet = new Set(visible);
+    for (const index of [...this.selectedIndices]) {
+      if (!visibleSet.has(index)) this.selectedIndices.delete(index);
+    }
+    if (this.selectedIndex >= 0 && !this.selectedIndices.has(this.selectedIndex)) {
+      const remaining = visible.filter((index) => this.selectedIndices.has(index));
+      this.selectedIndex = remaining.length ? remaining[remaining.length - 1] : -1;
+      this.selectedIndices = new Set(remaining);
+    }
+    if (this.anchorIndex >= 0 && !visibleSet.has(this.anchorIndex)) this.anchorIndex = this.selectedIndex;
   }
 
   private applyFilter(value: string): void {
@@ -299,6 +398,10 @@ export class FileBrowserController {
       this.listView.render({
         chinese: isChineseLanguage(this.deps.getLanguage()),
         selectedId: this.selectedEntry()?.name,
+        selectedIds: this.visibleIndices
+          .filter((index) => this.selectedIndices.has(index))
+          .map((index) => this.items[index]?.name)
+          .filter((name): name is string => name !== undefined),
         sort: this.fileSort,
         resetKey: String(this.listResetRevision),
         items: this.visibleIndices.map((index) => {
@@ -311,33 +414,57 @@ export class FileBrowserController {
       });
       return;
     }
-    this.table.render(this.items, this.visibleIndices, this.selectedIndex, this.rovingIndex());
+    this.table.render(this.items, this.visibleIndices, this.selectedIndices, this.rovingIndex());
+  }
+
+  /** 更新已渲染行与虚拟列表的选中视觉，不重建原生表格（避免打断焦点）。 */
+  private syncSelectionDom(): void {
+    if (this.listView) {
+      this.listView.setSelection(
+        this.visibleIndices
+          .filter((index) => this.selectedIndices.has(index))
+          .map((index) => this.items[index]?.name)
+          .filter((name): name is string => name !== undefined),
+        this.selectedEntry()?.name,
+      );
+      return;
+    }
+    const roving = this.rovingIndex();
+    for (const row of this.deps.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-index]')) {
+      const index = Number(row.dataset.index);
+      row.setAttribute('aria-selected', String(this.selectedIndices.has(index)));
+      row.tabIndex = index === roving ? 0 : -1;
+    }
+  }
+
+  private selectIndex(index: number, modifiers: { toggle?: boolean; range?: boolean }, focus: boolean): void {
+    this.selectEntry(index, modifiers);
+    if (!focus) return;
+    const row = this.rowForIndex(index);
+    if (row) row.focus();
+  }
+
+  private rowForIndex(index: number): HTMLTableRowElement | null {
+    const rows = this.deps.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-index]');
+    for (const row of rows) {
+      if (row.dataset.index === String(index)) return row;
+    }
+    return null;
   }
 
   /** 移动原生表格选择到可见位置（并保证目标行已渲染、可聚焦）。 */
   private selectVisiblePosition(position: number): void {
     const total = this.visibleIndices.length;
     if (position < 0 || position >= total) return;
-    this.selectedIndex = this.visibleIndices[position];
+    const index = this.visibleIndices[position];
+    this.selectedIndex = index;
+    this.selectedIndices = new Set([index]);
+    this.anchorIndex = index;
     this.table.ensureVisible(position);
     this.renderEntries();
     const row = this.table.rowAtPosition(position);
-    if (row) this.selectRow(row, true);
-    else this.deps.updateControls();
-  }
-
-  private selectRow(target: HTMLTableRowElement, focus: boolean): SFTPEntry | null {
-    const index = Number(target.dataset.index);
-    if (!Number.isInteger(index) || !this.items[index]) return null;
-    this.selectedIndex = index;
-    for (const row of this.deps.elements.tableBody.querySelectorAll<HTMLTableRowElement>('tr[data-index]')) {
-      const selected = row === target;
-      row.setAttribute('aria-selected', String(selected));
-      row.tabIndex = selected ? 0 : -1;
-    }
-    if (focus) target.focus();
+    if (row) row.focus();
     this.deps.updateControls();
-    return this.items[index];
   }
 
   private rovingIndex(): number {

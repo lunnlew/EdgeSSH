@@ -1,4 +1,5 @@
 import type { SftpClientMessage } from '../../../../src/shared/protocol';
+import type { DownloadProgressView } from './download-queue';
 import type { LocalizedText, SFTPEntry } from './model';
 
 /** 上传来源：本地文件或编辑器里的文本内容。 */
@@ -80,6 +81,7 @@ export interface FileTransferDeps {
   cwd(): string;
   hasEditorActivity(): boolean;
   selectedEntry(): SFTPEntry | null;
+  selectedEntries(): SFTPEntry[];
   findListedEntry(path: string): SFTPEntry | null;
   updateListedEntry(path: string, size: number, mtime: number | null): void;
   refresh(): void;
@@ -95,8 +97,11 @@ export interface FileTransferDeps {
   showProgress(operation: 'upload' | 'download', name: string, percent: number): void;
   hideProgress(): void;
   updateProgressLanguage(): void;
+  renderDownloadProgress(view: DownloadProgressView | null): void;
   downloadUrl(kind: 'file' | 'folder', path: string, requestId: string): string | null;
-  openDownload(url: string): void;
+  openDownload(url: string, requestId: string): void;
+  closeDownload(requestId: string): void;
+  closeDownloads(): void;
   completeEditorSave(mtime: number | null): void;
   abortEditorSave(): void;
   handleEditorSaveError(conflict: boolean, fromAutosave: boolean, serverMessage: string): void;
@@ -105,6 +110,8 @@ export interface FileTransferDeps {
 /** 上传与下载子控制器共享的协调入口，由 FileTransferController 实现。 */
 export interface TransferHost {
   isBusy(): boolean;
+  /** 上传/编辑器空闲时允许把新的下载排入队列。 */
+  canQueueDownload(): boolean;
   abort(updateControls: boolean): void;
   failTransfer(message: string): void;
 }

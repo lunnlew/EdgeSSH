@@ -15,7 +15,7 @@ const entry = (name: string, type = 'file', size = 12) => ({
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
-export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; processAttach?: boolean } = {}) {
+export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; queueDownloads?: boolean; processAttach?: boolean } = {}) {
   const hosts = options.noHosts ? [] : [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const directories = new Map([
     ['/', [entry('root', 'directory')]],
@@ -30,6 +30,64 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   const processSockets: WebSocketRoute[] = [];
   const nativeDownloads: Array<{ kind: string; path: string; requestId: string }> = [];
   const pendingDownloads = new Map<string, { cancel: () => void; release: () => void }>();
+  type QueuedDownloadEntry = {
+    route: Route; requestId: string; kind: string; filename: string; size: number; mtime: number | null; data: Buffer;
+  };
+  let activeQueuedDownload: QueuedDownloadEntry | null = null;
+  const waitingQueuedDownloads: QueuedDownloadEntry[] = [];
+  const announceWaitingDownloads = (): void => {
+    waitingQueuedDownloads.forEach((entry, index) => {
+      sendDownloadMessage({
+        type: 'sftp_download_queued', requestId: entry.requestId,
+        position: index + 1, queueLength: waitingQueuedDownloads.length,
+      });
+    });
+  };
+  const promoteQueuedDownload = (): void => {
+    const next = waitingQueuedDownloads.shift();
+    if (!next) return;
+    sendDownloadMessage({ type: 'sftp_download_active', requestId: next.requestId });
+    announceWaitingDownloads();
+    void runQueuedDownload(next);
+  };
+  const runQueuedDownload = async (entry: QueuedDownloadEntry): Promise<void> => {
+    sendDownloadMessage({
+      type: 'sftp_download_start', requestId: entry.requestId, filename: entry.filename, offset: 0, size: entry.size,
+      ...(entry.mtime === null ? {} : { mtime: entry.mtime }),
+    });
+    const headers = { ...downloadHeaders(entry.filename, entry.kind === 'folder'), 'Content-Length': String(entry.size) };
+    if (!options.holdDownload) {
+      await entry.route.fulfill({ status: 200, headers, body: entry.data }).catch(() => undefined);
+      sendDownloadMessage({ type: 'sftp_download_progress', requestId: entry.requestId, loaded: entry.size, total: entry.size });
+      sendDownloadMessage({ type: 'sftp_download_done', requestId: entry.requestId, filename: entry.filename, size: entry.size });
+      if (activeQueuedDownload === entry) activeQueuedDownload = null;
+      promoteQueuedDownload();
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (cancelled: boolean): void => {
+        if (settled) return;
+        settled = true;
+        pendingDownloads.delete(entry.requestId);
+        const settle = (): void => {
+          if (activeQueuedDownload === entry) activeQueuedDownload = null;
+          promoteQueuedDownload();
+          resolve();
+        };
+        if (cancelled) {
+          sendDownloadMessage({ type: 'sftp_download_cancelled', requestId: entry.requestId });
+          entry.route.abort().catch(() => undefined).finally(settle);
+        } else {
+          entry.route.fulfill({ status: 200, headers, body: entry.data }).then(() => {
+            sendDownloadMessage({ type: 'sftp_download_progress', requestId: entry.requestId, loaded: entry.size, total: entry.size });
+            sendDownloadMessage({ type: 'sftp_download_done', requestId: entry.requestId, filename: entry.filename, size: entry.size });
+          }).catch(() => undefined).finally(settle);
+        }
+      };
+      pendingDownloads.set(entry.requestId, { cancel: () => finish(true), release: () => finish(false) });
+    });
+  };
   const uploadedFiles = new Map<string, Buffer>();
   const downloadContents = new Map<string, Buffer>();
   const downloadMtimes = new Map<string, number>();
@@ -113,6 +171,19 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
       filename = name;
       size = data.length;
       mtime = downloadMtimes.get(path) ?? 1_790_100_000;
+    }
+    if (options.queueDownloads) {
+      const entry: QueuedDownloadEntry = {
+        route, requestId, kind, filename, size, mtime, data,
+      };
+      if (activeQueuedDownload) {
+        waitingQueuedDownloads.push(entry);
+        announceWaitingDownloads();
+        return;
+      }
+      activeQueuedDownload = entry;
+      await runQueuedDownload(entry);
+      return;
     }
     sendDownloadMessage({
       type: 'sftp_download_start', requestId, filename, offset: 0, size,
@@ -341,7 +412,17 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         });
       }
       if (type === 'sftp_download_cancel') {
-        pendingDownloads.get(requestId)?.cancel();
+        const activeCancel = pendingDownloads.get(requestId);
+        if (activeCancel) activeCancel.cancel();
+        else {
+          const index = waitingQueuedDownloads.findIndex((entry) => entry.requestId === requestId);
+          if (index >= 0) {
+            const [entry] = waitingQueuedDownloads.splice(index, 1);
+            sendDownloadMessage({ type: 'sftp_download_cancelled', requestId });
+            void entry.route.fulfill({ status: 400, json: { error: 'Download cancelled' } }).catch(() => undefined);
+            announceWaitingDownloads();
+          }
+        }
       }
     });
   });

@@ -41,7 +41,7 @@ export class NativeFileTable {
     this.sliceTotal = total;
   }
 
-  render(entries: readonly SFTPEntry[], visibleIndices: readonly number[], selectedIndex: number, roving: number): void {
+  render(entries: readonly SFTPEntry[], visibleIndices: readonly number[], selectedIndices: ReadonlySet<number>, roving: number): void {
     const total = visibleIndices.length;
     // 必须在清空 tbody 之前读取 scrollTop/切片：清空会让滚动容器瞬时坍缩并把 scrollTop 归零。
     const previousScrollTop = this.host.elements.tableWrap.scrollTop;
@@ -76,7 +76,7 @@ export class NativeFileTable {
       row.dataset.index = String(index);
       row.dataset.position = String(position);
       row.tabIndex = index === activeRoving ? 0 : -1;
-      row.setAttribute('aria-selected', String(index === selectedIndex));
+      row.setAttribute('aria-selected', String(selectedIndices.has(index)));
 
       const nameCell = document.createElement('td');
       const nameWrap = document.createElement('span');

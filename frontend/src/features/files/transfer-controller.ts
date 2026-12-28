@@ -16,6 +16,7 @@ export class FileTransferController {
     this.deps = deps;
     const host: TransferHost = {
       isBusy: () => this.hasTransfer(),
+      canQueueDownload: () => !this.hasUploadWork() && !this.deps.hasEditorActivity(),
       abort: (updateControls) => this.abort(updateControls),
       failTransfer: (message) => this.failTransfer(message),
     };
@@ -56,13 +57,21 @@ export class FileTransferController {
 
   /** 进度条语言刷新所需的取消 / 结束状态。 */
   progressFlags(operation: 'upload' | 'download'): { cancelling: boolean; endSent: boolean } {
-    const cancelling = (operation === 'upload'
-      ? this.single.cancelling() ?? this.folder.cancelling()
-      : this.downloader.stateCancelling()) ?? false;
+    if (operation === 'download') return this.downloader.progressFlags();
+    const cancelling = (this.single.cancelling() ?? this.folder.cancelling()) ?? false;
     return {
       cancelling,
       endSent: this.single.isEndSent(),
     };
+  }
+
+  /** 上传/编辑器空闲时允许继续往有界下载队列里添加任务。 */
+  canStartDownload(): boolean {
+    return !this.hasUploadWork() && !this.deps.hasEditorActivity();
+  }
+
+  setLanguage(): void {
+    this.downloader.setLanguage();
   }
 
   private hasTransfer(): boolean {
@@ -80,6 +89,10 @@ export class FileTransferController {
   cancelTransfer(): void {
     if (this.cancelUpload()) return;
     this.downloader.requestCancel();
+  }
+
+  cancelDownloadTask(requestId: string): void {
+    this.downloader.cancelTask(requestId);
   }
 
   private cancelUpload(): boolean {
@@ -115,6 +128,7 @@ export class FileTransferController {
   abortDownload(): void {
     if (!this.downloader.hasWork()) return;
     this.downloader.abort();
+    this.deps.closeDownloads();
     this.deps.hideProgress();
     this.deps.showError(this.deps.localize({
       zh: '连接中断，下载未能完成，请重新发起。',
@@ -128,6 +142,7 @@ export class FileTransferController {
     // 编辑器保存被中断（断开 / 取消 / 服务端拒绝）时，必须把编辑器从「正在保存」状态里放出来。
     const interruptedSave = this.single.abort();
     this.downloader.abort();
+    this.deps.closeDownloads();
     this.deps.hideProgress();
     if (interruptedSave) this.deps.abortEditorSave();
     if (updateControls) this.deps.updateControls();
@@ -177,6 +192,14 @@ export class FileTransferController {
     if (savingEditor) {
       this.deps.updateListedEntry(state.path, state.source.size, mtime);
     } else this.deps.refresh();
+  }
+
+  handleDownloadQueued(message: JsonRecord): void {
+    this.downloader.handleDownloadQueued(message);
+  }
+
+  handleDownloadActive(message: JsonRecord): void {
+    this.downloader.handleDownloadActive(message);
   }
 
   handleDownloadStart(message: JsonRecord): void {

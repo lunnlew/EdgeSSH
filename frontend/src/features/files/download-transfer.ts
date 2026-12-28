@@ -1,16 +1,18 @@
 import {
+  buildDownloadProgressView, DownloadQueueState, finalDownloadStatus, isLiveTask,
+  type DownloadTask, type DownloadTaskInput,
+} from './download-queue';
+import {
   validateName, joinPath, numberValue, sizeExceedsLimit, transferSize,
-  type JsonRecord,
+  type JsonRecord, type SFTPEntry,
 } from './model';
-import type {
-  DownloadState, FileTransferDeps, TransferHost,
-} from './transfer-types';
+import type { FileTransferDeps, TransferHost } from './transfer-types';
 
-/** 下载通道：交给浏览器原生 HTTP 下载，前端只跟踪请求、进度与取消。 */
+/** 下载通道：交给浏览器原生 HTTP 下载，支持浏览器端调度与服务端有界队列，并跟踪批量聚合进度。 */
 export class DownloadTransfer {
   private readonly deps: FileTransferDeps;
   private readonly host: TransferHost;
-  private downloadState: DownloadState | null = null;
+  private readonly queue = new DownloadQueueState();
 
   constructor(deps: FileTransferDeps, host: TransferHost) {
     this.deps = deps;
@@ -18,161 +20,242 @@ export class DownloadTransfer {
   }
 
   hasWork(): boolean {
-    return this.downloadState !== null;
+    return this.queue.hasLive();
   }
 
   stateCancelling(): boolean | null {
-    return this.downloadState ? this.downloadState.cancelling : null;
+    const active = this.queue.activeTask();
+    return active ? active.cancelling : null;
+  }
+
+  progressFlags(): { cancelling: boolean; endSent: boolean } {
+    return { cancelling: this.queue.activeTask()?.cancelling === true, endSent: false };
   }
 
   requestId(): string | null {
-    return this.downloadState?.requestId ?? null;
+    return this.queue.activeTask()?.requestId ?? null;
+  }
+
+  setLanguage(): void {
+    this.syncProgress();
   }
 
   downloadSelected(): void {
-    const entry = this.deps.selectedEntry();
-    if (!this.deps.isReady() || !entry || this.host.isBusy()) return;
-    if (entry.type === 'directory') {
-      this.downloadFolder(entry);
+    if (!this.deps.isReady() || !this.host.canQueueDownload()) return;
+    const entries = this.deps.selectedEntries();
+    if (entries.length === 0) return;
+    const planned = this.planJobs(entries);
+    if (planned.jobs.length === 0) {
+      if (planned.oversized) {
+        this.deps.showError(this.deps.localize({ zh: '文件不能超过 2 GiB。', en: 'Files cannot exceed 2 GiB.' }));
+      } else if (planned.invalidFolder) {
+        this.deps.showError(this.deps.localize({ zh: '文件夹名称无效。', en: 'The folder name is invalid.' }));
+      }
       return;
     }
-    if (entry.type !== 'file') return;
-    if (sizeExceedsLimit(entry.size)) {
-      this.deps.showError(this.deps.localize({ zh: '文件不能超过 2 GiB。', en: 'Files cannot exceed 2 GiB.' }));
-      return;
+    if (!this.queue.hasLive()) this.deps.closeDownloads();
+    for (const job of planned.jobs) {
+      const requestId = this.deps.createRequest('download', job.path);
+      this.queue.add({ requestId, ...job });
     }
-    const path = joinPath(this.deps.cwd(), entry.name);
-    this.startNativeDownload('file', path, entry.name, null, transferSize(entry.size));
-  }
-
-  private downloadFolder(entry: { name: string }): void {
-    let rootName: string;
-    let remotePath: string;
-    try {
-      rootName = validateName(entry.name);
-      remotePath = joinPath(this.deps.cwd(), rootName);
-    } catch {
-      this.deps.showError(this.deps.localize({ zh: '文件夹名称无效。', en: 'The folder name is invalid.' }));
-      return;
-    }
-    this.startNativeDownload('folder', remotePath, `${rootName}.zip`, rootName, null);
-  }
-
-  private startNativeDownload(
-    kind: 'file' | 'folder',
-    path: string,
-    name: string,
-    folderRoot: string | null,
-    expectedSize: number | null,
-  ): void {
-    const requestId = this.deps.createRequest('download', path);
-    const url = this.deps.downloadUrl(kind, path, requestId);
-    if (!url) {
-      this.deps.deletePending(requestId);
-      this.deps.showError(this.deps.localize({ zh: '无法生成下载地址。', en: 'Could not create the download address.' }));
-      return;
-    }
-    this.downloadState = {
-      generation: this.deps.generation(),
-      requestId,
-      path,
-      name,
-      folderRoot,
-      expectedSize,
-      started: false,
-      cancelling: false,
-      cancelSent: false,
-    };
-    this.deps.showProgress('download', name, 0);
-    this.deps.openDownload(url);
-    this.deps.updateControls();
+    this.pump();
+    this.settle();
   }
 
   abort(): void {
-    this.downloadState = null;
+    this.queue.clear();
+    this.deps.renderDownloadProgress(null);
+  }
+
+  /** 取消当前进度条对应的活跃/排队任务（工具栏取消按钮）。 */
+  requestCancel(): boolean {
+    const task = this.queue.activeTask();
+    if (!task) return false;
+    return this.cancelTask(task.requestId);
+  }
+
+  /** 取消指定任务：排队/活跃任务通知服务端；浏览器端等待中的任务直接移除。 */
+  cancelTask(requestId: string): boolean {
+    const result = this.queue.requestCancel(requestId);
+    if (!result) return false;
+    const { task, immediate } = result;
+    if (immediate) {
+      this.deps.deletePending(requestId);
+      this.pump();
+      this.settle();
+      return true;
+    }
+    if (this.queue.activeTask()?.requestId === requestId) {
+      this.deps.setStatus({ zh: '正在取消传输…', en: 'Cancelling transfer…' });
+    }
+    this.sendCancel(task);
+    this.syncProgress();
+    return true;
+  }
+
+  handleDownloadQueued(message: JsonRecord): void {
+    const task = this.match(message);
+    if (!task) return;
+    const position = numberValue(message.position);
+    const queueLength = numberValue(message.queueLength);
+    this.queue.markedQueued(
+      task.requestId,
+      position !== null && position > 0 ? position : 1,
+      queueLength !== null && queueLength > 0 ? queueLength : 1,
+    );
+    if (task.cancelling) this.sendCancel(task);
+    this.syncProgress();
+  }
+
+  handleDownloadActive(message: JsonRecord): void {
+    const task = this.match(message);
+    if (!task) return;
+    this.queue.markedActive(task.requestId);
+    if (task.cancelling) this.sendCancel(task);
+    this.syncProgress();
   }
 
   handleDownloadStart(message: JsonRecord): void {
-    const state = this.matchDownload(message);
-    if (!state || state.started) return;
-    state.started = true;
+    const task = this.match(message);
+    if (!task) return;
     const size = numberValue(message.size);
-    if (size !== null) state.expectedSize = size;
-    if (state.cancelling) this.sendDownloadCancel(state);
+    this.queue.markedStarted(task.requestId, size);
+    if (task.cancelling) this.sendCancel(task);
+    this.syncProgress();
   }
 
   handleDownloadProgress(message: JsonRecord): void {
-    const state = this.matchDownload(message);
-    if (!state || state.cancelling) return;
+    const task = this.match(message);
+    if (!task || task.cancelling) return;
     const loaded = numberValue(message.loaded) ?? numberValue(message.transferred)
       ?? numberValue(message.sent) ?? numberValue(message.bytes) ?? 0;
-    const total = numberValue(message.total) ?? numberValue(message.size) ?? state.expectedSize;
-    this.deps.showProgress('download', state.name, total && total > 0 ? Math.min(100, (loaded / total) * 100) : 0);
+    const total = numberValue(message.total) ?? numberValue(message.size) ?? task.expectedSize;
+    this.queue.markedProgress(task.requestId, loaded, total);
+    this.syncProgress();
   }
 
   handleDownloadDone(message: JsonRecord): void {
-    const state = this.matchDownload(message);
-    if (!state) return;
-    if (state.cancelling) {
-      this.completeCancelledDownload(state);
-      return;
+    const task = this.match(message);
+    if (!task) return;
+    this.deps.deletePending(task.requestId);
+    if (task.cancelling) {
+      this.queue.markedCancelled(task.requestId);
+      this.deps.closeDownload(task.requestId);
+    } else {
+      this.queue.markedDone(task.requestId);
     }
-    const folderRoot = state.folderRoot;
-    const name = state.name;
-    this.deps.deletePending(state.requestId);
-    this.host.abort(true);
-    this.deps.setStatus(folderRoot
-      ? { zh: `已下载目录 ${folderRoot}（已打包为 ZIP）`, en: `Downloaded folder ${folderRoot} (packaged as ZIP)` }
-      : { zh: `已下载 ${name}`, en: `Downloaded ${name}` });
+    this.pump();
+    this.settle();
   }
 
   /** 处理下载相关的服务端错误；返回 false 表示不属于下载请求。 */
   handleServerError(_message: JsonRecord, requestId: string, serverMessage: string): boolean {
-    if (requestId !== this.downloadState?.requestId) return false;
-    this.host.abort(true);
-    this.deps.showError(serverMessage);
+    const task = this.queue.find(requestId);
+    if (!task || !isLiveTask(task)) return false;
+    this.deps.deletePending(requestId);
+    this.queue.markedFailed(requestId, serverMessage);
+    this.deps.closeDownload(requestId);
+    this.pump();
+    this.settle();
     return true;
   }
 
   handleTransferCancelled(message: JsonRecord): void {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    const state = this.downloadState;
-    if (!state || state.requestId !== requestId || state.generation !== this.deps.generation()) return;
-    this.completeCancelledDownload(state);
+    const task = this.queue.find(requestId);
+    if (!task || !isLiveTask(task)) return;
+    this.deps.deletePending(requestId);
+    this.queue.markedCancelled(requestId);
+    this.deps.closeDownload(requestId);
+    this.pump();
+    this.settle();
   }
 
-  requestCancel(): boolean {
-    const state = this.downloadState;
-    if (!state) return false;
-    if (state.cancelling) return true;
-    state.cancelling = true;
-    this.deps.setStatus({ zh: '正在取消传输…', en: 'Cancelling transfer…' });
-    this.deps.updateProgressLanguage();
-    this.sendDownloadCancel(state);
-    return true;
+  private planJobs(entries: readonly SFTPEntry[]): {
+    jobs: Array<Omit<DownloadTaskInput, 'requestId'>>;
+    oversized: boolean;
+    invalidFolder: boolean;
+  } {
+    const jobs: Array<Omit<DownloadTaskInput, 'requestId'>> = [];
+    let oversized = false;
+    let invalidFolder = false;
+    for (const entry of entries) {
+      if (entry.type === 'file') {
+        if (sizeExceedsLimit(entry.size)) {
+          oversized = true;
+          continue;
+        }
+        let path: string;
+        try { path = joinPath(this.deps.cwd(), entry.name); } catch { continue; }
+        jobs.push({
+          kind: 'file', path, name: entry.name, folderRoot: null, expectedSize: transferSize(entry.size),
+        });
+      } else if (entry.type === 'directory') {
+        try {
+          const rootName = validateName(entry.name);
+          jobs.push({
+            kind: 'folder', path: joinPath(this.deps.cwd(), rootName), name: `${rootName}.zip`,
+            folderRoot: rootName, expectedSize: null,
+          });
+        } catch {
+          invalidFolder = true;
+        }
+      }
+    }
+    return { jobs, oversized, invalidFolder };
   }
 
-  private completeCancelledDownload(state: DownloadState): void {
-    if (state !== this.downloadState) return;
-    const folderRoot = state.folderRoot;
-    this.deps.deletePending(state.requestId);
-    this.host.abort(true);
-    if (folderRoot) {
-      this.deps.setStatus({ zh: `已取消下载目录 ${folderRoot}`, en: `Download of folder ${folderRoot} cancelled` });
-    } else {
-      this.deps.setStatus({ zh: '传输已取消', en: 'Transfer cancelled' });
+  /** 按服务端容量（1 活跃 + 3 排队）派发 HTTP 下载请求，多余任务保留在浏览器端等待。 */
+  private pump(): void {
+    for (;;) {
+      const task = this.queue.nextToDispatch();
+      if (!task) break;
+      this.queue.markDispatched(task.requestId);
+      const url = this.deps.downloadUrl(task.kind, task.path, task.requestId);
+      if (!url) {
+        this.deps.deletePending(task.requestId);
+        this.queue.markedFailed(task.requestId, this.deps.localize({
+          zh: '无法生成下载地址。', en: 'Could not create the download address.',
+        }));
+        continue;
+      }
+      this.deps.openDownload(url, task.requestId);
     }
   }
 
-  private sendDownloadCancel(state: DownloadState): void {
-    if (state !== this.downloadState || state.cancelSent || !state.started || !this.deps.isSocketOpen()) return;
-    state.cancelSent = true;
-    this.deps.send({ type: 'sftp_download_cancel', requestId: state.requestId });
+  private sendCancel(task: DownloadTask): void {
+    if (task.cancelSent || !task.dispatched || task.phase === 'pending' || !this.deps.isSocketOpen()) return;
+    task.cancelSent = true;
+    this.deps.send({ type: 'sftp_download_cancel', requestId: task.requestId });
   }
 
-  private matchDownload(message: JsonRecord): DownloadState | null {
+  private settle(): void {
+    if (this.queue.hasLive()) {
+      this.syncProgress();
+    } else {
+      this.finishBatch();
+    }
+    this.deps.updateControls();
+  }
+
+  private syncProgress(): void {
+    const view = buildDownloadProgressView(this.queue.all());
+    this.deps.renderDownloadProgress(view);
+  }
+
+  private finishBatch(): void {
+    const tasks = this.queue.all();
+    this.deps.renderDownloadProgress(null);
+    if (tasks.length === 1 && tasks[0].phase === 'failed') {
+      this.deps.showError(tasks[0].error ?? this.deps.localize({ zh: '下载失败。', en: 'Download failed.' }));
+      return;
+    }
+    const status = finalDownloadStatus(tasks);
+    if (status) this.deps.setStatus(status);
+  }
+
+  private match(message: JsonRecord): DownloadTask | undefined {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
-    const state = this.downloadState;
-    return state && state.requestId === requestId && state.generation === this.deps.generation() ? state : null;
+    return this.queue.find(requestId);
   }
 }

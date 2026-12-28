@@ -10,7 +10,7 @@ export type FileConnectionState = 'idle' | 'connecting' | 'connected' | 'disconn
 export interface FilePageManager {
   setListView(view: FileListView | null): void;
   sortBy(key: FileSortKey): void;
-  selectEntry(index: number): void;
+  selectEntry(index: number, modifiers?: { toggle?: boolean; range?: boolean }): void;
   activateIndex(index: number): void;
 }
 
@@ -107,7 +107,7 @@ export class FilePage {
       host.className = 'files-list';
       this.panel.querySelector('.file-table-wrap')!.prepend(host);
       this.list = new VirtualFileList(host, {
-        select: (index) => this.manager.selectEntry(index),
+        select: (index, modifiers) => this.manager.selectEntry(index, modifiers),
         activate: (index) => this.manager.activateIndex(index),
         sort: (key) => this.manager.sortBy(key),
       });

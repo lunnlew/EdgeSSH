@@ -71,6 +71,14 @@ export class FileMessageRouter {
       this.deps.transfer.handleUploadComplete(message);
       return;
     }
+    if (type === 'sftp_download_queued') {
+      this.deps.transfer.handleDownloadQueued(message);
+      return;
+    }
+    if (type === 'sftp_download_active') {
+      this.deps.transfer.handleDownloadActive(message);
+      return;
+    }
     if (type === 'sftp_download_start') {
       this.deps.transfer.handleDownloadStart(message);
       return;

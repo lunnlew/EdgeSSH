@@ -26,6 +26,7 @@ export interface FileManagerElements {
   progressLabel: HTMLElement;
   progressBar: HTMLProgressElement;
   progressCancel: HTMLButtonElement;
+  downloadQueue: HTMLElement;
 }
 
 function requiredElement<T extends Element>(root: ParentNode, id: string): T {
@@ -63,5 +64,6 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     progressLabel: requiredElement(root, 'file-manager-progress-label'),
     progressBar: requiredElement(root, 'file-manager-progress-bar'),
     progressCancel: requiredElement(root, 'file-manager-progress-cancel'),
+    downloadQueue: requiredElement(root, 'file-manager-download-queue'),
   };
 }

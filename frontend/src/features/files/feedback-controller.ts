@@ -1,3 +1,4 @@
+import type { DownloadProgressView } from './download-queue';
 import type { LocalizedText } from './model';
 
 export interface FileFeedbackElements {
@@ -9,6 +10,7 @@ export interface FileFeedbackElements {
   progressLabel: HTMLElement;
   progressBar: HTMLProgressElement;
   progressCancel: HTMLButtonElement;
+  downloadQueue: HTMLElement;
 }
 
 export interface FileFeedbackDeps {
@@ -19,6 +21,7 @@ export interface FileFeedbackDeps {
   progressFlags: (operation: 'upload' | 'download') => { cancelling: boolean; endSent: boolean };
   clearNotice: () => void;
   updateControls: () => void;
+  cancelDownloadTask: (requestId: string) => void;
 }
 
 export const DISCONNECTED: LocalizedText = {
@@ -40,8 +43,9 @@ export class FileFeedbackController {
   private readonly progressFlags: FileFeedbackDeps['progressFlags'];
   private readonly clearNotice: () => void;
   private readonly updateControls: () => void;
+  private readonly cancelDownloadTask: (requestId: string) => void;
   private statusCopy: LocalizedText = DISCONNECTED;
-  private readonly downloadFrames = new Set<HTMLIFrameElement>();
+  private readonly downloadFrames = new Map<string, HTMLIFrameElement>();
 
   constructor(deps: FileFeedbackDeps) {
     this.elements = deps.elements;
@@ -51,6 +55,7 @@ export class FileFeedbackController {
     this.progressFlags = deps.progressFlags;
     this.clearNotice = deps.clearNotice;
     this.updateControls = deps.updateControls;
+    this.cancelDownloadTask = deps.cancelDownloadTask;
   }
 
   setStatus(copy: LocalizedText): void {
@@ -70,9 +75,16 @@ export class FileFeedbackController {
     this.updateProgressLanguage();
   }
 
-  private closeDownloads(): void {
-    for (const frame of this.downloadFrames) frame.remove();
+  closeDownloads(): void {
+    for (const frame of this.downloadFrames.values()) frame.remove();
     this.downloadFrames.clear();
+  }
+
+  closeDownload(requestId: string): void {
+    const frame = this.downloadFrames.get(requestId);
+    if (!frame) return;
+    this.downloadFrames.delete(requestId);
+    frame.remove();
   }
 
   showDisconnected(channelLost = false, detail?: LocalizedText): void {
@@ -127,15 +139,75 @@ export class FileFeedbackController {
     this.elements.progressCancel.textContent = this.localize({ zh: '取消', en: 'Cancel' });
     delete this.elements.progress.dataset.operation;
     delete this.elements.progress.dataset.name;
+    this.elements.downloadQueue.hidden = true;
+    this.elements.downloadQueue.replaceChildren();
   }
 
-  /** 让浏览器直接处理 HTTP 下载响应流，不在页面内存中保存文件内容。 */
-  openDownload(url: string): void {
-    this.closeDownloads();
+  /** 下载队列与聚合进度：进度条显示当前任务，队列面板列出每个任务的排队/取消状态。 */
+  renderDownloadProgress(view: DownloadProgressView | null): void {
+    if (!view) {
+      this.hideProgress();
+      return;
+    }
+    this.elements.progress.dataset.operation = 'download';
+    this.elements.progress.dataset.name = view.name;
+    this.elements.progress.hidden = false;
+    this.elements.progressBar.value = Math.max(0, Math.min(100, view.percent));
+    this.elements.progressLabel.textContent = this.localize(view.label);
+    this.elements.progressCancel.disabled = !view.cancelEnabled;
+    this.elements.progressCancel.textContent = view.cancelling
+      ? this.localize({ zh: '取消中…', en: 'Cancelling…' })
+      : this.localize({ zh: '取消', en: 'Cancel' });
+    this.renderDownloadQueue(view);
+  }
+
+  private renderDownloadQueue(view: DownloadProgressView): void {
+    const container = this.elements.downloadQueue;
+    if (!view.showQueue) {
+      container.hidden = true;
+      container.replaceChildren();
+      return;
+    }
+    container.hidden = false;
+    const fragment = document.createDocumentFragment();
+    for (const row of view.rows) {
+      const item = document.createElement('div');
+      item.className = 'file-download-queue-row';
+      item.dataset.requestId = row.requestId;
+      item.setAttribute('role', 'listitem');
+      const name = document.createElement('span');
+      name.className = 'file-download-queue-name';
+      name.textContent = row.name;
+      name.title = row.name;
+      const status = document.createElement('span');
+      status.className = 'file-download-queue-status';
+      status.textContent = this.localize(row.status);
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'file-download-queue-cancel';
+      cancel.textContent = row.cancelling
+        ? this.localize({ zh: '取消中…', en: 'Cancelling…' })
+        : this.localize({ zh: '取消', en: 'Cancel' });
+      cancel.disabled = !row.canCancel;
+      cancel.setAttribute('aria-label', this.localize({
+        zh: `取消下载 ${row.name}`,
+        en: `Cancel download ${row.name}`,
+      }));
+      cancel.addEventListener('click', () => this.cancelDownloadTask(row.requestId));
+      item.append(name, status, cancel);
+      fragment.append(item);
+    }
+    container.replaceChildren(fragment);
+  }
+
+  /** 让浏览器直接处理 HTTP 下载响应流，不在页面内存中保存文件内容；队列允许多个隐藏 iframe 并存。 */
+  openDownload(url: string, requestId: string): void {
+    const existing = this.downloadFrames.get(requestId);
+    if (existing) existing.remove();
     const frame = document.createElement('iframe');
     frame.hidden = true;
     frame.src = url;
-    this.downloadFrames.add(frame);
+    this.downloadFrames.set(requestId, frame);
     document.body.append(frame);
   }
 
