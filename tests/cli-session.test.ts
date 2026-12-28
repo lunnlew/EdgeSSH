@@ -8,10 +8,17 @@ const bundle = await build({ stdin: { contents: "export * from './src/backend/se
 const { SSHSession } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 const base = { type: 'connect', host: 'example.com', port: 22, username: 'root', authMethod: 'password', password: 'test' };
 function fixture(mode: string, extra = {}) {
-  const messages: any[] = [], sent: Uint8Array[] = [];
+  const messages: any[] = [], binary: Uint8Array[] = [], sent: Uint8Array[] = [];
   let closed = false;
   const config = parseConnectMessage({ ...base, mode, ...extra });
-  const ws = { readyState: WebSocket.OPEN, send: (value: string) => messages.push(JSON.parse(value)), close() {} };
+  const ws = {
+    readyState: WebSocket.OPEN,
+    send: (value: string | Uint8Array) => {
+      if (typeof value === 'string') messages.push(JSON.parse(value));
+      else binary.push(value);
+    },
+    close() {},
+  };
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
   const session = new SSHSession(ws, socket, config);
   session.client.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
@@ -21,7 +28,7 @@ function fixture(mode: string, extra = {}) {
     sent.push(payload);
   };
   session.client.phase = 'auth'; session.client.authRequestSent = true;
-  return { session, messages, sent, closed: () => closed };
+  return { session, messages, binary, sent, closed: () => closed };
 }
 function frame(type: number, values: number[] = []) {
   const result = new Uint8Array(1 + values.length * 4); result[0] = type;
@@ -56,6 +63,43 @@ test('exec stdin is opt-in, boolean, and only valid in exec mode', () => {
     { mode: 'sftp', stdin: true },
     { ...base, stdin: true },
   ]) assert.throws(() => parseConnectMessage({ ...base, ...extra }));
+});
+test('exec limits, environment, and multiline commands are validated', () => {
+  const defaults = parseConnectMessage({ ...base, mode: 'exec', command: 'cat', stdin: true });
+  assert.equal(defaults.maxOutputBytes, 16 * 1024 * 1024);
+  assert.equal(defaults.maxStdinBytes, 16 * 1024 * 1024);
+  assert.equal(defaults.env, undefined);
+  const configured = parseConnectMessage({
+    ...base, mode: 'exec', command: 'echo one\necho two', stdin: true,
+    maxOutputBytes: 64 * 1024 * 1024, maxStdinBytes: 64 * 1024 * 1024,
+    env: { LANG: 'C.UTF-8', EMPTY: '' },
+  });
+  assert.equal(configured.command, 'echo one\necho two');
+  assert.equal(configured.maxOutputBytes, 64 * 1024 * 1024);
+  assert.equal(configured.maxStdinBytes, 64 * 1024 * 1024);
+  assert.deepEqual(configured.env, { LANG: 'C.UTF-8', EMPTY: '' });
+  assert.equal(parseConnectMessage({ ...base, mode: 'exec', command: 'cat', maxOutputBytes: 1 }).maxOutputBytes, 1);
+  for (const extra of [
+    { mode: 'exec', command: 'x'.repeat(4097) },
+    { mode: 'exec', command: 'yes\0no' },
+    { mode: 'exec', command: 'true', maxOutputBytes: 0 },
+    { mode: 'exec', command: 'true', maxOutputBytes: 64 * 1024 * 1024 + 1 },
+    { mode: 'exec', command: 'true', maxOutputBytes: 1.5 },
+    { mode: 'sftp', maxOutputBytes: 1 },
+    { mode: 'exec', command: 'true', maxStdinBytes: 1 },
+    { mode: 'exec', command: 'true', stdin: true, maxStdinBytes: 0 },
+    { mode: 'exec', command: 'true', stdin: true, maxStdinBytes: 64 * 1024 * 1024 + 1 },
+    { mode: 'exec', command: 'true', env: [] },
+    { mode: 'exec', command: 'true', env: 'A=1' },
+    { mode: 'sftp', env: { A: '1' } },
+    { mode: 'exec', command: 'true', env: { 'A-B': '1' } },
+    { mode: 'exec', command: 'true', env: JSON.parse('{"__proto__":"1"}') },
+    { mode: 'exec', command: 'true', env: { A: 1 } },
+    { mode: 'exec', command: 'true', env: { A: 'x\0y' } },
+    { mode: 'exec', command: 'true', env: { A: 'x'.repeat(4097) } },
+    { mode: 'exec', command: 'true', env: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`A${i}`, '1'])) },
+    { mode: 'exec', command: 'true', env: { A: 'x'.repeat(4096), B: 'x'.repeat(4096), C: 'x'.repeat(1) } },
+  ]) assert.throws(() => parseConnectMessage({ ...base, ...extra }), Error, JSON.stringify(extra).slice(0, 80));
 });
 test('exec stdin streams bounded binary input with flow control and deferred EOF', async () => {
   const f = fixture('exec', { command: 'cat', stdin: true });
@@ -96,6 +140,13 @@ test('exec stdin enforces frame and total limits and stays disabled by default',
   f.session.inputFlow.execInputBytes = 16 * 1024 * 1024;
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /16 MiB/);
   f.session.close(true);
+  const configured = fixture('exec', { command: 'cat', stdin: true, maxStdinBytes: 8 });
+  await configured.session.client.handleAuth(52, new Uint8Array([52]));
+  await configured.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
+  await configured.session.handleChannel(99, frame(99, [0]));
+  await configured.session.handleClientMessage(new ArrayBuffer(5));
+  await assert.rejects(configured.session.handleClientMessage(new ArrayBuffer(4)), /Exec input limit exceeded \(8 bytes\)/);
+  configured.session.close(true);
   const g = fixture('exec', { command: 'cat' });
   await g.session.client.handleAuth(52, new Uint8Array([52]));
   await g.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
@@ -104,6 +155,54 @@ test('exec stdin enforces frame and total limits and stays disabled by default',
   await assert.rejects(g.session.handleClientMessage(new ArrayBuffer(1)), /disabled/);
   await assert.rejects(g.session.handleClientMessage(JSON.stringify({ type: 'exec_eof' })), /disabled/);
   g.session.close(true);
+});
+test('exec sends environment variables before a multiline command', async () => {
+  const f = fixture('exec', { command: 'echo one\necho two', env: { LANG: 'C.UTF-8', ZED: '' } });
+  try {
+    await f.session.client.handleAuth(52, new Uint8Array([52]));
+    await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
+    assert.deepEqual(f.sent.map(payload => payload[0]), [90, 98, 98, 98]);
+    const lang = Buffer.from(f.sent[1]!).toString('latin1');
+    const zed = Buffer.from(f.sent[2]!).toString('latin1');
+    assert.ok(lang.includes('LANG') && lang.includes('C.UTF-8'));
+    assert.ok(zed.includes('ZED'));
+    assert.deepEqual([...f.sent[1]!.slice(9, 13)], [0x65, 0x6e, 0x76, 0x00]);
+    assert.ok(Buffer.from(f.sent[3]!).toString('latin1').endsWith('echo one\necho two'));
+  } finally { f.session.close(true); }
+});
+test('exec output uses raw tagged binary frames and releases the SSH window only on client ack', async () => {
+  const f = fixture('exec', { command: 'cat', stdin: true, maxOutputBytes: 1024 });
+  try {
+    await f.session.client.handleAuth(52, new Uint8Array([52]));
+    await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
+    await f.session.handleChannel(99, frame(99, [0]));
+    const count = (type: number) => f.sent.filter(payload => payload[0] === type).length;
+    const adjustsBefore = count(93);
+    await f.session.handleChannel(94, data(94, 'hello'));
+    assert.equal(count(93), adjustsBefore);
+    assert.equal(f.binary.length, 1);
+    assert.equal(f.binary[0]![0], 1);
+    assert.equal(Buffer.from(f.binary[0]!.subarray(1)).toString(), 'hello');
+    await f.session.handleClientMessage(JSON.stringify({ type: 'exec_output_ack', bytes: 5 }));
+    assert.equal(count(93), adjustsBefore + 1);
+    assert.deepEqual([...f.sent.at(-1)!], [93, 0, 0, 0, 42, 0, 0, 0, 5]);
+    await f.session.handleChannel(95, data(95, 'err'));
+    assert.equal(f.binary.length, 2);
+    assert.equal(f.binary[1]![0], 2);
+    assert.equal(Buffer.from(f.binary[1]!.subarray(1)).toString(), 'err');
+    assert.equal(count(93), adjustsBefore + 1);
+    await f.session.handleClientMessage(JSON.stringify({ type: 'exec_output_ack', bytes: 8 }));
+    assert.deepEqual([...f.sent.at(-1)!], [93, 0, 0, 0, 42, 0, 0, 0, 3]);
+    await assert.rejects(f.session.handleClientMessage(JSON.stringify({ type: 'exec_output_ack', bytes: 7 })), /Invalid exec output acknowledgement/);
+    await assert.rejects(f.session.handleClientMessage(JSON.stringify({ type: 'exec_output_ack', bytes: 9 })), /Invalid exec output acknowledgement/);
+    await assert.rejects(f.session.handleChannel(94, data(94, 'x'.repeat(1024))), /Exec output limit exceeded \(1024 bytes\)/);
+  } finally { f.session.close(true); }
+});
+test('exec output acknowledgement is rejected outside exec mode', async () => {
+  const f = fixture('sftp');
+  f.session.state = 'ready';
+  await assert.rejects(f.session.handleClientMessage(JSON.stringify({ type: 'exec_output_ack', bytes: 1 })), /only valid for exec/);
+  f.session.close(true);
 });
 test('exec uses no PTY/probe, separates streams, reads exit status, and closes TCP', async () => {
   const f = fixture('exec', { command: 'printf hello; exit 7' });
@@ -121,7 +220,7 @@ test('exec uses no PTY/probe, separates streams, reads exit status, and closes T
   const request = new Uint8Array([...frame(98, [0, name.length]), ...name, 0, ...frame(0, [7]).subarray(1)]);
   await f.session.handleChannel(98, request);
   await f.session.handleChannel(97, frame(97, [0]));
-  assert.deepEqual(f.messages.filter(m => m.type === 'exec_output').map(m => [m.stream, Buffer.from(m.data, 'base64').toString()]), [['stdout', 'hello'], ['stderr', 'error']]);
+  assert.deepEqual(f.binary.map(m => [m[0] === 2 ? 'stderr' : 'stdout', Buffer.from(m.subarray(1)).toString()]), [['stdout', 'hello'], ['stderr', 'error']]);
   assert.deepEqual(f.messages.find(m => m.type === 'exec_result'), { type: 'exec_result', exitCode: 7, signal: null });
   assert.equal(f.closed(), true);
   assert.equal(f.session.keepaliveTimer, null);

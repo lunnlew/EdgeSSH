@@ -7,12 +7,15 @@ import {
   SSH_MSG_CHANNEL_FAILURE,
 } from '../types.ts';
 import { encodeString, writeUint32 } from './utils.ts';
+import { isValidExecEnvName, MAX_EXEC_COMMAND_BYTES, MAX_EXEC_ENV_VALUE_BYTES } from '../exec-limits.ts';
 
 const SESSION_FIELD = encodeString('session');
 const PTY_REQ_FIELD = encodeString('pty-req');
 const SHELL_FIELD = encodeString('shell');
 const EXEC_FIELD = encodeString('exec');
+const ENV_FIELD = encodeString('env');
 const SUBSYSTEM_FIELD = encodeString('subsystem');
+const TEXT_ENCODER = new TextEncoder();
 const WINDOW_CHANGE_FIELD = encodeString('window-change');
 const EMPTY_TERMINAL_MODES_FIELD = encodeString(new Uint8Array([0]));
 export const DEFAULT_WINDOW_SIZE = 2 * 1024 * 1024;
@@ -87,8 +90,8 @@ export function buildShellRequestPayload(remoteChannelID: number): Uint8Array {
 }
 
 export function buildExecRequestPayload(remoteChannelID: number, command: string): Uint8Array {
-  const commandBytes = new TextEncoder().encode(command);
-  if (commandBytes.length === 0 || commandBytes.length > 4096 || /[\0\r\n]/.test(command)) {
+  const commandBytes = TEXT_ENCODER.encode(command);
+  if (commandBytes.length === 0 || commandBytes.length > MAX_EXEC_COMMAND_BYTES || command.includes('\0')) {
     throw new Error('Invalid SSH exec command');
   }
   const commandField = encodeString(commandBytes);
@@ -100,6 +103,26 @@ export function buildExecRequestPayload(remoteChannelID: number, command: string
   offset = writeBytes(payload, offset, EXEC_FIELD);
   payload[offset++] = 0x01;
   writeBytes(payload, offset, commandField);
+  return payload;
+}
+
+export function buildEnvRequestPayload(remoteChannelID: number, name: string, value: string): Uint8Array {
+  if (!isValidExecEnvName(name)) throw new Error('Invalid SSH environment variable name');
+  const valueBytes = TEXT_ENCODER.encode(value);
+  if (value.includes('\0') || valueBytes.length > MAX_EXEC_ENV_VALUE_BYTES) {
+    throw new Error('Invalid SSH environment variable value');
+  }
+  const nameField = encodeString(TEXT_ENCODER.encode(name));
+  const valueField = encodeString(valueBytes);
+  const payload = new Uint8Array(1 + 4 + ENV_FIELD.length + 1 + nameField.length + valueField.length);
+  let offset = 0;
+  payload[offset++] = SSH_MSG_CHANNEL_REQUEST;
+  writeUint32(payload, offset, remoteChannelID);
+  offset += 4;
+  offset = writeBytes(payload, offset, ENV_FIELD);
+  payload[offset++] = 0x00;
+  offset = writeBytes(payload, offset, nameField);
+  writeBytes(payload, offset, valueField);
   return payload;
 }
 

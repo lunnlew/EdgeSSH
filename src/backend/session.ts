@@ -22,6 +22,7 @@ import { SystemProbeController } from './system-probe-controller';
 import { TerminalInputQueue } from './input-queue';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
 import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch';
+import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
 
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -76,6 +77,7 @@ export class SSHSession {
   private execExitCode: number | null = null;
   private execSignal: string | null = null;
   private execOutputBytes = 0;
+  private execOutputAcknowledged = 0;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
   constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks) {
@@ -133,6 +135,7 @@ export class SSHSession {
     this.inputFlow = new TerminalInputQueue({
       isReady: () => this.state === 'ready',
       isExecStdin: () => this.config.mode === 'exec' && Boolean(this.config.stdin),
+      execStdinLimitBytes: () => this.config.maxStdinBytes ?? DEFAULT_EXEC_STDIN_BYTES,
       shellChannel: () => this.shellChannel,
       sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
       sendEncrypted: (payload) => this.client.sendEncrypted(payload),
@@ -273,6 +276,20 @@ export class SSHSession {
       this.inputFlow.requestExecEof();
       return;
     }
+    if (value.type === 'exec_output_ack') {
+      if (this.config.mode !== 'exec') throw new Error('Exec output acknowledgement is only valid for exec sessions');
+      if (this.state !== 'ready') throw new Error('Exec session is not ready');
+      const bytes = value.bytes;
+      if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < this.execOutputAcknowledged || bytes > this.execOutputBytes) {
+        throw new Error('Invalid exec output acknowledgement');
+      }
+      const delta = bytes - this.execOutputAcknowledged;
+      if (delta === 0) return;
+      const amount = this.shellChannel.takeAcknowledgedWindowAdjustment(delta);
+      this.execOutputAcknowledged = bytes;
+      await this.client.sendEncrypted(this.shellChannel.buildWindowAdjust(amount));
+      return;
+    }
     if (this.config.mode) throw new Error('Terminal input is disabled for this session');
     const resize = value.type === 'resize'
       ? [value.cols, value.rows]
@@ -323,6 +340,7 @@ export class SSHSession {
     this.config.password = undefined;
     this.config.privateKey = undefined;
     this.config.certificate = undefined;
+    this.config.env = undefined;
     try { this.socket.close(); } catch { /* already closed */ }
     try { this.ws?.close(normal ? 1000 : failureCode, normal ? 'Session closed' : 'SSH session failed'); } catch { /* already closed */ }
   }
@@ -429,10 +447,19 @@ export class SSHSession {
   }
 
   private sendExecOutput(output: Uint8Array, stderr: boolean): void {
+    const limit = this.config.maxOutputBytes ?? DEFAULT_EXEC_OUTPUT_BYTES;
+    if (this.execOutputBytes + output.length > limit) {
+      throw new Error(`Exec output limit exceeded (${formatExecByteLimit(limit)})`);
+    }
     this.execOutputBytes += output.length;
-    if (this.execOutputBytes > 16 * 1024 * 1024) throw new Error('Exec output exceeds 16 MiB');
-    // Base64 preserves arbitrary bytes and keeps stdout/stderr separate.
-    this.sendJson({ type: 'exec_output', stream: stderr ? 'stderr' : 'stdout', data: base64Bytes(output) });
+    if (output.length === 0) return;
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    // 首字节区分 stdout(1)/stderr(2)，后续为原始载荷，避免 base64 的 CPU 与内存开销。
+    const frame = new Uint8Array(output.length + 1);
+    frame[0] = stderr ? 2 : 1;
+    frame.set(output, 1);
+    // 新建的 Uint8Array 由独立 ArrayBuffer 支撑，Workers WebSocket.send 无需额外复制。
+    this.ws.send(frame as Uint8Array<ArrayBuffer>);
   }
 
   private markReady(): void {

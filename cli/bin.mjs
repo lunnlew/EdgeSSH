@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, execute, hostByName, sftp, terminal } from './lib/operations.mjs';
+import { connect, execute, hostByName, sftp, terminal, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
@@ -29,11 +29,13 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --json                   Exec: one JSON object with stdout/stderr/exitCode
-  --stdin                  Exec: stream local stdin to the remote command (16 MiB max)
+  --stdin                  Exec: stream local stdin to the remote command (16 MiB default max)
   --stdin-file <file>      Exec: stream a local file to the remote command's stdin
   --timeout <seconds>      Lifetime including connection (exec:60, get/put:21600, others:600)
                           get/put allow 1..86400; other commands allow 1..600
-  --max-output <bytes>     Exec output limit, default 1048576, max 16777216
+  --max-output <bytes>     Exec output limit, default 1048576, max 67108864
+  --max-stdin <bytes>      Exec stdin limit with --stdin/--stdin-file, default 16777216, max 67108864
+  --env <KEY=VALUE>        Exec: set an SSH environment variable (repeatable, observable only if sshd allows it)
   --fingerprint <SHA256:…> Verify a known target host fingerprint
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
@@ -59,6 +61,31 @@ ProxyJump hops keep using their saved credentials while the target host can use 
 logout forgets CLI settings; cloudflared's shared token cache is separate.
 CLI errors: exit 2 usage, 3 auth, 4 remote, 5 transfer (stderr has [kind]); --json adds {"error","kind"}. exec preserves remote 0..255.
 `;
+function parseEnvOptions(values) {
+  if (values === undefined) return undefined;
+  const entries = Array.isArray(values) ? values : [values];
+  if (entries.length > 32) throw usageError('--env supports at most 32 variables');
+  const env = {};
+  let totalBytes = 0;
+  for (const entry of entries) {
+    const separator = entry.indexOf('=');
+    if (separator <= 0) throw usageError('--env must use KEY=VALUE');
+    const name = entry.slice(0, separator);
+    const value = entry.slice(separator + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name) || ['__proto__', 'constructor', 'prototype'].includes(name)) {
+      throw usageError(`Invalid --env variable name: ${name}`);
+    }
+    if (Object.hasOwn(env, name)) throw usageError(`Duplicate --env variable: ${name}`);
+    if (value.includes('\0')) throw usageError('--env value cannot contain NUL');
+    const valueBytes = Buffer.byteLength(value);
+    if (valueBytes > 4096) throw usageError(`--env value exceeds 4096 bytes: ${name}`);
+    totalBytes += Buffer.byteLength(name) + valueBytes;
+    if (totalBytes > 8192) throw usageError('--env variables exceed 8192 bytes total');
+    env[name] = value;
+  }
+  return env;
+}
+
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
 let client, timer, agentIdentity = null, command;
@@ -68,7 +95,7 @@ try {
   try {
     parsed = parseArgs({ allowPositionals: true, options: {
       url: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-      timeout: { type: 'string' }, 'max-output': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, fingerprint: { type: 'string' },
+      timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
       'passphrase-file': { type: 'string' },
@@ -87,6 +114,9 @@ try {
     if (options['dry-run'] && command !== 'import') throw usageError('--dry-run is only valid with import');
     if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw usageError('--stdin and --stdin-file are only valid with exec');
     if (options.stdin && options['stdin-file'] !== undefined) throw usageError('Use either --stdin or --stdin-file, not both');
+    if (options['max-output'] !== undefined && command !== 'exec') throw usageError('--max-output is only valid with exec');
+    if (options['max-stdin'] !== undefined && !(command === 'exec' && (options.stdin || options['stdin-file'] !== undefined))) throw usageError('--max-stdin requires --stdin or --stdin-file');
+    if (options.env !== undefined && command !== 'exec') throw usageError('--env is only valid with exec');
     const stdoutDownload = command === 'get' && args[2] === '-';
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
@@ -97,10 +127,13 @@ try {
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));
-    options['max-output'] = Number(options['max-output'] ?? 1024 * 1024);
+    options['max-output'] = Number(options['max-output'] ?? EXEC_DEFAULT_OUTPUT_BYTES);
+    options['max-stdin'] = Number(options['max-stdin'] ?? EXEC_DEFAULT_STDIN_BYTES);
+    options.env = parseEnvOptions(options.env);
     options.retries = Number(options.retries ?? 3);
     if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw usageError(`--timeout must be 1..${maxTimeout} seconds`);
-    if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > 16 * 1024 * 1024) throw usageError('--max-output must be 1..16777216 bytes');
+    if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > EXEC_MAX_OUTPUT_BYTES) throw usageError(`--max-output must be 1..${EXEC_MAX_OUTPUT_BYTES} bytes`);
+    if (!Number.isInteger(options['max-stdin']) || options['max-stdin'] < 1 || options['max-stdin'] > EXEC_MAX_STDIN_BYTES) throw usageError(`--max-stdin must be 1..${EXEC_MAX_STDIN_BYTES} bytes`);
     if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw usageError('--retries must be 0..10');
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);

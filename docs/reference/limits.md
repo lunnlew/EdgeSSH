@@ -20,7 +20,7 @@
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
 | HTTP 端口转发 | Trusted / Isolated 两种模式 |
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
-| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；`exec` 支持一次性的 `--stdin` / `--stdin-file` 标准输入（上限 16 MiB） |
+| Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；`exec` 支持可配置上限的 `--stdin`/`--stdin-file`、`--max-output`/`--max-stdin`（默认输出 1 MiB、输入 16 MiB，最高均为 64 MiB）、可重复 `--env` 与多行命令（最多 4096 UTF-8 字节） |
 | 加密备份/恢复 | CLI `export/import <file>` 与网页端「备份 / 恢复」：本地 scrypt(N=32768,r=8,p=1) + AES-256-GCM 加密全量主机/凭据/跳板凭据/密钥链私钥，格式互通；口令 12–1024 字节；CLI 支持 `--dry-run`，网页端支持「仅校验」；备份 JSON envelope v1、文件上限 32 MiB、最多 200 主机/100 密钥链、4 跳 |
 | 安全与审计 | 可选 TOTP（RFC 6238，HMAC-SHA1，6 位/30 秒，±1 时间窗，每步验证码仅成功使用一次）二次验证；5 分钟内 `X-Step-Up-Token` 有效；连续 5 次错误锁定 5 分钟；Cloudflare 模式固定校验部署管理员邮箱；审计日志每账号最多 200 条、仅操作/目标/时间，无凭据/命令/IP |
 | 离线提醒 | 浏览器 `Notification` opt-in；连续 2 次探测离线提醒一次、恢复提醒一次；仅当前页面可见且现有按需探测运行时生效；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
@@ -55,7 +55,10 @@
 - `workers.dev` 和自定义域名均可作为正式入口，使用所选模式的认证保护。
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
-- CLI `exec` 标准输入默认立即 EOF；显式 `--stdin` 或 `--stdin-file` 时最多发送 16 MiB，CLI 按 64 KiB 分块且最多 512 KiB 在途，服务端每帧最多 64 KiB、输入队列最多 1 MiB，并只在写入 SSH 通道后回传确认。读取失败、超出上限或连接中断会中止本次 `exec`，不重试也不截断后当作成功；该输入不是 PTY，也不能用于响应 keyboard-interactive/MFA 提示。
+- CLI `exec` 命令是单个字符串，可包含换行，UTF-8 编码后最多 4096 字节且不含 NUL；不申请 PTY，默认 60 秒超时（最多 600 秒），不提供无限时长或无限输出，长任务与超大结果应交给远端 `tmux`/`systemd` 或文件。
+- CLI `exec --env KEY=VALUE` 可为每次命令设置 SSH 环境变量（可重复；名称限 `[A-Za-z_][A-Za-z0-9_]{0,63}` 且排除原型保留名，最多 32 项、单值 4096 字节、名称与值合计 8192 字节，值不含 NUL）。服务端在 `exec` 请求前按顺序发送 `env` 请求，是否进入远端进程由 sshd 的 `AcceptEnv`/`SetEnv` 等策略决定；值只保留在当前会话内存，会话关闭时清除，不落盘或写入日志，也不应通过命令行长期传递秘密。
+- CLI `exec` 输出默认最多接收 1 MiB；`--max-output` 与连接字段 `maxOutputBytes` 可在 1..64 MiB 配置（服务端省略字段时默认 16 MiB，绝对上限 64 MiB）。输出由 SSH 通道经带首字节标签（1=stdout，2=stderr）的原始二进制 WebSocket 帧透传，不再使用 base64；服务端在客户端处理并确认 512 KiB 后才补充 SSH 本地窗口（`exec_output_ack`），在途输出受通道本地窗口约束。超限会报错并断开，不把截断结果标成成功。
+- CLI `exec` 标准输入默认立即 EOF；显式 `--stdin` 或 `--stdin-file` 时默认最多发送 16 MiB，可用 `--max-stdin` 提高到 64 MiB（服务端字段 `maxStdinBytes` 同理，默认 16 MiB、绝对上限 64 MiB）；CLI 按 64 KiB 分块且最多 512 KiB 在途，服务端每帧最多 64 KiB、输入队列最多 1 MiB，并只在写入 SSH 通道后回传确认。读取失败、超限或连接中断会中止本次 `exec`，不重试也不截断后当作成功；该输入不是 PTY，也不能用于响应 keyboard-interactive/MFA 提示。
 - keyboard-interactive 每次提示限时 5 分钟，最多 16 轮；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 - CLI 退出码与 stderr：`exec` 跟随远端 0..255（无退出码、收到远端信号或越界为 255，远程非零退出仍输出结果 JSON）；CLI 自身错误按 `usage`/`auth`/`remote`/`transfer` 分别返回 2/3/4/5，只写 stderr（`--json` 时单行 `{"error":"...","kind":"..."}`，否则 `edgessh: [kind] ...`）。除 `login` 与交互式 `connect` 外不提示输入，非交互 MFA/agent 错误直接归为 `auth`。stdout 只承载结果/远程输出：`exec --json` 本地失败不写结果对象，`get ... -` 只写文件字节，进度、浏览器 URL、重试提示和错误不进入 stdout；SIGINT/SIGTERM 返回 130/143。
 - 配置主机 CA 公钥后，KEX 会优先协商主机证书算法；若服务器未提供主机证书，仍按普通主机密钥流程确认指纹。主机证书验证只在 KEX/Rekey 时执行一次签名、有效期、主机名与 critical options 检查，不增加会话时长或长期通道，适合 Workers Free 配额。

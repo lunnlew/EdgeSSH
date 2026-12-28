@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.18.0 或更新版本同步更新（新增 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复）。旧 CLI 版本可能存在较小的传输限制，建议升级；`--stdin`/`--stdin-file` 需要新版服务端，`get ... -` 标准输出由 CLI 0.19.0 起提供，单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供（旧服务端缺少 `retryable:false` 标记时，部分 SSH 认证/密钥交换错误可能归为 `remote`）。
+服务端须与 CLI 0.22.0 同步更新：`exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -35,6 +35,7 @@ EDGESSH_BACKUP_PASSPHRASE='…' edgessh import ./hosts-backup.json --dry-run
 edgessh exec "日本服务器" --json -- 'uname -a; df -h'
 edgessh exec "日本服务器" --agent -- 'uname -a'
 edgessh exec "日本服务器" -- 'systemctl status nginx'
+edgessh exec "日本服务器" --env LANG=C.UTF-8 -- 'printenv LANG'
 printf 'hello\n' | edgessh exec "日本服务器" --stdin -- 'cat > /tmp/input.txt'
 edgessh exec "日本服务器" --stdin-file ./input.bin -- 'sha256sum'
 edgessh connect "日本服务器"
@@ -48,7 +49,7 @@ edgessh rm "日本服务器" /tmp/new.txt
 edgessh rmdir "日本服务器" /opt/app/new-directory
 ```
 
-`exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要管道输入时显式使用 `--stdin` 读取本机标准输入，或用 `--stdin-file <file>` 读取本地文件。输入按 64 KiB 分块以二进制方式透传，最多 16 MiB，服务端确认写入 SSH 后最多 512 KiB 在途；本地 EOF 后发送远端 EOF，远端命令先退出时停止读取本地输入。`--json` 的 stdout/stderr 仍是 UTF-8 文本字段，二进制输出请不用 `--json` 并重定向 CLI 标准输出。适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
+`exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。命令可包含换行（不含 NUL，最多 4096 UTF-8 字节），按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要管道输入时显式使用 `--stdin` 读取本机标准输入，或用 `--stdin-file <file>` 读取本地文件。输入按 64 KiB 分块以原始二进制帧透传，默认上限 16 MiB，可用 `--max-stdin` 调高（最高 64 MiB）；服务端确认写入 SSH 后最多 512 KiB 在途，本地 EOF 后发送远端 EOF，远端命令先退出时停止读取本地输入。`--env KEY=VALUE` 可重复指定 SSH `env` 请求（最多 32 项、单值 4096 字节、合计 8192 字节），是否传入远端进程由 sshd 的 `AcceptEnv` 等策略决定；不要在命令行里放置长期秘密。`--json` 的 stdout/stderr 仍是 UTF-8 文本字段，二进制输出请不用 `--json` 并重定向 CLI 标准输出。适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内，长任务仍应交给远端 `tmux`/`systemd`。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
 
 `--json` 的执行结果示例：
 
@@ -60,7 +61,7 @@ CLI 进程退出码与错误输出约定：
 
 - `exec` 进程退出码跟随远端命令（0..255）；SSH 未提供退出码、收到远端信号或超出该范围时进程返回 255（JSON 中保留远端数值以供诊断）。远端命令非零退出仍是命令结果：不写 `edgessh:` 错误行，`--json` 时 stdout 仍输出完整结果对象。`connect` 正常结束返回 0。
 - CLI 自身失败按类别返回固定退出码，错误只写 stderr：
-  - `2`（`usage`）：命令/参数/互斥选项或本地前置条件错误，包括本地配置/备份文件、`--stdin-file` 读取失败、stdin 超过 16 MiB 等。
+  - `2`（`usage`）：命令/参数/互斥选项或本地前置条件错误，包括本地配置/备份文件、`--stdin-file` 读取失败、stdin 超过 `--max-stdin` 或默认 16 MiB 等。
   - `3`（`auth`）：登录或令牌失效/过期、主机指纹未知或变化、SSH 认证失败、非交互命令遇到 MFA/keyboard-interactive、SSH Agent 选择或签名失败。
   - `4`（`remote`）：EdgeSSH HTTP/WebSocket 服务异常、远端 SSH 会话/命令执行超时或输出上限、`ls`/`mkdir`/`mv`/`rm`/`rmdir` 等远端操作失败。
   - `5`（`transfer`）：`get`/`put` 的文件检查、覆盖冲突、权限应用、SFTP 传输错误或续传重试耗尽；传输命令中的服务端 API 错误仍为 `4`，认证错误仍为 `3`。
@@ -160,8 +161,8 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
 - 成功、错误、超时、SIGINT/SIGTERM 都会关闭本地 WebSocket，复用 Durable Object 原有的关闭清理释放 SSH TCP。SSH 命令结束也会主动关闭服务端会话。
 - `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
-- CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到 16 MiB；服务端另有 16 MiB 硬上限。超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出。
-- `exec --stdin` / `--stdin-file` 向远端标准输入最多发送 16 MiB，64 KiB 分块、最多 512 KiB 在途；服务端按帧限 64 KiB、队列限 1 MiB 并确认写入 SSH 后回报进度。超限、本地读取失败或输入中连接断开都会中止，不重试、不自动截断。输入不是交互式认证；需要密码或 MFA 输入时仍应使用 `connect`。
+- CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到最高 64 MiB；服务端硬上限同为 64 MiB（未指定时默认 16 MiB）。输出由 SSH 通道经 WebSocket 原始二进制帧透传，客户端每处理 512 KiB 返回确认后才补充 SSH 本地窗口；超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出，长任务或超长输出交给远端文件/`tmux`。
+- `exec --stdin` / `--stdin-file` 默认最多发送 16 MiB，可用 `--max-stdin` 调高到最高 64 MiB；64 KiB 分块、最多 512 KiB 在途，服务端按帧限 64 KiB、队列限 1 MiB 并确认写入 SSH 后回报进度。超限、本地读取失败或输入中连接断开都会中止，不重试、不自动截断。输入不是交互式认证；需要密码或 MFA 输入时仍应使用 `connect`。
 - 上传单文件最多 2 GiB，下载最多 64 MiB。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载到本地文件时成功后才原子落到目标路径，并按上述元数据规则设置权限，失败删除 `.part` 临时文件；`get <host> <remote> -` 直接向 stdout 流式写原始字节，不创建本地临时文件，同样受 64 MiB 上限和连接中断续传约束，但不接受 `--json`/`--force`。上传下载到本地文件默认拒绝覆盖，显式 `--force` 才允许覆盖普通文件；重定向到本地文件时的覆盖语义由本机 Shell 决定。
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒）。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限）不会重试。
 - `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
@@ -201,8 +202,8 @@ npx wrangler deploy --dry-run
 
 `test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 与 `exec_output`/`exec_result` 响应基础上扩展 `stdin`、二进制输入帧、`exec_eof`/`exec_input_ack`、`agent_sign`/`agent_sign_response` 认证控制消息与 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等），不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 基础上支持 `stdin`、`maxOutputBytes`、`maxStdinBytes`、`env`、二进制输入帧、`exec_eof`/`exec_input_ack`、`exec_output_ack`、`agent_sign`/`agent_sign_response` 认证控制消息与 SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等）；`exec` 输出是带首字节标签（1=stdout，2=stderr）的原始二进制帧与 `exec_result`，不再使用 base64 JSON，也不提供旧协议兼容层。不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
 
 ## 发布 npm 包
 
-`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.21.0`）。
+`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.22.0`）。

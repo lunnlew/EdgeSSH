@@ -25,11 +25,13 @@ export async function sshFixture(hostKey, directory, options = {}) {
     });
     client.on('ready', () => client.on('session', accept => {
       const session = accept();
+      const execEnv = {};
+      session.on('env', (acceptEnv, _reject, info) => { acceptEnv?.(); execEnv[info.key] = info.val; });
       session.on('exec', (acceptExec, _reject, info) => {
         const channel = acceptExec();
         const command = process.platform === 'win32'
-          ? spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', info.command], { detached: true })
-          : spawn('/bin/sh', ['-c', info.command], { detached: true });
+          ? spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', info.command], { detached: true, env: { ...process.env, ...execEnv } })
+          : spawn('/bin/sh', ['-c', info.command], { detached: true, env: { ...process.env, ...execEnv } });
         children.add(command);
         command.stdout.pipe(channel, { end: false }); command.stderr.pipe(channel.stderr, { end: false });
         channel.pipe(command.stdin); command.stdin.on('error', () => {});

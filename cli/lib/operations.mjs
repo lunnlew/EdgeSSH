@@ -210,6 +210,8 @@ export async function connect(client, host, options, mode, command, agentIdentit
       ...(wireJump ? { jump: wireJump } : {}),
     };
   }
+  const wantsExecInput = mode === 'exec' && (options.stdin === true || options['stdin-file'] !== undefined);
+  const execEnv = mode === 'exec' && options.env && Object.keys(options.env).length ? options.env : undefined;
   const ticket = await client.request('/api/session', { hostId: host.id });
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
   channel.send({
@@ -222,7 +224,12 @@ export async function connect(client, host, options, mode, command, agentIdentit
     ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
     ...(wireJump ? { jump: wireJump } : {}),
     ...(mode ? { mode } : {}), ...(command ? { command } : {}),
-    ...(mode === 'exec' && (options.stdin === true || options['stdin-file'] !== undefined) ? { stdin: true } : {}),
+    ...(wantsExecInput ? { stdin: true } : {}),
+    ...(mode === 'exec' ? {
+      maxOutputBytes: options['max-output'] ?? EXEC_DEFAULT_OUTPUT_BYTES,
+      ...(wantsExecInput ? { maxStdinBytes: options['max-stdin'] ?? EXEC_DEFAULT_STDIN_BYTES } : {}),
+      ...(execEnv ? { env: execEnv } : {}),
+    } : {}),
     timeoutMs: options.timeout * 1000,
   });
   const trust = async message => {
@@ -268,9 +275,17 @@ export async function connect(client, host, options, mode, command, agentIdentit
   });
   return channel;
 }
-const EXEC_STDIN_LIMIT = 16 * 1024 * 1024;
+export const EXEC_DEFAULT_OUTPUT_BYTES = 1024 * 1024;
+export const EXEC_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+export const EXEC_DEFAULT_STDIN_BYTES = 16 * 1024 * 1024;
+export const EXEC_MAX_STDIN_BYTES = 64 * 1024 * 1024;
 const EXEC_STDIN_CHUNK = 64 * 1024;
-const EXEC_STDIN_WINDOW = 512 * 1024;
+const EXEC_WINDOW = 512 * 1024;
+
+function formatByteLimit(bytes) {
+  const mib = bytes / (1024 * 1024);
+  return Number.isInteger(mib) ? `${mib} MiB` : `${bytes} bytes`;
+}
 
 function waitForReadable(stream, signal) {
   return new Promise((resolve, reject) => {
@@ -328,7 +343,7 @@ class ExecInputFlow {
     for (const wake of [...this.waiters]) wake();
   }
   async waitForWindow(signal) {
-    while (this.sent - this.acked >= EXEC_STDIN_WINDOW) {
+    while (this.sent - this.acked >= EXEC_WINDOW) {
       if (signal.aborted) throw signal.reason || new Error('Interrupted');
       await new Promise((resolve, reject) => {
         const abort = () => { cleanup(); reject(signal.reason || new Error('Interrupted')); };
@@ -352,6 +367,7 @@ async function sendExecInput(channel, options, flow, signal, stdin) {
     stream = createReadStream(options['stdin-file']);
     owned = true;
   }
+  const limit = options['max-stdin'] ?? EXEC_DEFAULT_STDIN_BYTES;
   let total = 0;
   try {
     for await (const raw of readInputStream(stream, signal)) {
@@ -360,8 +376,8 @@ async function sendExecInput(channel, options, flow, signal, stdin) {
       let offset = 0;
       while (offset < data.length) {
         if (signal.aborted) return;
-        const remaining = EXEC_STDIN_LIMIT - total;
-        if (remaining <= 0) throw usageError('Standard input exceeds 16 MiB limit');
+        const remaining = limit - total;
+        if (remaining <= 0) throw usageError(`Standard input exceeds ${formatByteLimit(limit)} limit`);
         const end = Math.min(data.length, offset + Math.min(EXEC_STDIN_CHUNK, remaining));
         const chunk = data.subarray(offset, end);
         await flow.waitForWindow(signal);
@@ -387,7 +403,9 @@ export async function execute(channel, options, io = {}) {
   const stdin = io.stdin ?? process.stdin;
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
+  const maxOutput = options['max-output'] ?? EXEC_DEFAULT_OUTPUT_BYTES;
   let size = 0;
+  let acknowledged = 0;
   const stdoutChunks = [], stderrChunks = [];
   const wantsInput = options.stdin === true || options['stdin-file'] !== undefined;
   const flow = wantsInput ? new ExecInputFlow() : null;
@@ -405,16 +423,26 @@ export async function execute(channel, options, io = {}) {
   let result;
   try {
     result = await channel.until('exec_result', async message => {
-      if (message.type === 'exec_input_ack') { flow?.acknowledge(message.bytes); return; }
-      if (message.type !== 'exec_output') return;
-      const bytes = Buffer.from(message.data, 'base64');
-      size += bytes.length;
-      if (size > options['max-output']) throw cliError('remote', 'Command output limit exceeded; narrow the command or increase --max-output');
-      if (options.json) (message.stream === 'stderr' ? stderrChunks : stdoutChunks).push(bytes);
-      else {
-        const target = message.stream === 'stderr' ? stderr : stdout;
-        if (!target.write(bytes)) await once(target, 'drain');
+      if (Buffer.isBuffer(message)) {
+        if (message.length < 1 || (message[0] !== 1 && message[0] !== 2)) throw cliError('remote', 'Invalid exec output frame');
+        const bytes = message.subarray(1);
+        if (!bytes.length) return;
+        if (size + bytes.length > maxOutput) throw cliError('remote', 'Command output limit exceeded; narrow the command or increase --max-output');
+        size += bytes.length;
+        if (options.json) (message[0] === 2 ? stderrChunks : stdoutChunks).push(bytes);
+        else {
+          const target = message[0] === 2 ? stderr : stdout;
+          if (!target.write(bytes)) await once(target, 'drain');
+        }
+        if (size - acknowledged >= EXEC_WINDOW) {
+          channel.send({ type: 'exec_output_ack', bytes: size });
+          acknowledged = size;
+        }
+        return;
       }
+      if (message.type === 'exec_input_ack') { flow?.acknowledge(message.bytes); return; }
+      // 0.22.0 起输出固定为带首字节标签的二进制帧；拒绝与旧服务端静默混配。
+      if (message.type === 'exec_output') throw cliError('remote', 'Legacy exec output protocol is not supported; update the server and CLI together');
     });
     finished = true;
   } finally {

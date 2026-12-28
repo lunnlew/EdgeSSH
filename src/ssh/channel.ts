@@ -5,6 +5,7 @@ import {
   buildClosePayload,
   buildDirectTCPIPPayload,
   buildEofPayload,
+  buildEnvRequestPayload,
   buildExecRequestPayload,
   buildPtyRequestPayload,
   buildRequestFailurePayload,
@@ -110,6 +111,10 @@ export class SSHChannel {
 
   buildExecRequest(command: string): Uint8Array {
     return buildExecRequestPayload(this.getRemoteChannelID(), command);
+  }
+
+  buildEnvRequest(name: string, value: string): Uint8Array {
+    return buildEnvRequestPayload(this.getRemoteChannelID(), name, value);
   }
 
   buildSubsystemRequest(subsystem: string): Uint8Array {
@@ -235,6 +240,15 @@ export class SSHChannel {
     this.consumedSinceWindowAdjust = 0;
     this.localWindowSize += amount;
     return amount;
+  }
+
+  takeAcknowledgedWindowAdjustment(bytes: number): number {
+    if (!Number.isInteger(bytes) || bytes < 1 || bytes > this.consumedSinceWindowAdjust) {
+      throw new Error('Invalid channel window acknowledgement');
+    }
+    this.consumedSinceWindowAdjust -= bytes;
+    this.localWindowSize += bytes;
+    return bytes;
   }
 
   private consumeLocalWindow(bytes: number): void {

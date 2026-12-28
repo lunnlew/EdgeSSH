@@ -146,7 +146,15 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
                 const ws = {
                   readyState: WebSocket.OPEN,
                   send(raw) {
-                    const message = JSON.parse(raw);
+                    let message;
+                    if (typeof raw === 'string') message = JSON.parse(raw);
+                    else {
+                      let binary = '';
+                      for (let offset = 1; offset < raw.length; offset += 0x8000) {
+                        binary += String.fromCharCode(...raw.subarray(offset, offset + 0x8000));
+                      }
+                      message = { type: 'exec_output', stream: raw[0] === 2 ? 'stderr' : 'stdout', data: btoa(binary) };
+                    }
                     messages.push(message);
                     if (message.type === 'host_key' && !message.trusted) {
                       queueMicrotask(() => session.handleClientMessage(JSON.stringify({ type: 'host_key_decision', fingerprint: message.fingerprint, accept: false })));
@@ -219,7 +227,9 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       const ws = {
         readyState: WebSocket.OPEN,
         send(value) {
-          const message = JSON.parse(value);
+          const message = typeof value === 'string'
+            ? JSON.parse(value)
+            : { type: 'exec_output', stream: value[0] === 2 ? 'stderr' : 'stdout', data: Buffer.from(value.subarray(1)).toString('base64') };
           messages.push(message);
           if (message.type === 'host_key' && !message.trusted) {
             // Match the CLI policy: an unexpected host key is never auto-accepted.

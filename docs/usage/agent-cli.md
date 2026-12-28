@@ -83,13 +83,14 @@ CLI 复用网页保存的 `host.jump` 与 Mesh 配置，无需额外参数：
 ```sh
 edgessh exec HOST_ID --json -- 'uname -a; df -h'
 edgessh exec HOST_ID --json --timeout 120 --max-output 2097152 -- 'tail -n 200 /var/log/app.log'
+edgessh exec HOST_ID --json --env LANG=C.UTF-8 -- 'printenv LANG'
 printf 'hello\n' | edgessh exec HOST_ID --json --stdin -- 'cat'
 edgessh exec HOST_ID --json --stdin-file ./input.tar -- 'tar -tzf -'
 ```
 
-`--` 后是**一个完整命令参数**，按远端用户默认 Shell 解释，不在本地执行。每次 `exec` 都是新的 SSH 连接，不保留上次的 `cd`、变量或 Shell 状态。依赖同一上下文的步骤放进同一个命令，例如 `cd /opt/app && ./check.sh`。
+`--` 后是**一个完整命令参数**，按远端用户默认 Shell 解释，不在本地执行。命令可包含换行，UTF-8 编码后最多 4096 字节且不接受 NUL；较长或多行脚本也可先通过 `put` 上传再执行脚本文件。每次 `exec` 都是新的 SSH 连接，不保留上次的 `cd`、变量或 Shell 状态。依赖同一上下文的步骤放进同一个命令，例如 `cd /opt/app && ./check.sh`。`--env KEY=VALUE` 可重复指定 SSH `env` 请求（最多 32 项、单值 4096 字节、合计 8192 字节），是否传入远端进程由 sshd 的 `AcceptEnv` 等策略决定，不要在命令行里放置长期秘密。
 
-`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要输入数据时显式使用 `--stdin`（读取本机标准输入，可接管道）或 `--stdin-file <file>`。数据按 64 KiB 分块二进制透传，最多 16 MiB，最多 512 KiB 在途；本地 EOF 后发送远端 EOF。`--stdin` 和 `--stdin-file` 互斥且只用于 `exec`；远端命令提前退出会停止读取本地输入。它仍不是交互式终端，不适用于输入密码、确认或 TTY 交互程序；`--json` 的 stdout/stderr 是 UTF-8 文本字段，处理二进制输出时不要用 `--json`。命令必须为单行，UTF-8 编码后最多 4096 字节，不接受 NUL、回车或换行；多行或较长的脚本先通过 `put` 上传，再执行脚本文件。服务器要求 keyboard-interactive / MFA 交互验证时，`exec` / SFTP 会明确失败，不会等待输入；请让用户在真实终端运行交互式 `edgessh connect HOST_ID`（`Ctrl+]` 退出）或在网页终端完成验证。
+`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要输入数据时显式使用 `--stdin`（读取本机标准输入，可接管道）或 `--stdin-file <file>`。数据按 64 KiB 分块二进制透传，默认最多 16 MiB，可用 `--max-stdin` 调高到 64 MiB，最多 512 KiB 在途；本地 EOF 后发送远端 EOF。`--stdin` 和 `--stdin-file` 互斥且只用于 `exec`；远端命令提前退出会停止读取本地输入。输出默认最多 1 MiB，可用 `--max-output` 调高到 64 MiB；输出通过带流标签的原始二进制帧经 WebSocket 透传，客户端每处理 512 KiB 确认后服务端才补充 SSH 本地窗口；超限会报错断开。它仍不是交互式终端，不适用于输入密码、确认或 TTY 交互程序；`--json` 的 stdout/stderr 是 UTF-8 文本字段，处理二进制输出时不要用 `--json`。服务器要求 keyboard-interactive / MFA 交互验证时，`exec` / SFTP 会明确失败，不会等待输入；请让用户在真实终端运行交互式 `edgessh connect HOST_ID`（`Ctrl+]` 退出）或在网页终端完成验证。
 
 ```json
 {"stdout":"Linux\n","stderr":"","exitCode":0,"signal":null}
@@ -102,7 +103,7 @@ CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`�
 ```
 
 - CLI 进程退出码跟随远端命令（0..255）；缺失 SSH 退出码或收到远端信号时返回 255。远程命令非零退出仍输出完整结果对象，不写 `edgessh:` 错误行。
-- CLI 自身失败按类别返回固定退出码并只写 stderr：`2`（`usage`，参数/本地输入错误，含本地 stdin 文件读取失败、stdin 超过 16 MiB）、`3`（`auth`，登录/令牌失效、主机指纹未知或变化、SSH 认证失败、非交互 MFA、agent 选择/签名失败）、`4`（`remote`，服务/远端会话/`exec` 超时或输出上限/远端文件操作失败）、`5`（`transfer`，`get`/`put` 的文件检查、覆盖冲突、权限、SFTP 传输或重试耗尽）。`--json` 时 stderr 为 `{"error":"...","kind":"usage|auth|remote|transfer"}`。
+- CLI 自身失败按类别返回固定退出码并只写 stderr：`2`（`usage`，参数/本地输入错误，含本地 stdin 文件读取失败、stdin 超过 `--max-stdin` 或默认 16 MiB）、`3`（`auth`，登录/令牌失效、主机指纹未知或变化、SSH 认证失败、非交互 MFA、agent 选择/签名失败）、`4`（`remote`，服务/远端会话/`exec` 超时或输出上限/远端文件操作失败）、`5`（`transfer`，`get`/`put` 的文件检查、覆盖冲突、权限、SFTP 传输或重试耗尽）。`--json` 时 stderr 为 `{"error":"...","kind":"usage|auth|remote|transfer"}`。
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
 - 除 `login` 与交互式 `connect` 外，非交互命令不会提示读取终端输入；SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
@@ -241,9 +242,10 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | --- | --- |
 | 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
 | 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
-| 命令长度 | 单行且 UTF-8 最多 4096 字节；较长或多行脚本先上传再执行 |
-| 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 最多 16 MiB，64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
-| 命令输出 | 默认 1 MiB；`--max-output` 最多 16 MiB，超限报错而非成功截断 |
+| 命令长度 | 可包含换行，UTF-8 最多 4096 字节且不含 NUL；较长脚本可先上传再执行 |
+| 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
+| 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
+| 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
 | 文件大小 | 上传单文件最多 2 GiB，下载单文件最多 64 MiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放 |

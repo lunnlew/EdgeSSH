@@ -54,7 +54,11 @@ test('single-hop ProxyJump: headless jump SSH carries target SSH over direct-tcp
   const messages = [];
   const ws = {
     readyState: WebSocket.OPEN,
-    send(value) { messages.push(typeof value === 'string' ? JSON.parse(value) : value); },
+    send(value) {
+      messages.push(typeof value === 'string'
+        ? JSON.parse(value)
+        : { type: 'exec_output', stream: value[0] === 2 ? 'stderr' : 'stdout', data: Buffer.from(value.subarray(1)).toString('base64') });
+    },
     close() { this.readyState = WebSocket.CLOSED; },
   };
   const jumpEvents = [];
@@ -131,7 +135,11 @@ test('multi-hop ProxyJump: two jump SSH sessions chain direct-tcpip channels to 
   const messages = [];
   const ws = {
     readyState: WebSocket.OPEN,
-    send(value) { messages.push(typeof value === 'string' ? JSON.parse(value) : value); },
+    send(value) {
+      messages.push(typeof value === 'string'
+        ? JSON.parse(value)
+        : { type: 'exec_output', stream: value[0] === 2 ? 'stderr' : 'stdout', data: Buffer.from(value.subarray(1)).toString('base64') });
+    },
     close() { this.readyState = WebSocket.CLOSED; },
   };
   const outerEvents = [];

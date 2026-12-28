@@ -69,11 +69,15 @@ export class ChannelMessageDispatcher {
     const channel = this.host.channels.get(channelID);
     if (!channel) throw new Error('SSH channel message has an unknown recipient');
     const isShell = channel === this.host.shellChannel;
+    const isExecShell = isShell && this.host.config.mode === 'exec';
     if (type === SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
       channel.handleOpenConfirmation(payload);
       if (isShell) {
         if (this.host.state() !== 'pty') throw new Error('Unexpected shell channel open confirmation');
-        if (this.host.config.mode === 'exec') {
+        if (isExecShell) {
+          for (const [name, value] of Object.entries(this.host.config.env ?? {})) {
+            await this.host.client.sendEncrypted(channel.buildEnvRequest(name, value));
+          }
           this.host.setPendingChannelRequest('exec');
           await this.host.client.sendEncrypted(channel.buildExecRequest(this.host.config.command!));
         } else {
@@ -138,7 +142,7 @@ export class ChannelMessageDispatcher {
       const output = channel.handleChannelData(payload);
       if (isShell) {
         if (this.host.state() === 'shell') this.host.markReady();
-        if (this.host.config.mode === 'exec') this.host.sendExecOutput(output, false);
+        if (isExecShell) this.host.sendExecOutput(output, false);
         else this.host.sendRaw(output);
       } else if (this.host.systemProbe.handleData(channel, output)) {
         // handled by system probe controller
@@ -147,14 +151,15 @@ export class ChannelMessageDispatcher {
       } else if (this.host.process.handleData(channel, channelID, output)) {
         // handled by process controller
       }
-      await this.host.adjustLocalWindow(channel);
+      // exec 输出由客户端确认后再补充 SSH 本地窗口，避免 WebSocket/下游阻塞时无界缓存。
+      if (!isExecShell) await this.host.adjustLocalWindow(channel);
       return;
     }
     if (type === SSH_MSG_CHANNEL_EXTENDED_DATA) {
       const output = channel.handleExtendedData(payload);
       if (isShell) {
         if (this.host.state() === 'shell') this.host.markReady();
-        if (this.host.config.mode === 'exec') this.host.sendExecOutput(output, true);
+        if (isExecShell) this.host.sendExecOutput(output, true);
         else this.host.sendRaw(output);
       } else if (this.host.systemProbe.matches(channel)) {
         // 探测命令的 stderr 只代表该功能不可用，不应影响已经建立的终端会话。
@@ -163,10 +168,10 @@ export class ChannelMessageDispatcher {
       } else if (this.host.process.handleExtendedData(channel, channelID, output)) {
         // handled by process controller
       }
-      await this.host.adjustLocalWindow(channel);
+      if (!isExecShell) await this.host.adjustLocalWindow(channel);
       return;
     }
-    if (type === SSH_MSG_CHANNEL_REQUEST && isShell && this.host.config.mode === 'exec') {
+    if (type === SSH_MSG_CHANNEL_REQUEST && isExecShell) {
       const request = readSSHString(payload, 5);
       const offset = request.next;
       if (offset >= payload.length || payload[offset] > 1) throw new Error('Malformed channel request');

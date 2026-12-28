@@ -127,6 +127,42 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       const wrong = await cli('ls', 'fixture', '--stdin');
       assert.equal(wrong.code, 2); assert.match(wrong.stderr, /^edgessh: \[usage\] /); assert.match(wrong.stderr, /only valid with exec/);
     });
+    await t.test('exec supports env, multiline commands, and configurable bounded limits', async () => {
+      let result = await cli('exec', 'fixture', '--json', '--env', 'EDGESSH_TEST_A=hello world', '--env', 'EDGESSH_TEST_EMPTY=', '--', 'printf "%s|%s" "$EDGESSH_TEST_A" "$EDGESSH_TEST_EMPTY"');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stdout, 'hello world|');
+      result = await cli('exec', 'fixture', '--json', '--', 'printf one\nprintf two');
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).stdout, 'onetwo');
+      for (const args of [
+        ['exec', 'fixture', '--env', '1BAD=x', '--', 'true'],
+        ['exec', 'fixture', '--env', 'NO_EQUALS', '--', 'true'],
+        ['exec', 'fixture', '--max-output', '67108865', '--', 'true'],
+        ['exec', 'fixture', '--max-stdin', '1024', '--', 'true'],
+        ['ls', 'fixture', '--env', 'A=1'],
+      ]) {
+        const invalid = await cli(...args);
+        assert.equal(invalid.code, 2, invalid.stderr);
+        assert.match(invalid.stderr, /^edgessh: \[usage\] /);
+      }
+      const limited = await runCli(['exec', 'fixture', '--stdin', '--max-stdin', '10', '--', 'wc -c'], Buffer.alloc(11));
+      assert.equal(limited.code, 2, limited.stderr);
+      assert.match(limited.stderr, /Standard input exceeds 10 bytes limit/);
+    });
+    await t.test('exec streams configured stdin and output beyond 16 MiB', async () => {
+      const outputLimit = 18_000_000;
+      const output = await cli('exec', 'fixture', '--max-output', String(outputLimit), '--', 'head -c 16777217 /dev/zero');
+      assert.equal(output.code, 0, output.stderr);
+      assert.equal(output.stdoutBytes.length, 16 * 1024 * 1024 + 1);
+      assert.equal(output.stdoutBytes[0], 0);
+      assert.equal(output.stdoutBytes.at(-1), 0);
+      assert.equal(output.stderr, '');
+      const data = Buffer.alloc(17 * 1024 * 1024 + 3, 0x5a);
+      const expected = createHash('sha256').update(data).digest('hex');
+      const input = await runCli(['exec', 'fixture', '--json', '--stdin', '--max-stdin', String(outputLimit), '--', 'sha256sum'], data);
+      assert.equal(input.code, 0, input.stderr);
+      assert.equal(JSON.parse(input.stdout).stdout.trim().split(/\s+/)[0], expected);
+    });
     await t.test('get writes raw bytes to stdout without local files or JSON output', async () => {
       const remote = join(directory, 'stdout-source.bin');
       const content = Buffer.alloc(256 * 1024 + 7);

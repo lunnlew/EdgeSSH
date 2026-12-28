@@ -106,7 +106,9 @@ https://ssh.example.com/api/auth/me
 
 - 运行 `printf 'hello\n' | edgessh exec HOST_ID --json --stdin -- 'cat'`，确认返回 `stdout:"hello\n"` 且退出码为 0；不传 `--stdin` 时默认是空 stdin（立即 EOF）。
 - 准备一个二进制测试文件，使用 `edgessh exec HOST_ID --json --stdin-file ./input.bin -- 'sha256sum'`，确认远端哈希与本地一致；`--stdin` 与 `--stdin-file` 同时使用或用于非 `exec` 命令时应报错。
-- 远端命令提前退出（如 `head -c 4`）时不应卡住读取本地输入；超过 16 MiB 的输入应明确失败而不是截断后成功。
+- 远端命令提前退出（如 `head -c 4`）时不应卡住读取本地输入；超过默认 16 MiB 的输入应明确失败而不是截断后成功；传入 `--max-stdin 18000000` 时 17 MiB 输入应成功，超过配置值或 64 MiB 硬上限应失败。
+- 使用 `--env FOO=bar --env EMPTY=` 验证多行命令 `printf one\nprintf two`，确认输出为 `onetwo`；远端 sshd 未放行对应变量时变量为空属于服务器策略，不应导致协议错误。
+- 用 `--max-output 18000000` 执行输出超过 16 MiB 的命令（如 `head -c 16777217 /dev/zero`），确认输出完整、退出码 0 且内存不随输出体积增长；超过 `--max-output` 或 64 MiB 硬上限时应报错并以 `remote` 类别退出。
 
 ## 11. CLI 错误分类与输出
 

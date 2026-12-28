@@ -1,6 +1,10 @@
 import { isInternalTarget, isMeshAddress } from './backend/security.ts';
 import type { KeyboardInteractiveChallenge } from './ssh/auth-password.ts';
 import { parseHostCaKey } from './ssh/host-certificate.ts';
+import {
+  DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, isValidExecEnvName, MAX_EXEC_COMMAND_BYTES, MAX_EXEC_ENV_BYTES,
+  MAX_EXEC_ENV_ENTRIES, MAX_EXEC_ENV_VALUE_BYTES, MAX_EXEC_OUTPUT_BYTES, MAX_EXEC_STDIN_BYTES,
+} from './exec-limits.ts';
 
 export interface SSHPacket {
   length: number;
@@ -51,6 +55,9 @@ export interface SSHConnectionConfig {
   mode?: 'forward' | 'exec' | 'sftp';
   command?: string;
   stdin?: boolean;
+  maxOutputBytes?: number;
+  maxStdinBytes?: number;
+  env?: Record<string, string>;
   timeoutMs?: number;
   jump?: JumpConnectionConfig;
 }
@@ -198,6 +205,34 @@ function parseJumpConfig(value: unknown, depth = 0): JumpConnectionConfig {
   };
 }
 
+const execEncoder = new TextEncoder();
+
+function parseExecEnv(value: unknown, mode: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  if (mode !== 'exec') throw new Error('Exec environment is only valid in exec mode');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid exec environment');
+  const entries = Object.entries(value);
+  if (entries.length > MAX_EXEC_ENV_ENTRIES) throw new Error('Too many exec environment entries');
+  const env: Record<string, string> = {};
+  let totalBytes = 0;
+  for (const [name, entryValue] of entries) {
+    if (!isValidExecEnvName(name)) throw new Error('Invalid exec environment variable name');
+    if (typeof entryValue !== 'string' || entryValue.includes('\0')) throw new Error('Invalid exec environment value');
+    const valueBytes = execEncoder.encode(entryValue).length;
+    if (valueBytes > MAX_EXEC_ENV_VALUE_BYTES) throw new Error('Exec environment value exceeds limit');
+    totalBytes += execEncoder.encode(name).length + valueBytes;
+    if (totalBytes > MAX_EXEC_ENV_BYTES) throw new Error('Exec environment exceeds limit');
+    env[name] = entryValue;
+  }
+  return entries.length ? env : undefined;
+}
+
+function parseExecLimit(value: unknown, max: number, label: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > max) throw new Error(`Invalid ${label}`);
+  return value;
+}
+
 export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid connect message');
   const raw = value as Record<string, unknown>;
@@ -206,11 +241,16 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey' && raw.authMethod !== 'agent') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'stdin', 'timeoutMs', 'jump']);
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'stdin', 'maxOutputBytes', 'maxStdinBytes', 'env', 'timeoutMs', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
-  if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.length > 32 * 1024 || raw.command.includes('\0') : raw.command !== undefined) throw new Error('Invalid exec command');
+  if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.includes('\0') || execEncoder.encode(raw.command).length > MAX_EXEC_COMMAND_BYTES : raw.command !== undefined) throw new Error('Invalid exec command');
   if (raw.stdin !== undefined && (typeof raw.stdin !== 'boolean' || raw.mode !== 'exec')) throw new Error('Invalid exec stdin setting');
+  if (raw.maxOutputBytes !== undefined && raw.mode !== 'exec') throw new Error('Invalid exec output limit');
+  if (raw.maxStdinBytes !== undefined && (raw.mode !== 'exec' || raw.stdin !== true)) throw new Error('Invalid exec stdin limit');
+  const maxOutputBytes = parseExecLimit(raw.maxOutputBytes, MAX_EXEC_OUTPUT_BYTES, 'exec output limit');
+  const maxStdinBytes = parseExecLimit(raw.maxStdinBytes, MAX_EXEC_STDIN_BYTES, 'exec stdin limit');
+  const execEnv = parseExecEnv(raw.env, raw.mode);
   const maxTimeoutMs = raw.mode === 'sftp' ? 86_400_000 : 600_000;
   if (raw.timeoutMs !== undefined && (typeof raw.timeoutMs !== 'number' || !Number.isInteger(raw.timeoutMs) || raw.timeoutMs < 1000 || raw.timeoutMs > maxTimeoutMs)) throw new Error('Invalid session timeout');
   const size = normalizeTerminalSize(raw.cols ?? 120, raw.rows ?? 40);
@@ -282,6 +322,11 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     ...(raw.mode ? { mode: raw.mode as SSHConnectionConfig['mode'] } : {}),
     ...(raw.mode === 'exec' ? { command: raw.command as string } : {}),
     ...(raw.mode === 'exec' && raw.stdin === true ? { stdin: true } : {}),
+    ...(raw.mode === 'exec' ? {
+      maxOutputBytes: maxOutputBytes ?? DEFAULT_EXEC_OUTPUT_BYTES,
+      ...(raw.stdin === true ? { maxStdinBytes: maxStdinBytes ?? DEFAULT_EXEC_STDIN_BYTES } : {}),
+      ...(execEnv ? { env: execEnv } : {}),
+    } : {}),
     ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp'
       ? { timeoutMs: (raw.timeoutMs as number | undefined) ?? (raw.mode === 'exec' ? 60_000 : 600_000) } : {}),
     ...(jump ? { jump } : {}),

@@ -1,11 +1,12 @@
 import type { ChannelDataChunk, SSHChannel } from '../ssh/channel';
+import { formatExecByteLimit } from '../exec-limits';
 
 const MAX_QUEUED_INPUT = 1024 * 1024;
-const MAX_EXEC_STDIN_BYTES = 16 * 1024 * 1024;
 
 export interface TerminalInputHost {
   isReady(): boolean;
   isExecStdin(): boolean;
+  execStdinLimitBytes(): number;
   shellChannel(): SSHChannel;
   sendChannelData(channel: SSHChannel, chunk: ChannelDataChunk): Promise<void>;
   sendEncrypted(payload: Uint8Array): Promise<void>;
@@ -28,7 +29,10 @@ export class TerminalInputQueue {
   acceptExecBinary(data: Uint8Array): void {
     if (this.execInputEofRequested || this.execInputEofSent) throw new Error('Exec input is already closed');
     if (data.byteLength > 64 * 1024) throw new Error('Binary exec input exceeds 64 KiB');
-    if (this.execInputBytes + data.byteLength > MAX_EXEC_STDIN_BYTES) throw new Error('Exec input exceeds 16 MiB');
+    const limit = this.host.execStdinLimitBytes();
+    if (this.execInputBytes + data.byteLength > limit) {
+      throw new Error(`Exec input limit exceeded (${formatExecByteLimit(limit)})`);
+    }
     this.execInputBytes += data.byteLength;
     this.queueInput(data);
   }

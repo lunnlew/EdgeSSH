@@ -161,6 +161,21 @@ test('ProxyJump host fetches jump credentials, confirms both host keys and pins 
   });
 });
 
+test('connect sends exec limits, env, and stdin opt-in only for exec', async () => {
+  await fixture(async ({ origin, seen }) => {
+    const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
+    const host = (await client.request('/api/hosts')).hosts[0];
+    const channel = await connect(client, host, {
+      timeout: 10, 'accept-new': true, 'max-output': 5_000_000, stdin: true, 'max-stdin': 6_000_000, env: { LANG: 'C.UTF-8' },
+    }, 'exec', 'cat');
+    try {
+      assert.equal(seen.connect.stdin, true);
+      assert.equal(seen.connect.maxOutputBytes, 5_000_000);
+      assert.equal(seen.connect.maxStdinBytes, 6_000_000);
+      assert.deepEqual(seen.connect.env, { LANG: 'C.UTF-8' });
+    } finally { channel.close(); client.close(); }
+  });
+});
 test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins each hop', async () => {
   await fixture(async ({ origin, seen, configPath }) => {
     const client = new Client(origin, 'cli.jwt.token', new AbortController().signal, 'bearer');
