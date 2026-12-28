@@ -16,6 +16,7 @@ import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
 import { clientAddress, issueSessionTicket } from './backend/session-ticket';
 import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
+import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-limit';
 
 export { SSHSessionDO };
 
@@ -151,10 +152,26 @@ export default {
       if (url.pathname === '/api/health' && request.method === 'GET') {
         return corsResponse(secureResponse(Response.json({ status: 'ok', runtime: 'cloudflare-workers', ssh: true, authProvider: authProvider(env) }, { headers: { 'Cache-Control': 'no-store' } })));
       }
+      const clientIp = clientAddress(request);
+      const protectedLimit = protectedRateLimit(request.method, url.pathname);
+      // 限流发生在鉴权、解密与 Durable Object 调用之前，避免被刷请求消耗昂贵资源。
+      const authRule = authRateLimitRule(request.method, url.pathname);
+      if (authRule) {
+        const limited = await guardRateLimit(env, [{ rule: authRule, dimension: 'ip', value: clientIp }]);
+        if (limited) return limited;
+      }
+      if (protectedLimit?.dimensions.includes('ip')) {
+        const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'ip', value: clientIp }], { cors: isApiRequest });
+        if (limited) return limited;
+      }
       const authentication = await authRoute(request, env);
       if (authentication) return secureResponse(authentication);
       const account = isApiRequest || isForwardRequest ? await currentAccount(request, env) : null;
       if ((isApiRequest || isForwardRequest) && !account) return jsonError('请先登录。', 401);
+      if (protectedLimit?.dimensions.includes('account') && account) {
+        const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'account', value: account.id }], { cors: isApiRequest });
+        if (limited) return limited;
+      }
       // 转发返回目标网站自己的 CSP，不套主应用 CSP；此路径仍必须先通过管理员认证。
       if (isForwardRequest) return await trustedForwardRoute(request, env, account!.id);
       if (url.pathname === '/api/auth/me' && request.method === 'GET') return json({ account, provider: authProvider(env) });
