@@ -15,7 +15,11 @@
     "docs:preview": "vitepress preview docs",
     "test:docs": "npm run docs:build && node --test tests/docs-seo.test.mjs",
     "typecheck": "tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.frontend.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
+    "lint": "biome lint",
+    "lint:fix": "biome lint --write",
     "test": "node --test --experimental-strip-types --experimental-sqlite tests/*.test.ts",
+    "test:coverage": "node scripts/test-coverage.mjs",
+    "build:web:check": "npm run build:web && node scripts/check-bundle-budget.mjs",
     "test:browser": "playwright test",
     "showcase": "node scripts/generate-showcase.mjs",
     "check": "npm run typecheck && npm run test && wrangler deploy --dry-run --outdir .wrangler/build",
@@ -59,6 +63,7 @@
     "simple-icons": "^15.22.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@cloudflare/workers-types": "^5.20261001.1",
     "@playwright/test": "^1.63.0",
     "@types/node": "^22.20.4",
