@@ -112,6 +112,7 @@ export default defineConfig({
         items: [
           { text: '本地开发', link: '/development/local' },
           { text: '模块边界与协议约定', link: '/development/architecture' },
+          { text: '加密 CPU 实测与优化', link: '/development/crypto-cpu' },
           { text: '贡献指南', link: '/development/contributing' },
           { text: '文档站部署', link: '/development/docs-site' },
         ],

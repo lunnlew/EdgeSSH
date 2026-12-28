@@ -10,7 +10,7 @@
  * 这里只负责把 ASN.1 DER 解成原始密钥分量；导入 WebCrypto、推导公钥和拼装
  * SSH 公钥 blob 都在 auth.ts 中完成，以便和 OpenSSH 新格式共用同一套校验。
  */
-import { aes } from './aes.ts';
+import { aesCbcDecryptPkcs7 } from './aes-webcrypto.ts';
 import { toBufferSource } from './utils.ts';
 import {
   parseSequence, readBitString, readDERChildren, readDERElement, readIntegerBytes, readIntegerNumber,
@@ -293,11 +293,11 @@ async function decryptPKCS8(data: Uint8Array, passphrase?: string): Promise<Uint
     passwordKey,
     cipherKeyBytes * 8,
   ));
-  const plain = new Uint8Array(new aes.ModeOfOperation.cbc(derived, iv).decrypt(ciphertext));
-  const pad = plain[plain.length - 1];
-  if (pad < 1 || pad > 16 || pad > plain.length) throw new Error('Incorrect private key passphrase');
-  for (let offset = plain.length - pad; offset < plain.length; offset++) {
-    if (plain[offset] !== pad) throw new Error('Incorrect private key passphrase');
+  // PBES2 的 AES-CBC 使用标准 PKCS#7 填充，交给 WebCrypto 解密并校验/剥离填充；
+  // 口令错误时填充校验会失败，统一映射为明确的口令错误。
+  try {
+    return await aesCbcDecryptPkcs7(derived, iv, ciphertext);
+  } catch {
+    throw new Error('Incorrect private key passphrase');
   }
-  return plain.slice(0, plain.length - pad);
 }
