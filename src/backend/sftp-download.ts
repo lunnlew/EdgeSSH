@@ -1,6 +1,6 @@
 import { SFTP_OPEN_FLAGS, getSFTPFileKind, type SFTPAttrs, type SFTPClient } from '../ssh/sftp';
 import { DOWNLOAD_TIMEOUT_MESSAGE, SFTPConflictError } from './sftp-errors';
-import { MAX_DOWNLOAD_DURATION_MS, MAX_DOWNLOAD_SIZE } from './sftp-limits';
+import { MAX_DOWNLOAD_DURATION_MS, MAX_DOWNLOAD_SIZE, MAX_QUEUED_DOWNLOADS } from './sftp-limits';
 import { createDownloadStream, readFileChunks, readRemoteFile, scanFolderZip } from './sftp-download-read';
 import { assertTextFileSize, TextFileDecoder } from './text-file';
 import type { DownloadState, SendBinary, SendJSON } from './sftp-types';
@@ -13,6 +13,22 @@ export interface DownloadStreamResult {
   mtime: number | null;
 }
 
+interface QueuedDownload {
+  state: DownloadState;
+  resolve: (state: DownloadState) => void;
+  reject: (error: Error) => void;
+  announcedPosition?: number;
+  announcedLength?: number;
+}
+
+/** 任务在等待队列中被取消；取消消息已在 cancelDownload 中发送，操作流程不再重复报错。 */
+class DownloadQueueCancelledError extends Error {
+  constructor() {
+    super('Download cancelled');
+    this.name = 'DownloadQueueCancelledError';
+  }
+}
+
 export interface SftpDownloadHost {
   client(): SFTPClient;
   sendJSON: SendJSON;
@@ -23,18 +39,28 @@ export interface SftpDownloadHost {
   reportError(operation: string, error: unknown, requestId?: string): void;
 }
 
-/** SFTP 下载状态机：二进制 CLI 下载、浏览器 HTTP 流、在线文本读取与取消。 */
+/** SFTP 下载状态机：有界排队、单活跃下载、二进制 CLI 下载、浏览器 HTTP 流、在线文本读取与取消。 */
 export class SftpDownloadManager {
   private active: DownloadState | null = null;
   private activeTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly queue: QueuedDownload[] = [];
+  private maxQueued: number;
 
   constructor(
     private readonly host: SftpDownloadHost,
     private readonly maxDurationMs = MAX_DOWNLOAD_DURATION_MS,
-  ) {}
+    maxQueued = MAX_QUEUED_DOWNLOADS,
+  ) {
+    this.maxQueued = Number.isFinite(maxQueued) ? Math.max(0, Math.floor(maxQueued)) : MAX_QUEUED_DOWNLOADS;
+  }
 
   get current(): DownloadState | null {
     return this.active;
+  }
+
+  /** 等待队列中的任务数（不含活跃任务）。 */
+  get queuedCount(): number {
+    return this.queue.length;
   }
 
   async download(
@@ -55,7 +81,7 @@ export class SftpDownloadManager {
       if (expectedSize !== undefined && expectedSize !== null && expectedSize > MAX_DOWNLOAD_SIZE) {
         throw new Error('File exceeds the 2 GiB download limit');
       }
-      download = this.beginDownload(requestId);
+      download = await this.beginDownload(requestId);
       const attrs = await client.stat(path);
       this.assertDownloadActive(download);
       const kind = getSFTPFileKind(attrs);
@@ -93,7 +119,8 @@ export class SftpDownloadManager {
       this.host.sendJSON({ type: 'sftp_download_done', requestId, filename, size: offset });
     } catch (error) {
       const active = download;
-      if (active?.timedOut) this.host.reportError('download', new Error(DOWNLOAD_TIMEOUT_MESSAGE), requestId);
+      if (error instanceof DownloadQueueCancelledError) { /* 取消消息已在 cancelDownload 发送 */ }
+      else if (active?.timedOut) this.host.reportError('download', new Error(DOWNLOAD_TIMEOUT_MESSAGE), requestId);
       else if (active?.cancelled) this.host.sendJSON({ type: 'sftp_download_cancelled', requestId });
       else this.host.reportError('download', error, requestId);
     } finally {
@@ -111,7 +138,7 @@ export class SftpDownloadManager {
     try {
       this.host.assertReady();
       this.host.validatePath(path);
-      download = this.beginDownload(requestId);
+      download = await this.beginDownload(requestId);
       const attrs = await client.stat(path);
       this.assertDownloadActive(download);
       const kind = getSFTPFileKind(attrs);
@@ -145,7 +172,7 @@ export class SftpDownloadManager {
     } catch (error) {
       if (handle) await client.closeHandle(handle).catch(() => undefined);
       if (download) this.releaseDownload(download);
-      if (!started) {
+      if (!started && !(error instanceof DownloadQueueCancelledError)) {
         if (download?.timedOut) this.host.reportError('download', new Error(DOWNLOAD_TIMEOUT_MESSAGE), requestId);
         else if (download?.cancelled) this.host.sendJSON({ type: 'sftp_download_cancelled', requestId });
         else this.host.reportError('download', error, requestId);
@@ -162,7 +189,7 @@ export class SftpDownloadManager {
     try {
       this.host.assertReady();
       this.host.validatePath(path);
-      download = this.beginDownload(requestId);
+      download = await this.beginDownload(requestId);
       const folder = await scanFolderZip(
         client,
         path,
@@ -204,7 +231,7 @@ export class SftpDownloadManager {
       };
     } catch (error) {
       if (download) this.releaseDownload(download);
-      if (!started) {
+      if (!started && !(error instanceof DownloadQueueCancelledError)) {
         if (download?.timedOut) this.host.reportError('download', new Error(DOWNLOAD_TIMEOUT_MESSAGE), requestId);
         else if (download?.cancelled) this.host.sendJSON({ type: 'sftp_download_cancelled', requestId });
         else this.host.reportError('download', error, requestId);
@@ -213,11 +240,22 @@ export class SftpDownloadManager {
     }
   }
 
+  /** 取消活跃任务（中断当前传输）或排队中的任务（移出队列并立即通知）。 */
   cancelDownload(requestId: string): void {
     const download = this.active;
-    if (!download || download.requestId !== requestId || download.cancelled) return;
-    download.cancelled = true;
-    download.onCancel?.();
+    if (download && download.requestId === requestId) {
+      if (download.cancelled) return;
+      download.cancelled = true;
+      download.onCancel?.();
+      return;
+    }
+    const index = this.queue.findIndex((entry) => entry.state.requestId === requestId);
+    if (index < 0) return;
+    const [entry] = this.queue.splice(index, 1);
+    entry.state.cancelled = true;
+    this.host.sendJSON({ type: 'sftp_download_cancelled', requestId });
+    entry.reject(new DownloadQueueCancelledError());
+    this.notifyQueueState();
   }
 
   /** Stream editor text over the existing binary SFTP socket, with bounded validation. */
@@ -228,7 +266,7 @@ export class SftpDownloadManager {
     try {
       this.host.assertReady();
       this.host.validatePath(path);
-      download = this.beginDownload(requestId);
+      download = await this.beginDownload(requestId);
       const attrs = await client.stat(path);
       const size = this.host.safeSize(attrs);
       assertTextFileSize(size);
@@ -247,7 +285,9 @@ export class SftpDownloadManager {
       if (size !== null && offset !== size) throw new Error('File changed or was truncated while reading');
       this.host.sendJSON({ type: 'sftp_read_text_result', requestId, path, size: offset, mtime: attrs.mtime ?? null });
     } catch (error) {
-      this.host.reportError('read', download?.timedOut ? new Error(DOWNLOAD_TIMEOUT_MESSAGE) : error, requestId);
+      if (!(error instanceof DownloadQueueCancelledError)) {
+        this.host.reportError('read', download?.timedOut ? new Error(DOWNLOAD_TIMEOUT_MESSAGE) : error, requestId);
+      }
     } finally {
       if (handle) await client.closeHandle(handle).catch(() => undefined);
       if (download) this.releaseDownload(download);
@@ -258,11 +298,30 @@ export class SftpDownloadManager {
     if (this.activeTimer !== null) clearTimeout(this.activeTimer);
     this.activeTimer = null;
     this.active = null;
+    const queued = this.queue.splice(0);
+    for (const entry of queued) {
+      entry.state.cancelled = true;
+      entry.reject(new Error('SFTP session closed'));
+    }
   }
 
-  private beginDownload(requestId: string): DownloadState {
-    if (this.active) throw new Error('Another download is already in progress');
-    const download: DownloadState = { requestId, cancelled: false };
+  private async beginDownload(requestId: string): Promise<DownloadState> {
+    if (this.active?.requestId === requestId || this.queue.some((entry) => entry.state.requestId === requestId)) {
+      throw new Error('A download with this request ID is already in progress');
+    }
+    if (!this.active) return this.activateDownload({ requestId, cancelled: false });
+    if (this.queue.length >= this.maxQueued) {
+      throw new Error(`Download queue is full (at most ${this.maxQueued} queued download${this.maxQueued === 1 ? '' : 's'})`);
+    }
+    const state: DownloadState = { requestId, cancelled: false };
+    const waiting = new Promise<DownloadState>((resolve, reject) => {
+      this.queue.push({ state, resolve, reject });
+    });
+    this.notifyQueueState();
+    return waiting;
+  }
+
+  private activateDownload(download: DownloadState): DownloadState {
     this.active = download;
     if (this.maxDurationMs > 0) {
       this.activeTimer = setTimeout(() => {
@@ -275,12 +334,49 @@ export class SftpDownloadManager {
     return download;
   }
 
+  /** 通知排队任务当前的位置；位置或队列长度变化时才重发。 */
+  private notifyQueueState(): void {
+    const length = this.queue.length;
+    this.queue.forEach((entry, index) => {
+      const position = index + 1;
+      if (entry.announcedPosition === position && entry.announcedLength === length) return;
+      entry.announcedPosition = position;
+      entry.announcedLength = length;
+      this.host.sendJSON({
+        type: 'sftp_download_queued',
+        requestId: entry.state.requestId,
+        position,
+        queueLength: length,
+      });
+    });
+  }
+
   private releaseDownload(download: DownloadState): void {
+    if (this.active !== download) return;
     if (this.activeTimer !== null) {
       clearTimeout(this.activeTimer);
       this.activeTimer = null;
     }
-    if (this.active === download) this.active = null;
+    this.active = null;
+    this.promoteNext();
+  }
+
+  /** 活跃任务完成/失败/取消后自动推进队列中的下一个任务。 */
+  private promoteNext(): void {
+    const next = this.queue.shift();
+    if (!next) {
+      this.notifyQueueState();
+      return;
+    }
+    if (next.state.cancelled) {
+      next.reject(new DownloadQueueCancelledError());
+      this.promoteNext();
+      return;
+    }
+    this.activateDownload(next.state);
+    this.host.sendJSON({ type: 'sftp_download_active', requestId: next.state.requestId });
+    next.resolve(next.state);
+    this.notifyQueueState();
   }
 
   private createStream(

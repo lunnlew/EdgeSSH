@@ -13,7 +13,7 @@ export function keychainTemplate(): string {
           <label class="wide">私钥<textarea name="privateKey" rows="6" maxlength="65536" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
           <label class="wide">私钥文件<input name="file" type="file" accept=".pem,.key,.openssh,text/plain"></label>
           <label class="wide">私钥口令<input name="passphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help">私钥若用口令加密，请在此填写口令；未加密则留空。</small></label>
-          <label class="wide">SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help">OpenSSH 用户证书（*.pub），需与私钥匹配；不使用时留空。</small></label>
+          <label class="wide">SSH 证书（可选）<textarea name="certificate" rows="3" maxlength="65536" spellcheck="false" placeholder="ssh-ed25519-cert-v01@openssh.com AAAA..."></textarea><small class="credential-help cert-expiry-hint" data-cert-expiry hidden></small><small class="credential-help">OpenSSH 用户证书（*.pub），需与私钥匹配；不使用时留空。</small></label>
           <label class="wide">公钥<textarea name="publicKey" rows="3" maxlength="16384" spellcheck="false" placeholder="ssh-ed25519 …"></textarea></label>
         </div>
         <p class="credential-help" data-key-help></p>

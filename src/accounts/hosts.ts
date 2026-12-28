@@ -4,13 +4,16 @@ import { decryptHost, encryptHost } from './crypto';
 import { APIError, json, readJSON } from './http';
 import { locateHost } from './location';
 import {
-  hostMetadata, validate, systemInfo, connectionTrustSnapshot, publicHostMetadata, type HostPayload,
+  hostMetadata, validate, systemInfo, connectionTrustSnapshot, publicHostMetadata, validateHostTrustUpdate,
+  type HostPayload,
 } from './host-payload';
 import {
   HOST_METADATA_ASSIGNMENTS, HOST_METADATA_SELECT, hostMetadataValues, parseHostMetadataRow,
   type HostMetadataRow, type StoredHostMetadata,
 } from './host-metadata';
 import { readKeychainKey } from './keychain';
+import { parseHostCaKey } from '../ssh/host-certificate';
+import { base64Bytes, toBufferSource } from '../ssh/utils';
 import { requireStepUp } from './security';
 import { recordAudit } from './audit';
 import {
@@ -84,7 +87,7 @@ async function loadHostRecords(env: Env, accountId: string, rows: HostMetadataRo
   if (missingIds.length) {
     const payloadRows = await fetchHostPayloads(env, accountId, missingIds);
     await Promise.all(payloadRows.map(async (row) => {
-      decrypted.set(row.id, await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id));
+      decrypted.set(row.id, await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, row.id));
     }));
     await Promise.all(entries
       .filter((entry) => !entry.metadata && decrypted.has(entry.row.id))
@@ -123,7 +126,7 @@ async function refreshStaleLocations(env: Env, accountId: string, stale: HostRec
         const row = byId.get(record.row.id);
         if (!row) return;
         try {
-          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+          record.payload = await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, record.row.id);
           record.locationCheckedAt = record.payload.locationCheckedAt ?? null;
         } catch {
           // 单条记录解密失败（例如密文损坏）不影响其他主机回填。
@@ -139,7 +142,7 @@ async function refreshStaleLocations(env: Env, accountId: string, stale: HostRec
       await refreshLocation(payload);
       record.metadata = publicHostMetadata(payload);
       record.locationCheckedAt = payload.locationCheckedAt ?? null;
-      const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, record.row.id);
+      const encrypted = await encryptHost(payload, env, accountId, record.row.id);
       await env.DB.prepare(`UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
         .bind(encrypted, ...hostMetadataValues(payload), record.row.id, accountId, record.row.updated_at).run();
     } catch {
@@ -151,7 +154,7 @@ async function refreshStaleLocations(env: Env, accountId: string, stale: HostRec
 export async function hostsRoute(
   request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext, ctx?: BackgroundTasks,
 ): Promise<Response> {
-  const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status))?)?$/.exec(pathname);
+  const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status|host-key))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
   if (cliToken && id && !cliTokenAllowsHost(cliToken, id)) throw new APIError('主机不存在。', 404);
@@ -187,11 +190,40 @@ export async function hostsRoute(
       await recordAudit(env, accountId, 'host.delete', 'host', id);
       return json({ ok: true });
     }
-    previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env.ENCRYPTION_KEY, accountId, id);
+    previous = await decryptHost<HostPayload>(previousRow.encrypted_payload, env, accountId, id);
     if (!action && request.method === 'GET') {
       assertCliTokenAction(cliToken, 'read');
       // 新标签页 /connect/:hostId 直达只需解密目标主机，避免拉取并解密整个主机列表，
       // 也不触发列表上的位置回填与在线状态探测。
+      return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
+    }
+    if (action === 'host-key' && request.method === 'POST') {
+      assertCliTokenAction(cliToken, 'manage');
+      await requireStepUp(request, env, accountId);
+      const updates = validateHostTrustUpdate(await readJSON(request));
+      if (updates.fingerprint !== undefined && updates.hostPublicKey !== undefined) {
+        // 同时提交指纹与主机公钥时校验两者一致，避免写入互相矛盾的信任元数据。
+        const publicKey = updates.hostPublicKey ? parseHostCaKey(updates.hostPublicKey) : undefined;
+        const fingerprint = publicKey
+          ? `SHA256:${base64Bytes(new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(publicKey.blob))))}`
+          : '';
+        if (updates.fingerprint !== fingerprint) throw new APIError('主机公钥与指纹不匹配。');
+      }
+      if (updates.fingerprint !== undefined) previous.fingerprint = updates.fingerprint;
+      if (updates.hostCaKey !== undefined) {
+        if (updates.hostCaKey) previous.hostCaKey = updates.hostCaKey;
+        else delete previous.hostCaKey;
+      }
+      if (updates.hostPublicKey !== undefined) {
+        if (updates.hostPublicKey) previous.hostPublicKey = updates.hostPublicKey;
+        else delete previous.hostPublicKey;
+      }
+      const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
+      const result = await env.DB.prepare(
+        `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
+      ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
+      if (!result.meta.changes) throw new APIError('主机已更改，请刷新列表。', 409);
+      await recordAudit(env, accountId, 'host.update', 'host', id);
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'credentials' && request.method === 'POST') {
@@ -219,7 +251,7 @@ export async function hostsRoute(
     if (action === 'location' && request.method === 'POST') {
       assertCliTokenAction(cliToken, 'manage');
       await refreshLocation(previous);
-      const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
+      const encrypted = await encryptHost(previous, env, accountId, id);
       const result = await env.DB.prepare(
         `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
       ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
@@ -229,7 +261,7 @@ export async function hostsRoute(
     if (action === 'system' && request.method === 'POST') {
       assertCliTokenAction(cliToken, 'manage');
       previous.system = systemInfo(await readJSON(request));
-      const encrypted = await encryptHost(previous, env.ENCRYPTION_KEY, accountId, id);
+      const encrypted = await encryptHost(previous, env, accountId, id);
       const result = await env.DB.prepare(
         `UPDATE hosts SET encrypted_payload = ?, ${HOST_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`,
       ).bind(encrypted, ...hostMetadataValues(previous), id, accountId, previousRow.updated_at).run();
@@ -257,7 +289,7 @@ export async function hostsRoute(
   if (!previous || previous.host !== payload.host || !previous.location) {
     await refreshLocation(payload);
   }
-  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, hostId);
+  const encrypted = await encryptHost(payload, env, accountId, hostId);
   const metadataValues = hostMetadataValues(payload);
   const now = Date.now();
   if (id) {

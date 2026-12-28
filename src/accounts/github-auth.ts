@@ -3,8 +3,9 @@ import type { Env } from '../types.ts';
 import { APIError, apiFailure, json, readJSON } from './http.ts';
 import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
-import { workspaceState } from './workspace.ts';
-import { deriveSigningKey } from './crypto.ts';
+import { workspaceState, workspaceStateForSession } from './workspace.ts';
+import { deriveSigningKey, signingSecret } from './crypto.ts';
+import { isSessionJti, pruneRevokedSessions } from './sessions.ts';
 import { recordAudit } from './audit.ts';
 import {
   CLI_TOKEN_ACTIONS, CLI_TOKEN_DEFAULT_DAYS, createCliToken, normalizeCliTokenName, verifyCliToken,
@@ -22,7 +23,7 @@ const encoder = new TextEncoder();
 type GitHubConfig = Env & Required<Pick<Env, 'APP_ORIGIN' | 'GH_CLIENT_ID' | 'GH_CLIENT_SECRET' | 'GH_ADMIN_ID'>>;
 
 function config(env: Env): GitHubConfig {
-  if (!env.APP_ORIGIN || !env.GH_CLIENT_ID || !env.GH_CLIENT_SECRET || !env.GH_ADMIN_ID || !env.ENCRYPTION_KEY) {
+  if (!env.APP_ORIGIN || !env.GH_CLIENT_ID || !env.GH_CLIENT_SECRET || !env.GH_ADMIN_ID || !(env.ENCRYPTION_KEY || env.ENCRYPTION_KEYS)) {
     throw new APIError('管理员尚未配置 GitHub 登录。', 503);
   }
   return env as GitHubConfig;
@@ -52,7 +53,7 @@ function audience(env: GitHubConfig, purpose: string): string {
 async function sign(env: GitHubConfig, purpose: string, payload: JWTPayload, seconds: number): Promise<string> {
   return new SignJWT(payload).setProtectedHeader({ alg: 'HS256' }).setIssuer(env.APP_ORIGIN)
     .setAudience(audience(env, purpose)).setIssuedAt().setExpirationTime(`${seconds}s`)
-    .sign(await signingKey(env.ENCRYPTION_KEY));
+    .sign(await signingKey(signingSecret(env)));
 }
 
 async function sha256Base64url(value: string): Promise<string> {
@@ -60,7 +61,7 @@ async function sha256Base64url(value: string): Promise<string> {
 }
 
 async function verify(env: GitHubConfig, purpose: string, token: string): Promise<JWTPayload> {
-  const { payload } = await jwtVerify(token, await signingKey(env.ENCRYPTION_KEY), {
+  const { payload } = await jwtVerify(token, await signingKey(signingSecret(env)), {
     issuer: env.APP_ORIGIN, audience: audience(env, purpose), algorithms: ['HS256'], requiredClaims: ['exp', 'iat'],
   });
   return payload;
@@ -128,8 +129,12 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
     const workspace = await workspaceState(env);
     if (workspace.authProvider !== 'github') throw new APIError('当前未启用 GitHub 登录。', 503);
     const session = await sign(settings, 'session', {
-      sub: String(user.id), username: user.login, revision: workspace.authRevision,
+      sub: String(user.id), username: user.login, revision: workspace.authRevision, jti: crypto.randomUUID(),
     }, sessionSeconds);
+    // 登录时顺带清理过期吊销记录；失败不影响登录，也不引入后台任务。
+    try { await pruneRevokedSessions(env); } catch (error) {
+      console.error('[session] 清理过期吊销记录失败', error instanceof Error ? error.message : 'unknown');
+    }
     // GitHub access_token 只在本次验证中使用，不写数据库、Cookie 或日志。
     await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github');
     response = redirect('/', [setCookie(sessionCookie, session, sessionSeconds)]);
@@ -140,28 +145,67 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
   return response;
 }
 
-export async function githubAccount(
-  request: Request, env: Env, authRevision: number, accountId: string,
-): Promise<{ username: string; cliToken?: CliTokenContext }> {
+interface VerifiedSession {
+  username: string;
+  revision: number;
+  jti: string | null;
+  expiresAt: number;
+}
+
+async function verifyBrowserSession(request: Request, env: Env): Promise<VerifiedSession> {
   const settings = config(env);
-  const authorization = request.headers.get('Authorization');
-  if (authorization) {
-    const match = /^Bearer (edgessh_cli_[A-Za-z0-9_-]{43})$/.exec(authorization);
-    if (!match) throw new APIError('CLI 令牌无效、已过期或已撤销，请重新运行 edgessh login。', 401);
-    const verified = await verifyCliToken(env, accountId, authRevision, match[1]);
-    if (!verified) throw new APIError('CLI 令牌无效、已过期或已撤销，请重新运行 edgessh login。', 401);
-    return { username: verified.username, cliToken: verified.token };
-  }
   const token = cookie(request, sessionCookie);
   if (!token) throw new APIError('请先使用 GitHub 登录。', 401);
   try {
     const payload = await verify(settings, 'session', token);
     if (payload.sub !== settings.GH_ADMIN_ID || typeof payload.username !== 'string'
-      || payload.revision !== authRevision) throw new Error('Invalid identity');
-    return { username: payload.username };
+      || typeof payload.revision !== 'number' || typeof payload.exp !== 'number') throw new Error('Invalid identity');
+    // 兼容迁移前签发的旧 Cookie：没有 jti 时仍按 authRevision 校验，但不参与单会话吊销。
+    const jti = payload.jti;
+    if (jti !== undefined && !isSessionJti(jti)) throw new Error('Invalid session id');
+    return { username: payload.username, revision: payload.revision, jti: jti ?? null, expiresAt: payload.exp };
   } catch {
     throw new APIError('登录已过期，请重新登录。', 401);
   }
+}
+
+export interface GithubAccountContext {
+  accountId: string;
+  authRevision: number;
+  username: string;
+  cliToken?: CliTokenContext;
+  session?: { jti: string | null; expiresAt: number };
+}
+
+/**
+ * 解析 GitHub 模式的请求身份。浏览器 Cookie 路径把会话 jti 检查合并进 workspace_state 的
+ * 同一条 D1 查询（见 workspaceStateForSession），保持每请求一次 D1 SELECT；
+ * 吊销表命中时立即返回 401，不缓存吊销状态。
+ */
+export async function githubAccountForRequest(request: Request, env: Env): Promise<GithubAccountContext> {
+  config(env);
+  const authorization = request.headers.get('Authorization');
+  if (authorization) {
+    const match = /^Bearer (edgessh_cli_[A-Za-z0-9_-]{43})$/.exec(authorization);
+    if (!match) throw new APIError('CLI 令牌无效、已过期或已撤销，请重新运行 edgessh login。', 401);
+    const workspace = await workspaceState(env);
+    if (workspace.authProvider !== 'github') throw new APIError('登录方式切换尚未完成，请重新部署。', 503);
+    const verified = await verifyCliToken(env, workspace.accountId, workspace.authRevision, match[1]);
+    if (!verified) throw new APIError('CLI 令牌无效、已过期或已撤销，请重新运行 edgessh login。', 401);
+    return {
+      accountId: workspace.accountId, authRevision: workspace.authRevision, username: verified.username,
+      cliToken: verified.token,
+    };
+  }
+  const claims = await verifyBrowserSession(request, env);
+  const workspace = await workspaceStateForSession(env, claims.jti, Math.floor(Date.now() / 1000));
+  if (workspace.authProvider !== 'github') throw new APIError('登录方式切换尚未完成，请重新部署。', 503);
+  if (workspace.sessionRevoked) throw new APIError('登录会话已被吊销，请重新登录。', 401);
+  if (claims.revision !== workspace.authRevision) throw new APIError('登录已过期，请重新登录。', 401);
+  return {
+    accountId: workspace.accountId, authRevision: workspace.authRevision, username: claims.username,
+    session: { jti: claims.jti, expiresAt: claims.expiresAt },
+  };
 }
 
 // 浏览器授权页：只允许把短时一次性 CLI 授权码回传到本机回环回调地址，避免开放重定向。
@@ -170,8 +214,7 @@ export async function cliAuthPage(request: Request, env: Env): Promise<Response>
   if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
   const url = new URL(request.url);
   if (url.origin !== settings.APP_ORIGIN) throw new APIError('请从配置的正式入口登录。', 400);
-  const workspace = await workspaceState(env);
-  const identity = await githubAccount(request, env, workspace.authRevision, workspace.accountId);
+  const identity = await githubAccountForRequest(request, env);
   const redirect = url.searchParams.get('redirect') ?? '';
   const state = url.searchParams.get('state') ?? '';
   const challenge = url.searchParams.get('challenge') ?? '';
@@ -187,7 +230,7 @@ export async function cliAuthPage(request: Request, env: Env): Promise<Response>
     }));
   }
   const code = await sign(settings, 'cli-code', {
-    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: workspace.authRevision, challenge,
+    sub: String(settings.GH_ADMIN_ID), username: identity.username, revision: identity.authRevision, challenge,
     name: tokenName,
   }, cliCodeSeconds);
   const target = new URL(redirect);

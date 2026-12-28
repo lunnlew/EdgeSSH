@@ -10,6 +10,8 @@ export const MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024;
 export const MAX_FOLDER_DOWNLOAD_SIZE = 64 * 1024 * 1024;
 // 单次下载最长存活时间，与 SFTP 会话允许的最长时限一致。
 export const MAX_DOWNLOAD_DURATION_MS = 24 * 60 * 60 * 1000;
+// 单会话同一时刻只运行 1 个下载/文本读取任务；其余任务最多排队 N 个（不含活跃任务）。
+export const MAX_QUEUED_DOWNLOADS = 3;
 export const TRANSFER_CHUNK_SIZE = 64 * 1024;
 // 最多 512 KiB 在途，留出 session 的 1 MiB 上传队列余量。
 export const UPLOAD_WINDOW_CHUNKS = 8;

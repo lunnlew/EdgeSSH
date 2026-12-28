@@ -6,7 +6,7 @@ import { currentAccount } from '../src/accounts/auth.ts';
 import { authRoute } from '../src/accounts/auth-routes.ts';
 import { githubCallback, githubLogin } from '../src/accounts/github-auth.ts';
 import { createCliToken } from '../src/accounts/cli-tokens.ts';
-import { encryptHost, decryptHost, encryptionKeyBytes } from '../src/accounts/crypto.ts';
+import { encryptHost, decryptHost, encryptionKeyBytes, deriveSigningKey } from '../src/accounts/crypto.ts';
 import { apiFailure } from '../src/accounts/http.ts';
 import { verifyGithubDeployment } from '../scripts/deployment-health.ts';
 
@@ -40,6 +40,13 @@ interface MemoryCliToken {
   last_used_at: number | null;
 }
 
+interface MemoryRevokedSession {
+  jti: string;
+  account_id: string;
+  expires_at: number;
+  revoked_at: number;
+}
+
 function environment(overrides: Partial<MemoryWorkspace> = {}) {
   const state: MemoryWorkspace = {
     account_id: 'legacy-access-owner', auth_provider: 'github', auth_revision: 1, access_not_before: 0,
@@ -48,6 +55,7 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
   };
   const cliCodes = new Map<string, number>();
   const cliTokens = new Map<string, MemoryCliToken>();
+  const revokedSessions = new Map<string, MemoryRevokedSession>();
   const matchingTokens = (accountId: unknown, revision?: unknown, now?: unknown) => [...cliTokens.values()].filter((row) =>
     row.account_id === accountId
     && (revision === undefined || row.auth_revision === revision)
@@ -62,7 +70,14 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
             const row = cliTokens.get(params[0] as string);
             return (row && row.account_id === params[1] ? { ...row } : null) as T;
           }
-          return { ...state } as T;
+          const row: Record<string, unknown> = { ...state };
+          if (sql.includes('revoked_sessions')) {
+            const jti = params[0] as string | null;
+            const revoked = jti !== null && [...revokedSessions.values()].some((entry) =>
+              entry.jti === jti && entry.account_id === state.account_id && entry.expires_at > (params[2] as number));
+            row.session_revoked = revoked ? 1 : 0;
+          }
+          return row as T;
         },
         async all<T>() {
           const rows = sql.includes('FROM cli_tokens')
@@ -98,6 +113,16 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
               });
               changes = 1;
             }
+          } else if (sql.startsWith('DELETE FROM revoked_sessions WHERE expires_at <= ?')) {
+            for (const [jti, row] of revokedSessions) {
+              if (row.expires_at <= (params[0] as number)) { revokedSessions.delete(jti); changes++; }
+            }
+          } else if (sql.startsWith('INSERT INTO revoked_sessions')) {
+            revokedSessions.set(params[0] as string, {
+              jti: params[0] as string, account_id: params[1] as string,
+              expires_at: params[2] as number, revoked_at: params[3] as number,
+            });
+            changes = 1;
           } else if (sql.startsWith('UPDATE cli_tokens SET last_used_at = ?')) {
             for (const row of cliTokens.values()) {
               if (row.id === params[1] && row.account_id === params[2]
@@ -118,7 +143,7 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
       return statement;
     },
   } as unknown as D1Database;
-  return { env: { ...baseEnv, DB } as Env, state, cliCodes, cliTokens };
+  return { env: { ...baseEnv, DB } as Env, state, cliCodes, cliTokens, revokedSessions };
 }
 
 const shared = environment();
@@ -327,6 +352,88 @@ test('logout revokes the presented GitHub session instead of only clearing cooki
   await assert.rejects(currentAccount(request('/api/auth/me', cookie), runtime.env), /过期/);
   await assert.rejects(authRoute(new Request(`${origin}/api/auth/logout`, { method: 'POST', headers: { Origin: origin } }), runtime.env), /GitHub 登录/);
   assert.equal((await authRoute(request('/api/auth/logout'), runtime.env))?.status, 405);
+});
+
+test('GitHub sessions carry unique jti and revoking one device leaves other sessions and CLI tokens intact', async () => {
+  const runtime = environment();
+  const first = await login(runtime.env);
+  const second = await login(runtime.env);
+  const firstPayload = decodeJwt(first.cookie.split('=')[1]);
+  const secondPayload = decodeJwt(second.cookie.split('=')[1]);
+  assert.match(String(firstPayload.jti), /^[0-9a-f-]{36}$/);
+  assert.match(String(secondPayload.jti), /^[0-9a-f-]{36}$/);
+  assert.notEqual(firstPayload.jti, secondPayload.jti);
+
+  const issued = await createCliToken(runtime.env, {
+    accountId: runtime.state.account_id, username: 'administrator', authRevision: runtime.state.auth_revision,
+    name: 'CLI stays valid', actions: ['read'], hostIds: null, expiresInDays: 30,
+  });
+  const revoke = await authRoute(new Request(`${origin}/api/auth/session`, {
+    method: 'DELETE', headers: { Origin: origin, Cookie: first.cookie },
+  }), runtime.env);
+  assert.equal(revoke!.status, 200);
+  assert.deepEqual(await revoke!.json(), { ok: true, redirect: '/' });
+  const cleared = revoke!.headers.getSetCookie();
+  assert.equal(cleared.length, 2);
+  assert.ok(cleared.every((value) => value.includes('Max-Age=0')));
+
+  const stored = runtime.revokedSessions.get(String(firstPayload.jti));
+  assert.equal(stored?.account_id, runtime.state.account_id);
+  assert.equal(stored?.expires_at, firstPayload.exp);
+  await assert.rejects(currentAccount(request('/api/auth/me', first.cookie), runtime.env), /吊销/);
+  assert.equal((await currentAccount(request('/api/auth/me', second.cookie), runtime.env)).username, 'administrator');
+  assert.equal(runtime.state.auth_revision, 1);
+  const bearer = { Authorization: `Bearer ${issued.token}` };
+  assert.equal((await currentAccount(request('/api/auth/me', '', bearer), runtime.env)).username, 'administrator');
+
+  // 只有 DELETE 语义；CLI 令牌、Cloudflare 模式与未登录请求不能使用此接口。
+  assert.equal((await authRoute(request('/api/auth/session', first.cookie), runtime.env))?.status, 405);
+  await assert.rejects(authRoute(new Request(`${origin}/api/auth/session`, {
+    method: 'DELETE', headers: { Origin: origin, ...bearer },
+  }), runtime.env), /CLI 令牌不能退出浏览器会话/);
+  await assert.rejects(authRoute(new Request(`${origin}/api/auth/session`, {
+    method: 'DELETE', headers: { Origin: origin },
+  }), runtime.env), /GitHub 登录/);
+  const cloudflare = environment({ auth_provider: 'cloudflare' }).env;
+  await assert.rejects(authRoute(new Request(`${origin}/api/auth/session`, {
+    method: 'DELETE', headers: { Origin: origin, Cookie: second.cookie },
+  }), { ...cloudflare, AUTH_PROVIDER: 'cloudflare' }), /不支持仅退出此设备/);
+});
+
+test('legacy cookies without jti stay valid under authRevision but cannot be revoked individually', async () => {
+  const runtime = environment();
+  const legacyToken = await new SignJWT({ sub: '123', username: 'administrator', revision: 1 })
+    .setProtectedHeader({ alg: 'HS256' }).setIssuer(origin)
+    .setAudience(`edgessh:session:${runtime.env.GH_CLIENT_ID}:123`)
+    .setIssuedAt().setExpirationTime('30m')
+    .sign(await deriveSigningKey(runtime.env.ENCRYPTION_KEY, 'github-oauth-cookie'));
+  const legacyCookie = `__Host-edgessh-session=${legacyToken}`;
+  assert.equal((await currentAccount(request('/api/auth/me', legacyCookie), runtime.env)).username, 'administrator');
+  await assert.rejects(authRoute(new Request(`${origin}/api/auth/session`, {
+    method: 'DELETE', headers: { Origin: origin, Cookie: legacyCookie },
+  }), runtime.env), /旧版登录凭据/);
+  // 旧 Cookie 仍受全局 authRevision 约束，退出登录后失效。
+  runtime.state.auth_revision = 2;
+  await assert.rejects(currentAccount(request('/api/auth/me', legacyCookie), runtime.env), /过期/);
+});
+
+test('revoking a session prunes expired revocation rows and login does the same', async () => {
+  const runtime = environment();
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  runtime.revokedSessions.set('expired-on-login', {
+    jti: 'expired-on-login', account_id: runtime.state.account_id, expires_at: nowSeconds - 5, revoked_at: nowSeconds - 100,
+  });
+  const { cookie } = await login(runtime.env);
+  assert.equal(runtime.revokedSessions.has('expired-on-login'), false);
+  runtime.revokedSessions.set('expired-on-revoke', {
+    jti: 'expired-on-revoke', account_id: runtime.state.account_id, expires_at: nowSeconds - 1, revoked_at: nowSeconds - 50,
+  });
+  const response = await authRoute(new Request(`${origin}/api/auth/session`, {
+    method: 'DELETE', headers: { Origin: origin, Cookie: cookie },
+  }), runtime.env);
+  assert.equal(response!.status, 200);
+  assert.equal(runtime.revokedSessions.has('expired-on-revoke'), false);
+  assert.equal(runtime.revokedSessions.size, 1);
 });
 
 test('Cloudflare logout revokes the old Access JWT and delegates the upstream logout', async () => {

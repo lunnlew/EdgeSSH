@@ -45,7 +45,7 @@ export async function readKeychainKey(env: Env, accountId: string, id: string): 
   const row = await env.DB.prepare('SELECT encrypted_payload FROM keychain WHERE id = ? AND account_id = ?')
     .bind(id, accountId).first<KeyRow>();
   if (!row) throw new APIError('密钥不存在，请重新选择密钥链。', 404);
-  return decryptHost<KeyPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, `keychain:${id}`);
+  return decryptHost<KeyPayload>(row.encrypted_payload, env, accountId, `keychain:${id}`);
 }
 
 function metadata(id: string, payload: KeyPayload, updatedAt: number) {
@@ -76,7 +76,7 @@ async function keychainReferencedByHost(env: Env, accountId: string, keyId: stri
       `SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? AND id IN (${placeholders})`,
     ).bind(accountId, ...chunk.map((row) => row.id)).all<KeyRow>()).results;
     await Promise.all(payloadRows.map(async (row) => {
-      const payload = await decryptHost<HostPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, row.id);
+      const payload = await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, row.id);
       const refs = collectKeychainRefs(payload);
       try {
         await env.DB.prepare('UPDATE hosts SET keychain_refs = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
@@ -119,7 +119,7 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
       }
       await Promise.all(rows.filter((row) => !hasKeyMetadata(row) && byId.has(row.id)).map(async (row) => {
         const payload = await decryptHost<KeyPayload>(
-          byId.get(row.id)!.encrypted_payload, env.ENCRYPTION_KEY, accountId, `keychain:${row.id}`,
+          byId.get(row.id)!.encrypted_payload, env, accountId, `keychain:${row.id}`,
         );
         const values = keyMetadataValues(payload);
         try {
@@ -215,7 +215,7 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
     publicKey: suppliedPublicKey || info.publicKey, ...(passphrase ? { passphrase } : {}),
     ...(certificate ? { certificate } : {}) };
   const keyId = id ?? crypto.randomUUID();
-  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, `keychain:${keyId}`);
+  const encrypted = await encryptHost(payload, env, accountId, `keychain:${keyId}`);
   const metadataValues = keyMetadataValues(payload);
   const now = Date.now();
   const result = id

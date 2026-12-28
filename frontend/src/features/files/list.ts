@@ -4,8 +4,13 @@ import type { FileSortKey } from './sort';
 import type { FileListItem, FileListSnapshot, FileListView } from './list-view';
 import './list.css';
 
+export interface FileListSelectModifiers {
+  toggle?: boolean;
+  range?: boolean;
+}
+
 interface FileListActions {
-  select(index: number): void;
+  select(index: number, modifiers?: FileListSelectModifiers): void;
   activate(index: number): void;
   sort(key: FileSortKey): void;
 }
@@ -27,6 +32,7 @@ export class VirtualFileList implements FileListView {
   private items: FileListItem[] = [];
   private chinese = true;
   private selectedId: string | undefined;
+  private selectedIds = new Set<string>();
   private sortKey: string | undefined;
   private resetKey: string | undefined;
   private scrollFrame: number | null = null;
@@ -56,8 +62,9 @@ export class VirtualFileList implements FileListView {
     this.viewport.addEventListener('click', (event) => {
       const row = this.rowFromEvent(event);
       if (!row) return;
-      this.selectRow(row, true);
-      this.actions.select(Number(row.dataset.index));
+      const modifiers = { toggle: event.ctrlKey || event.metaKey, range: event.shiftKey };
+      if (!modifiers.toggle && !modifiers.range) this.selectRow(row, true);
+      this.actions.select(Number(row.dataset.index), modifiers);
     }, { signal: this.bindings.signal });
     this.viewport.addEventListener('dblclick', (event) => {
       const row = this.rowFromEvent(event);
@@ -84,6 +91,7 @@ export class VirtualFileList implements FileListView {
     this.sortKey = `${snapshot.sort?.key}:${snapshot.sort?.direction}`;
     this.chinese = snapshot.chinese;
     this.selectedId = snapshot.selectedId;
+    this.selectedIds = new Set(snapshot.selectedIds ?? (snapshot.selectedId ? [snapshot.selectedId] : []));
     this.items = snapshot.items.map((item) => ({
       ...item,
       columns: item.columns.map((text, index) => index === 1 && item.entry.type === 'file'
@@ -97,6 +105,16 @@ export class VirtualFileList implements FileListView {
       this.resetTypeahead();
     }
     this.renderRows();
+  }
+
+  setSelection(selectedIds: readonly string[], primaryId?: string): void {
+    this.selectedIds = new Set(selectedIds);
+    this.selectedId = primaryId ?? selectedIds[selectedIds.length - 1];
+    for (const candidate of this.spacer.querySelectorAll<HTMLDivElement>('.files-list-row')) {
+      const selected = candidate.dataset.id !== undefined && this.selectedIds.has(candidate.dataset.id);
+      candidate.classList.toggle('is-selected', selected);
+      candidate.setAttribute('aria-selected', String(selected));
+    }
   }
 
   destroy(): void {
@@ -176,13 +194,14 @@ export class VirtualFileList implements FileListView {
   private createRow(item: FileListItem, position: number, rowHeight: number): HTMLDivElement {
     const kind = fileKind(item.entry);
     const row = document.createElement('div');
-    row.className = `files-list-row${item.id === this.selectedId ? ' is-selected' : ''}`;
+    const selected = this.selectedIds.has(item.id);
+    row.className = `files-list-row${selected ? ' is-selected' : ''}`;
     row.dataset.index = String(item.index);
     row.dataset.position = String(position);
     row.dataset.id = item.id;
     row.setAttribute('role', 'treeitem');
     row.setAttribute('aria-label', item.name);
-    row.setAttribute('aria-selected', String(item.id === this.selectedId));
+    row.setAttribute('aria-selected', String(selected));
     row.tabIndex = -1;
     row.style.top = `${position * rowHeight}px`;
     row.style.height = `${rowHeight}px`;
@@ -266,6 +285,7 @@ export class VirtualFileList implements FileListView {
   private selectRow(row: HTMLDivElement | null, focus: boolean): void {
     if (!row) return;
     this.selectedId = row.dataset.id;
+    this.selectedIds = new Set(row.dataset.id ? [row.dataset.id] : []);
     for (const candidate of this.spacer.querySelectorAll<HTMLDivElement>('.files-list-row')) {
       const selected = candidate === row;
       candidate.classList.toggle('is-selected', selected);

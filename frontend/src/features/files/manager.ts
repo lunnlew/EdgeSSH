@@ -63,6 +63,7 @@ export class FileManager {
         progressLabel: this.elements.progressLabel,
         progressBar: this.elements.progressBar,
         progressCancel: this.elements.progressCancel,
+        downloadQueue: this.elements.downloadQueue,
       },
       getLanguage: () => this.getLanguage(),
       onError: this.onError,
@@ -70,6 +71,7 @@ export class FileManager {
       progressFlags: (operation) => this.transfer.progressFlags(operation),
       clearNotice: () => this.directory.clearNotice(),
       updateControls: () => this.controls.update(),
+      cancelDownloadTask: (requestId) => this.transfer.cancelDownloadTask(requestId),
     });
     this.connection = new FileConnectionController({
       onResetControllers: (preserveEditor, preserveTransfer) => this.resetControllers(preserveEditor, preserveTransfer),
@@ -129,6 +131,7 @@ export class FileManager {
       cwd: () => this.directory.cwd,
       hasEditorActivity: () => this.editorSession.hasPendingActivity(),
       selectedEntry: () => this.browser.selectedEntry(),
+      selectedEntries: () => this.browser.selectedEntries(),
       findListedEntry: (path) => this.browser.entries.find((entry) => joinPath(this.directory.cwd, entry.name) === path) ?? null,
       updateListedEntry: (path, size, mtime) => {
         const entry = this.browser.entries.find((item) => joinPath(this.directory.cwd, item.name) === path);
@@ -150,8 +153,11 @@ export class FileManager {
       showProgress: (operation, name, percent) => this.feedback.showProgress(operation, name, percent),
       hideProgress: () => this.feedback.hideProgress(),
       updateProgressLanguage: () => this.feedback.updateProgressLanguage(),
+      renderDownloadProgress: (view) => this.feedback.renderDownloadProgress(view),
       downloadUrl: (kind, path, requestId) => this.connection.nativeDownloadUrl(kind, path, requestId),
-      openDownload: (url) => this.feedback.openDownload(url),
+      openDownload: (url, requestId) => this.feedback.openDownload(url, requestId),
+      closeDownload: (requestId) => this.feedback.closeDownload(requestId),
+      closeDownloads: () => this.feedback.closeDownloads(),
       completeEditorSave: (mtime) => this.editorSession.completeSave(mtime),
       abortEditorSave: () => this.editorSession.handleTransferAborted(),
       handleEditorSaveError: (conflict, fromAutosave, serverMessage) => this.editorSession.handleSaveError(conflict, fromAutosave, serverMessage),
@@ -206,7 +212,9 @@ export class FileManager {
       elements: this.elements,
       isReady: () => this.ready,
       hasTransfer: () => this.hasTransfer(),
+      canStartDownload: () => this.transfer.canStartDownload(),
       selectedEntry: () => this.browser.selectedEntry(),
+      selectedEntries: () => this.browser.selectedEntries(),
       canGoBack: () => this.directory.canGoBack,
       canGoUp: () => this.directory.canGoUp,
       atHome: () => this.directory.atHome,
@@ -301,6 +309,7 @@ export class FileManager {
 
   setLanguage(): void {
     this.feedback.updateLanguage();
+    this.transfer.setLanguage();
     this.browser.refreshLanguage();
     this.editorSession.setLanguage();
     this.controls.update();
@@ -324,8 +333,8 @@ export class FileManager {
     this.directory.pathMemory.setHostId(hostId);
   }
 
-  selectEntry(index: number): void {
-    this.browser.selectEntry(index);
+  selectEntry(index: number, modifiers?: { toggle?: boolean; range?: boolean }): void {
+    this.browser.selectEntry(index, modifiers);
   }
 
   activateIndex(index: number): void {

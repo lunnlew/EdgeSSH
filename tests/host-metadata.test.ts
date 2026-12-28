@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -430,4 +431,88 @@ test('迁移 0001..0010 可按顺序执行并创建公开元数据列', () => {
   assert.equal(hostColumns.includes('private_key'), false);
   assert.equal(keyColumns.includes('private_key'), false);
   sqlite.close();
+});
+
+test('POST /api/hosts/:id/host-key 仅更新信任元数据、保留凭据并校验公钥与指纹一致', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const cert = sshCertificateFixture('ed25519');
+  const hostPublicKey = cert.publicKey;
+  const fingerprint = `SHA256:${createHash('sha256').update(cert.publicKeyBlob).digest('base64').replace(/=+$/, '')}`;
+  const ca = createCertificateAuthority('ed25519');
+  const created = await f.hostRequest('POST', '/api/hosts', {
+    name: '信任主机', group: '测试', host: '10.0.0.7', port: 2222, username: 'ops',
+    authMethod: 'password', password: 'trust-host-password',
+  });
+  assert.equal(created.status, 201);
+  const host = (await created.json()).host;
+
+  await assert.rejects(
+    f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, { fingerprint: 'md5:abc' }),
+    (error: any) => error.status === 400,
+  );
+  await assert.rejects(
+    f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, { hostPublicKey: 'not a key' }),
+    (error: any) => error.status === 400,
+  );
+  await assert.rejects(
+    f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, {}),
+    (error: any) => error.status === 400,
+  );
+  await assert.rejects(
+    f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, { fingerprint: `SHA256:${'A'.repeat(43)}`, hostPublicKey }),
+    (error: any) => error.status === 400 && /不匹配/.test(error.message),
+  );
+
+  const filled = await f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, {
+    fingerprint, hostPublicKey, hostCaKey: ca.publicKey,
+  });
+  assert.equal(filled.status, 200);
+  const filledHost = (await filled.json() as any).host;
+  assert.equal(filledHost.fingerprint, fingerprint);
+  assert.equal(filledHost.hostPublicKey, hostPublicKey);
+  assert.equal(filledHost.hostCaKey, ca.publicKey);
+  assert.equal(filledHost.name, '信任主机');
+  assert.equal(filledHost.port, 2222);
+  assert.equal(filledHost.hasCredential, true);
+
+  const row = f.hostColumns(host.id);
+  const stored = JSON.parse(row.metadata_json);
+  assert.equal(stored.hostPublicKey, hostPublicKey);
+  assert.equal(stored.fingerprint, fingerprint);
+  assert.equal(stored.hostCaKey, ca.publicKey);
+  assert.equal(row.metadata_json.includes('trust-host-password'), false);
+  const payload = await decryptHost(row.encrypted_payload, encryptionKey, 'owner', host.id) as any;
+  assert.equal(payload.password, 'trust-host-password');
+  assert.equal(payload.hostPublicKey, hostPublicKey);
+  assert.equal(payload.name, '信任主机');
+  assert.equal(payload.port, 2222);
+
+  const listed = await (await f.hostRequest('GET', '/api/hosts', undefined, {
+    env: { ...f.env, ENCRYPTION_KEY: invalidKey } as Env,
+  })).json() as any;
+  assert.equal(listed.hosts[0].hostPublicKey, hostPublicKey);
+  assert.equal(listed.hosts[0].fingerprint, fingerprint);
+  assert.equal(JSON.stringify(listed).includes('trust-host-password'), false);
+
+  const clearedCa = await f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, { hostCaKey: '' });
+  assert.equal(clearedCa.status, 200);
+  const clearedCaHost = (await clearedCa.json() as any).host;
+  assert.equal(clearedCaHost.hostCaKey, undefined);
+  assert.equal(clearedCaHost.fingerprint, fingerprint);
+  assert.equal(clearedCaHost.hostPublicKey, hostPublicKey);
+
+  const clearedKey = await f.hostRequest('POST', `/api/hosts/${host.id}/host-key`, { hostPublicKey: '' });
+  assert.equal(clearedKey.status, 200);
+  const clearedKeyHost = (await clearedKey.json() as any).host;
+  assert.equal(clearedKeyHost.hostPublicKey, undefined);
+  assert.equal(clearedKeyHost.fingerprint, fingerprint);
+  const finalPayload = await decryptHost(f.hostColumns(host.id).encrypted_payload, encryptionKey, 'owner', host.id) as any;
+  assert.equal(finalPayload.password, 'trust-host-password');
+  assert.equal(finalPayload.hostCaKey, undefined);
+  assert.equal(finalPayload.hostPublicKey, undefined);
+
+  await assert.rejects(
+    f.hostRequest('POST', '/api/hosts/11111111-1111-4111-8111-111111111111/host-key', { fingerprint }),
+    (error: any) => error.status === 404,
+  );
 });

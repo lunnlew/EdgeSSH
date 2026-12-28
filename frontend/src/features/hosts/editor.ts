@@ -9,6 +9,8 @@ import { HostEditorDom } from './editor-dom';
 import { HostJumpEditor } from './editor-jump';
 import { HostMeshOnboarding } from './editor-mesh';
 import { HostSshImport } from './editor-ssh-import';
+import { inspectCertificate } from './certificate-expiry';
+import { certificateHint } from './certificate-expiry-labels';
 
 export interface HostEditorDependencies {
   root: HTMLElement;
@@ -33,7 +35,7 @@ export class HostEditor {
     const form = deps.root.querySelector<HTMLFormElement>('#cloud-host-form')!;
     this.dom = new HostEditorDom(deps.root, form, dialog);
     this.dialog = dialog;
-    this.jump = new HostJumpEditor({ dom: this.dom, editing: () => this.editing, keychain: deps.keychain });
+    this.jump = new HostJumpEditor({ dom: this.dom, editing: () => this.editing, keychain: deps.keychain, refreshCertificateHints: () => this.updateCertificateHints() });
     this.mesh = new HostMeshOnboarding({
       dom: this.dom,
       editing: () => this.editing,
@@ -103,7 +105,10 @@ export class HostEditor {
     this.dom.get<HTMLInputElement>('#ssh-config-file').addEventListener('change', () => void this.sshImport.readFile());
     this.dom.get('#parse-ssh-config').addEventListener('click', () => this.sshImport.parse());
     this.dom.get<HTMLSelectElement>('#ssh-config-alias').addEventListener('change', () => this.sshImport.updatePreview());
-    this.dom.get('#apply-ssh-config').addEventListener('click', () => this.sshImport.apply());
+    this.dom.get('#apply-ssh-config').addEventListener('click', () => { this.sshImport.apply(); this.updateCertificateHints(); });
+    this.dom.form.addEventListener('input', (event) => {
+      if (event.target instanceof HTMLTextAreaElement) this.updateCertificateHint(event.target);
+    });
     this.dom.form.addEventListener('submit', (event) => { event.preventDefault(); void this.save(); });
   }
 
@@ -120,7 +125,7 @@ export class HostEditor {
     this.mesh.updateModeOptions();
     (this.dom.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
     this.dom.get('#host-dialog-title').textContent = host ? '编辑主机' : '添加主机';
-    for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'initialCommand', 'termType', 'encoding'] as const) {
+    for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'hostPublicKey', 'initialCommand', 'termType', 'encoding'] as const) {
       if (host) this.dom.field(name).value = String(host[name] ?? '');
     }
     this.dom.field('sessionPlacement').value = host?.sessionPlacement ?? 'auto';
@@ -129,6 +134,7 @@ export class HostEditor {
     fillKeychainSelect(this.dom.field('jumpKeychainId') as HTMLSelectElement, this.deps.keychain.keys);
     this.jump.loadHost(host);
     this.dom.field('certificate').value = host?.certificate ?? '';
+    this.updateCertificateHints();
     this.deps.root.querySelectorAll('[data-credential-hint]').forEach((node) => { node.textContent = host ? '留空保留已保存的凭据；切换认证方式时需填写新凭据。' : '凭据仅由 Worker 加密后存入 D1。'; });
     const groups = this.dom.get('#host-groups'); groups.replaceChildren();
     for (const group of new Set(this.deps.hosts().map((item) => item.group))) {
@@ -157,6 +163,26 @@ export class HostEditor {
     this.dom.get('#cloud-certificate-field').hidden = method !== 'publickey' && method !== 'keychain';
     this.dom.field('keychainId').required = method === 'keychain';
     if (method === 'keychain') void this.deps.keychain.load();
+  }
+
+  private updateCertificateHints(): void {
+    for (const textarea of this.dom.form.querySelectorAll<HTMLTextAreaElement>(
+      'textarea[name="certificate"], textarea[name="jumpCertificate"], textarea[data-hop-field="certificate"]',
+    )) {
+      this.updateCertificateHint(textarea);
+    }
+  }
+
+  private updateCertificateHint(textarea: HTMLTextAreaElement): void {
+    const name = textarea.name || textarea.dataset.hopField;
+    if (name !== 'certificate' && name !== 'jumpCertificate') return;
+    const hint = textarea.closest('label')?.querySelector<HTMLElement>('[data-cert-expiry]');
+    if (!hint) return;
+    const info = certificateHint(inspectCertificate(textarea.value));
+    hint.hidden = !info;
+    hint.textContent = info?.text ?? '';
+    hint.classList.remove('is-muted', 'is-warning', 'is-danger');
+    if (info) hint.classList.add(`is-${info.tone}`);
   }
 
   private async test(): Promise<void> {
@@ -206,6 +232,7 @@ export class HostEditor {
         ...(jump ? { jump } : {}),
       });
       const detail = result.ok && result.fingerprint ? `（服务器指纹 ${result.fingerprint}）` : '';
+      if (result.ok && result.publicKey) dom.field('hostPublicKey').value = result.publicKey;
       dom.showResult(`${result.message}${detail}`, result.ok);
     } catch (error) {
       dom.showResult(error instanceof Error ? error.message : '测试失败。', false);
@@ -231,6 +258,7 @@ export class HostEditor {
         name: value('name'), group: value('group'), host: value('host').trim(), port: Number(value('port')),
         username: value('username').trim(), authMethod: value('authMethod') === 'password' ? 'password' : 'publickey',
         fingerprint: value('fingerprint').trim(), hostCaKey: value('hostCaKey').trim(),
+        hostPublicKey: value('hostPublicKey').trim(),
         initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
         sessionPlacement: value('sessionPlacement') as HostInput['sessionPlacement'],
         ...(this.mesh.originIp ? { locationHost: this.mesh.originIp } : {}),

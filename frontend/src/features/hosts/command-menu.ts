@@ -15,6 +15,7 @@ export interface HomeCommandPaletteDependencies {
   openEditor(): void;
   openSecurity(): void;
   openBackup(): void;
+  openKnownHosts(): void;
   toggleStatusAlerts(): void;
   quickConnect(): void;
   refreshHosts(): void;
@@ -64,6 +65,7 @@ export class HomeCommandMenu {
       { id: 'action-add-host', group: '快捷操作', label: '新建主机', description: '添加一台加密保存的 SSH 主机', icon: icon('plus'), keywords: 'add host new 添加', run: () => this.deps.openEditor() },
       { id: 'action-security', group: '快捷操作', label: '安全与审计', description: '设置 TOTP 二次验证并查看敏感操作审计记录', icon: icon('shield'), keywords: 'security audit otp totp 2fa 安全 审计 二次验证', run: () => this.deps.openSecurity() },
       { id: 'action-backup', group: '快捷操作', label: '备份与恢复', description: '在浏览器本地加密导出或恢复主机与密钥链凭据', icon: icon('shield'), keywords: 'backup export import restore 备份 恢复', run: () => this.deps.openBackup() },
+      { id: 'action-known-hosts', group: '快捷操作', label: 'known_hosts 导入与导出', description: '本地解析 known_hosts 并填充主机指纹/CA 公钥，或导出已保存信任信息', icon: icon('shield'), keywords: 'known_hosts fingerprint host key ca import export 指纹 公钥 导入 导出', run: () => this.deps.openKnownHosts() },
       { id: 'action-status-alerts', group: '快捷操作', label: '切换离线提醒', description: '使用浏览器本地通知提示连续离线的已关注主机', icon: icon('shield'), keywords: 'alert notify offline status 离线 提醒 通知', run: () => this.deps.toggleStatusAlerts() },
       { id: 'action-quick-connect', group: '快捷操作', label: '快速连接', description: '打开完整 SSH 工作台并重新填写目标', icon: icon('terminal'), keywords: 'quick connect ssh 临时', run: () => this.deps.quickConnect() },
       { id: 'action-refresh-hosts', group: '快捷操作', label: '刷新主机列表', description: '重新加载主机并检测全部端口状态', icon: icon('refresh'), keywords: 'refresh status 刷新 在线', run: () => this.deps.refreshHosts() },

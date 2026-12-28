@@ -78,6 +78,15 @@ export function fileManagerPanelTemplate(): string {
         aria-label="取消文件传输"
       >取消</button>
     </div>
+    <div
+      id="file-manager-download-queue"
+      class="file-download-queue"
+      role="list"
+      aria-label="下载队列"
+      data-i18n-aria-label-zh="下载队列"
+      data-i18n-aria-label-en="Download queue"
+      hidden
+    ></div>
   </div>
 </section>`;
 }

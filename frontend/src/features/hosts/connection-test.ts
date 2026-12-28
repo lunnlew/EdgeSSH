@@ -20,12 +20,14 @@ export interface TestConnectionResult {
   ok: boolean;
   message: string;
   fingerprint?: string;
+  publicKey?: string;
 }
 
 interface ServerMessage {
   type?: string;
   message?: string;
   fingerprint?: string;
+  publicKey?: string;
   trusted?: boolean;
   verifiedBy?: string;
   expectedFingerprint?: string;
@@ -132,6 +134,7 @@ export async function testConnection(
     const socket = new WebSocket(url);
     let settled = false;
     let serverFingerprint: string | undefined;
+    let serverPublicKey: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (result: TestConnectionResult): void => {
@@ -195,7 +198,13 @@ export async function testConnection(
         const hopIndex = message.hopIndex ?? 1;
         const jumpHop = isJump ? jumpAtHop(input.jump, hopIndex) : undefined;
         const pinned = isJump ? jumpHop?.fingerprint : input.fingerprint;
-        if (!isJump) serverFingerprint = message.fingerprint;
+        if (!isJump) {
+          serverFingerprint = message.fingerprint;
+          if (typeof message.publicKey === 'string'
+            && /^(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,2}$/.test(message.publicKey)) {
+            serverPublicKey = message.publicKey;
+          }
+        }
         if (pinned && message.fingerprint !== pinned) {
           finish({ ok: false, message: isJump ? `跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}指纹不匹配：请核对跳板机指纹。` : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
           return;
@@ -212,6 +221,7 @@ export async function testConnection(
           ok: true,
           message: serverFingerprint && !input.fingerprint && !input.hostCaKey ? 'SSH 认证成功，请核对下方指纹后保存。' : 'SSH 认证成功，可以保存这台主机。',
           fingerprint: serverFingerprint,
+          ...(serverPublicKey ? { publicKey: serverPublicKey } : {}),
         });
         return;
       }

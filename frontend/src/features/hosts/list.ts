@@ -8,6 +8,8 @@ import { jumpChainHops } from './jump';
 import { routePath } from '../../app/routes';
 import { countryFlag } from '../../shared/country-flag';
 import { hasSystemIcons, loadSystemIcons, systemIcon } from './os-icons';
+import { inspectCertificate } from './certificate-expiry';
+import { certificateExpiryBadge } from './certificate-expiry-labels';
 
 export interface HostListDependencies {
   root: HTMLElement;
@@ -147,6 +149,15 @@ export class HostListView {
       const badge = document.createElement('span'); badge.className = 'host-jump-badge';
       badge.textContent = `经 ${hops.length} 跳`;
       badge.title = `跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`;
+      nameLine.append(badge);
+    }
+    const certBadge = host.certificate ? certificateExpiryBadge(inspectCertificate(host.certificate)) : undefined;
+    if (certBadge) {
+      const badge = document.createElement('span');
+      badge.className = `host-cert-badge ${certBadge.tone}`;
+      badge.textContent = certBadge.label;
+      badge.title = certBadge.title;
+      badge.setAttribute('aria-label', certBadge.title);
       nameLine.append(badge);
     }
     const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;

@@ -22,7 +22,7 @@ export interface FileWorkspace {
   hasUnsavedEditorChanges(): boolean;
   setListView(view: FileListView | null): void;
   sortBy(key: FileSortKey): void;
-  selectEntry(index: number): void;
+  selectEntry(index: number, modifiers?: { toggle?: boolean; range?: boolean }): void;
   activateIndex(index: number): void;
   destroy(): void;
 }
@@ -100,8 +100,8 @@ export class LazyFileWorkspace implements FileWorkspace {
     this.instance?.manager.sortBy(key);
   }
 
-  selectEntry(index: number): void {
-    this.instance?.manager.selectEntry(index);
+  selectEntry(index: number, modifiers?: { toggle?: boolean; range?: boolean }): void {
+    this.instance?.manager.selectEntry(index, modifiers);
   }
 
   activateIndex(index: number): void {

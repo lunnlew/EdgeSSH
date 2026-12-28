@@ -154,7 +154,7 @@ test('openDownloadStream 以 HTTP 流输出单文件并同步进度事件', asyn
   assert.equal((handler as any).downloads.current, null);
 });
 
-test('openDownloadStream 拒绝超限文件、目录与并发下载并发送 sftp_error', async () => {
+test('openDownloadStream 拒绝超限文件与目录并发送 sftp_error', async () => {
   const { client, messages, handler } = setup();
   const limit = 2 * 1024 * 1024 * 1024;
   client.attrs.set('/root/huge.bin', { size: limit + 1, mtime: 1, permissions: 0o100644 });
@@ -166,16 +166,7 @@ test('openDownloadStream 拒绝超限文件、目录与并发下载并发送 sft
   addDir(client, '/root/dir');
   await assert.rejects(handler.openDownloadStream('req-dir', '/root/dir'), /not a regular file/);
   assert.equal(messages.at(-1)!.type, 'sftp_error');
-
-  addFile(client, '/root/a.txt', 'a');
-  const first = await handler.openDownloadStream('req-1', '/root/a.txt');
-  await assert.rejects(handler.openDownloadStream('req-2', '/root/a.txt'), /Another download/);
-  await assert.rejects(handler.openFolderDownloadStream('req-3', '/root/dir'), /Another download/);
-  for (const requestId of ['req-2', 'req-3']) {
-    const errors = messages.filter((message) => message.type === 'sftp_error' && message.requestId === requestId);
-    assert.equal(errors.length, 1);
-  }
-  await readAll(first.stream);
+  assert.equal((handler as any).downloads.current, null);
 });
 
 test('单文件下载允许 2 GiB 边界并按偏移续传，超过边界在打开前拒绝', async () => {

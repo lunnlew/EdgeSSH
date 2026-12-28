@@ -26,6 +26,19 @@ export function securityDialogTemplate(): string {
         </div>
         <p class="credential-help">验证码连续错误 5 次将锁定 5 分钟。TOTP 密钥由 Worker 加密后保存在 D1；验证状态仅缓存在当前页面内存中，不会增加定时任务或日志写入。</p>
       </section>
+      <section class="security-section" aria-labelledby="session-revoke-title">
+        <div class="security-section-head"><h3 id="session-revoke-title" data-i18n-zh="当前会话" data-i18n-en="Current session">当前会话</h3></div>
+        <p id="session-revoke-message" class="backup-status" role="status" hidden></p>
+        <div id="session-revoke-github">
+          <p class="credential-help" data-i18n-zh="仅吊销当前浏览器会话并清除本机 Cookie，不影响其他设备的登录会话或 CLI 令牌。若怀疑 Cookie 已泄露，请在安全设备上重新登录后使用「退出」作废全部会话。" data-i18n-en="Revokes only this browser session and clears its cookie. Other devices and CLI tokens stay active. If you suspect a cookie was stolen, sign in again on a trusted device and use Sign out to revoke every session.">仅吊销当前浏览器会话并清除本机 Cookie，不影响其他设备的登录会话或 CLI 令牌。若怀疑 Cookie 已泄露，请在安全设备上重新登录后使用「退出」作废全部会话。</p>
+          <div class="security-actions">
+            <button type="button" class="home-button" id="session-revoke-button" data-i18n-zh="退出此设备" data-i18n-en="Sign out this device" data-i18n-title-zh="吊销当前浏览器的登录会话" data-i18n-title-en="Revoke this browser session" title="吊销当前浏览器的登录会话">退出此设备</button>
+          </div>
+        </div>
+        <div id="session-revoke-access" hidden>
+          <p class="credential-help" data-i18n-zh="Cloudflare Access 模式由 Access 网关管理会话，请使用右上角「退出」。仅 GitHub 登录模式支持单独退出当前设备。" data-i18n-en="Cloudflare Access manages sessions in the gateway; use Sign out in the top bar. Signing out only this device is available in GitHub login mode.">Cloudflare Access 模式由 Access 网关管理会话，请使用右上角「退出」。仅 GitHub 登录模式支持单独退出当前设备。</p>
+        </div>
+      </section>
       <section class="security-section" aria-labelledby="cli-tokens-title">
         <div class="security-section-head"><h3 id="cli-tokens-title">CLI 令牌</h3><button type="button" class="home-text-button" id="cli-token-refresh">刷新 ↻</button></div>
         <p id="cli-tokens-status" class="security-status" role="status">正在加载 CLI 令牌…</p>

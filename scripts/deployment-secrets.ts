@@ -32,12 +32,19 @@ export async function prepareEncryptionSecret(
   database: Database,
   existing: Set<string>,
 ): Promise<Partial<RuntimeSecrets>> {
-  // Cloudflare 中的原密钥始终优先，不允许旧 Actions Secret 意外覆盖线上密钥。
-  if (existing.has('ENCRYPTION_KEY')) return {};
-  if (settings.secrets.ENCRYPTION_KEY) return { ENCRYPTION_KEY: settings.secrets.ENCRYPTION_KEY };
+  // 显式配置的多密钥列表（ENCRYPTION_KEYS）由部署者主动同步，用于启用轮换或移除旧密钥；
+  // 旧 ENCRYPTION_KEY 只在 Worker 尚无该 Secret 时写入，绝不覆盖线上已有原密钥。
+  // 未提供 ENCRYPTION_KEYS 时保留 Worker 上已有的 ENCRYPTION_KEY / ENCRYPTION_KEYS。
+  const explicit: Partial<RuntimeSecrets> = {};
+  if (!existing.has('ENCRYPTION_KEY') && settings.secrets.ENCRYPTION_KEY) {
+    explicit.ENCRYPTION_KEY = settings.secrets.ENCRYPTION_KEY;
+  }
+  if (settings.secrets.ENCRYPTION_KEYS) explicit.ENCRYPTION_KEYS = settings.secrets.ENCRYPTION_KEYS;
+  if (Object.keys(explicit).length) return explicit;
+  if (existing.has('ENCRYPTION_KEY') || existing.has('ENCRYPTION_KEYS')) return {};
   const path = `/accounts/${settings.accountId}/d1/database/${database.uuid}/query`;
   const tables = await api.request<{ results: { name: string }[]; success: boolean }[]>(path, 'POST', {
-    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('hosts', 'snippets', 'forward_rules', 'keychain')",
+    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('hosts', 'snippets', 'forward_rules', 'keychain', 'workspace_security')",
   });
   if (tables.some((query) => !query.success)) throw new Error('无法确认 D1 状态，停止生成密钥。');
   for (const { name } of tables[0].results) {

@@ -1,7 +1,7 @@
 import { jwtVerify, SignJWT } from 'jose';
 import type { Env } from '../types.ts';
 import { APIError, json, readJSON } from './http.ts';
-import { decryptHost, deriveSigningKey, encryptHost } from './crypto.ts';
+import { decryptHost, deriveSigningKey, encryptHost, signingSecret } from './crypto.ts';
 import { recordAudit } from './audit.ts';
 import { base32Decode, generateTotpSecret, totpUri, verifyTotpCode } from './totp.ts';
 
@@ -20,16 +20,16 @@ interface SecurityPayload {
   lockedUntil?: number;
 }
 
-// 与资料加密共用 ENCRYPTION_KEY，经 HKDF 做用途隔离；派生结果按源密钥内容缓存于 crypto.ts。
-function signingKey(secret: string): Promise<CryptoKey> {
-  return deriveSigningKey(secret, 'step-up-token');
+// 与资料加密共用源密钥，经 HKDF 做用途隔离；派生结果按源密钥内容缓存于 crypto.ts。
+function signingKey(env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>): Promise<CryptoKey> {
+  return deriveSigningKey(signingSecret(env), 'step-up-token');
 }
 
 function stepUpAudience(accountId: string): string {
   return `edgessh:step-up:${accountId}`;
 }
 
-async function signStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY'>, accountId: string, epoch: string, now = Date.now()): Promise<string> {
+async function signStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, epoch: string, now = Date.now()): Promise<string> {
   const issuedAt = Math.floor(now / 1000);
   return new SignJWT({ purpose: 'step-up', epoch })
     .setProtectedHeader({ alg: 'HS256' })
@@ -38,13 +38,13 @@ async function signStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY'>, accountId: stri
     .setSubject(accountId)
     .setIssuedAt(issuedAt)
     .setExpirationTime(issuedAt + STEP_UP_SECONDS)
-    .sign(await signingKey(env.ENCRYPTION_KEY));
+    .sign(await signingKey(env));
 }
 
-async function verifyStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY'>, accountId: string, token: string, epoch: string | undefined): Promise<boolean> {
+async function verifyStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, token: string, epoch: string | undefined): Promise<boolean> {
   if (!epoch) return false;
   try {
-    const { payload } = await jwtVerify(token, await signingKey(env.ENCRYPTION_KEY), {
+    const { payload } = await jwtVerify(token, await signingKey(env), {
       issuer: 'edgessh', audience: stepUpAudience(accountId), algorithms: ['HS256'],
       requiredClaims: ['exp', 'iat', 'sub'],
     });
@@ -54,21 +54,21 @@ async function verifyStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY'>, accountId: st
   }
 }
 
-async function readSecurityPayload(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string): Promise<SecurityPayload | null> {
+async function readSecurityPayload(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string): Promise<SecurityPayload | null> {
   const row = await env.DB.prepare('SELECT encrypted_payload FROM workspace_security WHERE account_id = ?')
     .bind(accountId).first<{ encrypted_payload: string }>();
   if (!row) return null;
   try {
-    return await decryptHost<SecurityPayload>(row.encrypted_payload, env.ENCRYPTION_KEY, accountId, `security:${accountId}`);
+    return await decryptHost<SecurityPayload>(row.encrypted_payload, env, accountId, `security:${accountId}`);
   } catch {
     throw new APIError('二次验证设置读取失败，请重新配置。', 500);
   }
 }
 
 async function writeSecurityPayload(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, payload: SecurityPayload, now = Date.now(),
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, payload: SecurityPayload, now = Date.now(),
 ): Promise<void> {
-  const encrypted = await encryptHost(payload, env.ENCRYPTION_KEY, accountId, `security:${accountId}`);
+  const encrypted = await encryptHost(payload, env, accountId, `security:${accountId}`);
   await env.DB.prepare(
     `INSERT INTO workspace_security(account_id, encrypted_payload, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(account_id) DO UPDATE SET encrypted_payload = excluded.encrypted_payload, updated_at = excluded.updated_at`,
@@ -79,7 +79,7 @@ async function deleteSecurityPayload(env: Pick<Env, 'DB'>, accountId: string): P
   await env.DB.prepare('DELETE FROM workspace_security WHERE account_id = ?').bind(accountId).run();
 }
 
-export async function otpStatus(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string): Promise<{
+export async function otpStatus(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string): Promise<{
   enabled: boolean; enabledAt?: number;
 }> {
   const payload = await readSecurityPayload(env, accountId);
@@ -94,7 +94,7 @@ export function createOtpSetup(): { secret: string; uri: string } {
 }
 
 async function verifyOtpOrRecordFailure(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, payload: SecurityPayload, code: string, now: number,
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, payload: SecurityPayload, code: string, now: number,
 ): Promise<number> {
   if (payload.lockedUntil !== undefined && payload.lockedUntil > now) {
     throw new APIError('验证码尝试次数过多，请 5 分钟后再试。', 429);
@@ -122,7 +122,7 @@ async function verifyOtpOrRecordFailure(
 }
 
 export async function enableOtp(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, secret: string, code: string, now = Date.now(),
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, secret: string, code: string, now = Date.now(),
 ): Promise<{ enabled: true; enabledAt: number }> {
   if (typeof secret !== 'string') throw new APIError('二次验证密钥无效。', 400);
   const normalized = secret.trim().replace(/[\s-]/g, '').toUpperCase();
@@ -144,7 +144,7 @@ export async function enableOtp(
 }
 
 export async function disableOtp(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, code: string, now = Date.now(),
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, code: string, now = Date.now(),
 ): Promise<{ enabled: false }> {
   const payload = await readSecurityPayload(env, accountId);
   if (!payload?.otpSecret) throw new APIError('二次验证未启用。', 409);
@@ -155,7 +155,7 @@ export async function disableOtp(
 }
 
 export async function issueStepUpToken(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string, code: string, now = Date.now(),
+  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, code: string, now = Date.now(),
 ): Promise<{ token: string; expiresIn: number }> {
   const payload = await readSecurityPayload(env, accountId);
   if (!payload?.otpSecret || !payload.otpEpoch) throw new APIError('尚未启用二次验证。', 409);
@@ -168,7 +168,7 @@ export async function issueStepUpToken(
 }
 
 /** 未启用 TOTP 时不拦截；启用后敏感操作必须携带有效的短期二次验证令牌。 */
-export async function requireStepUp(request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY'>, accountId: string): Promise<void> {
+export async function requireStepUp(request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string): Promise<void> {
   const payload = await readSecurityPayload(env, accountId);
   if (!payload?.otpSecret) return;
   const token = request.headers.get('X-Step-Up-Token');

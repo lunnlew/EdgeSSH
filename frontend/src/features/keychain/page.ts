@@ -2,6 +2,8 @@ import { createElement, KeyRound, Plus, RefreshCw, Copy, Download, Pencil, Trash
 import { listKeychain, saveKeychainKey, removeKeychainKey, exportKeychainKey, generateKeychainKey, type KeychainKey } from '../../shared/cloud-api';
 import './page.css';
 import { keychainTemplate } from './view';
+import { inspectCertificate } from '../hosts/certificate-expiry';
+import { certificateExpiryBadge, certificateHint } from '../hosts/certificate-expiry-labels';
 
 export class Keychain extends EventTarget {
   readonly root = document.createElement('section');
@@ -34,6 +36,7 @@ export class Keychain extends EventTarget {
     this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
     this.dialog.addEventListener('close', () => { this.form.reset(); this.editing = undefined; this.editorGeneration++; this.returnFocus?.focus(); });
     this.field('file').addEventListener('change', () => void this.readFile());
+    this.field('certificate').addEventListener('input', () => this.updateCertificateHint());
     this.form.addEventListener('submit', (event) => { event.preventDefault(); void this.save(); });
     window.addEventListener('auth-required', () => this.clear());
   }
@@ -86,6 +89,15 @@ export class Keychain extends EventTarget {
       const fingerprint = document.createElement('code'); fingerprint.textContent = key.fingerprint;
       const publicKey = document.createElement('textarea'); publicKey.readOnly = true; publicKey.rows = 2; publicKey.value = key.publicKey; publicKey.setAttribute('aria-label', `${key.name} 公钥`);
       const meta = document.createElement('small'); meta.textContent = `${key.publicKey.split(' ')[0]}${key.certificate ? ' · 含证书' : ''} · ${new Date(key.updatedAt).toLocaleDateString()}`;
+      const certBadge = key.certificate ? certificateExpiryBadge(inspectCertificate(key.certificate)) : undefined;
+      if (certBadge) {
+        const badge = document.createElement('span');
+        badge.className = `host-cert-badge ${certBadge.tone}`;
+        badge.textContent = certBadge.label;
+        badge.title = certBadge.title;
+        badge.setAttribute('aria-label', certBadge.title);
+        meta.append(' ', badge);
+      }
       details.append(name, meta, fingerprint, publicKey);
       const actions = document.createElement('div'); actions.className = 'keychain-actions';
       const commands = [
@@ -130,6 +142,7 @@ export class Keychain extends EventTarget {
     this.field('name').value = key?.name ?? '';
     this.field('privateKey').required = !key;
     this.field('certificate').value = key?.certificate ?? '';
+    this.updateCertificateHint();
     this.field('publicKey').value = key?.publicKey ?? '';
     this.dialog.querySelector('h2')!.textContent = key ? '编辑密钥' : '新建密钥';
     this.dialog.querySelector<HTMLElement>('[role="alert"]')!.hidden = true;
@@ -157,6 +170,7 @@ export class Keychain extends EventTarget {
       // 生成的密钥没有口令，清掉可能残留的旧口令输入；旧证书也不再匹配。
       this.field('passphrase').value = '';
       this.field('certificate').value = '';
+      this.updateCertificateHint();
     } catch (error) { if (generation === this.generation && editorGeneration === this.editorGeneration) this.formError(error); }
     finally {
       this.busy = false; button.disabled = false; submit.disabled = false; button.lastChild!.textContent = '生成';
@@ -176,6 +190,16 @@ export class Keychain extends EventTarget {
     } catch (error) {
       if (generation === this.editorGeneration) { input.setCustomValidity('私钥文件读取失败，请重新选择。'); this.formError(error); }
     }
+  }
+
+  private updateCertificateHint(): void {
+    const hint = this.form.querySelector<HTMLElement>('[data-cert-expiry]');
+    if (!hint) return;
+    const info = certificateHint(inspectCertificate(this.field('certificate').value));
+    hint.hidden = !info;
+    hint.textContent = info?.text ?? '';
+    hint.classList.remove('is-muted', 'is-warning', 'is-danger');
+    if (info) hint.classList.add(`is-${info.tone}`);
   }
 
   private formError(error: unknown): void {

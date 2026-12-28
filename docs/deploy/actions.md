@@ -57,7 +57,7 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 2. 发现账户；有 `CUSTOM_DOMAIN` 时绑定自定义域名，否则获取 `workers.dev` 子域。多账户 Token 才需额外指定 `CLOUDFLARE_ACCOUNT_ID`。
 3. 只配置所选认证方式，按名称或显式 ID 复用 D1。
 4. 沿用旧库唯一资料所有者 ID，新库使用固定管理员 ID。
-5. 首次生成加密密钥，后续保留原值；执行数据库迁移。
+5. 首次生成加密密钥，后续保留原值；显式配置 `ENCRYPTION_KEYS` 时同步多密钥列表（不删除旧 `ENCRYPTION_KEY`）；执行数据库迁移。
 6. 通过标准输入同步所需 Secret 并部署，检查当前模式必需的 Secret 是否存在。
 7. GitHub 模式实际检查 `/auth/login` 能签发 Cookie 并返回正确的 GitHub 302，以及未登录的 `/api/auth/me` 返回 401；失败则停止，不把上传成功当作登录可用。
 8. 在运行摘要给出访问地址；GitHub 模式另给出 OAuth 回调地址，随后必须完成一次真实授权。
