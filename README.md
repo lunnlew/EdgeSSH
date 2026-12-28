@@ -68,9 +68,10 @@ edgessh exec "主机名" --agent -- 'uname -a'
 printf 'hello\n' | edgessh exec "主机名" --stdin -- 'cat'
 edgessh get "主机名" /var/log/app.log ./app.log
 edgessh get "主机名" /var/log/app.log - | tail -n 100
+GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host 主机名' git clone git@github.com:org/repo.git
 ```
 
-支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
+支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、Git 智能传输（`git-ssh`）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管）；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。Git 智能传输通过 `git-ssh` 适配器（`GIT_SSH_COMMAND`/`core.sshCommand`，配 simple 变体）复用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`：每次默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、时限 600 秒，不重试/不续传，Git URL 的 host/user/port 被忽略而使用所选 EdgeSSH 主机；详见 [CLI 文档](cli/README.md)。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
 
 ## 为什么是 EdgeSSH？
 
@@ -629,6 +630,7 @@ Random Encryption Key
 | SCP | ❌ |
 | ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |
 | SSH Agent | ✅ CLI `--agent` 使用本机 SSH agent 公钥认证（私钥不离开本地）；ProxyJump 目标主机可用（跳板机链仍用已保存凭据）；暂不支持 agent 证书 key 与跳板机 hop 本身使用 agent，RSA 使用 SHA-2 签名 |
+| Git 智能传输 | ✅ CLI 0.24.0+ `git-ssh` 作为 `GIT_SSH_COMMAND`/`core.sshCommand` 适配器（配 simple 变体）经有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB、600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权或任意远端命令 |
 | Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
 
 加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。CLI 可用 `--agent` 通过本机 SSH agent 完成公钥认证：Worker 只接收公钥并由 CLI 本地签名，私钥不发送到服务端；ProxyJump 目标主机可使用 agent（跳板机各跳继续使用已保存凭据），不支持 agent 中的证书 key，代理选择与签名数据范围校验见 CLI 文档。
@@ -639,7 +641,7 @@ OpenSSH 用户证书可作为私钥的附加凭据保存在主机或密钥链中
 
 单一管理员工作区,最多可以保存 **200 台主机**。
 
-SFTP 单文件上传上限为 **2 GiB**（网页与 CLI 均按 64 KiB 分块、最多 512 KiB 在途），下载上限仍为 **64 MiB**。网页上传与 CLI `get/put` 在传输中断后会自动重连并从已确认偏移继续：上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`），重连后按远端半文件已落盘大小续传；CLI 下载校验文件大小与 mtime 后从已收字节续读，远端文件变化时停止并提示重新发起。网页下载通过同源 `/api/sftp-download` 响应流直接交给浏览器原生保存，页面不缓存文件字块；SFTP 断线会中止当前网页下载并提示重新发起，不能续传。CLI `get/put` 默认自动重试 3 次（`--retries 0..10`）；页面刷新或 CLI 进程退出后需要重新发起，被放弃的覆盖上传可能留下 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后可手动清理。CLI 单文件传输的权限与元数据语义：新建目标使用源普通权限位（0777，剥离特殊位）并按接收端 umask 裁剪，覆盖已有普通文件保留目标原权限（含已有特殊位）；不复制 mtime（与未启用 `-p`/`-t` 的 scp/rsync 默认一致）、属主、ACL 或 xattr，size/mtime 仅用于续传冲突检测。`get` 只接受远端普通文件并跟随源符号链接；`get --force` 替换本地目标符号链接本身而不写入原链接目标（类似 rsync，与 scp/cp 默认不同）；`put` 拒绝把符号链接、目录或特殊文件作为远端覆盖目标，本地目录或特殊文件在传输前明确拒绝。权限设置失败会明确报错，不静默降级。
+SFTP 单文件上传与下载上限均为 **2 GiB**（网页与 CLI 均按 64 KiB 分块；上传最多 512 KiB 在途，下载服务端最多 8 块/512 KiB 有界预读），目录 ZIP 下载单独限制合计 **64 MiB**。网页上传与 CLI `get/put` 在传输中断后会自动重连并从已确认偏移继续：上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`），重连后按远端半文件已落盘大小续传；CLI 下载校验文件大小与 mtime 后从已收字节续读，远端文件变化时停止并提示重新发起。网页下载通过同源 `/api/sftp-download` 响应流直接交给浏览器原生保存，页面不缓存文件字块；SFTP 断线会中止当前网页下载并提示重新发起，不能续传。CLI `get/put` 默认自动重试 3 次（`--retries 0..10`）；页面刷新或 CLI 进程退出后需要重新发起，被放弃的覆盖上传可能留下 `.cf-webssh-upload-*` 临时文件，确认没有进行中的上传后可手动清理。CLI 单文件传输的权限与元数据语义：新建目标使用源普通权限位（0777，剥离特殊位）并按接收端 umask 裁剪，覆盖已有普通文件保留目标原权限（含已有特殊位）；不复制 mtime（与未启用 `-p`/`-t` 的 scp/rsync 默认一致）、属主、ACL 或 xattr，size/mtime 仅用于续传冲突检测。`get` 只接受远端普通文件并跟随源符号链接；`get --force` 替换本地目标符号链接本身而不写入原链接目标（类似 rsync，与 scp/cp 默认不同）；`put` 拒绝把符号链接、目录或特殊文件作为远端覆盖目标，本地目录或特殊文件在传输前明确拒绝。权限设置失败会明确报错，不静默降级。
 
 目录递归传输（网页文件管理器）：可「上传目录」按相对路径在远端创建目录并逐文件上传，或将选中的目录「下载」为 `<目录名>.zip`（由服务端递归扫描并流式生成不压缩的 ZIP 响应，保留空目录条目，跳过符号链接与特殊文件，浏览器原生下载直接写盘；浏览器文件夹选择不会包含空目录，因此无法通过文件夹选择创建空目录）。单次最多 10,000 项、64 层，上传合计上限 **2 GiB**、下载合计上限 **64 MiB**；递归上传默认拒绝覆盖已存在的远端文件，显式确认后才覆盖；递归下载断线后需重新发起；中途失败不回滚，已完成的项会保留，远端目录/文件创建和覆盖保护规则与单文件传输一致。
 

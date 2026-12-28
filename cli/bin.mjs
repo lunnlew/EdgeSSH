@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
-import { connect, execute, hostByName, sftp, terminal, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
+import { connect, execute, gitHostSelector, hostByName, sftp, terminal, validateGitRemoteCommand, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import { createBackup, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
@@ -17,6 +17,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
   edgessh import <file> [--dry-run]          Restore hosts/keychain from encrypted backup
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
+  edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (2 GiB max; '-' writes raw bytes to stdout)
@@ -48,8 +49,13 @@ Options:
   --agent-socket <path>    SSH agent socket (default $SSH_AUTH_SOCK / Windows OpenSSH agent pipe)
   --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
   --url <origin>           Override saved site (credentials remain origin-bound)
+  --host <host>            git-ssh: saved EdgeSSH host ID/name (default: Git remote hostname without user@)
 
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
+git-ssh is meant for GIT_SSH_COMMAND or core.sshCommand with GIT_SSH_VARIANT=simple (or git config ssh.variant simple):
+  GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
+Git's remote host/user/port are ignored; only git-upload-pack and git-receive-pack run over raw binary exec.
+Its default exec limit is 64 MiB input and 64 MiB combined stdout+stderr output, with a 600 second timeout; no automatic retry or Git LFS authentication.
 get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
 permissions, and timestamps are not preserved. Directories/special files and remote symlink overwrite targets are rejected.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
@@ -98,7 +104,7 @@ try {
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
-      'passphrase-file': { type: 'string' },
+      'passphrase-file': { type: 'string' }, host: { type: 'string' },
       'accept-new': { type: 'boolean' }, force: { type: 'boolean' },
       retries: { type: 'string' },
     } });
@@ -109,13 +115,18 @@ try {
   command = parsedCommand;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
+    const arity = { login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2], connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3] }[command];
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw usageError('Invalid command or arguments. Run edgessh --help');
+    const gitSsh = command === 'git-ssh';
+    if (options.host !== undefined && !gitSsh) throw usageError('--host is only valid with git-ssh');
+    if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
+    if (gitSsh && options.force) throw usageError('--force is not valid with git-ssh');
     if (options['dry-run'] && command !== 'import') throw usageError('--dry-run is only valid with import');
     if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw usageError('--stdin and --stdin-file are only valid with exec');
     if (options.stdin && options['stdin-file'] !== undefined) throw usageError('Use either --stdin or --stdin-file, not both');
-    if (options['max-output'] !== undefined && command !== 'exec') throw usageError('--max-output is only valid with exec');
-    if (options['max-stdin'] !== undefined && !(command === 'exec' && (options.stdin || options['stdin-file'] !== undefined))) throw usageError('--max-stdin requires --stdin or --stdin-file');
+    const execLike = command === 'exec' || gitSsh;
+    if (options['max-output'] !== undefined && !execLike) throw usageError('--max-output is only valid with exec or git-ssh');
+    if (options['max-stdin'] !== undefined && !(gitSsh || (command === 'exec' && (options.stdin || options['stdin-file'] !== undefined)))) throw usageError('--max-stdin requires --stdin, --stdin-file or git-ssh');
     if (options.env !== undefined && command !== 'exec') throw usageError('--env is only valid with exec');
     const fileTransfer = command === 'get' || command === 'put';
     if (options.retries !== undefined && !fileTransfer) throw usageError('--retries is only valid with get/put');
@@ -128,8 +139,8 @@ try {
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));
-    options['max-output'] = Number(options['max-output'] ?? EXEC_DEFAULT_OUTPUT_BYTES);
-    options['max-stdin'] = Number(options['max-stdin'] ?? EXEC_DEFAULT_STDIN_BYTES);
+    options['max-output'] = Number(options['max-output'] ?? (gitSsh ? EXEC_MAX_OUTPUT_BYTES : EXEC_DEFAULT_OUTPUT_BYTES));
+    options['max-stdin'] = Number(options['max-stdin'] ?? (gitSsh ? EXEC_MAX_STDIN_BYTES : EXEC_DEFAULT_STDIN_BYTES));
     options.env = parseEnvOptions(options.env);
     options.retries = Number(options.retries ?? 3);
     if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw usageError(`--timeout must be 1..${maxTimeout} seconds`);
@@ -138,6 +149,14 @@ try {
     if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw usageError('--retries must be 0..10');
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
+    }
+    let gitHost, gitCommand;
+    if (gitSsh) {
+      if (options.host !== undefined) {
+        gitHost = options.host.trim();
+        if (!gitHost) throw usageError('--host requires a host ID or name');
+      } else gitHost = gitHostSelector(args[0]);
+      gitCommand = validateGitRemoteCommand(args[1]);
     }
     const config = await loadConfig();
     if (command === 'logout') {
@@ -181,7 +200,7 @@ try {
             : await restoreBackup(client, args[0], passphrase, { dryRun: options['dry-run'] === true });
           process.stdout.write(`${JSON.stringify(summary)}\n`);
         } else {
-          const host = await hostByName(client, args[0]);
+          const host = await hostByName(client, gitSsh ? gitHost : args[0]);
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw usageError('connect requires an interactive terminal; agents should use exec');
           if (options.agent) {
             try { agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] }); }
@@ -224,8 +243,11 @@ try {
               : await uploadResumable(openChannel, args[1], args[2], force, transferOptions);
             if (!stdoutDownload) process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
-            const main = await connect(client, host, options, command === 'exec' ? 'exec' : command === 'connect' ? undefined : 'sftp', command === 'exec' ? args[1] : undefined, agentIdentity);
-            if (command === 'exec') { const code = await execute(main, options); process.exitCode ||= code; }
+            const execLikeHere = command === 'exec' || gitSsh;
+            const connectionOptions = gitSsh ? { ...options, stdin: true } : options;
+            const execCommand = command === 'exec' ? args[1] : gitSsh ? gitCommand : undefined;
+            const main = await connect(client, host, connectionOptions, execLikeHere ? 'exec' : command === 'connect' ? undefined : 'sftp', execCommand, agentIdentity);
+            if (execLikeHere) { const code = await execute(main, connectionOptions); process.exitCode ||= code; }
             else if (command === 'connect') { const code = await terminal(main); process.exitCode ||= code; }
             else {
               const channel = await sftp(client, main);

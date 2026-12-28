@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 沿用相同 `exec` 协议。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
+服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 与 0.24.0 沿用相同 `exec` 协议。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -47,6 +47,7 @@ edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh rm "日本服务器" /tmp/new.txt
 edgessh rmdir "日本服务器" /opt/app/new-directory
+GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。命令可包含换行（不含 NUL，最多 4096 UTF-8 字节），按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要管道输入时显式使用 `--stdin` 读取本机标准输入，或用 `--stdin-file <file>` 读取本地文件。输入按 64 KiB 分块以原始二进制帧透传，默认上限 16 MiB，可用 `--max-stdin` 调高（最高 64 MiB）；服务端确认写入 SSH 后最多 512 KiB 在途，本地 EOF 后发送远端 EOF，远端命令先退出时停止读取本地输入。`--env KEY=VALUE` 可重复指定 SSH `env` 请求（最多 32 项、单值 4096 字节、合计 8192 字节），是否传入远端进程由 sshd 的 `AcceptEnv` 等策略决定；不要在命令行里放置长期秘密。`--json` 的 stdout/stderr 仍是 UTF-8 文本字段，二进制输出请不用 `--json` 并重定向 CLI 标准输出。适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内，长任务仍应交给远端 `tmux`/`systemd`。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
@@ -122,6 +123,26 @@ edgessh get HOST_ID /etc/app/config.json - | jq .
 - `get` 读取远端符号链接时跟随到目标普通文件；`get --force` 遇到本地目标符号链接会像 `rsync` 一样把链接本身替换为普通文件，不写入原链接指向的路径（`scp`/`cp` 默认会跟随目标链接，这是有意差异）；非 `--force` 仍按已存在拒绝。本地目标目录或非普通文件在下载前明确拒绝。
 - `put` 的本地源为指向普通文件的符号链接时跟随内容；本地目录、设备等非普通文件在上传前明确拒绝。`put --force` 遇到远端目标是符号链接、目录或特殊文件时拒绝覆盖并保留原目标（不同于会替换链接的 `rsync`），非 `--force` 仍按目标已存在拒绝。远端源/目标权限检查失败、权限设置失败均明确报错，不静默降级。
 
+## Git 智能传输（git-ssh）
+
+CLI **0.24.0+** 的 `git-ssh` 子命令把 Git 的 `git-upload-pack` / `git-receive-pack` 请求经现有有界流式 `exec` 透传：stdin/stdout/stderr 保留原始二进制字节与远端退出码，不申请 PTY、不新增 Worker/DO 端点、不写入审计。它用于 `GIT_SSH_COMMAND` 或 `core.sshCommand`：
+
+```sh
+# 单次命令：Git 会追加远端主机名与 pack 命令；推荐显式指定 simple 变体
+GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' \
+  git clone git@github.com:org/repo.git
+
+# 仅对某个本地仓库生效（也可用 --global 写入用户配置）
+git config ssh.variant simple
+git config core.sshCommand 'edgessh git-ssh --host HOST_ID'
+git clone git@github.com:org/repo.git
+```
+
+- `--host <host>` 接受 EdgeSSH 已保存主机的 ID 或唯一名称；省略时取 Git 传入的远端主机名并去掉 `user@`（如 `git@github.com` 取 `github.com`）。**Git URL 中的 host/user/port 不用于拨号、认证或跳板机选择**；实际连接、凭据、指纹/主机 CA、ProxyJump/Mesh 与 `--agent` 全部沿用所选 EdgeSSH 主机。URL 中的仓库路径才是远端执行的 `git-upload-pack`/`git-receive-pack` 参数。
+- 远端命令仅接受单行 `git-upload-pack` 或 `git-receive-pack`（UTF-8 ≤ 4096 字节，不含 NUL/换行），其余命令或选项（含 `git-lfs-authenticate`、`git-upload-archive`、自定义 `--receive-pack`/`--upload-pack`）在连接前以 `usage`（退出码 2）拒绝。Git 自动探测 SSH 变体时可能先以 `-G` 探测；会被本命令拒绝并回落到 simple，但推荐显式配置 `ssh.variant=simple` 以免探测。本命令不接受 `--json`、`--stdin`/`--stdin-file`、`--env`、`--retries` 或 `--force`。
+- Git 通道固定使用双向流式 `exec` 与原始二进制帧：默认输入最多 **64 MiB**、stdout+stderr 输出合计最多 **64 MiB**（服务端硬上限同为 64 MiB），可用 `--max-stdin`/`--max-output` 调低；默认及最长时限均为 **600 秒**（`--timeout` 1..600）。超限、超时或连接中断会中止本次 Git 传输，**不自动重试、不续传**；大型仓库 pack 超过 64 MiB 时请改用服务器已有工具或分开传输。退出码跟随远端 pack 命令（无退出码/远端信号为 255），CLI 自身错误只写 stderr 并按 `usage` 2 / `auth` 3 / `remote` 4 分类。
+- 只实现 Git 智能协议外壳；不实现 SSH 协议本体的本地 `ssh` 兼容选项（`-p`/`-l`/`-o`、原样转发 ssh 的 `GIT_PROTOCOL` 环境协商、ProxyCommand 或扩展命令），也不支持 Git LFS 的 SSH 鉴权通道；HTTPS LFS 等由 Git 自身处理。Git 子模块/多仓库需要各自传入相同适配器配置。
+
 ## 主机指纹和本地状态
 
 CLI 优先使用显式 `--fingerprint`、本地保存的指纹、网页已保存的指纹。首次未知指纹会报错并显示实际指纹；核对后指定：
@@ -156,6 +177,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 ## 资源消耗与连接释放
 
 - CLI 是本地程序，不调用模型 API，不常驻、不轮询主机；除 `get/put` 在连接中断后自动重连续传外，不自动重连。
+- `git-ssh` 不启动常驻守护进程或额外通道；每次 Git 传输建立一条有界 `exec` SSH 会话，与 `exec` 共用 600 秒时限、输入 64 MiB、stdout+stderr 输出合计 64 MiB 硬上限和服务端流控确认，不重试、不落盘。Git 退出或终止子进程后本地 WebSocket/SSH 会话随 CLI 关闭清理。
 - `hosts` 只调用现有主机列表 API，不建立 SSH 连接。该接口原有的缺失地理信息回填逻辑保持不变。
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。

@@ -165,6 +165,50 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
       assert.equal(input.code, 0, input.stderr);
       assert.equal(JSON.parse(input.stdout).stdout.trim().split(/\s+/)[0], expected);
     });
+    await t.test('git-ssh supports real Git smart transport over streaming exec', async () => {
+      const remote = join(directory, 'remote.git');
+      const source = join(directory, 'git-source');
+      const clone = join(directory, 'git-clone');
+      const asset = Buffer.alloc(256 * 1024 + 9);
+      for (let i = 0; i < asset.length; i++) asset[i] = (i * 13 + 5) % 256;
+      execFileSync('git', ['init', '--bare', '--initial-branch=main', remote], { stdio: 'ignore' });
+      execFileSync('git', ['init', '--initial-branch=main', source], { stdio: 'ignore' });
+      await writeFile(join(source, 'hello.txt'), 'hello git\n');
+      await writeFile(join(source, 'asset.bin'), asset);
+      execFileSync('git', ['-C', source, 'add', '.']);
+      execFileSync('git', ['-C', source, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { stdio: 'ignore' });
+      const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+      const gitEnvironment = {
+        ...environment,
+        GIT_SSH_COMMAND: `${quote(process.execPath)} ${quote(join(root, 'cli/bin.mjs'))} --url ${quote(origin)} git-ssh --host fixture --accept-new`,
+        GIT_SSH_VARIANT: 'simple',
+        GIT_TERMINAL_PROMPT: '0',
+      };
+      const remoteUrl = `git@example.invalid:${remote}`;
+      const push = spawn('git', ['-C', source, 'push', remoteUrl, 'main'], { env: gitEnvironment });
+      let pushStderr = '';
+      push.stderr.on('data', value => { pushStderr += value; });
+      push.stdout.resume();
+      const [pushCode] = await once(push, 'close');
+      assert.equal(pushCode, 0, pushStderr);
+      const fetched = spawn('git', ['clone', remoteUrl, clone], { env: gitEnvironment });
+      let cloneStderr = '';
+      fetched.stderr.on('data', value => { cloneStderr += value; });
+      fetched.stdout.resume();
+      const [cloneCode] = await once(fetched, 'close');
+      assert.equal(cloneCode, 0, cloneStderr);
+      assert.equal(await readFile(join(clone, 'hello.txt'), 'utf8'), 'hello git\n');
+      assert.deepEqual(await readFile(join(clone, 'asset.bin')), asset);
+      for (let i = 0; tcp.size && i < 20; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.equal(tcp.size, 0);
+      const rejected = spawn('git', ['-C', source, 'push', remoteUrl, 'main', '--receive-pack=sh -c id'], { env: gitEnvironment });
+      let rejectedStderr = '';
+      rejected.stderr.on('data', value => { rejectedStderr += value; });
+      rejected.stdout.resume();
+      const [rejectedCode] = await once(rejected, 'close');
+      assert.notEqual(rejectedCode, 0);
+      assert.match(rejectedStderr, /git-upload-pack or git-receive-pack/);
+    });
     await t.test('get writes raw bytes to stdout without local files or JSON output', async () => {
       const remote = join(directory, 'stdout-source.bin');
       const content = Buffer.alloc(256 * 1024 + 7);

@@ -109,6 +109,8 @@ https://ssh.example.com/api/auth/me
 - 远端命令提前退出（如 `head -c 4`）时不应卡住读取本地输入；超过默认 16 MiB 的输入应明确失败而不是截断后成功；传入 `--max-stdin 18000000` 时 17 MiB 输入应成功，超过配置值或 64 MiB 硬上限应失败。
 - 使用 `--env FOO=bar --env EMPTY=` 验证多行命令 `printf one\nprintf two`，确认输出为 `onetwo`；远端 sshd 未放行对应变量时变量为空属于服务器策略，不应导致协议错误。
 - 用 `--max-output 18000000` 执行输出超过 16 MiB 的命令（如 `head -c 16777217 /dev/zero`），确认输出完整、退出码 0 且内存不随输出体积增长；超过 `--max-output` 或 64 MiB 硬上限时应报错并以 `remote` 类别退出。
+- 在目标主机准备一个测试 bare Git 仓库（含二进制文件与一次提交）。运行 `GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@example.invalid:/path/to/test.git ./test-clone` 或 `git ls-remote`，确认仓库与本地产物一致、二进制字节未损坏且退出码 0；再在仓库中追加提交并用相同环境 `git push`，确认 `git-receive-pack` 成功。注意 URL 中的 host/user/port 仅作占位，实际连接、指纹和凭据来自 `HOST_ID`；首次未知主机可用 `--accept-new` 或先固定指纹。
+- 验证 `git-ssh` 边界：`git-ssh --json`、`--stdin`、非 `git-upload-pack`/`git-receive-pack` 命令（或 `git push --receive-pack='sh -c id'`）应在连接前以 `usage`（2）失败；超过配置的 `--max-stdin`/`--max-output` 或 600 秒超时应中止且 `git-ssh` 不自动重试；传输结束后确认没有残留 SSH socket/WebSocket，且不因 Git 传输新增任何 Worker/DO 端点和审计记录。
 
 ## 11. CLI 错误分类与输出
 

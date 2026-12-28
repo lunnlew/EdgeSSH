@@ -281,6 +281,27 @@ export const EXEC_DEFAULT_STDIN_BYTES = 16 * 1024 * 1024;
 export const EXEC_MAX_STDIN_BYTES = 64 * 1024 * 1024;
 const EXEC_STDIN_CHUNK = 64 * 1024;
 const EXEC_WINDOW = 512 * 1024;
+const GIT_PACK_COMMAND = /^git-(?:upload|receive)-pack (?:(?:'(?!-)(?:[^']|'\\'')+')|(?!-)[A-Za-z0-9._~!\/@%+=,:+-]+)$/;
+
+/** Git 以 GIT_SSH_VARIANT=simple 调用时首参是 [user@]host；未显式指定 --host 时用作 EdgeSSH 主机选择器。 */
+export function gitHostSelector(remoteHost) {
+  if (typeof remoteHost !== 'string' || !remoteHost || remoteHost.length > 255 || /[\0\r\n]/.test(remoteHost)) {
+    throw usageError('Invalid Git remote host');
+  }
+  const at = remoteHost.lastIndexOf('@');
+  const host = at >= 0 ? remoteHost.slice(at + 1) : remoteHost;
+  if (!host || host.startsWith('-')) throw usageError('Invalid Git remote host');
+  return host;
+}
+
+/** 只允许 Git 智能协议的两个 pack 服务命令，保持单行且符合服务端 4096 字节命令上限。 */
+export function validateGitRemoteCommand(command) {
+  if (typeof command !== 'string' || !GIT_PACK_COMMAND.test(command) || /[\0\r\n]/.test(command)
+    || Buffer.byteLength(command, 'utf8') > 4096) {
+    throw usageError('git-ssh only supports a single git-upload-pack or git-receive-pack path on one line');
+  }
+  return command;
+}
 
 function formatByteLimit(bytes) {
   const mib = bytes / (1024 * 1024);
