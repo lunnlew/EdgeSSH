@@ -1,0 +1,299 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+import type { Env } from '../src/types.ts';
+
+const bundle = await build({
+  stdin: {
+    contents: `export * from './src/rate-limit.ts';
+      export { createCliToken } from './src/accounts/cli-tokens.ts';
+      export { default as worker } from './src/worker.ts';`,
+    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    loader: 'ts',
+  },
+  plugins: [{
+    name: 'no-real-sockets',
+    setup(build) {
+      build.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({ path: 'sockets', namespace: 'test' }));
+      build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
+        contents: 'export function connect() { throw Error("Real sockets forbidden"); }',
+      }));
+    },
+  }],
+  bundle: true, format: 'esm', platform: 'neutral', write: false,
+});
+const {
+  RATE_LIMIT_RULES, nextFixedWindow, windowStartFor, retryAfterSeconds, rateLimitKey, rateLimitDecision,
+  consumeRateLimit, enforceRateLimits, guardRateLimit, authRateLimitRule, protectedRateLimit,
+  createCliToken, worker,
+} = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
+
+const origin = 'https://ssh.example.com';
+const encryptionKey = Buffer.alloc(32, 11).toString('base64');
+const base = 1_800_000_000_000;
+
+function fixture() {
+  const sqlite = new DatabaseSync(':memory:');
+  for (const name of ['0001_accounts.sql', '0002_workspace_state.sql', '0005_keychain.sql',
+    '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql', '0011_rate_limits.sql']) {
+    sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+  }
+  sqlite.prepare(`UPDATE workspace_state SET account_id = 'owner', auth_provider = 'github',
+    auth_revision = 1, access_not_before = 0, access_admin_email = 'admin@example.com', github_admin_id = '123'
+    WHERE id = 1`).run();
+  const prepare = (sql: string) => {
+    let params: any[] = [];
+    const query = sqlite.prepare(sql);
+    const statement: any = {
+      bind(...values: any[]) { params = values; return statement; },
+      async first() { return query.get(...params) ?? null; },
+      async all() { return { results: query.all(...params) }; },
+      async run() { return { meta: { changes: Number(query.run(...params).changes) } }; },
+    };
+    return statement;
+  };
+  let sequence = 0;
+  const sessionStub = {
+    async fetch() { return Response.json({ ok: true }); },
+  };
+  const env = {
+    AUTH_PROVIDER: 'github', APP_ORIGIN: origin, ENCRYPTION_KEY: encryptionKey,
+    GH_CLIENT_ID: 'test-client', GH_CLIENT_SECRET: 'test-client-secret', GH_ADMIN_ID: '123',
+    ACCESS_TEAM_DOMAIN: 'test.cloudflareaccess.com', ACCESS_AUD: 'access-audience',
+    DB: { prepare },
+    SSH_SESSIONS: {
+      newUniqueId() {
+        sequence++;
+        return { toString: () => `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}` };
+      },
+      idFromString(value: string) { return value; },
+      get() { return sessionStub; },
+    },
+  } as unknown as Env;
+  const workerCall = (
+    method: string, pathname: string,
+    options: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
+  ) => {
+    const headers = new Headers(options.headers);
+    if (options.token) headers.set('Authorization', `Bearer ${options.token}`);
+    if (options.body !== undefined) headers.set('Content-Type', 'application/json');
+    if (!['GET', 'HEAD'].includes(method) && !headers.has('Origin')) headers.set('Origin', origin);
+    return worker.fetch(new Request(`${origin}${pathname}`, {
+      method, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    }), env);
+  };
+  const createToken = (accountId = 'owner', actions: string[] = ['read', 'connect', 'manage']) => createCliToken(env, {
+    accountId, username: 'administrator', authRevision: 1, name: 'rate-limit-test',
+    actions, hostIds: null, expiresInDays: 30,
+  });
+  return { sqlite, env, prepare, workerCall, createToken };
+}
+
+test('固定窗口计数按时间窗累加并在新窗口重置', () => {
+  const rule = { name: 'demo', limit: 2, windowMs: 60_000 };
+  assert.equal(windowStartFor(base + 123_456, rule.windowMs), base + 120_000);
+  const first = nextFixedWindow(null, base, rule.windowMs);
+  assert.deepEqual(first, { windowStart: base, count: 1 });
+  const second = nextFixedWindow(first, base + 1000, rule.windowMs);
+  assert.deepEqual(second, { windowStart: base, count: 2 });
+  const third = nextFixedWindow(second, base + 59_999, rule.windowMs);
+  assert.deepEqual(third, { windowStart: base, count: 3 });
+  assert.deepEqual(nextFixedWindow(third, base + 60_000, rule.windowMs), { windowStart: base + 60_000, count: 1 });
+  assert.equal(retryAfterSeconds(base, rule.windowMs, base + 1), 60);
+  assert.equal(retryAfterSeconds(base, rule.windowMs, base + 59_001), 1);
+  assert.equal(retryAfterSeconds(base, rule.windowMs, base + 60_000), 1);
+  assert.deepEqual(rateLimitDecision(rule, 2, base, base), { allowed: true, limit: 2, count: 2, windowStart: base, retryAfter: 0 });
+  assert.deepEqual(rateLimitDecision(rule, 3, base, base + 1000), { allowed: false, limit: 2, count: 3, windowStart: base, retryAfter: 59 });
+});
+
+test('限流 key 包含规则与维度，入口策略映射到对应规则', () => {
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.session, 'ip', '203.0.113.7'), 'session:ip:203.0.113.7');
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.session, 'account', 'owner'), 'session:account:owner');
+  assert.notEqual(
+    rateLimitKey(RATE_LIMIT_RULES.session, 'ip', 'owner'),
+    rateLimitKey(RATE_LIMIT_RULES.session, 'account', 'owner'),
+  );
+  assert.equal(authRateLimitRule('GET', '/auth/login'), RATE_LIMIT_RULES.auth);
+  assert.equal(authRateLimitRule('GET', '/auth/callback'), RATE_LIMIT_RULES.auth);
+  assert.equal(authRateLimitRule('GET', '/cli-auth'), RATE_LIMIT_RULES.cliAuth);
+  assert.equal(authRateLimitRule('POST', '/api/cli-token'), RATE_LIMIT_RULES.cliAuth);
+  assert.equal(authRateLimitRule('POST', '/auth/login'), null);
+  assert.equal(authRateLimitRule('GET', '/api/hosts'), null);
+  assert.deepEqual(protectedRateLimit('POST', '/api/session'),
+    { rule: RATE_LIMIT_RULES.session, dimensions: ['ip', 'account'] });
+  for (const pathname of ['/api/ssh', '/api/sftp', '/api/processes', '/api/sftp-download']) {
+    assert.deepEqual(protectedRateLimit('GET', pathname),
+      { rule: RATE_LIMIT_RULES.wsUpgrade, dimensions: ['ip', 'account'] }, pathname);
+  }
+  for (const pathname of ['/api/security/step-up', '/api/security/otp/enable', '/api/security/otp/disable']) {
+    assert.deepEqual(protectedRateLimit('POST', pathname),
+      { rule: RATE_LIMIT_RULES.securityVerify, dimensions: ['account'] }, pathname);
+  }
+  assert.equal(protectedRateLimit('POST', '/api/security/otp/setup'), null);
+  assert.equal(protectedRateLimit('GET', '/api/hosts'), null);
+});
+
+test('D1 固定窗口累计、跨窗口重置、按维度隔离并清理过期行', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const rule = { name: 'unit', limit: 2, windowMs: 60_000 };
+  assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base)).allowed, true);
+  assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base + 1000)).allowed, true);
+  const denied = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base + 2000);
+  assert.deepEqual({ allowed: denied.allowed, count: denied.count, retryAfter: denied.retryAfter },
+    { allowed: false, count: 3, retryAfter: 58 });
+  // 不同 IP、不同维度使用独立 key，互不影响。
+  assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.2', base + 2000)).allowed, true);
+  assert.equal((await consumeRateLimit(f.env, rule, 'account', '203.0.113.1', base + 2000)).allowed, true);
+  // 跨窗口后计数重置为 1，过期时间推进到新窗口末尾。
+  const nextWindow = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base + 60_000);
+  assert.deepEqual({ allowed: nextWindow.allowed, count: nextWindow.count, windowStart: nextWindow.windowStart },
+    { allowed: true, count: 1, windowStart: base + 60_000 });
+  const row = f.sqlite.prepare('SELECT window_start, count, expires_at FROM rate_limits WHERE key = ?')
+    .get('unit:ip:203.0.113.1') as any;
+  assert.deepEqual({ ...row }, { window_start: base + 60_000, count: 1, expires_at: base + 120_000 });
+  // 低频清理删除已过期窗口的行，只保留刚刷新的 key。
+  const remaining = f.sqlite.prepare("SELECT key FROM rate_limits WHERE key LIKE 'unit:%' ORDER BY key").all() as any[];
+  assert.deepEqual(remaining.map((item) => item.key), ['unit:ip:203.0.113.1']);
+});
+
+test('D1 抛错或返回异常行时限流器 fail-open 并记录错误', async (context) => {
+  const errors: unknown[][] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args); };
+  context.after(() => { console.error = original; });
+  const checks = [{ rule: RATE_LIMIT_RULES.auth, dimension: 'ip' as const, value: '203.0.113.9' }];
+  const throwing = { DB: { prepare() { throw new Error('D1 unavailable'); } } } as any;
+  assert.deepEqual(await enforceRateLimits(throwing, checks, base), { allowed: true, retryAfter: 0 });
+  assert.equal(await guardRateLimit(throwing, checks, { now: base }), null);
+  const empty = { DB: { prepare() { return { bind() { return this; }, async first() { return null; } }; } } } as any;
+  assert.deepEqual(await enforceRateLimits(empty, checks, base), { allowed: true, retryAfter: 0 });
+  assert.ok(errors.length >= 3);
+  assert.match(String(errors[0][0]), /rate-limit/);
+});
+
+test('登录入口按 IP 限流，超限返回 429、Retry-After 与安全响应头，其他 IP 不受影响', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const ipA = '203.0.113.10';
+  const ipB = '203.0.113.11';
+  for (let i = 0; i < RATE_LIMIT_RULES.auth.limit; i++) {
+    const response = await f.workerCall('GET', '/auth/login', { headers: { 'CF-Connecting-IP': ipA } });
+    assert.equal(response.status, 302, `request ${i + 1}`);
+    assert.match(response.headers.get('Location')!, /^https:\/\/github\.com\/login\/oauth\/authorize/);
+  }
+  const limited = await f.workerCall('GET', '/auth/login', { headers: { 'CF-Connecting-IP': ipA } });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), '300');
+  assert.equal(limited.headers.get('Cache-Control'), 'no-store');
+  assert.equal(limited.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal(limited.headers.get('X-Frame-Options'), 'DENY');
+  assert.deepEqual(await limited.json(), { error: '请求过于频繁，请稍后再试。', code: 'rate_limited' });
+  assert.equal((await f.workerCall('GET', '/auth/callback', { headers: { 'CF-Connecting-IP': ipA } })).status, 429);
+  // 同一登录规则共享额度，但不同 IP 互不影响。
+  const otherIp = await f.workerCall('GET', '/auth/login', { headers: { 'CF-Connecting-IP': ipB } });
+  assert.equal(otherIp.status, 302);
+});
+
+test('CLI 授权入口共享额度，超限返回 429', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const ip = '203.0.113.12';
+  const headers = { 'CF-Connecting-IP': ip };
+  for (let i = 0; i < 5; i++) {
+    const exchange = await f.workerCall('POST', '/api/cli-token', { body: {}, headers });
+    assert.equal(exchange.status, 400);
+    const page = await f.workerCall('GET', '/cli-auth', { headers });
+    assert.equal(page.status, 401);
+  }
+  const limited = await f.workerCall('POST', '/api/cli-token', { body: {}, headers });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), '300');
+  assert.deepEqual(await limited.json(), { error: '请求过于频繁，请稍后再试。', code: 'rate_limited' });
+  // 另一个入口（/auth/login）使用独立规则，不受 CLI 授权额度影响。
+  assert.equal((await f.workerCall('GET', '/auth/login', { headers })).status, 302);
+  // 不同 IP 不受影响。
+  assert.equal((await f.workerCall('POST', '/api/cli-token', { body: {}, headers: { 'CF-Connecting-IP': '203.0.113.13' } })).status, 400);
+});
+
+test('会话票据入口按 IP 与账号双维度限流并在鉴权前拦截已超限 IP', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = (await f.createToken()).token;
+  const ipA = '203.0.113.20';
+  const ipB = '203.0.113.21';
+  for (let i = 0; i < RATE_LIMIT_RULES.session.limit; i++) {
+    // 请求体校验返回 400，但每次请求已经过 IP 与账号两个维度的限流计数。
+    const response = await f.workerCall('POST', '/api/session', { token, body: {}, headers: { 'CF-Connecting-IP': ipA } });
+    assert.equal(response.status, 400, `request ${i + 1}`);
+  }
+  const limited = await f.workerCall('POST', '/api/session', { token, body: {}, headers: { 'CF-Connecting-IP': ipA } });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), '60');
+  assert.equal(limited.headers.get('Access-Control-Allow-Methods'), 'GET, POST, PUT, DELETE, OPTIONS');
+  assert.deepEqual(await limited.json(), { error: '请求过于频繁，请稍后再试。', code: 'rate_limited' });
+  // 账号维度同样耗尽：换 IP 仍被拦截。
+  const otherIp = await f.workerCall('POST', '/api/session', { token, body: {}, headers: { 'CF-Connecting-IP': ipB } });
+  assert.equal(otherIp.status, 429);
+  assert.equal(otherIp.headers.get('Retry-After'), '60');
+  // 未认证请求同样先消耗 IP 额度，但不会消耗账号额度：新 IP 的未认证请求仍是 401。
+  assert.equal((await f.workerCall('POST', '/api/session', { body: {}, headers: { 'CF-Connecting-IP': '203.0.113.22' } })).status, 401);
+  // 已超限 IP 的未认证请求在鉴权前直接 429。
+  assert.equal((await f.workerCall('POST', '/api/session', { body: {}, headers: { 'CF-Connecting-IP': ipA } })).status, 429);
+});
+
+test('WebSocket 升级入口超过阈值返回 429', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = (await f.createToken('owner', ['read', 'connect'])).token;
+  const ip = '203.0.113.30';
+  const headers = { 'CF-Connecting-IP': ip, Upgrade: 'websocket', Origin: origin };
+  for (let i = 0; i < RATE_LIMIT_RULES.wsUpgrade.limit; i++) {
+    const response = await f.workerCall('GET', '/api/ssh?session=abc&ticket=t', { token, headers });
+    assert.equal(response.status, 200, `request ${i + 1}`);
+  }
+  const limited = await f.workerCall('GET', '/api/sftp?session=abc&token=t', { token, headers });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), '60');
+  assert.equal(limited.headers.get('Access-Control-Allow-Methods'), 'GET, POST, PUT, DELETE, OPTIONS');
+});
+
+test('安全验证入口按账号限流且不同账号互不影响', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const ownerToken = (await f.createToken('owner', ['read', 'manage'])).token;
+  const secondToken = (await f.createToken('second', ['read', 'manage'])).token;
+  const headers = { 'CF-Connecting-IP': '203.0.113.40' };
+  // 未启用 TOTP 时 step-up 返回 409，但每次尝试仍计入账号额度。
+  for (let i = 0; i < RATE_LIMIT_RULES.securityVerify.limit; i++) {
+    const response = await f.workerCall('POST', '/api/security/step-up', { token: ownerToken, body: { code: '123456' }, headers });
+    assert.equal(response.status, 409, `request ${i + 1}`);
+  }
+  const limited = await f.workerCall('POST', '/api/security/step-up', { token: ownerToken, body: { code: '123456' }, headers });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('Retry-After'), '300');
+  // 同一 IP 下切换账号后使用独立额度。
+  f.sqlite.prepare("UPDATE workspace_state SET account_id = 'second' WHERE id = 1").run();
+  const otherAccount = await f.workerCall('POST', '/api/security/step-up', { token: secondToken, body: { code: '123456' }, headers });
+  assert.equal(otherAccount.status, 409);
+});
+
+test('路由入口在限流存储不可用时 fail-open 并记录错误', async (context) => {
+  const errors: unknown[][] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args); };
+  context.after(() => { console.error = original; });
+  const env = {
+    AUTH_PROVIDER: 'github', APP_ORIGIN: origin, ENCRYPTION_KEY: encryptionKey,
+    GH_CLIENT_ID: 'test-client', GH_CLIENT_SECRET: 'test-client-secret', GH_ADMIN_ID: '123',
+    DB: { prepare() { throw new Error('D1 unavailable'); } },
+  } as unknown as Env;
+  const response = await worker.fetch(new Request(`${origin}/auth/login`, {
+    headers: { 'CF-Connecting-IP': '203.0.113.50' },
+  }), env);
+  assert.equal(response.status, 302);
+  assert.match(response.headers.get('Location')!, /^https:\/\/github\.com\/login\/oauth\/authorize/);
+  assert.ok(errors.some((args) => String(args[0]).includes('rate-limit')));
+});
