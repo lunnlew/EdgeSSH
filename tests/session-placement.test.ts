@@ -60,6 +60,7 @@ function fixture() {
   };
   const secret = Buffer.alloc(32, 11).toString('base64');
   const placements: unknown[] = [];
+  const ticketHeaders: Record<string, string>[] = [];
   let sequence = 0;
   const env = {
     ENCRYPTION_KEY: secret,
@@ -75,6 +76,7 @@ function fixture() {
         return {
           async fetch(request: Request) {
             assert.equal(new URL(request.url).pathname, '/ticket');
+            ticketHeaders.push(Object.fromEntries(request.headers.entries()));
             return Response.json({ ticket: `ticket-${sequence}`, expiresAt: Date.now() + 60_000 });
           },
         };
@@ -90,7 +92,7 @@ function fixture() {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' },
     body: raw ?? JSON.stringify(body),
   }), env, 'owner');
-  return { sqlite, placements, insertHost, issue };
+  return { sqlite, placements, ticketHeaders, insertHost, issue };
 }
 
 const hostId = '11111111-1111-4111-8111-111111111111';
@@ -144,4 +146,14 @@ test('session ticket 拒绝未知字段和非法 hostId 且不创建会话', asy
   assert.equal((await f.issue({ hostId: 42 })).status, 400);
   assert.equal((await f.issue(null, '{bad json')).status, 400);
   assert.deepEqual(f.placements, []);
+});
+
+test('session ticket 仅在提供 hostId 时附带可观测性主机标识头', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostId, { location: tokyo });
+  assert.equal((await f.issue({ hostId })).status, 200);
+  assert.equal((await f.issue({})).status, 200);
+  assert.equal(f.ticketHeaders[0]['x-host-id'], hostId);
+  assert.equal('x-host-id' in f.ticketHeaders[1], false);
+  assert.equal(f.ticketHeaders[1]['x-account-id'], 'owner');
 });

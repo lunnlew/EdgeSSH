@@ -88,6 +88,9 @@ async function main(): Promise<void> {
   // 临时配置放在仓库根目录，保持 assets、main、migrations_dir 的相对路径语义。
   await writeFile(new URL(`../${generatedConfig}`, import.meta.url), stringify(config), 'utf8');
   console.log(`部署 Worker ${settings.workerName}，使用 D1 ${database.name}（${database.uuid}）。`);
+  if (settings.observabilityEnabled) {
+    console.log('已通过 OBSERVABILITY_ENABLED 开启 Cloudflare Workers Observability 结构化日志（不含自动调用日志、Traces 与 Issues）；按 Workers Logs 用量计费，排障完成后取消该变量并重新部署即可关闭。');
+  }
   await runWrangler(['d1', 'migrations', 'apply', 'DB', '--remote']);
   // Secret 只通过标准输入发送，不写临时文件或命令行参数；首次部署由 Wrangler 创建草稿 Worker。
   if (Object.keys(secrets).length) await runWrangler(['secret', 'bulk'], JSON.stringify(secrets));

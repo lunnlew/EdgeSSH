@@ -12,6 +12,8 @@ import { JumpPromptController } from './jump-prompts';
 import { ConnectionPipeline, closePendingSocket, type PendingConnection } from './connection-pipeline';
 import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
+import { logObservabilityEvent } from '../observability/log';
+import { classifySshError, classifyWebSocketClose } from '../observability/classify';
 import {
   assertSessionAuthorized, decodeSessionTargetBinding, isSessionMode, isValidSessionTargetBinding,
   type SessionMode, type SessionTargetBinding,
@@ -23,9 +25,11 @@ interface StoredTicket {
   ip: string;
   allowedMode?: SessionMode;
   binding?: SessionTargetBinding;
+  hostId?: string;
 }
-interface TicketAuthorization { allowedMode?: SessionMode; binding?: SessionTargetBinding }
+interface TicketAuthorization { allowedMode?: SessionMode; binding?: SessionTargetBinding; hostId?: string }
 const TICKET_STORAGE_KEY = 'session-ticket';
+const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
 
 export class SSHSessionDO implements DurableObject {
@@ -57,13 +61,24 @@ export class SSHSessionDO implements DurableObject {
     });
     for (const ws of state.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as Attachment | null;
+      let closeCode = 1008;
       if (attachment?.role === 'sftp' || attachment?.role === 'process') {
+        closeCode = 1012;
         try { ws.close(1012, 'Worker session restarted; reconnect required'); } catch { /* already closed */ }
       } else if (attachment?.phase === 'connected') {
+        closeCode = 1012;
         try { ws.close(1012, 'Worker session restarted; reconnect required'); } catch { /* already closed */ }
       } else {
         try { ws.close(1008, 'Session state expired'); } catch { /* already closed */ }
       }
+      logObservabilityEvent({
+        event: 'ws.closed',
+        level: 'info',
+        stage: 'do_restart',
+        closeCode,
+        closeReason: closeCode === 1012 ? 'service_restart' : 'state_expired',
+        role: attachment?.role ?? 'main',
+      });
     }
   }
 
@@ -87,6 +102,8 @@ export class SSHSessionDO implements DurableObject {
       if (!/^[0-9a-f:.]{2,64}$|^local$|^unknown$/i.test(ip)) return Response.json({ error: 'Invalid client address' }, { status: 400 });
       const rawMode = request.headers.get('x-session-mode');
       const rawBinding = request.headers.get('x-session-binding');
+      const rawHostId = request.headers.get('x-host-id');
+      if (rawHostId && !HOST_ID_PATTERN.test(rawHostId)) return Response.json({ error: 'Invalid host identifier' }, { status: 400 });
       let allowedMode: SessionMode | undefined;
       let binding: SessionTargetBinding | undefined;
       if (rawMode || rawBinding) {
@@ -103,6 +120,7 @@ export class SSHSessionDO implements DurableObject {
         await tx.put(TICKET_STORAGE_KEY, {
           secret: Array.from(secret), expiresAt: created.expiresAt, ip,
           ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
+          ...(rawHostId ? { hostId: rawHostId.toLowerCase() } : {}),
         } satisfies StoredTicket);
         await tx.put('account-id', accountId);
         await tx.setAlarm(created.expiresAt);
@@ -168,6 +186,7 @@ export class SSHSessionDO implements DurableObject {
       role: 'main', phase: 'waiting',
       ...(authorization.allowedMode ? { allowedMode: authorization.allowedMode } : {}),
       ...(authorization.binding ? { binding: authorization.binding } : {}),
+      ...(authorization.hostId ? { hostId: authorization.hostId } : {}),
     } satisfies MainAttachment);
     this.sftpAttachments.registerToken(sftpAttachToken, sftpAttachUrl, server);
     this.processAttachments.registerToken(processAttachToken, processAttachUrl, server);
@@ -177,6 +196,9 @@ export class SSHSessionDO implements DurableObject {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const startedAt = Date.now();
+    let connectHostId: string | undefined;
+    let connectConfig: ReturnType<typeof parseConnectMessage> | undefined;
     const processSession = this.processAttachments.sessionFor(ws);
     if (processSession || isProcessWebSocket(ws, this.processAttachments)) {
       try {
@@ -228,7 +250,9 @@ export class SSHSessionDO implements DurableObject {
       let decoded: unknown;
       try { decoded = JSON.parse(message); } catch { throw new Error('Invalid connect JSON'); }
       const config = parseConnectMessage(decoded);
+      connectConfig = config;
       const attachment = ws.deserializeAttachment() as MainAttachment | null;
+      connectHostId = attachment?.role === 'main' ? attachment.hostId : undefined;
       if (attachment?.role === 'main' && attachment.phase === 'waiting') {
         assertSessionAuthorized(config, attachment.allowedMode, attachment.binding);
       }
@@ -236,22 +260,60 @@ export class SSHSessionDO implements DurableObject {
       this.pendingConnections.set(ws, pending);
       ws.serializeAttachment({ role: 'main', phase: 'connecting' } satisfies MainAttachment);
       this.clearDeadline(ws);
-      await this.connectionPipeline.establish(ws, config, pending);
+      await this.connectionPipeline.establish(ws, config, pending, connectHostId);
     } catch (error) {
+      const session = this.sessions.get(ws);
+      const failure = classifySshError(error, undefined);
+      const cancelled = failure.errorKind === 'cancelled';
+      const hostId = connectHostId ?? session?.observabilityHostId;
+      logObservabilityEvent({
+        event: cancelled ? 'ssh.connection_cancelled' : 'ssh.connection_failed',
+        level: cancelled ? 'info' : 'error',
+        stage: session ? 'session_message' : 'connection_setup',
+        errorKind: failure.errorKind,
+        errorCode: failure.errorCode,
+        retryable: failure.retryable,
+        ...(hostId ? { hostId } : {}),
+        ...(connectConfig ? { mode: connectConfig.mode ?? 'connect', authMethod: connectConfig.authMethod } : {}),
+        durationMs: Date.now() - startedAt,
+      });
       this.reject(ws, error instanceof Error ? error.message : String(error), !(error instanceof SSHAuthDefectError));
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
-    if (isProcessWebSocket(ws, this.processAttachments)) this.processAttachments.cleanupWebSocket(ws);
-    else if (isSFTPWebSocket(ws, this.sftpAttachments)) this.sftpAttachments.cleanupWebSocket(ws);
+  async webSocketClose(ws: WebSocket, code?: number): Promise<void> {
+    const role = isProcessWebSocket(ws, this.processAttachments)
+      ? 'process'
+      : isSFTPWebSocket(ws, this.sftpAttachments) ? 'sftp' : 'main';
+    if (role === 'process') this.processAttachments.cleanupWebSocket(ws);
+    else if (role === 'sftp') this.sftpAttachments.cleanupWebSocket(ws);
     else this.cleanup(ws);
+    logObservabilityEvent({
+      event: 'ws.closed',
+      level: 'info',
+      stage: 'websocket',
+      role,
+      ...(typeof code === 'number' ? { closeCode: code } : {}),
+      closeReason: classifyWebSocketClose(code),
+    });
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    if (isProcessWebSocket(ws, this.processAttachments)) this.processAttachments.cleanupWebSocket(ws);
-    else if (isSFTPWebSocket(ws, this.sftpAttachments)) this.sftpAttachments.cleanupWebSocket(ws);
+    const role = isProcessWebSocket(ws, this.processAttachments)
+      ? 'process'
+      : isSFTPWebSocket(ws, this.sftpAttachments) ? 'sftp' : 'main';
+    if (role === 'process') this.processAttachments.cleanupWebSocket(ws);
+    else if (role === 'sftp') this.sftpAttachments.cleanupWebSocket(ws);
     else this.cleanup(ws);
+    logObservabilityEvent({
+      event: 'ws.transport_error',
+      level: 'warn',
+      stage: 'websocket',
+      role,
+      errorKind: 'network',
+      errorCode: 'ws_transport_error',
+      retryable: true,
+    });
   }
 
   async alarm(): Promise<void> {
@@ -301,7 +363,9 @@ export class SSHSessionDO implements DurableObject {
         allowedMode = stored.allowedMode;
         binding = stored.binding;
       }
-      return { ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}) };
+      const hostId = typeof stored.hostId === 'string' && HOST_ID_PATTERN.test(stored.hostId)
+        ? stored.hostId.toLowerCase() : undefined;
+      return { ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}), ...(hostId ? { hostId } : {}) };
     });
   }
 
@@ -368,6 +432,13 @@ export class SSHSessionDO implements DurableObject {
     const session = this.forwarding.currentSession();
     this.forwarding.stop();
     if (!session) return;
+    logObservabilityEvent({
+      event: 'forward.stopped',
+      level: 'info',
+      stage: 'forward',
+      mode: 'forward',
+      hostId: session.observabilityHostId,
+    });
     for (const [ws, current] of this.sessions) {
       if (current === session) this.cleanup(ws, true);
     }

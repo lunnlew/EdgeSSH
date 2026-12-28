@@ -67,6 +67,15 @@
 
 不要把 `CONNECT_TIMEOUT_MS` 调得很大来掩盖网络不可达。默认 10 秒足以区分正常连接与大多数路由问题。
 
+## 结构化日志排障
+
+连接失败、算法协商、SFTP/转发错误与 DO WebSocket 关闭都会输出单行 JSON 日志（`event`/`stage`/`errorKind`/`errorCode`/`retryable`/`hostHash`/`durationMs` 等字段），不含主机地址、凭据、路径或命令内容：
+
+- 默认未开启持久化：用 `npx wrangler tail <Worker名称> --status error` 或去掉过滤查看实时 JSON 行。
+- 需要在 Cloudflare 面板按字段筛选与聚合时，按 [Cloudflare 日志与计费](../DEPLOYMENT.md#cloudflare-日志与计费) 设置 `OBSERVABILITY_ENABLED=true` 并重新部署，排障结束后删除该 Variable 再部署关闭。
+- 常见查询：`event = "ssh.connection_failed"` 看失败阶段与 `errorKind`；`event = "ssh.connection_ready"` 按 `kex`/`cipherC2S`/`hostKeyAlgorithm` 看算法分布；`event = "ssh.session_closed"` 按 `closeReason`/`closeCode` 看空闲超时/远端关闭/认证失败；`event = "sftp.operation_failed"` 与采样的 `sftp.operation_completed` 估算 SFTP 错误率；`event = "ws.closed"` 看客户端断开与 DO 重启（`1012`）。
+- 日志字段与采样策略详见 [Cloudflare 日志与计费](../DEPLOYMENT.md#cloudflare-日志与计费)。分享日志前仍应移除完整查询字符串、Cookie、令牌等敏感信息；日志本身不会输出这些字段。
+
 ## 私钥认证失败
 
 支持的密钥类型为 Ed25519、RSA、ECDSA P-256/P-384/P-521，私钥格式包括：

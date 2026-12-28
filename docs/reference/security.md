@@ -129,4 +129,5 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 - SSH 使用低权限专用账号或密钥。
 - 定期撤销不再使用的 Cloudflare Token。
 - 不在日志、截图、Issue 中泄露凭据或 Access 信息。
+- 结构化日志按白名单只输出受控元数据（事件、阶段、错误分类、主机标识哈希、协商算法、耗时、关闭码等），不包含密码/私钥/令牌/命令/文件路径/主机地址/Cookie，且只在显式开启 `OBSERVABILITY_ENABLED` 时持久化到 Workers Logs；排障结束后应关闭并清理不再需要的日志。
 - 真实操作前核对服务器指纹。

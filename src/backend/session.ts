@@ -24,6 +24,8 @@ import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channe
 import { ForwardBridge } from './forward-bridge';
 import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch';
 import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
+import { logObservabilityEvent } from '../observability/log';
+import { classifySshError, sshFailureStage, type ErrorClassification } from '../observability/classify';
 
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -37,6 +39,9 @@ export class SSHSession {
   private readonly channels = new Map<number, SSHChannel>([[0, this.shellChannel]]);
   private readonly forwards = new Map<number, ForwardChannel>();
   private readonly config: SSHConnectionConfig;
+  private readonly hostIdInput: string;
+  private readonly startedAt = Date.now();
+  private failureClassification: ErrorClassification | undefined;
   private readonly ws: WebSocket | null;
   private readonly socket: SSHByteStream;
   private readonly hooks?: SSHSessionHooks;
@@ -82,10 +87,11 @@ export class SSHSession {
   private execOutputAcknowledged = 0;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
-  constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks) {
+  constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks, options?: { hostId?: string }) {
     this.ws = ws;
     this.socket = socket;
     this.config = config;
+    this.hostIdInput = options?.hostId ?? config.host;
     this.hooks = hooks;
     this.ready = new Promise<void>((resolve, reject) => {
       this.settleReady = resolve;
@@ -101,6 +107,7 @@ export class SSHSession {
       sendEncrypted: (payload) => this.client.sendEncrypted(payload),
       sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
       closeAuxiliaryChannel: (channel) => this.client.closeAuxiliaryChannel(channel),
+      hostId: () => this.hostIdInput,
     });
     this.process = new ProcessController({
       isClosed: () => this.state === 'closed',
@@ -122,7 +129,7 @@ export class SSHSession {
       keepaliveReply: () => { this.keepalivePending = 0; },
       remoteClosed: (event, message) => {
         this.status(event, message);
-        this.close(true);
+        this.close(true, 1000, 'remote_closed');
       },
     });
     this.systemProbe = new SystemProbeController({
@@ -147,6 +154,7 @@ export class SSHSession {
       isReady: () => this.state === 'ready' && this.config.mode === 'forward',
       openForward: (port, host, options) => this.openForward(port, host, options),
       canSend: () => this.ws?.readyState === WebSocket.OPEN,
+      hostId: () => this.hostIdInput,
       sendJson: (value) => this.sendJson(value),
       sendBinary: (frame) => {
         if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame as Uint8Array<ArrayBuffer>);
@@ -181,9 +189,33 @@ export class SSHSession {
     });
   }
 
+  private logContext(): { hostId: string; mode: string; authMethod: string; role: string } {
+    return {
+      hostId: this.hostIdInput,
+      mode: this.config.mode ?? 'connect',
+      authMethod: this.config.authMethod,
+      role: this.hooks?.label ?? 'target',
+    };
+  }
+
   private markTransportReady(): void {
     if (this.readySettled) return;
     this.readySettled = true;
+    const negotiated = this.client.negotiated();
+    logObservabilityEvent({
+      event: 'ssh.connection_ready',
+      level: 'info',
+      stage: 'ready',
+      phase: 'authenticated',
+      ...this.logContext(),
+      durationMs: Date.now() - this.startedAt,
+      ...(negotiated.kex ? { kex: negotiated.kex } : {}),
+      ...(negotiated.hostKeyAlgorithm ? { hostKeyAlgorithm: negotiated.hostKeyAlgorithm } : {}),
+      cipherC2S: negotiated.cipherC2S,
+      cipherS2C: negotiated.cipherS2C,
+      macC2S: negotiated.macC2S,
+      macS2C: negotiated.macS2C,
+    });
     this.settleReady?.();
   }
 
@@ -201,6 +233,9 @@ export class SSHSession {
   }
 
   isForwardReady(): boolean { return this.config.mode === 'forward' && this.state === 'ready'; }
+
+  /** 仅供可观测性日志使用的主机标识（输出前会哈希）。 */
+  get observabilityHostId(): string { return this.hostIdInput; }
 
   async openForward(port: number, host = '127.0.0.1', options?: ForwardChannelOptions): Promise<ForwardChannel> {
     if (!this.isForwardReady()) throw new Error('Forwarding SSH connection is not ready');
@@ -324,9 +359,25 @@ export class SSHSession {
     throw new Error('Unsupported WebSocket message');
   }
 
-  close(normal = false, failureCode = 1011): void {
+  close(normal = false, failureCode = 1011, reason?: string): void {
     if (this.state === 'closed') return;
     this.state = 'closed';
+    const closeReason = reason ?? this.failureClassification?.errorCode ?? (normal ? 'session_closed' : 'connection_failed');
+    logObservabilityEvent({
+      event: 'ssh.session_closed',
+      level: normal && !this.failureClassification ? 'info' : 'error',
+      stage: 'closed',
+      phase: 'closed',
+      closeReason,
+      closeCode: normal ? 1000 : failureCode,
+      ...(this.failureClassification ? {
+        errorKind: this.failureClassification.errorKind,
+        errorCode: this.failureClassification.errorCode,
+        retryable: this.failureClassification.retryable,
+      } : {}),
+      ...this.logContext(),
+      durationMs: Date.now() - this.startedAt,
+    });
     this.client.close();
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
@@ -369,7 +420,7 @@ export class SSHSession {
         const { value, done } = await reader.read();
         if (done) {
           this.status('remote_closed', 'The SSH server closed the connection');
-          this.close(true);
+          this.close(true, 1000, 'remote_closed');
           return;
         }
         if (value.length > 0) await this.client.consume(value);
@@ -605,7 +656,7 @@ export class SSHSession {
       if (this.state !== 'ready' || !this.tracksInteractiveIdle) return;
       if (Date.now() - this.lastActivityAt < this.interactiveIdleTimeoutMs) return this.armIdleTimer();
       this.status('idle_timeout', `SSH session closed after ${Math.round(this.interactiveIdleTimeoutMs / 60_000)} minutes of inactivity`);
-      this.close(true);
+      this.close(true, 1000, 'idle_timeout');
     }, Math.max(1, remaining));
   }
   private sendJson(value: unknown): void {
@@ -620,9 +671,23 @@ export class SSHSession {
     const message = failure.message;
     // 握手由 readLoop 异步推进，必须在这里分类，start() 的调用方无法捕获这些失败。
     const retryable = !(failure instanceof SSHAuthDefectError || failure instanceof SSHKeyExchangeError);
+    const classification = classifySshError(failure, this.client.phase, event);
+    this.failureClassification = classification;
+    logObservabilityEvent({
+      event: 'ssh.connection_failed',
+      level: 'error',
+      stage: sshFailureStage(this.client.phase, event),
+      phase: this.client.phase,
+      ...this.logContext(),
+      errorKind: classification.errorKind,
+      errorCode: classification.errorCode,
+      retryable: classification.retryable,
+      closeCode: retryable ? 1011 : 4001,
+      durationMs: Date.now() - this.startedAt,
+    });
     this.sendJson({ type: 'error', event, message, ...(retryable ? {} : { retryable: false }) });
     // 跳板机会话由调用方 await ready；必须先以原始错误拒绝，否则只能看到通用关闭消息。
     this.failReady(failure);
-    this.close(false, retryable ? 1011 : 4001);
+    this.close(false, retryable ? 1011 : 4001, classification.errorCode);
   }
 }

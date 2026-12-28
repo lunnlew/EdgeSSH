@@ -13,6 +13,7 @@ export interface DeploymentSettings {
   customDomain?: string;
   previewDomain?: string;
   deployPreview?: boolean;
+  observabilityEnabled: boolean;
   authProvider: 'cloudflare' | 'github';
   githubClientId?: string;
   githubAdmin?: string;
@@ -45,6 +46,11 @@ export function readDeploymentSettings(
   if (deployPreviewValue !== 'true' && deployPreviewValue !== 'false') throw new Error('DEPLOY_PREVIEW_WORKER 只能是 true 或 false。');
   const deployPreview = deployPreviewValue === 'true';
   if (deployPreview && `${workerName}-preview`.length > 63) throw new Error('WORKER_NAME 加上 -preview 后不能超过 63 位。');
+  const observabilityValue = env.OBSERVABILITY_ENABLED?.trim().toLowerCase() || 'false';
+  if (!['true', '1', 'false', '0'].includes(observabilityValue)) {
+    throw new Error('OBSERVABILITY_ENABLED 只能是 true/false 或 1/0。');
+  }
+  const observabilityEnabled = observabilityValue === 'true' || observabilityValue === '1';
 
   const databases = template.d1_databases as TomlTable[] | undefined;
   const database = databases?.find((binding) => binding.binding === 'DB');
@@ -122,8 +128,24 @@ export function readDeploymentSettings(
 
   return {
     accountId, apiToken: env.CLOUDFLARE_API_TOKEN!.trim(), workerName,
-    databaseName, databaseId, customDomain, previewDomain, deployPreview, authProvider, githubClientId, githubAdmin, githubAdminId,
+    databaseName, databaseId, customDomain, previewDomain, deployPreview, observabilityEnabled,
+    authProvider, githubClientId, githubAdmin, githubAdminId,
     adminEmail, identityProviderIds, secrets,
+  };
+}
+
+/**
+ * Workers Observability 默认关闭；OBSERVABILITY_ENABLED=1 时只开启持久化结构化日志，
+ * 仍关闭自动调用日志（invocation_logs）、Traces 与 Issues 以控制日志量与费用，
+ * 并保留查询字符串脱敏。
+ */
+export function observabilityConfig(enabled: boolean): TomlTable {
+  return {
+    enabled,
+    redact_query_string: true,
+    logs: { enabled, invocation_logs: false },
+    traces: { enabled: false },
+    issues: { enabled: false },
   };
 }
 
@@ -140,6 +162,7 @@ export function createDeploymentConfig(
     // 自定义入口启用时关闭备用公网入口，避免绕过对应的 Access 登录页。
     workers_dev: !settings.customDomain,
     preview_urls: false,
+    observability: observabilityConfig(settings.observabilityEnabled),
     vars: {
       ...template.vars as TomlTable,
       AUTH_PROVIDER: settings.authProvider,
@@ -164,7 +187,7 @@ export function createPreviewDeploymentConfig(template: TomlTable, settings: Dep
     main: 'src/preview-worker.ts',
     compatibility_date: template.compatibility_date,
     logpush: template.logpush ?? false,
-    ...(template.observability ? { observability: template.observability } : {}),
+    observability: observabilityConfig(settings.observabilityEnabled),
     workers_dev: !settings.previewDomain,
     preview_urls: false,
     vars: { PREVIEW_ORIGIN: previewOrigin },

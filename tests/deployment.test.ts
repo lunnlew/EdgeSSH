@@ -80,6 +80,42 @@ test('main and both preview deployment paths disable billable Worker telemetry b
   }
 });
 
+test('OBSERVABILITY_ENABLED enables only structured logs in generated main and preview configs', () => {
+  const expectedEnabled = {
+    enabled: true,
+    redact_query_string: true,
+    logs: { enabled: true, invocation_logs: false },
+    traces: { enabled: false },
+    issues: { enabled: false },
+  };
+  for (const value of ['true', '1']) {
+    const enabled = readDeploymentSettings(template, { ...env, OBSERVABILITY_ENABLED: value });
+    assert.equal(enabled.observabilityEnabled, true);
+    for (const config of [
+      createDeploymentConfig(template, enabled, database),
+      createPreviewDeploymentConfig(template, enabled, 'https://edgessh-preview.example.com'),
+    ]) {
+      assert.equal(config.logpush, false);
+      assert.deepEqual(config.observability, expectedEnabled);
+    }
+  }
+  for (const value of ['false', '0', '']) {
+    const disabled = readDeploymentSettings(template, { ...env, OBSERVABILITY_ENABLED: value });
+    assert.equal(disabled.observabilityEnabled, false);
+    assert.deepEqual(createDeploymentConfig(template, disabled, database).observability, {
+      enabled: false,
+      redact_query_string: true,
+      logs: { enabled: false, invocation_logs: false },
+      traces: { enabled: false },
+      issues: { enabled: false },
+    });
+  }
+  assert.throws(
+    () => readDeploymentSettings(template, { ...env, OBSERVABILITY_ENABLED: 'yes' }),
+    /OBSERVABILITY_ENABLED/,
+  );
+});
+
 test('worker, database and custom domain can be configured for another account', () => {
   const custom = readDeploymentSettings(template, {
     ...env, CLOUDFLARE_ACCOUNT_ID: 'b'.repeat(32), WORKER_NAME: 'my-ssh', CUSTOM_DOMAIN: 'ssh.example.com',

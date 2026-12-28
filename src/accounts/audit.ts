@@ -1,5 +1,6 @@
 import type { Env } from '../types.ts';
 import { APIError, json } from './http.ts';
+import { logObservabilityEvent } from '../observability/log.ts';
 
 export const AUDIT_LIMIT = 200;
 export const AUDIT_ACTIONS = [
@@ -50,8 +51,16 @@ export async function recordAudit(
     await env.DB.prepare(
       'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).bind(crypto.randomUUID(), accountId, action, targetType.slice(0, 32), safeTargetId, Date.now()).run();
-  } catch (error) {
-    console.error('[audit] 写入审计日志失败', action, error instanceof Error ? error.message : 'unknown');
+  } catch {
+    logObservabilityEvent({
+      event: 'audit.write_failed',
+      level: 'error',
+      stage: 'audit',
+      operation: action,
+      errorKind: 'storage',
+      errorCode: 'audit_write_failed',
+      retryable: true,
+    });
   }
 }
 

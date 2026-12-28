@@ -17,6 +17,8 @@ import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
 import { clientAddress, issueSessionTicket } from './backend/session-ticket';
 import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
 import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-limit';
+import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observability/log';
+import { classifyWorkerError } from './observability/classify';
 
 export { SSHSessionDO };
 
@@ -130,6 +132,7 @@ async function processUpgrade(request: Request, env: Env, accountId: string): Pr
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const startedAt = Date.now();
     const url = new URL(request.url);
     const isApiRequest = url.pathname.startsWith('/api/');
     const isForwardRequest = url.pathname.startsWith('/_forward/');
@@ -239,6 +242,20 @@ export default {
       if (!env.ASSETS) return jsonError('Static assets binding is not configured', 503);
       return secureResponse(await env.ASSETS.fetch(request));
     } catch (error) {
+      const failure = classifyWorkerError(error);
+      const unexpected = failure.statusCode >= 500;
+      const authFailure = failure.statusCode === 401 || failure.statusCode === 403;
+      logObservabilityEvent({
+        event: unexpected ? 'worker.request_failed' : authFailure ? 'auth.request_rejected' : 'worker.request_rejected',
+        level: unexpected ? 'error' : 'warn',
+        stage: 'worker_fetch',
+        errorKind: failure.errorKind,
+        errorCode: failure.errorCode,
+        retryable: failure.retryable,
+        statusCode: failure.statusCode,
+        route: isApiRequest ? 'api' : isForwardRequest ? 'forward' : 'asset',
+        durationMs: Date.now() - startedAt,
+      }, authFailure ? { sampleEvery: OBSERVABILITY_SAMPLE_EVERY.authFailure, sampleKey: 'auth.request_rejected' } : undefined);
       const response = apiFailure(error);
       return isApiRequest ? corsResponse(response) : response;
     }

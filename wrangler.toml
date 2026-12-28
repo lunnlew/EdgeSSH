@@ -10,6 +10,9 @@ logpush = false
 # Actions 可通过 CUSTOM_DOMAIN 配置自定义域名。
 
 # 默认关闭持久化遥测，避免普通请求和 SSH/SFTP 帧消耗日志额度。
+# 排障期可通过部署脚本的 OBSERVABILITY_ENABLED=1（Actions Variable 同名）临时开启
+# 结构化日志持久化（仅 logs，invocation_logs/traces/issues 仍关闭），完成后取消并重新部署关闭。
+# 详见 DEPLOYMENT.md「Cloudflare 日志与计费」。
 [observability]
 enabled = false
 redact_query_string = true
