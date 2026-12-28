@@ -1,6 +1,7 @@
 import { base64url } from 'jose';
 import type { Env } from '../types.ts';
 import { authProvider } from './auth-provider.ts';
+import { recordAudit } from './audit.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { workspaceState } from './workspace.ts';
 
@@ -11,6 +12,8 @@ export const CLI_TOKEN_PATTERN = /^edgessh_cli_[A-Za-z0-9_-]{43}$/;
 export const CLI_TOKEN_MAX_ACTIVE = 50;
 export const CLI_TOKEN_DEFAULT_DAYS = 30;
 export const CLI_TOKEN_MAX_DAYS = 365;
+/** 验证成功时 last_used_at 的最小写入间隔：窗口内只保留入口的一次读取，不追加 D1 写。 */
+export const CLI_TOKEN_LAST_USED_THROTTLE_MS = 60_000;
 const CLI_TOKEN_PREFIX = 'edgessh_cli_';
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const encoder = new TextEncoder();
@@ -25,6 +28,10 @@ export interface CliTokenContext {
 }
 
 export type CliTokenMetadata = CliTokenContext;
+
+export interface CliTokenListEntry extends CliTokenContext {
+  lastUsedAt: number | null;
+}
 
 export interface CliTokenCreated extends CliTokenMetadata {
   token: string;
@@ -44,6 +51,7 @@ interface CliTokenRow {
   auth_revision: number;
   expires_at: number;
   created_at: number;
+  last_used_at: number | null;
 }
 
 export interface CreateCliTokenInput {
@@ -212,12 +220,33 @@ export async function createCliToken(
   };
 }
 
+/**
+ * 验证成功时低频记录最后使用时间：仅当行内为空或已超过节流窗口才执行条件 UPDATE，
+ * 窗口内保持入口只有一次读取。条件 SQL 让多个 isolate 并发时也不会重复高频写入；
+ * 写入失败只影响展示字段，不影响鉴权结果。
+ */
+async function touchCliTokenLastUsed(
+  env: Pick<Env, 'DB'>, accountId: string, id: string, lastUsedAt: number | null | undefined, now: number,
+): Promise<void> {
+  const lastUsed = typeof lastUsedAt === 'number' && Number.isFinite(lastUsedAt) ? lastUsedAt : null;
+  const threshold = now - CLI_TOKEN_LAST_USED_THROTTLE_MS;
+  if (lastUsed !== null && lastUsed > threshold) return;
+  try {
+    await env.DB.prepare(
+      `UPDATE cli_tokens SET last_used_at = ?
+       WHERE id = ? AND account_id = ? AND (last_used_at IS NULL OR last_used_at <= ?)`,
+    ).bind(now, id, accountId, threshold).run();
+  } catch (error) {
+    console.error('[cli-tokens] 更新最后使用时间失败', error instanceof Error ? error.message : 'unknown');
+  }
+}
+
 export async function verifyCliToken(
   env: Pick<Env, 'DB'>, accountId: string, authRevision: number, raw: string, now = Date.now(),
 ): Promise<VerifiedCliToken | null> {
   if (!CLI_TOKEN_PATTERN.test(raw)) return null;
   const row = await env.DB.prepare(
-    `SELECT id, username, name, actions, host_ids, auth_revision, expires_at, created_at
+    `SELECT id, username, name, actions, host_ids, auth_revision, expires_at, created_at, last_used_at
      FROM cli_tokens WHERE token_hash = ? AND account_id = ?`,
   ).bind(await tokenHash(raw), accountId).first<CliTokenRow>();
   if (!row || !Number.isInteger(row.auth_revision) || row.auth_revision !== authRevision) return null;
@@ -228,6 +257,7 @@ export async function verifyCliToken(
   if (!actions) return null;
   const hostIds = parseStoredHostIds(row.host_ids);
   if (hostIds === undefined) return null;
+  await touchCliTokenLastUsed(env, accountId, row.id, row.last_used_at, now);
   return {
     username: row.username,
     token: { id: row.id, name: row.name, actions, hostIds, expiresAt: row.expires_at, createdAt: row.created_at },
@@ -241,23 +271,28 @@ interface CliTokenListRow {
   host_ids: string | null;
   expires_at: number;
   created_at: number;
+  last_used_at: number | null;
 }
 
 export async function listCliTokens(
   env: Pick<Env, 'DB'>, accountId: string, authRevision: number, now = Date.now(),
-): Promise<CliTokenMetadata[]> {
+): Promise<CliTokenListEntry[]> {
   const rows = await env.DB.prepare(
-    `SELECT id, name, actions, host_ids, expires_at, created_at
+    `SELECT id, name, actions, host_ids, expires_at, created_at, last_used_at
      FROM cli_tokens
      WHERE account_id = ? AND auth_revision = ? AND expires_at > ?
      ORDER BY created_at DESC, id`,
   ).bind(accountId, authRevision, now).all<CliTokenListRow>();
-  const tokens: CliTokenMetadata[] = [];
+  const tokens: CliTokenListEntry[] = [];
   for (const row of rows.results) {
     const actions = parseStoredActions(row.actions);
     const hostIds = parseStoredHostIds(row.host_ids);
     if (!actions || hostIds === undefined) continue;
-    tokens.push({ id: row.id, name: row.name, actions, hostIds, expiresAt: row.expires_at, createdAt: row.created_at });
+    const lastUsedAt = typeof row.last_used_at === 'number' && Number.isFinite(row.last_used_at)
+      ? row.last_used_at : null;
+    tokens.push({
+      id: row.id, name: row.name, actions, hostIds, expiresAt: row.expires_at, createdAt: row.created_at, lastUsedAt,
+    });
   }
   return tokens;
 }
@@ -288,12 +323,16 @@ export async function cliTokensRoute(
   }
   if (!id && request.method === 'POST') {
     const input = parseCreateCliTokenBody(await readJSON(request, 8 * 1024));
-    return json(await createCliToken(env, {
+    const created = await createCliToken(env, {
       accountId: workspace.accountId, username: account.username, authRevision: workspace.authRevision, ...input,
-    }), 201);
+    });
+    // 仅记录令牌 ID；不写入明文令牌、摘要、名称或具体主机范围。
+    await recordAudit(env, workspace.accountId, 'cli_token.create', 'cli_token', created.id);
+    return json(created, 201);
   }
   if (id && request.method === 'DELETE') {
     if (!await revokeCliToken(env, workspace.accountId, id)) throw new APIError('CLI 令牌不存在或已撤销。', 404);
+    await recordAudit(env, workspace.accountId, 'cli_token.revoke', 'cli_token', id);
     return json({ ok: true });
   }
   throw new APIError('不支持此请求方法。', 405);

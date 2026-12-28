@@ -20,7 +20,7 @@ Cloudflare Access 模式下，`login` 调用 `cloudflared access login`，自动
 
 GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名）。服务端仅保存令牌的 SHA-256 摘要，完整令牌只在创建时返回一次并保存在 CLI 配置（0600），不会打印到标准输出。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机与操作（读取、终端/转发、命令执行、文件传输、管理）限制、独立设置 1–365 天有效期的令牌；`manage` 仅允许配合全部主机，每个账号最多 50 个有效令牌。非交互环境可把新令牌交给 `edgessh login --url <site> --token <TOKEN>` 或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌；Cloudflare Access 模式不使用 CLI 令牌。
 
-令牌在每次 Worker 请求入口只做一次只读 D1 验证，不在 WebSocket 每帧查询、不新增后台任务或审计写入；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
+令牌在每次 Worker 请求入口只做一次 D1 验证，不在 WebSocket 每帧查询，验证成功时最后使用时间最多每 60 秒条件更新一次；网页创建/撤销令牌写入审计（仅令牌 ID，不含明文或摘要），不新增后台任务；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
 
 需要 HTTP(S) 环境代理时，使用 Node.js 24.5+，设置 `HTTPS_PROXY`（以及按需设置 `HTTP_PROXY`、`NO_PROXY`），再启用 `NODE_USE_ENV_PROXY=1`。也可从源码运行 `node --use-env-proxy cli/bin.mjs <命令>`；HTTP 和 WebSocket 均沿用 Node 全局代理，不会自行改变系统网络配置。只使用可信代理。
 
