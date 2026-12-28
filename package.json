@@ -26,6 +26,7 @@
     "test:ssh:kex": "node --test tests/ssh-kex.integration.mjs",
     "bench:crypto": "node --experimental-strip-types scripts/bench-crypto.mjs",
     "test:proxy:jump": "node --test tests/proxy-jump.integration.mjs",
+    "test:auth:interactive": "node --test tests/auth-interactive.integration.mjs",
     "test:cli:production": "node scripts/test-cli-production.mjs"
   },
   "dependencies": {

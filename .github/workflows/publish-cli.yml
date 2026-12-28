@@ -15,8 +15,8 @@ permissions:
   id-token: write
 
 jobs:
-  publish:
-    name: Test and publish @karoy/edgessh
+  test:
+    name: Test @karoy/edgessh
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -29,7 +29,6 @@ jobs:
           node-version: 22.12.0
           cache: npm
           cache-dependency-path: cli/package-lock.json
-          registry-url: https://registry.npmjs.org
 
       - name: Verify tag matches CLI version
         if: startsWith(github.ref, 'refs/tags/cli-v')
@@ -48,6 +47,23 @@ jobs:
       - name: Test CLI
         working-directory: cli
         run: npm test
+
+  publish:
+    name: Publish @karoy/edgessh
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+          registry-url: https://registry.npmjs.org
 
       - name: Require npm token
         shell: bash

@@ -80,13 +80,68 @@ jobs:
             echo "| Scope | Run |" "| --- | --- |" "| Unit | $unit |" "| Browser | $browser |" "| Deploy | $deploy |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  deploy:
-    name: Deploy to Cloudflare
+  verify:
+    name: Verify changes
     needs: changes
     if: >-
       needs.changes.outputs.unit == 'true' ||
       needs.changes.outputs.browser == 'true' ||
       needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out target commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # 强制更新通过可复用工作流传入目标提交，避免推送后仍部署触发任务的旧版本。
+          ref: ${{ inputs.deployment_ref || github.sha }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Typecheck and unit tests
+        if: needs.changes.outputs.unit == 'true'
+        run: npm run typecheck && npm test
+
+      - name: SSH integration tests with OpenSSH
+        if: needs.changes.outputs.unit == 'true'
+        env:
+          EDGESSH_REQUIRE_SSH: '1'
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo mkdir -p -m 0755 /run/sshd
+          npm run test:ssh:kex
+
+      - name: Cache Playwright browsers
+        if: needs.changes.outputs.browser == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Check file manager in desktop and mobile browsers
+        if: needs.changes.outputs.browser == 'true'
+        run: |
+          npx playwright install chromium
+          npm run test:browser -- --workers=4 --retries=1
+
+      - name: Worker dry-run
+        if: needs.changes.outputs.deploy == 'true'
+        run: npx wrangler deploy --dry-run --outdir .wrangler/build
+
+  deploy:
+    name: Deploy to Cloudflare
+    needs: [changes, verify]
+    if: needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -130,37 +185,6 @@ jobs:
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
-
-      - name: Typecheck and unit tests
-        if: needs.changes.outputs.unit == 'true'
-        run: npm run typecheck && npm test
-
-      - name: SSH integration tests with OpenSSH
-        if: needs.changes.outputs.unit == 'true'
-        run: |
-          if [ ! -x /usr/sbin/sshd ]; then
-            sudo apt-get update
-            sudo apt-get install -y openssh-server
-          fi
-          sudo mkdir -p -m 0755 /run/sshd
-          npm run test:ssh:kex
-
-      - name: Cache Playwright browsers
-        if: needs.changes.outputs.browser == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-
-      - name: Check file manager in desktop and mobile browsers
-        if: needs.changes.outputs.browser == 'true'
-        run: |
-          npx playwright install chromium
-          npm run test:browser -- --workers=4 --retries=1
-
-      - name: Worker dry-run
-        if: needs.changes.outputs.deploy == 'true'
-        run: npx wrangler deploy --dry-run --outdir .wrangler/build
 
       - name: Configure selected login, provision D1, migrate and deploy Worker
         if: needs.changes.outputs.deploy == 'true'

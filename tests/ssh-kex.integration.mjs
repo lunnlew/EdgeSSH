@@ -19,6 +19,7 @@ const sshd = process.env.EDGESSH_TEST_SSHD || '/usr/sbin/sshd';
 const hybrid = 'mlkem768x25519-sha256';
 const legacy = ['curve25519-sha256', 'ecdh-sha2-nistp256'];
 const useWorkerd = process.env.EDGESSH_TEST_WORKERD === '1';
+const requireSsh = process.env.EDGESSH_REQUIRE_SSH === '1';
 let skip;
 try {
   if (process.platform === 'win32') throw new Error('requires Unix OpenSSH');
@@ -26,7 +27,10 @@ try {
   const keygen = spawnSync('ssh-keygen', ['-?'], { stdio: 'ignore' });
   if (keygen.error) throw keygen.error;
 } catch (error) {
-  if (error.code === 'ENOENT' || process.platform === 'win32') skip = 'requires sshd and ssh-keygen';
+  if (error.code === 'ENOENT' || process.platform === 'win32') {
+    if (requireSsh) throw new Error(`EDGESSH_REQUIRE_SSH=1 requires ${sshd} and ssh-keygen: ${error.message}`);
+    skip = 'requires sshd and ssh-keygen';
+  }
 }
 let nativeHybrid = useWorkerd;
 if (!skip && !useWorkerd && typeof crypto.subtle.decapsulateBits === 'function') {
