@@ -1,0 +1,130 @@
+// Vite 构建产物体积预算检查：读取 dist/ 的入口与 assets 实际大小，超限时非零退出。
+// 预算基于 2026-12-28 当前产物大小上浮约 14-15%，集中在此处维护。
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const distDir = join(repoRoot, 'dist');
+const assetsDir = join(distDir, 'assets');
+
+// 大小单位均为 KiB (1024 bytes)。
+const BUDGETS = {
+  totalJs: 1980,
+  totalCss: 148,
+  entryJs: 52,
+  entryCss: 64,
+  precacheTotal: 234,
+  defaultJsChunk: 100,
+  defaultCssChunk: 40,
+  // 按 chunk 基础名匹配（Vite 文件名形如 name-HASH.js），每个规则约束匹配项中最大的 chunk。
+  namedChunks: [
+    { label: 'xterm terminal chunk (xterm-*.js)', pattern: /^xterm-.*\.js$/, budgetKb: 372 },
+    { label: 'code editor chunk (editor-*.js)', pattern: /^editor-.*\.js$/, budgetKb: 412 },
+    { label: 'app runtime chunk (runtime-*.js)', pattern: /^runtime-.*\.js$/, budgetKb: 144 },
+    { label: 'home page chunk (home-page-*.js)', pattern: /^home-page-.*\.js$/, budgetKb: 53 },
+    { label: 'globe chunk (globe-*.js)', pattern: /^globe-.*\.js$/, budgetKb: 66 },
+    { label: 'markdown chunk (marked.esm-*.js)', pattern: /^marked\.esm-.*\.js$/, budgetKb: 53 },
+    { label: 'sanitizer chunk (purify.es-*.js)', pattern: /^purify\.es-.*\.js$/, budgetKb: 38 },
+  ],
+};
+
+if (!existsSync(assetsDir)) {
+  console.error(`Missing build output at ${assetsDir}. Run "npm run build:web" first.`);
+  process.exit(1);
+}
+
+const indexHtml = readFileSync(join(distDir, 'index.html'), 'utf8');
+const entryJsMatch = indexHtml.match(/<script\s+type="module"[^>]*\ssrc="(\/assets\/[^"]+\.js)"/);
+const entryCssMatch = indexHtml.match(/<link\s+rel="stylesheet"[^>]*\shref="(\/assets\/[^"]+\.css)"/);
+if (!entryJsMatch || !entryCssMatch) {
+  console.error('Could not locate entry JS/CSS in dist/index.html.');
+  process.exit(1);
+}
+const entryJs = entryJsMatch[1].replace(/^\/assets\//, '');
+const entryCss = entryCssMatch[1].replace(/^\/assets\//, '');
+
+const assetNames = readdirSync(assetsDir)
+  .filter((name) => /\.(?:js|css)$/.test(name))
+  .sort();
+const sizesKb = new Map(assetNames.map((name) => [name, statSync(join(assetsDir, name)).size / 1024]));
+
+const totalJs = assetNames.filter((n) => n.endsWith('.js')).reduce((sum, n) => sum + sizesKb.get(n), 0);
+const totalCss = assetNames.filter((n) => n.endsWith('.css')).reduce((sum, n) => sum + sizesKb.get(n), 0);
+
+let precacheNames = [];
+let precacheTotal = 0;
+const precachePath = join(distDir, 'pwa-precache-manifest.json');
+if (existsSync(precachePath)) {
+  precacheNames = JSON.parse(readFileSync(precachePath, 'utf8')).map((p) => p.replace(/^\/assets\//, ''));
+  precacheTotal = precacheNames
+    .filter((n) => sizesKb.has(n))
+    .reduce((sum, n) => sum + sizesKb.get(n), 0);
+}
+
+const checks = [];
+const matched = new Set();
+
+for (const rule of BUDGETS.namedChunks) {
+  // 同名基础前缀可能对应多个 chunk（例如 editor 入口壳与编辑器主体），
+  // 取其中最大的那个作为该命名规则监控的对象。
+  const candidates = assetNames.filter((asset) => rule.pattern.test(asset));
+  const name = candidates.reduce((best, asset) => (!best || sizesKb.get(asset) > sizesKb.get(best) ? asset : best), undefined);
+  if (!name) {
+    checks.push({ label: rule.label, asset: '(not found, skipped)', sizeKb: 0, budgetKb: rule.budgetKb, skipped: true });
+    continue;
+  }
+  matched.add(name);
+  checks.push({ label: rule.label, asset: name, sizeKb: sizesKb.get(name), budgetKb: rule.budgetKb });
+}
+matched.add(entryJs);
+matched.add(entryCss);
+
+checks.push({ label: 'entry JavaScript', asset: entryJs, sizeKb: sizesKb.get(entryJs), budgetKb: BUDGETS.entryJs });
+checks.push({ label: 'entry CSS', asset: entryCss, sizeKb: sizesKb.get(entryCss), budgetKb: BUDGETS.entryCss });
+
+for (const name of assetNames) {
+  if (matched.has(name)) continue;
+  const isJs = name.endsWith('.js');
+  checks.push({
+    label: isJs ? 'other JS chunk' : 'other CSS chunk',
+    asset: name,
+    sizeKb: sizesKb.get(name),
+    budgetKb: isJs ? BUDGETS.defaultJsChunk : BUDGETS.defaultCssChunk,
+  });
+}
+
+let failed = false;
+const rows = [];
+const addRow = (label, asset, sizeKb, budgetKb, skipped = false) => {
+  const over = !skipped && sizeKb > budgetKb;
+  if (over) failed = true;
+  rows.push({ label, asset, sizeKb, budgetKb, status: skipped ? 'SKIP' : over ? 'OVER' : 'OK' });
+};
+for (const check of checks) {
+  addRow(check.label, check.asset, check.sizeKb, check.budgetKb, Boolean(check.skipped));
+}
+addRow('total JavaScript', '(all js assets)', totalJs, BUDGETS.totalJs);
+addRow('total CSS', '(all css assets)', totalCss, BUDGETS.totalCss);
+if (precacheNames.length > 0) {
+  addRow('initial precache payload', `${precacheNames.length} files`, precacheTotal, BUDGETS.precacheTotal);
+}
+
+console.log('\nBundle budget report (KiB):');
+console.log('status |   size | budget | item / asset');
+console.log('-------|--------|--------|------------------------------------------');
+for (const row of rows) {
+  console.log(
+    `${row.status.padEnd(6)} | ${row.sizeKb.toFixed(2).padStart(6)} | ${String(row.budgetKb).padStart(6)} | ${row.label}: ${row.asset}`,
+  );
+}
+
+const overRows = rows.filter((row) => row.status === 'OVER');
+if (overRows.length > 0) {
+  console.error('\nBundle budget exceeded:');
+  for (const row of overRows) {
+    console.error(`- ${row.label} (${row.asset}): ${row.sizeKb.toFixed(2)} KiB > ${row.budgetKb} KiB`);
+  }
+  process.exit(1);
+}
+console.log('\nAll bundle budgets satisfied.');

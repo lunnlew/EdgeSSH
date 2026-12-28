@@ -37,8 +37,17 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Lint
+        run: npm run lint
+
       - name: Unit tests
         run: npm test
+
+      - name: Coverage gate (core directories)
+        run: npm run test:coverage
+
+      - name: Build web app and check bundle budget
+        run: npm run build:web:check
 
       - name: Install CLI dependencies
         run: npm --prefix cli ci
