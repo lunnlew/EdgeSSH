@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Typecheck and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            cli/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Install CLI dependencies
+        run: npm --prefix cli ci
+
+      - name: CLI unit tests
+        run: npm --prefix cli test
+
+  ssh-integration:
+    name: SSH integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 缺少 sshd/ssh-keygen 时明确失败，不复用本地静默跳过。
+      EDGESSH_REQUIRE_SSH: '1'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            cli/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm ci --legacy-peer-deps
+          npm --prefix cli ci
+
+      - name: Install and prepare OpenSSH
+        run: |
+          if [ ! -x /usr/sbin/sshd ] || ! command -v ssh-keygen >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server openssh-client
+          fi
+          sudo mkdir -p -m 0755 /run/sshd
+
+      - name: SSH key exchange integration tests
+        run: npm run test:ssh:kex
+
+      - name: CLI SSH integration tests
+        run: npm run test:cli:ssh
+
+      - name: ProxyJump integration tests
+        run: npm run test:proxy:jump
+
+      - name: Keyboard-interactive authentication integration tests
+        run: npm run test:auth:interactive
