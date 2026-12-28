@@ -1,5 +1,5 @@
-import { WebSocketReconnectManager, type ReconnectLogEntry } from './ws-reconnect';
-import { createSshReconnectFactory } from './session-connection';
+import { WebSocketReconnectManager, type ReconnectLogEntry } from './ws-reconnect.ts';
+import { createSshReconnectFactory } from './session-connection.ts';
 import type { ReconnectParams } from './session-types';
 
 export const SERVER_CLOSE_AUTH_DEFECT = 4001;

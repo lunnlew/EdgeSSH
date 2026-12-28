@@ -62,7 +62,7 @@ function statusResult(state: 'online' | 'offline', detail?: string): Record<stri
   };
 }
 
-test('离线提醒复用现有按需探测：连续两次离线才通知、恢复通知、关闭后不再通知', async ({ page }) => {
+test('离线提醒复用现有按需探测：连续两次离线才通知、恢复通知、关闭后不再通知', { tag: '@status' }, async ({ page }) => {
   await fakeNotifications(page);
   const f = await alertsFixture(page, (call) => {
     if (call === 1) return statusResult('online');
@@ -113,7 +113,7 @@ test('离线提醒复用现有按需探测：连续两次离线才通知、恢�
   expect(await page.evaluate(() => (window as any).__notifications.length)).toBe(2);
 });
 
-test('提醒偏好只存当前浏览器，重新加载后保留且不额外请求权限', async ({ page }) => {
+test('提醒偏好只存当前浏览器，重新加载后保留且不额外请求权限', { tag: '@status' }, async ({ page }) => {
   await fakeNotifications(page);
   await alertsFixture(page, () => statusResult('online'));
   const toggle = page.locator('#status-alerts-toggle');
@@ -127,7 +127,7 @@ test('提醒偏好只存当前浏览器，重新加载后保留且不额外请�
   expect(await page.evaluate(() => (window as any).__notifyRequests)).toBe(0);
 });
 
-test('通知权限未授予时不启用提醒，浏览器不支持通知时给出提示', async ({ page }) => {
+test('通知权限未授予时不启用提醒，浏览器不支持通知时给出提示', { tag: '@status' }, async ({ page }) => {
   await fakeNotifications(page, { permission: 'default', requestResult: 'denied' });
   await alertsFixture(page, () => statusResult('online'));
   const toggle = page.locator('#status-alerts-toggle');

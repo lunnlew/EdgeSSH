@@ -14,7 +14,7 @@ async function readRecord(page: Page, hostId: string): Promise<Record<string, un
   }, storageKey(hostId));
 }
 
-test('按主机记住目录：重连回到上次目录，其他主机互不影响', async ({ page }) => {
+test('按主机记住目录：重连回到上次目录，其他主机互不影响', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page);
   await connectFiles(page, 'alpha');
   await expect(page.locator('#files-connection-state')).toHaveText('SSH 已连接');
@@ -47,7 +47,7 @@ test('按主机记住目录：重连回到上次目录，其他主机互不影�
   await expect(page.locator('#file-manager-path')).toHaveValue('/root/backups');
 });
 
-test('上次目录已失效：回落 / 并提示一句', async ({ page }) => {
+test('上次目录已失效：回落 / 并提示一句', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page);
   await page.evaluate(([key]) => {
     localStorage.setItem(key, JSON.stringify({ directory: '/forbidden', file: null, updatedAt: Date.now() }));
@@ -60,7 +60,7 @@ test('上次目录已失效：回落 / 并提示一句', async ({ page }) => {
   expect(await readRecord(page, 'alpha')).toMatchObject({ directory: '/' });
 });
 
-test('打开编辑器只记录目录，存储里没有文件路径和凭据', async ({ page }) => {
+test('打开编辑器只记录目录，存储里没有文件路径和凭据', { tag: '@files' }, async ({ page }) => {
   await fileFixture(page);
   await connectFiles(page, 'alpha');
   await page.locator('.files-list').getByRole('treeitem', { name: 'README.md', exact: true }).dblclick();

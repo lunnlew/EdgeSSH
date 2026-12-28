@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('文件管理器可通过权限对话框修改八进制权限并刷新列表', async ({ page }) => {
+test('文件管理器可通过权限对话框修改八进制权限并刷新列表', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await expect(page.locator('#file-chmod')).toBeDisabled();
@@ -26,7 +26,7 @@ test('文件管理器可通过权限对话框修改八进制权限并刷新列�
   expect(fixture.directories.get('/root')!.find((item) => item.name === 'README.md')!.permissionsRaw).toBe(0o100600);
 });
 
-test('权限输入拒绝非法八进制并向用户显示错误，符号链接不提供权限操作', async ({ page }) => {
+test('权限输入拒绝非法八进制并向用户显示错误，符号链接不提供权限操作', { tag: '@files' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   const base = fixture.directories.get('/root')![2];
   fixture.directories.get('/root')!.push({ ...base, name: 'link', type: 'symlink', size: 0 });

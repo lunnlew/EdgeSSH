@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('快捷工具栏与命令编辑器通过同一终端输入通道发送', async ({ page }, testInfo) => {
+test('快捷工具栏与命令编辑器通过同一终端输入通道发送', { tag: '@terminal' }, async ({ page }, testInfo) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await page.locator('#files-terminal').click();
@@ -41,7 +41,7 @@ test('快捷工具栏与命令编辑器通过同一终端输入通道发送', as
   await page.screenshot({ path: testInfo.outputPath('terminal-tools-connected.png'), fullPage: true });
 });
 
-test('移动端工具栏横向滚动且页面不产生横向溢出', async ({ page }, testInfo) => {
+test('移动端工具栏横向滚动且页面不产生横向溢出', { tag: '@terminal' }, async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'mobile', '只核验移动端横向滚动布局');
   await fileFixture(page, { noHosts: true });
   await page.locator('#files-terminal').click();
@@ -57,7 +57,7 @@ test('移动端工具栏横向滚动且页面不产生横向溢出', async ({ pa
   await page.screenshot({ path: testInfo.outputPath('terminal-tools-mobile.png'), fullPage: true });
 });
 
-test('发送后自动清空仅作用于发送全部，偏好在刷新后保留', async ({ page }) => {
+test('发送后自动清空仅作用于发送全部，偏好在刷新后保留', { tag: '@terminal' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   await connectFiles(page);
   await page.locator('#files-terminal').click();

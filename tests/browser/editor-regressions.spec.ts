@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('leaving waits for a save; a failed save keeps the connected workspace visible', async ({ page }) => {
+test('leaving waits for a save; a failed save keeps the connected workspace visible', { tag: '@editor' }, async ({ page }) => {
   const options = { saveError: true };
   const fixture = await fileFixture(page, options);
   await connectFiles(page);
@@ -22,7 +22,7 @@ test('leaving waits for a save; a failed save keeps the connected workspace visi
   expect(fixture.calls.some((call) => call.type === 'sftp_close')).toBe(true);
 });
 
-test('editing preserves CRLF and does not refresh the whole directory after save', async ({ page }) => {
+test('editing preserves CRLF and does not refresh the whole directory after save', { tag: '@editor' }, async ({ page }) => {
   const fixture = await fileFixture(page);
   fixture.textFiles.get('/root/nginx.conf')!.content = 'one\r\ntwo\r\n';
   await connectFiles(page);
@@ -39,7 +39,7 @@ test('editing preserves CRLF and does not refresh the whole directory after save
   expect(fixture.calls.filter((call) => call.type === 'sftp_list')).toHaveLength(lists);
 });
 
-test('2 MiB editing never serializes the full document on keystrokes; in-flight edits remain dirty', async ({ page }) => {
+test('2 MiB editing never serializes the full document on keystrokes; in-flight edits remain dirty', { tag: '@editor' }, async ({ page }) => {
   await fileFixture(page);
   const result = await page.evaluate(async () => {
     // Exercise the real lazy module, outside the file manager fixture.
@@ -73,7 +73,7 @@ test('2 MiB editing never serializes the full document on keystrokes; in-flight 
 });
 
 
-test('a failed text stream releases the transfer channel and permits another editor read', async ({ page }) => {
+test('a failed text stream releases the transfer channel and permits another editor read', { tag: '@editor' }, async ({ page }) => {
   const options = { readError: true };
   await fileFixture(page, options);
   await connectFiles(page);

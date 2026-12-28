@@ -25,7 +25,7 @@ async function openTerminal(page: Page) {
   };
 }
 
-test('SSH 输出按语义着色，保留原文和 ANSI，并支持切换主题', async ({ page }, testInfo) => {
+test('SSH 输出按语义着色，保留原文和 ANSI，并支持切换主题', { tag: '@terminal' }, async ({ page }, testInfo) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: {
       writeText: async (text: string) => { document.body.dataset.testClipboard = text; },
@@ -76,7 +76,7 @@ test('SSH 输出按语义着色，保留原文和 ANSI，并支持切换主题',
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
 });
 
-test('跨软换行着色，光标重写与全屏应用不会留下错误颜色', async ({ page }) => {
+test('跨软换行着色，光标重写与全屏应用不会留下错误颜色', { tag: '@terminal' }, async ({ page }) => {
   const { cols, rows, send } = await openTerminal(page);
   send(`${' '.repeat(cols() - 2)}ER`);
   send('ROR wrapped\r\nERROR overwritten');
@@ -99,7 +99,7 @@ test('跨软换行着色，光标重写与全屏应用不会留下错误颜色',
   await expect.poll(() => paintedText(rows.filter({ hasText: 'after erase' }), RED)).toBe('ERROR');
 });
 
-test('滚动到历史输出时重新着色，清屏移除历史装饰', async ({ page }) => {
+test('滚动到历史输出时重新着色，清屏移除历史装饰', { tag: '@terminal' }, async ({ page }) => {
   const { rows, send } = await openTerminal(page);
   send(`ERROR scrollback\r\n${'ordinary output\r\n'.repeat(140)}WARN latest\r\n`);
   const history = rows.filter({ hasText: 'scrollback' });

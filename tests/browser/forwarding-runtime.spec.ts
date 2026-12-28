@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { pathRuntime } from '../../src/forwarding/runtime.ts';
 
-test('pathRuntime rewrites localhost fetch/XHR and isolates prefixed cookies', async ({ page }) => {
+test('pathRuntime rewrites localhost fetch/XHR and isolates prefixed cookies', { tag: '@forwarding' }, async ({ page }) => {
   await page.route('**/_forward/**', async (route) => {
     await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><html><head></head><body></body></html>' });
   });

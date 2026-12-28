@@ -156,7 +156,7 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
   return { requests, writes, state };
 }
 
-test('安全面板按需加载：设置 TOTP、启用后触发二次验证并缓存令牌、查看审计与关闭', async ({ page }) => {
+test('安全面板按需加载：设置 TOTP、启用后触发二次验证并缓存令牌、查看审计与关闭', { tag: '@security' }, async ({ page }) => {
   const fixture = await securityFixture(page);
   expect(fixture.requests.some((line) => line.includes('/api/security') || line.includes('/api/audit'))).toBe(false);
 
@@ -238,7 +238,7 @@ test('安全面板按需加载：设置 TOTP、启用后触发二次验证并缓
   expect(fixture.state.otpEnabled).toBe(false);
 });
 
-test('GitHub 会话可从安全面板仅退出此设备', async ({ page }) => {
+test('GitHub 会话可从安全面板仅退出此设备', { tag: '@security' }, async ({ page }) => {
   const fixture = await securityFixture(page, { provider: 'github' });
   await page.locator('#open-security').click();
   await expect(page.locator('#session-revoke-github')).toBeVisible();
@@ -250,7 +250,7 @@ test('GitHub 会话可从安全面板仅退出此设备', async ({ page }) => {
   expect(fixture.writes.some((write) => write.path === '/api/auth/session')).toBe(true);
 });
 
-test('CLI 令牌列表展示最后使用时间，从未使用时明确标注', async ({ page }) => {
+test('CLI 令牌列表展示最后使用时间，从未使用时明确标注', { tag: '@security' }, async ({ page }) => {
   const createdAt = Date.UTC(2026, 5, 1, 4, 0, 0);
   const expiresAt = Date.UTC(2026, 11, 1, 4, 0, 0);
   await securityFixture(page, {
@@ -276,7 +276,7 @@ test('CLI 令牌列表展示最后使用时间，从未使用时明确标注', a
   await expect(fresh.locator('.cli-token-entry-used')).toHaveText('最后使用：从未使用');
 });
 
-test('取消二次验证会中止敏感操作并显示提示，不重试原请求', async ({ page }) => {
+test('取消二次验证会中止敏感操作并显示提示，不重试原请求', { tag: '@security' }, async ({ page }) => {
   const fixture = await securityFixture(page, { otpEnabled: true });
   await page.locator('#rail-keychain').click();
   await expect(page.locator('.keychain-row')).toContainText(key.name);

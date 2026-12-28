@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import type { WebSocketRoute } from '@playwright/test';
 import { connectFiles, fileFixture } from './file-fixture';
 
-test('SSH session log shows only the selected KEX between version exchange and host verification', async ({ page }) => {
+test('SSH session log shows only the selected KEX between version exchange and host verification', { tag: '@session' }, async ({ page }) => {
   await fileFixture(page);
   const sockets: WebSocketRoute[] = [];
   await page.routeWebSocket('**/api/ssh?*', (ws) => {
@@ -33,7 +33,7 @@ test('SSH session log shows only the selected KEX between version exchange and h
 });
 
 for (const signal of ['error-message', 'close-code', 'reconnect-close-code']) {
-  test(`SSH deterministic failure stops automatic reconnect: ${signal}`, async ({ page }) => {
+  test(`SSH deterministic failure stops automatic reconnect: ${signal}`, { tag: ['@session', '@critical'] }, async ({ page }) => {
     await fileFixture(page);
     const sockets: WebSocketRoute[] = [];
     await page.routeWebSocket('**/api/ssh?*', (ws) => {
@@ -68,7 +68,7 @@ for (const signal of ['error-message', 'close-code', 'reconnect-close-code']) {
   });
 }
 
-test('主机离线导致连接失败时 SSH 重连次数递增并在上限后停止', async ({ page }) => {
+test('主机离线导致连接失败时 SSH 重连次数递增并在上限后停止', { tag: ['@session', '@critical'] }, async ({ page }) => {
   await fileFixture(page);
   const sockets: WebSocketRoute[] = [];
   await page.routeWebSocket('**/api/ssh?*', (ws) => {

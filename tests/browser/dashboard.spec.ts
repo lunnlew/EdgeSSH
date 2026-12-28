@@ -46,7 +46,7 @@ async function dashboardFixture(page: Page, options: {
 }
 
 for (const reducedMotion of ['no-preference', 'reduce'] as const) {
-  test(`地球旋转按钮循环并遵循系统偏好：${reducedMotion}`, async ({ page }) => {
+  test(`地球旋转按钮循环并遵循系统偏好：${reducedMotion}`, { tag: '@dashboard' }, async ({ page }) => {
     await page.emulateMedia({ reducedMotion });
     await dashboardFixture(page);
     const button = page.locator('#pause-globe');
@@ -88,7 +88,7 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
   });
 }
 
-test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机', async ({ page }) => {
+test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机', { tag: ['@dashboard', '@critical'] }, async ({ page }) => {
   await dashboardFixture(page);
 
   const navigation = page.getByRole('navigation', { name: '主导航' });
@@ -115,7 +115,7 @@ test('侧栏仅保留总览主机入口，切换后仍可搜索和添加主机',
   await expect(page.getByRole('dialog', { name: '添加主机' })).toBeVisible();
 });
 
-test('主机列表与地球圆点同步显示 TCP 端口状态，手动刷新会重新检测', async ({ page }) => {
+test('主机列表与地球圆点同步显示 TCP 端口状态，手动刷新会重新检测', { tag: '@dashboard' }, async ({ page }) => {
   let statusCalls = 0;
   await dashboardFixture(page, {
     status: (hostId) => {
@@ -146,7 +146,7 @@ test('主机列表与地球圆点同步显示 TCP 端口状态，手动刷新会
   await expect(page.locator('.globe-marker[data-host-id="alpha"]')).toHaveAttribute('aria-label', /端口不可达/);
 });
 
-test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快捷操作', async ({ page }) => {
+test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快捷操作', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
   const favorite = page.getByRole('button', { name: '收藏 Tokyo production' });
   await expect(favorite).toHaveAttribute('aria-pressed', 'false');
@@ -196,7 +196,7 @@ test('主机收藏仅保存在浏览器，命令面板支持键盘搜索与快�
   expect(await page.evaluate(() => localStorage.getItem('workers-webssh.favoriteHostIds'))).toBe('[]');
 });
 
-test('连接过的主机在命令面板中优先显示为最近连接', async ({ page }) => {
+test('连接过的主机在命令面板中优先显示为最近连接', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page, { session: true });
   await page.locator('.connect-host').click();
   await expect(page).toHaveURL(/\/workspace$/);
@@ -212,7 +212,7 @@ test('连接过的主机在命令面板中优先显示为最近连接', async ({
   await expect(palette.getByRole('group', { name: '主机' })).toHaveCount(0);
 });
 
-test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => {
+test('主机列表编辑打开正确弹窗并回填资料', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
 
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
@@ -234,7 +234,7 @@ test('主机列表编辑打开正确弹窗并回填资料', async ({ page }) => 
   await expect(editor).toBeVisible();
 });
 
-test('未选首页配色时沿用浅色终端偏好，手动选择后独立记忆', async ({ page }) => {
+test('未选首页配色时沿用浅色终端偏好，手动选择后独立记忆', { tag: '@dashboard' }, async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('workers-webssh.theme', 'light'));
   await dashboardFixture(page);
   const body = page.locator('body');
@@ -246,7 +246,7 @@ test('未选首页配色时沿用浅色终端偏好，手动选择后独立记�
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 });
 
-test('首页配色按钮弹出色标菜单，支持手动切换、键盘操作与刷新持久化', async ({ page }) => {
+test('首页配色按钮弹出色标菜单，支持手动切换、键盘操作与刷新持久化', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
   const toggle = page.getByRole('button', { name: '切换首页配色' });
   const menu = page.getByRole('menu', { name: '选择首页配色' });
@@ -326,7 +326,7 @@ for (const [palette, background, surface] of [
   ['orange', 'rgb(16, 16, 17)', 'rgb(25, 25, 27)'],
   ['blue', 'rgb(9, 15, 30)', 'rgb(17, 28, 49)'],
 ]) {
-  test(`管理页和弹窗沿用总览配色，终端保持独立：${palette}`, async ({ page }) => {
+  test(`管理页和弹窗沿用总览配色，终端保持独立：${palette}`, { tag: '@dashboard' }, async ({ page }) => {
     const scheme = palette === 'white' ? 'light' : 'dark';
     const terminal = scheme === 'light' ? 'dark' : 'light';
     await page.addInitScript(({ palette, terminal }) => {
@@ -379,7 +379,7 @@ for (const [palette, background, surface] of [
   });
 }
 
-test('Mesh 节点命令框沿用表单网格与输入框样式', async ({ page }) => {
+test('Mesh 节点命令框沿用表单网格与输入框样式', { tag: '@dashboard' }, async ({ page }) => {
   const nodeId = '11111111-2222-3333-4444-555555555555';
   await dashboardFixture(page);
   await page.route('**/api/mesh/nodes', route => {
@@ -423,7 +423,7 @@ test('Mesh 节点命令框沿用表单网格与输入框样式', async ({ page }
   expect(deleted).toBe(1);
 });
 
-test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ page }) => {
+test('Mesh 节点保存时携带公网出口 IP 用于位置解析', { tag: '@dashboard' }, async ({ page }) => {
   const nodeId = '22222222-3333-4444-5555-666666666666';
   await dashboardFixture(page);
   await page.route('**/api/mesh/nodes', route => route.fulfill({ json: { id: nodeId, token: 'test-token', command: 'set -e' } }));
@@ -461,7 +461,7 @@ test('Mesh 节点保存时携带公网出口 IP 用于位置解析', async ({ pa
   expect(saved!.sessionPlacement).toBe('apac-ne');
 });
 
-test('编辑常规主机时可切换为跳板机模式并要求填写新的跳板机凭据', async ({ page }) => {
+test('编辑常规主机时可切换为跳板机模式并要求填写新的跳板机凭据', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
@@ -476,7 +476,7 @@ test('编辑常规主机时可切换为跳板机模式并要求填写新的跳�
   await expect(dialog.locator('[name="jumpPassword"]')).toHaveAttribute('required', '');
 });
 
-test('未启用 Mesh 时添加主机仍可选择公网跳板机模式', async ({ page }) => {
+test('未启用 Mesh 时添加主机仍可选择公网跳板机模式', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page, { mesh: false });
   await page.locator('.home-section-heading [data-add]').click();
   const mode = page.locator('#cloud-host-form select[name="onboardingMode"]');
@@ -489,7 +489,7 @@ test('未启用 Mesh 时添加主机仍可选择公网跳板机模式', async ({
   await expect(page.locator('#jump-chain-route')).toContainText('内网目标');
 });
 
-test('公网跳板机模式收集两层凭据并保存跳板机配置', async ({ page }) => {
+test('公网跳板机模式收集两层凭据并保存跳板机配置', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
   let saved: Record<string, any> | null = null;
   await page.route('**/api/hosts', route => {
@@ -526,7 +526,7 @@ test('公网跳板机模式收集两层凭据并保存跳板机配置', async ({
   });
 });
 
-test('从 SSH 配置本地解析并填入主机表单，不发送网络请求', async ({ page }) => {
+test('从 SSH 配置本地解析并填入主机表单，不发送网络请求', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
   const writes: string[] = [];
   page.on('request', (request) => {
@@ -577,7 +577,7 @@ Host app
   expect(writes).toEqual([]);
 });
 
-test('主机可复制/打开独立标签页路径链接，并自动连接且进入工作台路由', async ({ page }) => {
+test('主机可复制/打开独立标签页路径链接，并自动连接且进入工作台路由', { tag: ['@dashboard', '@critical'] }, async ({ page }) => {
   await dashboardFixture(page, { session: true });
   const link = page.getByRole('link', { name: `在新标签页打开 ${host.name}` });
   await expect(link).toHaveAttribute('target', '_blank');
@@ -609,7 +609,7 @@ test('主机可复制/打开独立标签页路径链接，并自动连接且进�
   await expect(page.locator('#host-list')).toContainText(host.name);
 });
 
-test('功能页可通过地址直达，侧栏切换与浏览器前进后退同步视图', async ({ page }) => {
+test('功能页可通过地址直达，侧栏切换与浏览器前进后退同步视图', { tag: '@dashboard' }, async ({ page }) => {
   await dashboardFixture(page);
   await page.goto('http://127.0.0.1:5173/forward');
   await expect(page.locator('body')).toHaveAttribute('data-route', 'forward');
@@ -633,7 +633,7 @@ test('功能页可通过地址直达，侧栏切换与浏览器前进后退同�
   await expect(page.locator('body')).toHaveAttribute('data-route', 'home');
 });
 
-test('主机的操作系统图标数据按需加载并补全列表图标', async ({ page }) => {
+test('主机的操作系统图标数据按需加载并补全列表图标', { tag: '@dashboard' }, async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await dashboardFixture(page, {
@@ -648,7 +648,7 @@ test('主机的操作系统图标数据按需加载并补全列表图标', async
   expect(requests.some((url) => url.includes('/src/features/hosts/os-icon-data.ts'))).toBe(true);
 });
 
-test('未探测到系统信息的主机不请求操作系统图标数据', async ({ page }) => {
+test('未探测到系统信息的主机不请求操作系统图标数据', { tag: '@dashboard' }, async ({ page }) => {
   const requests: string[] = [];
   page.on('request', (request) => requests.push(request.url()));
   await dashboardFixture(page);

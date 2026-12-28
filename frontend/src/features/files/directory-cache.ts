@@ -29,8 +29,11 @@ export class DirectoryListingCache {
   private readonly fetches = new Map<string, Promise<DirectoryListing>>();
   private readonly treeLists = new Map<string, PendingTreeList>();
   private revision = 0;
+  private readonly host: DirectoryCacheHost;
 
-  constructor(private readonly host: DirectoryCacheHost) {}
+  constructor(host: DirectoryCacheHost) {
+    this.host = host;
+  }
 
   /** 同一目录的并发请求（面板、目录树、祖先预取）共享一次在途 sftp_list。 */
   fetch(path: string): Promise<DirectoryListing> {
