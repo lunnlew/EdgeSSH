@@ -425,9 +425,15 @@ export async function execute(channel, options, io = {}) {
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
   const maxOutput = options['max-output'] ?? EXEC_DEFAULT_OUTPUT_BYTES;
+  const jsonStream = options['json-stream'] === true;
   let size = 0;
   let acknowledged = 0;
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
   const stdoutChunks = [], stderrChunks = [];
+  const emitEvent = async event => {
+    if (!stdout.write(`${JSON.stringify(event)}\n`)) await once(stdout, 'drain');
+  };
   const wantsInput = options.stdin === true || options['stdin-file'] !== undefined;
   const flow = wantsInput ? new ExecInputFlow() : null;
   const stopInput = new AbortController();
@@ -450,7 +456,12 @@ export async function execute(channel, options, io = {}) {
         if (!bytes.length) return;
         if (size + bytes.length > maxOutput) throw cliError('remote', 'Command output limit exceeded; narrow the command or increase --max-output');
         size += bytes.length;
-        if (options.json) (message[0] === 2 ? stderrChunks : stdoutChunks).push(bytes);
+        if (jsonStream) {
+          const isStderr = message[0] === 2;
+          if (isStderr) stderrBytes += bytes.length;
+          else stdoutBytes += bytes.length;
+          await emitEvent({ type: isStderr ? 'stderr' : 'stdout', encoding: 'base64', data: bytes.toString('base64') });
+        } else if (options.json) (message[0] === 2 ? stderrChunks : stdoutChunks).push(bytes);
         else {
           const target = message[0] === 2 ? stderr : stdout;
           if (!target.write(bytes)) await once(target, 'drain');
@@ -472,7 +483,12 @@ export async function execute(channel, options, io = {}) {
   }
   // Missing SSH exit-status must not be reported as success.
   const exitCode = result.exitCode === null || result.signal ? 255 : result.exitCode;
-  if (options.json) stdout.write(`${JSON.stringify({ stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), exitCode, signal: result.signal })}\n`);
+  if (jsonStream) {
+    await emitEvent({
+      type: 'exit', exitCode, signal: result.signal ?? null,
+      bytes: { stdout: stdoutBytes, stderr: stderrBytes },
+    });
+  } else if (options.json) stdout.write(`${JSON.stringify({ stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), exitCode, signal: result.signal })}\n`);
   return Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? exitCode : 255;
 }
 export async function terminal(channel) {
