@@ -64,7 +64,7 @@ export function securityDialogTemplate(): string {
             <div class="cli-token-created-row"><code class="security-secret" id="cli-token-created"></code><button type="button" class="home-button" id="cli-token-copy">复制</button></div>
           </div>
           <div id="cli-token-list" class="cli-token-list" role="list"></div>
-          <p class="credential-help">每个账户最多保留 50 个有效令牌；验证在每次 Worker 请求入口做一次只读 D1 查询，不会在 WebSocket 每帧查库，也不增加后台任务或审计写入。</p>
+          <p class="credential-help">每个账户最多保留 50 个有效令牌；每次 Worker 请求入口做一次 D1 校验，最后使用时间最多每 60 秒条件更新一次，不会在 WebSocket 每帧查库，也不增加后台任务；创建与撤销令牌会写入敏感操作审计（不记录明文令牌或摘要）。</p>
         </div>
       </section>
       <section class="security-section" aria-labelledby="audit-log-title">
