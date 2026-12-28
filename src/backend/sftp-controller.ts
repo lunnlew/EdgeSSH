@@ -8,6 +8,8 @@ import {
   parseSftpRequestId, parseUploadStart,
 } from './sftp-control-parser';
 import { SftpTaskScheduler } from './sftp-task-scheduler';
+import { RawSftpBridge } from './sftp-raw-bridge';
+import { readSSHString, readUint32 } from '../ssh/utils';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -40,6 +42,7 @@ export class SftpController {
   private webSocket: WebSocket | null = null;
   private channel: SSHChannel | null = null;
   handler: SFTPHandler | null = null;
+  private raw: RawSftpBridge | null = null;
   private readonly tasks: SftpTaskScheduler;
   private queuedUploadBytes = 0;
   private pendingOpen: PendingChannelOpen | null = null;
@@ -77,6 +80,7 @@ export class SftpController {
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
     if (this.host.isClosed() || !this.webSocket) return;
     if (message instanceof ArrayBuffer) {
+      if (this.raw) { this.raw.handleInput(message); return; }
       if (message.byteLength === 0 || message.byteLength > 64 * 1024) {
         this.sendError('upload', 'Invalid upload chunk');
         return;
@@ -115,6 +119,24 @@ export class SftpController {
       return;
     }
     if (value.type === 'ping') { this.sendJson({ type: 'pong' }); return; }
+    if (value.type === 'sftp_raw_init') {
+      await this.tasks.queue('raw_init', undefined, async () => {
+        if (!this.host.isReady()) throw new Error('SSH connection is not ready');
+        await this.openChannel(true);
+      });
+      return;
+    }
+    if (value.type === 'sftp_raw_output_ack' || value.type === 'sftp_raw_eof' || value.type === 'sftp_raw_close') {
+      try {
+        if (value.type === 'sftp_raw_close') await this.closeChannel();
+        else if (!this.raw) throw new Error('SFTP raw session is not active');
+        else if (value.type === 'sftp_raw_output_ack') this.raw.acknowledge(value);
+        else this.raw.endInput();
+      } catch (error) {
+        this.handleRawFailure(error);
+      }
+      return;
+    }
     if (value.type === 'sftp_download_cancel') {
       try {
         const requestId = parseSftpRequestId(value.requestId);
@@ -183,11 +205,12 @@ export class SftpController {
     throw new Error('Unsupported SFTP control message');
   }
 
-  private async openChannel(): Promise<void> {
+  private async openChannel(rawMode = false): Promise<void> {
     if (!this.webSocket) throw new Error('SFTP WebSocket is not attached');
     if (this.pendingOpen?.cancelled) throw new Error('The previous SFTP channel is still closing');
-    if (this.handler) {
-      if (this.handler.isReady()) this.handler.announceReady();
+    if (this.handler || this.raw) {
+      if (rawMode) throw new Error('SFTP is already initialized');
+      if (this.handler?.isReady()) this.handler.announceReady();
       else this.sendError('init', 'SFTP initialization is already in progress');
       return;
     }
@@ -195,12 +218,22 @@ export class SftpController {
     const channel = new SSHChannel();
     this.host.registerChannel(channelID, channel);
     this.channel = channel;
-    this.handler = new SFTPHandler(
-      channel,
-      (target, chunk) => this.host.sendChannelData(target, chunk),
-      (message) => this.sendJson(message),
-      (data) => this.sendBinary(data),
-    );
+    if (rawMode) {
+      this.raw = new RawSftpBridge(channel, {
+        sendJson: (message) => this.sendJson(message as SftpServerMessage),
+        sendBinary: (data) => this.sendBinary(data),
+        sendChannelData: (target, chunk) => this.host.sendChannelData(target, chunk),
+        sendEncrypted: (payload) => this.host.sendEncrypted(payload),
+        fail: (error) => this.handleRawFailure(error),
+      });
+    } else {
+      this.handler = new SFTPHandler(
+        channel,
+        (target, chunk) => this.host.sendChannelData(target, chunk),
+        (message) => this.sendJson(message),
+        (data) => this.sendBinary(data),
+      );
+    }
     const pending: PendingChannelOpen = {
       channelID,
       channel,
@@ -216,22 +249,29 @@ export class SftpController {
     } catch (error) {
       this.clearPendingOpen(channel);
       this.host.unregisterChannel(channelID);
-      this.handler.dispose();
+      this.handler?.dispose();
+      this.raw?.dispose();
       this.handler = null;
+      this.raw = null;
       this.channel = null;
       throw error;
     }
   }
 
-  async closeChannel(): Promise<void> {
+  async closeChannel(notifyRaw = false): Promise<void> {
     const handler = this.handler;
-    if (!handler) return;
+    const raw = this.raw;
+    if (!handler && !raw) return;
     const channel = this.channel;
     const pending = this.pendingOpen;
     if (pending?.channel === channel) pending.cancelled = true;
+    if (channel) this.clearPendingOpen(channel);
     this.handler = null;
+    this.raw = null;
     this.channel = null;
-    handler.dispose();
+    handler?.dispose();
+    if (raw && notifyRaw) raw.notifyClose();
+    raw?.dispose();
     if (!channel) return;
     if (!channel.isOpen()) return;
     await this.sendChannelClose(channel);
@@ -244,12 +284,24 @@ export class SftpController {
     expected.cancelled = true;
     if (this.channel === expected.channel) {
       this.handler?.dispose();
+      this.raw?.dispose();
       this.handler = null;
+      this.raw = null;
       this.channel = null;
     }
     this.sendError('init', 'Timed out opening the SFTP channel');
     if (expected.channel.isOpen()) void this.sendChannelClose(expected.channel);
     try { this.webSocket?.close(1011, 'SFTP channel setup timed out'); } catch { /* already closed */ }
+  }
+
+  private handleRawFailure(error: unknown): void {
+    if (this.host.isClosed()) return;
+    this.sendError('raw', error instanceof Error ? error.message : String(error));
+    void this.closeChannel();
+  }
+
+  matchesRawChannel(channel: SSHChannel): boolean {
+    return this.raw !== null && channel === this.channel;
   }
 
   private async sendChannelClose(channel: SSHChannel): Promise<void> {
@@ -287,13 +339,15 @@ export class SftpController {
   }
 
   async handleOpenConfirmation(channel: SSHChannel): Promise<boolean> {
-    if (channel !== this.channel || !this.handler || this.pendingOpen?.cancelled) return false;
+    if (channel !== this.channel || (!this.handler && !this.raw) || this.pendingOpen?.cancelled) return false;
     try {
       await this.host.sendEncrypted(channel.buildSubsystemRequest('sftp'));
     } catch (error) {
       this.clearPendingOpen(channel);
-      this.handler.dispose();
+      this.handler?.dispose();
+      this.raw?.dispose();
       this.handler = null;
+      this.raw = null;
       this.channel = null;
       await this.sendChannelClose(channel);
       throw error;
@@ -305,7 +359,9 @@ export class SftpController {
     this.clearPendingOpen(channel);
     if (channel !== this.channel) return false;
     this.handler?.dispose();
+    this.raw?.dispose();
     this.handler = null;
+    this.raw = null;
     this.channel = null;
     this.sendError('init', 'SSH server rejected the SFTP channel');
     return true;
@@ -314,6 +370,17 @@ export class SftpController {
   handleRequestResult(channel: SSHChannel, type: number): boolean {
     this.clearPendingOpen(channel);
     if (channel !== this.channel) return false;
+    if (this.raw) {
+      if (type === SSH_MSG_CHANNEL_SUCCESS) this.raw.markReady();
+      else {
+        this.raw.dispose();
+        this.raw = null;
+        this.channel = null;
+        this.sendError('init', 'SSH server rejected the SFTP subsystem');
+        void this.sendChannelClose(channel);
+      }
+      return true;
+    }
     if (type === SSH_MSG_CHANNEL_SUCCESS) {
       const handler = this.handler;
       if (handler) {
@@ -333,6 +400,7 @@ export class SftpController {
 
   async handleData(channel: SSHChannel, output: Uint8Array): Promise<boolean> {
     if (channel !== this.channel) return false;
+    if (this.raw) { this.raw.handleData(output); return true; }
     if (!this.handler) return true;
     try {
       this.handler.feed(output);
@@ -345,18 +413,25 @@ export class SftpController {
 
   handleExtendedData(channel: SSHChannel, output: Uint8Array): boolean {
     if (channel !== this.channel) return false;
+    if (this.raw) { this.raw.handleExtendedData(output); return true; }
     this.sendError('protocol', new TextDecoder().decode(output) || 'SFTP channel reported an error');
     return true;
   }
 
   handleWindowAdjust(channel: SSHChannel): boolean {
     if (channel !== this.channel) return false;
-    this.handler?.onWindowAdjust();
+    if (this.raw) this.raw.handleWindowAdjust();
+    else this.handler?.onWindowAdjust();
     return true;
   }
 
   handleEof(channel: SSHChannel): boolean {
     if (channel !== this.channel) return false;
+    if (this.raw) {
+      this.raw.notifyEof();
+      this.raw.endInput();
+      return true;
+    }
     this.handler?.onClosed();
     return true;
   }
@@ -364,16 +439,42 @@ export class SftpController {
   handleClose(channel: SSHChannel): boolean {
     this.clearPendingOpen(channel);
     if (channel !== this.channel) return false;
+    if (this.raw) {
+      const raw = this.raw;
+      this.raw = null;
+      this.channel = null;
+      raw.notifyEof();
+      raw.notifyClose();
+      raw.dispose();
+      return true;
+    }
     this.handler?.onClosed();
     this.handler = null;
     this.channel = null;
     return true;
   }
 
+  async handleRequest(channel: SSHChannel, payload: Uint8Array): Promise<boolean> {
+    if (channel !== this.channel || !this.raw) return false;
+    const request = readSSHString(payload, 5);
+    const offset = request.next;
+    if (offset >= payload.length || payload[offset] > 1) throw new Error('Malformed channel request');
+    if (request.value === 'exit-status') {
+      if (payload.length !== offset + 5) throw new Error('Malformed exit status');
+      this.raw.setExitStatus(readUint32(payload, offset + 1), null);
+    } else if (request.value === 'exit-signal') {
+      this.raw.setExitStatus(null, readSSHString(payload, offset + 1).value);
+    }
+    if (payload[offset] === 1) await this.host.sendEncrypted(channel.buildRequestFailure());
+    return true;
+  }
+
   /** Session shutdown: release SFTP resources without awaiting remote replies. */
   shutdown(normal: boolean): void {
     this.handler?.dispose();
+    this.raw?.dispose();
     this.handler = null;
+    this.raw = null;
     this.channel = null;
     this.clearPendingOpen();
     try { this.webSocket?.close(normal ? 1000 : 1011, normal ? 'SSH session closed' : 'SSH session failed'); } catch { /* already closed */ }

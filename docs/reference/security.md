@@ -16,7 +16,7 @@ Worker
         ▼
 Durable Object
   ├─ SSH 传输、认证与终端通道
-  ├─ SFTP 辅助通道
+  ├─ SFTP 辅助通道（控制协议与原始 SFTP 子系统桥）
   ├─ 本地转发桥（forward 模式 direct-tcpip）
   └─ 进程与系统信息通道
         ▼
@@ -43,7 +43,7 @@ GitHub 模式使用随机 state 与 PKCE S256，向 GitHub 核验当前用户，
 
 CLI（GitHub 模式）使用不透明令牌 `edgessh_cli_<43 位 base64url>`（32 字节随机数），D1 `cli_tokens` 仅保存其 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID 列表、`authRevision`、创建与到期时间（毫秒），不保存完整令牌，也不写入审计。`POST /api/cli-token` 仍只接受 PKCE 兑换：`GET /cli-auth` 仅允许随机 `state`、S256 `challenge` 与 `127.0.0.1` / `localhost` 回环回调，回环地址只收到 60 秒有效的一次性授权码而非长效令牌；授权码哈希记入 D1 `cli_auth_codes` 防止重复兑换，CLI 用本地 verifier 兑换后获得默认令牌（名称「CLI 登录」、30 天有效、全部主机与操作，可用 `--name` 命名），完整令牌只返回一次。`GET /api/cli-token` 不再签发令牌。
 
-浏览器会话可在「安全与审计 → CLI 令牌」或 `GET/POST /api/cli-tokens`、`DELETE /api/cli-tokens/:id` 查看、创建、撤销令牌；这些管理接口和 `/api/auth/logout` 拒绝 CLI bearer 令牌（403），Cloudflare Access 模式直接返回 404。令牌名称限 1–80 字符，操作集合为 `read`/`connect`/`exec`/`sftp`/`manage`（本地转发使用 `connect`；非 `read` 操作自动包含 `read`；`manage` 仅允许配全部主机并覆盖所有操作），可选主机范围为非空且不重复的主机 UUID（最多 200 台），有效期独立设置为 1–365 天，每账号最多 50 个有效令牌（仅在创建时清理过期与旧 revision 行，无后台任务或 cron）。每个 Worker 请求入口最多做一次只读 D1 校验，不在 WebSocket 每帧查库；撤销直接删除 D1 行立即生效，网页退出提升 `authRevision` 同时作废该账号全部 CLI 令牌。非 `manage` 令牌按操作和主机范围限制 `/api/hosts`（列表 SQL 分块过滤且只解密允许主机）、`/api/ssh`、`/api/sftp`、`/api/sftp-download` 等路由。`POST /api/session` 对 CLI 令牌强制传入 `hostId` 与 `mode`（`connect`/`exec`/`sftp`/`forward`），Worker 校验操作与主机范围后把目标绑定（主机/端口/用户名与跳板机链摘要）和模式随票据发给 Durable Object，首个 `connect` 帧再断言模式与目标一致，防止用其他主机的票据绕过范围；浏览器登录与 Cloudflare Access 会话不受此绑定限制。CLI 本地转发使用绑定的 `forward` 模式会话（`connect` 操作），后续 `forward_open`/控制帧与二进制帧只在该会话内复用，不再查询 D1。`forward` 桥只做内存转发，不写 D1、审计或创建后台任务/定时器。
+浏览器会话可在「安全与审计 → CLI 令牌」或 `GET/POST /api/cli-tokens`、`DELETE /api/cli-tokens/:id` 查看、创建、撤销令牌；这些管理接口和 `/api/auth/logout` 拒绝 CLI bearer 令牌（403），Cloudflare Access 模式直接返回 404。令牌名称限 1–80 字符，操作集合为 `read`/`connect`/`exec`/`sftp`/`manage`（本地转发使用 `connect`；非 `read` 操作自动包含 `read`；`manage` 仅允许配全部主机并覆盖所有操作），可选主机范围为非空且不重复的主机 UUID（最多 200 台），有效期独立设置为 1–365 天，每账号最多 50 个有效令牌（仅在创建时清理过期与旧 revision 行，无后台任务或 cron）。每个 Worker 请求入口最多做一次只读 D1 校验，不在 WebSocket 每帧查库；撤销直接删除 D1 行立即生效，网页退出提升 `authRevision` 同时作废该账号全部 CLI 令牌。非 `manage` 令牌按操作和主机范围限制 `/api/hosts`（列表 SQL 分块过滤且只解密允许主机）、`/api/ssh`、`/api/sftp`、`/api/sftp-download` 等路由。`POST /api/session` 对 CLI 令牌强制传入 `hostId` 与 `mode`（`connect`/`exec`/`sftp`/`forward`），Worker 校验操作与主机范围后把目标绑定（主机/端口/用户名与跳板机链摘要）和模式随票据发给 Durable Object，首个 `connect` 帧再断言模式与目标一致，防止用其他主机的票据绕过范围；浏览器登录与 Cloudflare Access 会话不受此绑定限制。CLI 本地转发使用绑定的 `forward` 模式会话（`connect` 操作），后续 `forward_open`/控制帧与二进制帧只在该会话内复用，不再查询 D1。`forward` 桥只做内存转发，不写 D1、审计或创建后台任务/定时器。原生 SFTP 适配器（CLI 0.27.0+ 的 `edgessh-sftp`）复用已绑定的 `sftp` 模式会话与 `/api/sftp` 附件令牌，不新增请求模式、D1 表或令牌操作，仍需所选主机的 `sftp` 权限；后续 `sftp_raw_*` 控制帧与原始二进制帧只在该会话内透传，不再次查询 D1。
 
 Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建 CLI 令牌。浏览器 GitHub 会话仍是无服务端存储的签名 Cookie。退出清除当前浏览器 Cookie；若 Cookie 被窃取，单次退出不会远程吊销副本，它会在到期后失效。请保护浏览器和部署凭据。
 
@@ -78,6 +78,8 @@ Worker 是 SSH 客户端，需要在内存中处理明文连接凭据。以下�
 - **Cloudflare Mesh + Workers VPC**：`isMeshAddress()` 仅接受 `100.96.0.0/12` 的 IPv4 字面量，不做 DNS 解析，也不接受 IPv6 或域名；Mesh IP 永不发送到地理定位服务，位置来自 Mesh 节点连接的公网出口 IP（`origin_ip`）。
 - **公网跳板机链（ProxyJump，最多 4 跳）**：Worker 只经 `assertPublicTarget()` 拨号第一跳公网主机；后续跳板机与最终目标都必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址，仅作为上一跳已认证会话上的 `direct-tcpip` 通道参数逐级发送。链中 `host:port` 不得重复，每跳与目标各自独立进行 SSH KEX、认证、主机指纹/主机证书校验（1 起始 `hopIndex`），各跳信任状态互不污染，任一跳失败或取消会清理整条链。建议在每跳跳板机用 `AllowTcpForwarding yes` + `PermitOpen` 限定可达的下一跳或目标。
 - **CLI 本地转发（`forward`，CLI 0.26.0+）**：CLI 只监听本机回环地址（`127.0.0.1`/`::1`/`localhost`），每个本地 TCP 连接作为参数映射为当前已认证 SSH 会话上的 `direct-tcpip` 通道；Worker 不直接拨号转发目标，目标主机名/端口经长度、空白/控制字符与 1..65535 校验后由远端 SSH 服务器解析并连接，因此受远端 SSH 的 `AllowTcpForwarding`/`PermitOpen` 与网络权限约束，不受 Worker 侧公网 SSRF 地址校验限制，但也不新增 Worker 出站 TCP socket。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持 UDP、远程 `-R` 或非回环监听。Durable Object 内的 `ForwardBridge` 每会话限制 24 个在途通道、单帧 64 KiB、双向各 256 KiB 流控窗口；EOF/关闭按通道清理本地 socket 与 SSH 通道，不落盘、不写审计、不创建后台任务，SSH/CLI 结束时全部通道随会话关闭。
+
+- **CLI 原生 SFTP 适配（`edgessh-sftp`，CLI 0.27.0+）**：作为 OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S` 的 `-S` 程序，仅接受 `-s` 与 `sftp` 子系统并过滤 OpenSSH 传入的无害传输选项，拒绝 `-i`、旧式 scp 协议（`scp -O`）、exec 与未知参数；目标主机优先取 `EDGESSH_HOST`，否则取 OpenSSH 目标主机名去掉 `user@` 并可匹配的唯一已保存主机，OpenSSH 目标里的用户名/端口/`-o` 不参与拨号或认证，凭据、指纹/主机 CA、ProxyJump/Mesh 仍沿用所选主机。它在现有 `/api/sftp` 附件 WebSocket 的 SFTP 子系统通道上受控透传原始字节：Worker 只校验帧长/信用与累计输出确认、维护 SSH 本地窗口并解析远端 `exit-status`/`exit-signal`，不解析 SFTP 操作或路径、不做 D1 每帧查询、不写审计、不落盘、不创建后台任务；文件访问范围、权限和远端策略完全由所选主机的 SSH 账号与 OpenSSH 客户端决定。单次硬时限 600 秒，不重试/不续传，超时或断开即关闭通道与会话；受限 CLI 令牌仍要求 `sftp` 操作并允许所选主机。该例外不绕过 Worker 侧公网 SSRF 地址校验（SSH 目标仍按既有规则拨号），也不适用于更广的原生 `ssh`/`rsync`/旧式 scp 协议。
 
 加密私钥（OpenSSH 新格式 bcrypt KDF + AES-CTR/CBC，或 PKCS#8 PBES2/PBKDF2 + AES-CBC）的口令与私钥一并经 AES-256-GCM 加密存 D1，认证后从内存清零；可选 OpenSSH 用户证书随主机或密钥链凭据保存，使用时会先校验证书内嵌公钥与私钥匹配；网页端不支持旧式 OpenSSL 加密 PEM 与 SSH Agent；CLI 可通过 `--agent` 使用本机 SSH Agent，私钥不离开本机。
 

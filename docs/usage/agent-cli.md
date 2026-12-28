@@ -4,13 +4,13 @@ description: 安装 EdgeSSH Agent CLI，通过 GitHub OAuth 或 Cloudflare Acces
 
 # Agent CLI
 
-EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
+EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、原生 `sftp`/`scp -S` 适配、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
 
 ## 使用前准备
 
 | 条件 | 要求 |
 | --- | --- |
-| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI 与命名/受限/可撤销 CLI 令牌、Git `git-ssh` 流式 exec 适配器、CLI `forward` 本地回环 TCP/SOCKS5 转发、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
+| EdgeSSH 服务端 | 本仓库 `main` 已包含单文件 2 GiB 上传/下载、目录 ZIP 64 MiB 上限、GitHub OAuth CLI 与命名/受限/可撤销 CLI 令牌、Git `git-ssh` 流式 exec 适配器、CLI `forward` 本地回环 TCP/SOCKS5 转发、CLI `edgessh-sftp` 原生 `sftp`/`scp -S` 原始 SFTP 适配、Mesh 与多跳 ProxyJump、CLI SSH Agent 认证与加密备份恢复支持 |
 | 登录方式 | **GitHub OAuth**（推荐，无需 cloudflared）或 **Cloudflare Access** |
 | 本地运行时 | Node.js 22.12 或更新版本，npm 随 Node.js 安装 |
 | Access 客户端 | 仅 Cloudflare Access 模式需要官方 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) |
@@ -59,12 +59,13 @@ edgessh hosts
 先执行 edgessh hosts 获取主机 ID；使用 edgessh exec HOST_ID --json -- 'command' 执行远端命令。
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
 需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；它只监听回环地址、SOCKS5 仅 CONNECT、最多 24 个并发连接且最长 600 秒，不支持 UDP 或远程 -R，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
+已安装 OpenSSH 且必须使用原生客户端时，可用 sftp -S edgessh-sftp HOST_ID 或 OpenSSH 9+ 的 scp -S edgessh-sftp 传输（目标主机不是 EdgeSSH 主机名时用 EDGESSH_HOST=HOST_ID 指定）；仅支持 SFTP 子系统，单次最长 600 秒、不续传/不重试，不支持旧式 scp 协议或 -i。
 只访问当前 CLI 令牌允许的主机和操作。
 认证失效或权限不足时请用户手动运行 edgessh login --url https://ssh.example.com 或更新令牌，不自动重新登录。
 未知或变化的主机指纹交给用户核实，不自行使用 --accept-new。
 不读取、展示或复制本地 Access 令牌、CLI 令牌及 SSH 私钥。
 只修改已授权的路径，覆盖前备份，修改后核验，结束后清理本次测试文件。
-不要自动重试远端命令或 git-ssh 传输（包括推送）；失败后先核对实际状态，避免重复写入或重复执行。
+不要自动重试远端命令、git-ssh 传输（包括推送）或 edgessh-sftp 会话；失败后先核对实际状态，避免重复写入或重复执行。
 ```
 
 CLI 在执行它的同一台机器上运行；远端或云端 Agent 不能直接使用你本机的 cloudflared 缓存或 CLI 令牌。需要在该执行环境单独配置并认证，不能把个人令牌提交到仓库。
@@ -149,6 +150,29 @@ curl --socks5-hostname 127.0.0.1:1080 http://example.internal/
 - 所有本地连接复用同一 SSH forward 会话，每个连接对应一个远端 `direct-tcpip` 通道；最多 24 个并发通道，超过后新连接被关闭。每方向 256 KiB 流控窗口、单帧最多 64 KiB，本地关闭写方向发送 `CHANNEL_EOF`。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝；无 UDP 转发、无远程 `-R`、无 SOCKS5 用户名密码认证。
 - 转发的目标主机和端口由远端 SSH 服务器解析/连接，Worker 不直接拨号这些目标；具体可达性与权限由远端 SSH 的 `AllowTcpForwarding`/`PermitOpen` 等策略决定。GitHub 模式受限 CLI 令牌需要 `connect` 操作并允许所选主机。会话、通道、本地端口均在退出/断线/超时后释放，不落盘、不留后台任务；活跃会话会计入 DO 存活时间，用完应立即退出。
 
+### 原生 sftp / scp -S 适配器（edgessh-sftp）
+
+CLI **0.27.0+** 提供第二个可执行文件 `edgessh-sftp`，供本机 OpenSSH `sftp -S edgessh-sftp` 与 OpenSSH 9+ 的 SFTP 模式 `scp -S edgessh-sftp` 使用；它复用现有 `sftp` 模式 SSH 会话与 `/api/sftp` 附件 WebSocket，在 SFTP 子通道上受控透传原始字节，不新增 Worker、D1 表、令牌操作或后台任务，也不写审计。需要配套服务端。
+
+```sh
+# -S 程序直接执行，不能附加额外参数；可写 edgessh-sftp 的完整路径
+sftp -S edgessh-sftp HOST_ID
+sftp -S edgessh-sftp user@host.example.com
+
+# OpenSSH 9+ 的 scp 默认使用 SFTP 协议，可作为 -S 程序
+scp -S edgessh-sftp ./file.txt user@host.example.com:/tmp/file.txt
+scp -S edgessh-sftp -r user@host.example.com:/tmp/site ./site
+
+# OpenSSH 目标主机不是 EdgeSSH 主机名时，用环境变量指定已保存主机
+EDGESSH_HOST=HOST_ID sftp -S edgessh-sftp user@host.example.com
+```
+
+- 主机选择：`EDGESSH_HOST` 优先（已保存主机的 ID 或唯一名称）；否则取 OpenSSH 目标中去掉 `user@` 的主机名，按现有主机名选择规则匹配 EdgeSSH 已保存主机。OpenSSH 目标里的用户名、端口和 `-o` 选项不参与拨号/认证；凭据、指纹/主机 CA、ProxyJump/Mesh 仍沿用所选 EdgeSSH 主机。适配器不接受 `--host`、`--agent`、`--accept-new` 或 `--json`。
+- 参数仅接受 OpenSSH 传入的传输选项（`-o` 形式、`-l`、`-p` 与 `-v`/`-q`/`-x`/`-4`/`-6`/`-C`/`-T`/`-n` 等无害选项），要求 `-s` 与 `sftp` 子系统；`-i`、旧式 scp 协议（`scp -O`）、exec/其它子系统或未知参数会在连接前以 `usage` 退出码 2 拒绝。
+- 通道固定使用现有 `sftp` 模式 SSH 会话和 `/api/sftp` 附件：原始 SFTP 字节仅在 OpenSSH 与已认证 SSH 通道之间透传，Worker 不解析 SFTP 操作或路径，文件访问范围与权限由远端 SSH 账号和 OpenSSH 客户端决定。客户端输入单帧 ≤64 KiB、256 KiB 信用窗口并在写入 SSH 后补充；服务端输出沿用 SSH 本地窗口并由客户端按累计处理字节确认（每 256 KiB）；stderr 以 JSON/base64 帧返回；远端退出码/信号在关闭时回报。
+- 单次运行硬时限 **600 秒**，超时、断线、OpenSSH 退出或 Ctrl+C 会关闭通道与会话；**不自动重试、不续传、不落盘、不写审计、不留后台任务**。受限 CLI 令牌需要允许所选主机的 `sftp` 操作。超过 600 秒或需要续传的批量/大文件传输应改用 `get/put`（默认 6 小时、自动重试与断点续传）或拆分任务。
+- 只实现 SFTP 子系统透传：不提供通用 `ssh` 命令、旧式 scp 协议（`scp -O`）、`rsync` 或 `-i` 私钥注入；OpenSSH 的目录递归由客户端自身经 SFTP 协议完成，仍受 600 秒总时限约束。
+
 ### 主机库加密备份（export/import）
 
 CLI **0.16.0+** 支持通过现有受认证 API 做本地加密的全量主机/凭据/密钥链备份与恢复：
@@ -226,6 +250,7 @@ edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
 | --- | --- |
 | `ssh HOST cmd` | CLI `exec` 不申请 PTY、默认 stdin 立即 EOF（类似 `ssh -n`）；需要输入时显式用 `--stdin`/`--stdin-file`；一次执行一个命令字符串并保留远端 0..255 退出码。交互式 Shell 或多步状态请用 `edgessh connect` 或网页终端。 |
 | `scp` 文件传输 | `get`/`put` 只传单个普通文件，不提供递归目录、`-p` 保留 mtime/属主/ACL/xattr 或覆盖后删除旧目录语义；默认拒绝覆盖，确认后才加 `--force`；权限只按源普通位与接收端 umask 处理。目录和归档用 `tar` 等工具经 stdin/stdout 传输。 |
+| `sftp` / `scp -S` 原生客户端 | CLI 0.27.0+ 的 `edgessh-sftp` 作为 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 程序，透传 SFTP 子系统原始字节（可配合客户端自身的递归/权限行为）；仅 SFTP 子系统，不支持 `scp -O` 旧协议、`-i` 或 `rsync`，单次硬时限 600 秒、无重试/续传，Worker 不解析路径且仍受远端 SSH 权限约束。 |
 | `rsync` 同步 | 不实现增量同步、校验和、`--delete`、硬链接/符号链接或 ACL/xattr 镜像。网页递归上传/下载是一次性传输，不删除目标中多余文件；需要同步策略时在目标机器运行已有工具或自行组合脚本。 |
 | `git` SSH 传输 | CLI 0.24.0+ 的 `git-ssh` 适配器通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）透传 `git-upload-pack`/`git-receive-pack` 原始二进制流；Git URL 的 host/user/port 被忽略，实际连接使用所选 EdgeSSH 主机；每次传输默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、最长 600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权与任意远端命令。 |
 | `ssh -L` / `ssh -D` 本地转发 | CLI 0.26.0+ `forward` 只监听回环地址，支持 TCP `--local` 与 SOCKS5 无认证 CONNECT `--socks`；单条 forward SSH 会话复用最多 24 个 `direct-tcpip` 通道，每方向 256 KiB 窗口、单帧 64 KiB，默认/最长 600 秒，不支持 UDP、SOCKS5 用户名密码、非回环监听或远程 `-R`；目标由远端 SSH 服务器连接并经其转发策略控制。 |
@@ -291,10 +316,11 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
+| 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
 | 本地转发（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local` 与 SOCKS5 CONNECT-only `--socks`，均可重复；最多 24 并发通道，每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `-R`、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接 |
 | 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
-| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放 |
+| 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放；`edgessh-sftp` 每次 OpenSSH 调用复用一条 sftp 模式会话与附件，退出/超时/断线释放 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |
 
@@ -306,7 +332,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 ### 网页能登录，但 CLI 认证失败
 
-确认使用同一正式 origin 与配套 CLI 版本（命名/受限令牌需要 CLI 0.25.0+，`forward` 需要 CLI 0.26.0+），再手动执行 `edgessh login --url ...`。GitHub OAuth 模式由 `/api/health` 的 JSON `authProvider` 自动识别；网络失败、超时或 5xx 会直接报 `remote` 错误并说明 health 检查失败，不会静默回退到 cloudflared。令牌过期、被撤销、退出登录或权限/主机范围不足时，重新登录或在网页「安全与审计 → CLI 令牌」创建新令牌，再通过 `--token` 或 `EDGESSH_TOKEN` 传入；`GET /api/cli-token` 已不再签发令牌。Cloudflare Access 模式若出现 `failed to find Access application`，确认 Access 应用覆盖整个域名及 `/api/*` 和 WebSocket；不要为修复 CLI 而放开 Bypass。
+确认使用同一正式 origin 与配套 CLI 版本（命名/受限令牌需要 CLI 0.25.0+，`forward` 需要 CLI 0.26.0+，`edgessh-sftp` 需要 CLI 0.27.0+），再手动执行 `edgessh login --url ...`。GitHub OAuth 模式由 `/api/health` 的 JSON `authProvider` 自动识别；网络失败、超时或 5xx 会直接报 `remote` 错误并说明 health 检查失败，不会静默回退到 cloudflared。令牌过期、被撤销、退出登录或权限/主机范围不足时，重新登录或在网页「安全与审计 → CLI 令牌」创建新令牌，再通过 `--token` 或 `EDGESSH_TOKEN` 传入；`GET /api/cli-token` 已不再签发令牌。Cloudflare Access 模式若出现 `failed to find Access application`，确认 Access 应用覆盖整个域名及 `/api/*` 和 WebSocket；不要为修复 CLI 而放开 Bypass。
 
 ### 使用代理时 HTTP 成功、WebSocket 失败
 

@@ -107,7 +107,11 @@ export type SftpClientMessage =
   | SftpUploadStartMessage
   | { type: 'sftp_delete' | 'sftp_rmdir' | 'sftp_rmtree' | 'sftp_mkdir' | 'sftp_mkdirp'; requestId: string; path: string }
   | { type: 'sftp_rename'; requestId: string; oldPath: string; newPath: string }
-  | { type: 'sftp_chmod'; requestId: string; path: string; mode: number };
+  | { type: 'sftp_chmod'; requestId: string; path: string; mode: number }
+  | { type: 'sftp_raw_init' }
+  | { type: 'sftp_raw_output_ack'; bytes: number }
+  | { type: 'sftp_raw_eof' }
+  | { type: 'sftp_raw_close' };
 
 export interface SftpListEntry {
   name: string;
@@ -143,6 +147,11 @@ export type SftpServerMessage =
   | { type: 'sftp_rmtree_result'; requestId: string; path: string; success: true; deleted: number }
   | { type: 'sftp_rename_result'; requestId: string; oldPath: string; newPath: string; success: true }
   | { type: 'sftp_chmod_result'; requestId: string; path: string; mode: number; success: true }
+  | { type: 'sftp_raw_ready'; creditBytes: number }
+  | { type: 'sftp_raw_credit'; bytes: number }
+  | { type: 'sftp_raw_eof' }
+  | { type: 'sftp_raw_close'; exitCode: number; signal?: string }
+  | { type: 'sftp_raw_stderr'; data: string; bytes: number }
   | {
     type: 'sftp_error'; requestId?: string; operation: string; code?: number;
     reason?: string; conflict?: boolean; message: string;

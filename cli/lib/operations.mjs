@@ -329,7 +329,7 @@ function waitForReadable(stream, signal) {
   });
 }
 
-async function* readInputStream(stream, signal) {
+export async function* readInputStream(stream, signal) {
   let failure = null;
   const onError = error => { failure = error; };
   stream.on('error', onError);

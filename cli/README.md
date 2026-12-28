@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 至 0.25.0 沿用相同 `exec` 协议。CLI **0.25.0+** 改用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`）；旧 CLI 专属 JWT 不再接受，需成对升级 CLI 与服务端并重新登录或创建令牌。CLI **0.26.0+** 新增 `forward` 本地回环 TCP/SOCKS5 转发：复用单条 forward 模式 SSH 会话的 `direct-tcpip` 通道，最多 24 个并发通道、每方向 256 KiB 确认窗口、默认及最长 600 秒，仅回环监听、SOCKS5 仅 CONNECT，不支持 UDP 或远程 `-R`。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
+服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 至 0.25.0 沿用相同 `exec` 协议。CLI **0.25.0+** 改用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`）；旧 CLI 专属 JWT 不再接受，需成对升级 CLI 与服务端并重新登录或创建令牌。CLI **0.27.0+** 新增 `edgessh-sftp` 适配器，供本机 OpenSSH `sftp -S edgessh-sftp` 与 9+ 的 `scp -S edgessh-sftp` 复用现有 `sftp` 会话和 SFTP 附件 WebSocket，通过受控原始 SFTP 子系统透传实现原生客户端兼容（600 秒时限、256 KiB 流控窗口、仅 SFTP 子系统）。CLI **0.26.0+** 新增 `forward` 本地回环 TCP/SOCKS5 转发：复用单条 forward 模式 SSH 会话的 `direct-tcpip` 通道，最多 24 个并发通道、每方向 256 KiB 确认窗口、默认及最长 600 秒，仅回环监听、SOCKS5 仅 CONNECT，不支持 UDP 或远程 `-R`。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -12,7 +12,7 @@ edgessh login --url https://ssh.example.com
 edgessh hosts
 ```
 
-不全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。源码开发仍可在仓库根目录执行 `npm --prefix cli ci` 后用 `node cli/bin.mjs`，或执行 `npm install --global ./cli` 从本地安装。
+安装后提供 `edgessh` 与用于 OpenSSH `-S` 的 `edgessh-sftp` 两个命令。不全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。源码开发仍可在仓库根目录执行 `npm --prefix cli ci` 后用 `node cli/bin.mjs`，或执行 `npm install --global ./cli` 从本地安装。
 
 `login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令通过 `cloudflared access token` 获取缓存令牌，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会复制到 CLI 配置。
 
@@ -49,6 +49,8 @@ edgessh rm "日本服务器" /tmp/new.txt
 edgessh rmdir "日本服务器" /opt/app/new-directory
 GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
 edgessh forward "日本服务器" --local 8080:127.0.0.1:80 --socks 1080
+sftp -S edgessh-sftp 主机名
+EDGESSH_HOST=HOST_ID scp -S edgessh-sftp ./file.txt user@host:/tmp/file.txt
 ```
 
 `exec` 的命令是一个完整参数；在 Shell 中用引号包裹，用 `--` 隔开 CLI 选项。命令可包含换行（不含 NUL，最多 4096 UTF-8 字节），按 SSH 服务器默认 Shell 解释，不在本地执行。`exec` 不申请 PTY，默认 stdin 立即 EOF（类似 `ssh -n`）；需要管道输入时显式使用 `--stdin` 读取本机标准输入，或用 `--stdin-file <file>` 读取本地文件。输入按 64 KiB 分块以原始二进制帧透传，默认上限 16 MiB，可用 `--max-stdin` 调高（最高 64 MiB）；服务端确认写入 SSH 后最多 512 KiB 在途，本地 EOF 后发送远端 EOF，远端命令先退出时停止读取本地输入。`--env KEY=VALUE` 可重复指定 SSH `env` 请求（最多 32 项、单值 4096 字节、合计 8192 字节），是否传入远端进程由 sshd 的 `AcceptEnv` 等策略决定；不要在命令行里放置长期秘密。`--json` 的 stdout/stderr 仍是 UTF-8 文本字段，二进制输出请不用 `--json` 并重定向 CLI 标准输出。适合一次性 Agent 调用；需要多条依赖当前目录或变量的命令时放在同一次调用内，长任务仍应交给远端 `tmux`/`systemd`。`connect` 提供前台交互终端，`Ctrl+]` 退出，`Ctrl+C` 发送给远端。它只在交互式终端中可用。服务器要求 keyboard-interactive / MFA 交互验证时，`connect` 会在终端中逐轮提示输入（不回显的字段不会写入终端输出）；`exec` / SFTP 等非交互操作会明确失败并提示改用 `connect` 或网页终端。
@@ -161,6 +163,30 @@ edgessh forward HOST_ID --local 0:db.internal:5432 --local 8443:[::1]:443 --sock
 - SOCKS5 仅支持无认证 `CONNECT`（IPv4、域名与 IPv6 目标）；`BIND`/`UDP ASSOCIATE` 以 reply code `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝，握手超时 10 秒；不转发 UDP。`forward` 也不实现远程端口转发（`-R`）、SOCKS5 用户名/密码认证或非回环监听。
 - 目标主机和端口由远端 SSH 服务器解析/连接（Worker 不直接拨号这些目标），实际可达性、权限和日志由目标 SSH 服务器的 `AllowTcpForwarding` / `PermitOpen` 等策略决定；本机回环监听不会暴露到局域网。GitHub 模式的受限 CLI 令牌需要 `connect` 操作并允许所选主机。
 
+## 原生 sftp / scp -S 适配器（edgessh-sftp）
+
+CLI **0.27.0+** 提供第二个可执行文件 `edgessh-sftp`，作为 OpenSSH `sftp -S` 与 OpenSSH 9+ SFTP 模式 `scp -S` 的 SSH 程序替代。它复用现有 sftp 模式会话与 `/api/sftp` 附件 WebSocket：在已经打开的 SFTP 子系统通道上受控透传原始 SFTP 字节，不重新实现 SFTP 客户端，也不新增 Worker、D1 表、令牌操作或后台任务。
+
+```sh
+# 用 OpenSSH sftp，主机名按 EdgeSSH 已保存主机的 ID 或唯一名称匹配
+sftp -S edgessh-sftp HOST_ID
+sftp -S edgessh-sftp user@示例主机
+
+# OpenSSH 9+ 的 scp 默认走 SFTP 协议，可作为 -S 程序使用
+scp -S edgessh-sftp ./local.txt user@示例主机:/tmp/local.txt
+scp -S edgessh-sftp user@示例主机:/tmp/remote.txt ./remote.txt
+
+# OpenSSH 传入的目标主机不是 EdgeSSH 主机名时，用环境变量指定
+EDGESSH_HOST=HOST_ID sftp -S edgessh-sftp user@example.com
+EDGESSH_HOST=HOST_ID scp -S edgessh-sftp -r ./site user@example.com:/var/www/site
+```
+
+- `-S` 的值由 OpenSSH 作为可执行文件直接调用，不支持在 `-S` 后附加其他参数；可以把 `edgessh-sftp` 所在目录加入 `PATH`，或填写其完整路径（`sftp -S /path/to/edgessh-sftp ...`）。适配器自行解析 OpenSSH 传入的传输选项（`-o`、`-l`、`-p`、`-v`/`-q`/`-x`/`-4`/`-6`/`-C`/`-T`/`-n` 等）并强制要求 `-s` 与 `sftp` 子系统；`-i`、旧版 scp 协议（`scp -O`）、exec 或其他子系统与未知选项会在连接前以 `usage`（退出码 2）拒绝。
+- 目标主机选择：优先使用环境变量 `EDGESSH_HOST`（必须匹配已保存主机的 ID 或唯一名称）；否则取 OpenSSH 目标中去掉 `user@` 的主机名，通过现有 `gitHostSelector` 规则选择 EdgeSSH 已保存主机。OpenSSH 目标里的用户名、端口与 `-o` 选项不参与拨号或认证；实际连接、凭据、指纹/主机 CA、ProxyJump/Mesh 全部沿用所选 EdgeSSH 主机。适配器不接受 `--host`、`--agent`、`--accept-new` 或 `--json` 参数。
+- 每次运行建立一条现有 `sftp` 模式 SSH 会话和 `/api/sftp` 附件 WebSocket；原始字节只在已认证的 SSH 通道与 OpenSSH 客户端之间双向透传，Worker 不解析 SFTP 操作或路径，文件权限、用户与访问范围完全由远端 SSH 账号和 OpenSSH 客户端决定。沿用会话的分块与流控：客户端到服务端单帧 ≤64 KiB、256 KiB 信用窗口并在写入 SSH 通道后补充；服务端输出沿用 SSH 本地窗口，客户端按累计处理字节确认（阈值 256 KiB）；stderr 以 JSON/base64 帧返回，远端退出码/信号在关闭前回报。
+- 单次运行硬时限 600 秒，超时、连接中断或 Ctrl+C 会关闭通道与会话；不自动重试、不续传、不做后台保活、不写审计、不在每帧查询 D1，也不打开 PTY 或 Shell。大于 600 秒才能完成的批量传输应改用 CLI `get/put`（支持续传与最长 6 小时，默认重试 3 次）或拆分任务；受限 CLI 令牌需要允许所选主机的 `sftp` 操作。
+- 仅支持 SFTP 子系统，不实现 `ssh` 一般命令、旧式 scp 协议（`-O`）、SCP 服务端模式、`rsync` 传输或 OpenSSH `-i` 私钥/独立 `ssh_config` 解析；需要原生客户端时请使用已配置的 EdgeSSH 主机与凭据。
+
 ## 主机指纹和本地状态
 
 CLI 优先使用显式 `--fingerprint`、本地保存的指纹、网页已保存的指纹。首次未知指纹会报错并显示实际指纹；核对后指定：
@@ -197,6 +223,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 - CLI 是本地程序，不调用模型 API，不常驻、不轮询主机；除 `get/put` 在连接中断后自动重连续传外，不自动重连。
 - `git-ssh` 不启动常驻守护进程或额外通道；每次 Git 传输建立一条有界 `exec` SSH 会话，与 `exec` 共用 600 秒时限、输入 64 MiB、stdout+stderr 输出合计 64 MiB 硬上限和服务端流控确认，不重试、不落盘。Git 退出或终止子进程后本地 WebSocket/SSH 会话随 CLI 关闭清理。
 - `forward` 不启动常驻守护进程，每次运行只建立一条 `forward` 模式 SSH 会话（不打开 PTY、Shell 或系统信息探测），复用该会话的 `direct-tcpip` 通道；本地只监听回环地址，最多 24 个并发通道，每方向 256 KiB 流控窗口、单帧最多 64 KiB，默认/最长 600 秒。Ctrl+C、超时、SSH 断开或 CLI 退出都会关闭所有本地监听和连接并释放会话；不写 D1/审计、不留下后台转发或定时任务。每条活跃通道随 SSH 会话计入 Durable Object 存活时间，请按需设置 `--timeout` 或用完后立即 Ctrl+C。
+- `edgessh-sftp` 不常驻、不轮询主机，每次 OpenSSH 调用只建立一条 `sftp` 模式 SSH 会话与现有 `/api/sftp` 附件；单次硬时限 600 秒、原始 SFTP 数据按 64 KiB 分块与 256 KiB 窗口流控，不自动重试/续传、不落盘、不写审计或后台任务。OpenSSH 退出、超时、Ctrl+C 或断线会关闭 WebSocket 与 SSH 会话；活跃期间仍计入 Durable Object 存活时间，大文件或批量目录请改用可续传的 `get/put`。
 - `hosts` 只调用现有主机列表 API，不建立 SSH 连接。该接口原有的缺失地理信息回填逻辑保持不变。
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
@@ -241,10 +268,10 @@ npm run build:web
 npx wrangler deploy --dry-run
 ```
 
-`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。`test:cli` 还覆盖 `forward` 参数校验、本地回环 TCP/SOCKS5 CONNECT、24 通道上限、双向流控与 CLI 会话集成。
+`test:cli:ssh` 在 Unix 上使用临时密钥、独立的 ssh2 SSH/SFTP 服务器与真实 EdgeSSH `SSHSession`，验证命令输出/退出码与错误分类（usage/auth/remote/transfer）、标准输入管道与文件、二进制文件往返、覆盖保护、文件权限对齐与非普通路径拒绝、指纹、超时、SIGTERM、输出上限和 TCP 释放。需要系统有 `ssh-keygen`，不需要 root。HTTP/Access 网关在测试中模拟；实际域名上的 Cloudflare Access 浏览器登录仍需部署后人工验收。`test:cli` 还覆盖 `forward` 参数校验、本地回环 TCP/SOCKS5 CONNECT、24 通道上限、双向流控与 CLI 会话集成；`sftp-adapter` 测试覆盖 OpenSSH `sftp`/`scp -S` 参数解析、原始 SFTP 信用/输出确认、stderr 与退出码，以及带假 HTTP/WebSocket 网关的适配器端到端运行，`sftp-raw-bridge`/`sftp-raw-controller` 覆盖原始子系统桥接与控制器流程。
 
-生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 基础上支持 `stdin`、`maxOutputBytes`、`maxStdinBytes`、`env`、二进制输入帧、`exec_eof`/`exec_input_ack`、`exec_output_ack`、`agent_sign`/`agent_sign_response` 认证控制消息、SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等）以及 `forward` 模式的控制消息（`forward_open`/`forward_close`/`forward_eof`/`forward_ack`/`forward_credit`）和带 4 字节大端通道 ID 前缀的二进制数据帧；`exec` 输出是带首字节标签（1=stdout，2=stderr）的原始二进制帧与 `exec_result`，不再使用 base64 JSON，也不提供旧协议兼容层。不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
+生产仅新增 `ws` 一个 CLI 依赖；`ssh2` 只用于开发测试，不进入 Worker 或 CLI 生产安装。后端在现有 `connect` 消息的 `mode`、`command`、`timeoutMs` 基础上支持 `stdin`、`maxOutputBytes`、`maxStdinBytes`、`env`、二进制输入帧、`exec_eof`/`exec_input_ack`、`exec_output_ack`、`agent_sign`/`agent_sign_response` 认证控制消息、SFTP 控制消息（续传字段、`sftp_mkdirp`、`sftp_rmtree`、`sftp_chmod` 等）以及 `forward` 模式的控制消息（`forward_open`/`forward_close`/`forward_eof`/`forward_ack`/`forward_credit`）和带 4 字节大端通道 ID 前缀的二进制数据帧，以及现有 `/api/sftp` 附件上的原始 SFTP 控制消息（`sftp_raw_init`/`sftp_raw_ready`/`sftp_raw_credit`/`sftp_raw_output_ack`/`sftp_raw_eof`/`sftp_raw_close`/`sftp_raw_stderr`）和原始二进制数据帧；`exec` 输出是带首字节标签（1=stdout，2=stderr）的原始二进制帧与 `exec_result`，不再使用 base64 JSON，也不提供旧协议兼容层。不新增 D1 表或 API 路由；网页原有连接消息继续兼容。网页下载改由 `GET /api/sftp-download` 返回原生 HTTP 流，目录下载由服务端流式生成无压缩 ZIP；CLI 继续使用原有 `sftp_download` WebSocket 分块协议。
 
 ## 发布 npm 包
 
-`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.26.0`）。
+`Publish CLI` 工作流在推送 `cli-v*` 标签或手动触发时，在 `cli/` 目录运行 `npm ci` 与 `npm test`，并在标签与 `cli/package.json` 版本一致后执行 `npm publish --provenance --access public` 发布 `@karoy/edgessh`。需要在仓库的 Actions Secrets 配置对该包有发布权限的 `NPM_TOKEN`。发布前先更新 `cli/package.json` 及 `cli/package-lock.json` 中的版本并提交，再推送匹配的标签（例如 `cli-v0.27.0`）。

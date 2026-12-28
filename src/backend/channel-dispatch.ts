@@ -140,6 +140,7 @@ export class ChannelMessageDispatcher {
     }
     if (type === SSH_MSG_CHANNEL_DATA) {
       const output = channel.handleChannelData(payload);
+      const rawSftp = this.host.sftp.matchesRawChannel(channel);
       if (isShell) {
         if (this.host.state() === 'shell') this.host.markReady();
         if (isExecShell) this.host.sendExecOutput(output, false);
@@ -151,12 +152,13 @@ export class ChannelMessageDispatcher {
       } else if (this.host.process.handleData(channel, channelID, output)) {
         // handled by process controller
       }
-      // exec 输出由客户端确认后再补充 SSH 本地窗口，避免 WebSocket/下游阻塞时无界缓存。
-      if (!isExecShell) await this.host.adjustLocalWindow(channel);
+      // exec 与 raw SFTP 输出由客户端确认后再补充 SSH 本地窗口，避免 WebSocket/下游阻塞时无界缓存。
+      if (!isExecShell && !rawSftp) await this.host.adjustLocalWindow(channel);
       return;
     }
     if (type === SSH_MSG_CHANNEL_EXTENDED_DATA) {
       const output = channel.handleExtendedData(payload);
+      const rawSftp = this.host.sftp.matchesRawChannel(channel);
       if (isShell) {
         if (this.host.state() === 'shell') this.host.markReady();
         if (isExecShell) this.host.sendExecOutput(output, true);
@@ -168,7 +170,7 @@ export class ChannelMessageDispatcher {
       } else if (this.host.process.handleExtendedData(channel, channelID, output)) {
         // handled by process controller
       }
-      if (!isExecShell) await this.host.adjustLocalWindow(channel);
+      if (!isExecShell && !rawSftp) await this.host.adjustLocalWindow(channel);
       return;
     }
     if (type === SSH_MSG_CHANNEL_REQUEST && isExecShell) {
@@ -184,6 +186,7 @@ export class ChannelMessageDispatcher {
       if (payload[offset]) await this.host.client.sendEncrypted(channel.buildRequestFailure());
       return;
     }
+    if (type === SSH_MSG_CHANNEL_REQUEST && !isShell && await this.host.sftp.handleRequest(channel, payload)) return;
     if (type === SSH_MSG_CHANNEL_WINDOW_ADJUST) {
       channel.handleWindowAdjust(payload);
       if (isShell) void this.host.inputFlow.flush();

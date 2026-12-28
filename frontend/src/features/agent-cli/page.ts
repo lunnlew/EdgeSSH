@@ -17,14 +17,16 @@ export class AgentCliPage {
       agent: `Use EdgeSSH CLI for this workspace: ${location.origin}\n` +
         'List hosts with edgessh hosts. Run commands with edgessh exec HOST_ID --json -- \'command\'.\n' +
         'Only use hosts and actions allowed by your CLI token.\n' +
-        'Use edgessh ls/get/put for files. Keep output small and check exit codes.\n' +
+        'Use edgessh ls/get/put for files; for native OpenSSH clients use sftp -S edgessh-sftp HOST_ID or scp -S edgessh-sftp (SFTP subsystem only, 600-second limit, no retries; set EDGESSH_HOST when the destination is not the host name). Keep output small and check exit codes.\n' +
         'Ask the user to sign in when authentication expires. Never read or display Access tokens, CLI tokens or SSH private keys.\n' +
         'Ask the user to verify unknown/changed host keys; do not use --accept-new on your own.\n' +
         'Only modify authorized paths. Back up before overwriting, verify changes, and clean up test files. Do not automatically retry remote commands.',
       commands: 'edgessh hosts\nedgessh exec HOST_ID --json -- \'uname -a; df -h\'\n' +
         'edgessh ls HOST_ID /var/log\nedgessh get HOST_ID /var/log/app.log ./app.log\n' +
         'edgessh put HOST_ID ./config.json /tmp/config.json\n' +
-        'edgessh forward HOST_ID --local 8080:127.0.0.1:80',
+        'edgessh forward HOST_ID --local 8080:127.0.0.1:80\n' +
+        'sftp -S edgessh-sftp HOST_ID\n' +
+        'EDGESSH_HOST=HOST_ID scp -S edgessh-sftp ./file.txt user@host.example.com:/tmp/file.txt',
     };
     for (const [name, command] of Object.entries(commands)) {
       this.root.querySelector(`[data-command="${name}"]`)!.textContent = command;

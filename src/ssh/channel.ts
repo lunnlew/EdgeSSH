@@ -60,6 +60,10 @@ export class SSHChannel {
     return this.closeSent;
   }
 
+  hasSentEof(): boolean {
+    return this.eofSent;
+  }
+
   buildOpenSession(channelID: number = 0): Uint8Array {
     this.localChannelID = channelID;
     return buildSessionOpenPayload(this.localChannelID);

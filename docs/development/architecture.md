@@ -35,6 +35,7 @@ Durable Object（src/backend/durable-object.ts）
 SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
   ├─ SftpController（src/backend/sftp-controller.ts）+ sftp-control-parser.ts / sftp-task-scheduler.ts：SFTP 附着、控制校验与任务调度
+  ├─ RawSftpBridge（src/backend/sftp-raw-bridge.ts）：现有 `/api/sftp` 附件上的原始 SFTP 子系统透传、信用/输出流控与退出码回传（CLI `edgessh-sftp` 适配器）
   ├─ ProcessController（src/backend/process-controller.ts）：进程面板与 kill 通道
   ├─ SystemProbeController（src/backend/system-probe-controller.ts）：系统探测辅助通道
   ├─ TerminalInputQueue（src/backend/input-queue.ts）：终端/exec 输入排队与背压

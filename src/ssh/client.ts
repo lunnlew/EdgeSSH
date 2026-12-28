@@ -808,7 +808,7 @@ export class SSHClient {
   async closeAuxiliaryChannel(channel: SSHChannel): Promise<void> {
     if (!channel.isOpen() || channel.hasSentClose()) return;
     try {
-      await this.sendEncrypted(channel.buildEof());
+      if (!channel.hasSentEof()) await this.sendEncrypted(channel.buildEof());
       await this.sendEncrypted(channel.buildClose());
     } catch { /* The SSH session may already be closing. */ }
   }
