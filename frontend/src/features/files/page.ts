@@ -34,6 +34,7 @@ export class FilePage {
   private preparing = false;
   private mounted = false;
   private list: VirtualFileList | null = null;
+  private listModule?: Promise<typeof import('./list')>;
   private activeTarget: { id?: string; label: string } | null = null;
 
   constructor(private readonly panel: HTMLElement, private readonly actions: FilePageActions, private readonly manager: FilePageManager) {
@@ -73,6 +74,19 @@ export class FilePage {
     return this.root.querySelector<T>(selector)!;
   }
 
+  /** 后台预取列表模块；虚拟列表 DOM 仍延迟到页面首次显示时再构造。 */
+  preload(): void {
+    void this.loadListModule().catch(() => {});
+  }
+
+  private loadListModule(): Promise<typeof import('./list')> {
+    this.listModule ??= import('./list').catch((error: unknown) => {
+      this.listModule = undefined;
+      throw error;
+    });
+    return this.listModule;
+  }
+
   show(): void {
     this.mounted = true;
     this.root.hidden = false;
@@ -87,7 +101,7 @@ export class FilePage {
   private async mountList(): Promise<void> {
     try {
       // 独立页列表按需装配，不增加总览及工作台首次打开的脚本负担。
-      const { VirtualFileList } = await import('./list');
+      const { VirtualFileList } = await this.loadListModule();
       if (!this.mounted || this.list) return;
       const host = document.createElement('div');
       host.className = 'files-list';

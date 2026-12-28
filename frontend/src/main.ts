@@ -74,6 +74,9 @@ function ensureKeychain(): Promise<Keychain> {
     });
     keychain = instance;
     return instance;
+  }, (error: unknown) => {
+    keychainLoading = undefined;
+    throw error;
   });
   return keychainLoading;
 }
@@ -134,6 +137,7 @@ async function initialize(): Promise<void> {
       },
     }, workspace.files);
     filePage = page;
+    page.preload();
     workspace.session.status.syncFilePage();
     return page;
   };

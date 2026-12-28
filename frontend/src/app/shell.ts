@@ -28,9 +28,10 @@ export interface AppShellActions {
   notify(message: string): void;
 }
 
-const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'forwarding', 'keychain', 'agentCli'];
+const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'agentCli'];
+const PREFETCH_TIMEOUT_MS = 1500;
 
-/** 路由视图外壳：按路由懒加载页面、挂载总览内嵌页面、切换可见性并处理登录失效。 */
+/** 路由视图外壳：按路由懒加载页面、空闲时后台预加载管理页、挂载总览内嵌页面并处理登录失效。 */
 export class AppShell {
   private readonly loaded: Partial<AppShellPages> = {};
   private readonly loading = new Map<AppShellPageName, Promise<AppShellPages[AppShellPageName]>>();
@@ -41,6 +42,9 @@ export class AppShell {
   private pendingNotice?: string;
   private homeChromeReady = false;
   private viewToken = 0;
+  private prefetchGeneration = 0;
+  private prefetchActive = false;
+  private cancelPrefetch?: () => void;
 
   constructor(
     private readonly loaders: AppShellPageLoaders,
@@ -61,7 +65,7 @@ export class AppShell {
     topbar.append(forwarding);
   }
 
-  private load<K extends AppShellPageName>(name: K): Promise<AppShellPages[K]> {
+  private load<K extends AppShellPageName>(name: K, background = false): Promise<AppShellPages[K]> {
     const ready = this.loaded[name];
     if (ready) return Promise.resolve(ready as AppShellPages[K]);
     let pending = this.loading.get(name);
@@ -73,12 +77,45 @@ export class AppShell {
         return page;
       }, (error: unknown) => {
         this.loading.delete(name);
-        this.actions.notify(error instanceof Error ? `页面加载失败：${error.message}` : '页面加载失败，请刷新页面重试。');
         throw error;
       });
       this.loading.set(name, pending);
     }
-    return pending as Promise<AppShellPages[K]>;
+    if (background) return pending as Promise<AppShellPages[K]>;
+    return pending.catch((error: unknown) => {
+      this.actions.notify(error instanceof Error ? `页面加载失败：${error.message}` : '页面加载失败，请刷新页面重试。');
+      throw error;
+    }) as Promise<AppShellPages[K]>;
+  }
+
+  /** 首页就绪后利用空闲时间依次装配管理页，让主导航点击不再等待模块下载与构造。 */
+  private schedulePagePrefetch(): void {
+    if (!this.account || this.signedOut || this.prefetchActive || this.cancelPrefetch) return;
+    const generation = this.prefetchGeneration;
+    const start = (): void => {
+      this.cancelPrefetch = undefined;
+      if (generation !== this.prefetchGeneration || !this.account || this.signedOut) return;
+      this.prefetchActive = true;
+      void this.prefetchPages(generation);
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(start, { timeout: PREFETCH_TIMEOUT_MS });
+      this.cancelPrefetch = () => window.cancelIdleCallback(id);
+    } else {
+      const id = window.setTimeout(start, 0);
+      this.cancelPrefetch = () => window.clearTimeout(id);
+    }
+  }
+
+  private async prefetchPages(generation: number): Promise<void> {
+    try {
+      for (const name of MANAGEMENT_PAGES) {
+        if (generation !== this.prefetchGeneration || !this.account || this.signedOut) return;
+        await this.load(name, true).catch(() => {});
+      }
+    } finally {
+      if (generation === this.prefetchGeneration) this.prefetchActive = false;
+    }
   }
 
   private onPageLoaded(name: AppShellPageName): void {
@@ -137,6 +174,7 @@ export class AppShell {
     this.hidePages();
     document.getElementById('app')!.hidden = true;
     await home.enterHome(options);
+    if (token === this.viewToken) this.schedulePagePrefetch();
   }
 
   async showHome(): Promise<void> {
@@ -211,6 +249,10 @@ export class AppShell {
   handleSignedOut(): void {
     // Authentication revocation must not be blocked by an unsavable draft.
     void this.actions.leaveWorkspace(true);
+    this.prefetchGeneration++;
+    this.cancelPrefetch?.();
+    this.cancelPrefetch = undefined;
+    this.prefetchActive = false;
     this.signedOut = true;
     this.account = null;
     this.hosts = null;
