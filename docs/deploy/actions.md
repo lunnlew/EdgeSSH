@@ -77,7 +77,7 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 
 ## 可选：独立预览 Worker 与 Mesh
 
-网页 HTTP 端口转发的 `isolated` 模式需要独立预览 Worker，普通 `Deploy` 不会创建或更新它：
+网页端口转发（HTTP 与同源 WebSocket；上游仅支持 HTTP）的 `isolated` 模式需要独立预览 Worker，普通 `Deploy` 不会创建或更新它：
 
 1. 确认主站和预览入口跨 site：自定义主站可搭配独立的预览自定义域名或默认 `workers.dev` 预览；主站仅使用 `workers.dev` 时，预览必须使用独立自定义域名；同账户两个 `workers.dev` 地址不满足要求。
 2. 在 Fork 的 **Settings → Secrets and variables → Actions → Variables** 可选保存 `PREVIEW_DOMAIN`，然后运行 **Actions → 部署预览 Worker → Run workflow**；留空时默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`。

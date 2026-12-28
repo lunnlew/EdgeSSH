@@ -24,6 +24,7 @@ export function forwardPageTemplate(): string {
           <div class="forward-actions"><button class="home-button primary" type="submit">连接并打开网站 ↗</button>
             <button class="home-button" type="button" data-stop disabled>停止转发</button></div></form>
         <p class="forward-hint">访问目标固定为所选服务器的 <code>http://127.0.0.1:端口</code>，不是你电脑的本机端口。</p>
+        <p class="forward-hint" data-forward-capabilities data-i18n-zh="支持 HTTP 与同源 WebSocket（ws://）应用：页面内的 WebSocket 连接复用同一转发授权和 Origin 校验，单条消息上限 4 MiB，授权停止时活动连接会被断开。上游仅支持 HTTP（http://127.0.0.1:端口），不支持 HTTPS/TLS 上游；若远端服务只监听 HTTPS，请改为转发其本地 HTTP 端口，或使用 CLI edgessh forward 建立本地隧道。" data-i18n-en="Supports HTTP and same-origin WebSocket (ws://) apps: in-page WebSocket connections reuse this forwarding grant and Origin checks, with a 4 MiB per-message limit; active sockets close when the grant stops. Upstream is HTTP only (http://127.0.0.1:port); HTTPS/TLS upstream is not supported. If the remote service only listens on HTTPS, forward its plain HTTP port or use the CLI edgessh forward for a local tunnel.">支持 HTTP 与同源 WebSocket（ws://）应用：页面内的 WebSocket 连接复用同一转发授权和 Origin 校验，单条消息上限 4 MiB，授权停止时活动连接会被断开。上游仅支持 HTTP（http://127.0.0.1:端口），不支持 HTTPS/TLS 上游；若远端服务只监听 HTTPS，请改为转发其本地 HTTP 端口，或使用 CLI edgessh forward 建立本地隧道。</p>
         <div class="forward-status"><span data-status role="status" aria-live="polite">未连接 · 请选择主机和网站端口</span>
           <button class="home-button" type="button" data-open hidden>重新打开预览 ↗</button></div>
         <a data-preview-link target="_blank" rel="noopener noreferrer" hidden>弹窗被拦截？点击打开网站 ↗</a>
@@ -35,6 +36,7 @@ export function forwardPageTemplate(): string {
             <label>目标主机<select name="host" required><option value="">请选择主机</option></select></label>
             <label>网站端口<input name="port" type="number" min="1" max="65535" value="8080" required inputmode="numeric"></label></div>
           <p class="forward-hint">将转发所选主机的 <code>127.0.0.1:端口</code>。连接方式由顶部滑块决定。</p>
+          <p class="forward-hint" data-i18n-zh="支持 HTTP 页面和页内 WebSocket；上游仅支持 HTTP，不支持 HTTPS/TLS 目标。" data-i18n-en="Supports HTTP pages and in-page WebSockets; upstream is HTTP only, with no HTTPS/TLS target.">支持 HTTP 页面和页内 WebSocket；上游仅支持 HTTP，不支持 HTTPS/TLS 目标。</p>
           <p class="host-form-error" data-rule-error role="alert" hidden></p>
           <div class="dialog-actions"><button class="home-button" type="button" data-cancel-rule>取消</button><button class="home-button primary" type="submit">保存规则</button></div>
         </form>

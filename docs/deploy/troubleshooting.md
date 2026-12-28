@@ -114,7 +114,8 @@
 
 - `edgessh forward` 仅监听 `127.0.0.1` / `::1` / `localhost`，目标由远端 SSH 服务器解析并连接，受其 `AllowTcpForwarding` 与 `PermitOpen` 约束；连接被拒时先检查远端 sshd 策略，而不是放宽本地监听地址。SOCKS5 仅支持无认证 CONNECT，UDP、远程 `-R` 与 SOCKS5 用户名密码认证不支持；单次默认/最长 600 秒，用完后 Ctrl+C 退出。
 - `edgessh-sftp` 仅支持 OpenSSH `sftp -S` 与 OpenSSH 9+ 的 SFTP 模式 `scp -S`；拒绝 `-i`、旧式 scp 协议（`scp -O`）、exec 或未知参数，单次硬时限 600 秒、不重试/不续传。目标主机名无法唯一匹配 EdgeSSH 主机时，用 `EDGESSH_HOST=<主机 ID 或唯一名称>` 指定；大文件或长时间传输改用 `edgessh get/put`。
-- 网页 HTTP 端口转发的 `isolated` 模式提示未部署预览 Worker 时，运行 Actions「部署预览 Worker」并按跨 site 要求填写 `PREVIEW_DOMAIN`；普通 `Deploy` 不会创建或更新预览 Worker。`trusted` 同源页面不是沙箱，只用于可信目标。
+- 网页端口转发的 `isolated` 模式提示未部署预览 Worker 时，运行 Actions「部署预览 Worker」并按跨 site 要求填写 `PREVIEW_DOMAIN`；普通 `Deploy` 不会创建或更新预览 Worker。`trusted` 同源页面不是沙箱，只用于可信目标。
+- 网页端口转发支持 HTTP/SSE 与同源 WebSocket，但上游仅支持 `http://127.0.0.1:<port>`：若远端服务只监听 HTTPS 或返回 TLS 握手错误，Worker 不会降级证书校验或做明文代理；请改为转发远端本地 HTTP 端口，或使用 CLI `edgessh forward` 建立本地隧道后由本机客户端处理 TLS。WebSocket 升级被 403 拒绝时，确认页面通过同一预览 origin 的 `ws://` 发起（浏览器会发送匹配的 Origin），且未受跨站策略或 Service Worker 干扰；410 表示转发授权已停止或过期。
 
 ## 怎样提交有效 Issue
 

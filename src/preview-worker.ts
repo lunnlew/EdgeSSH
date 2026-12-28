@@ -1,5 +1,5 @@
-import { parseCapability, PREVIEW_COOKIE, PREVIEW_PREFIX, previewError, readPreviewCookie } from './forwarding/security';
-import { readBoundedText } from './forwarding/body';
+import { parseCapability, PREVIEW_COOKIE, PREVIEW_PREFIX, previewError, readPreviewCookie } from './forwarding/security.ts';
+import { readBoundedText } from './forwarding/body.ts';
 
 interface PreviewEnv {
   SSH_SESSIONS: DurableObjectNamespace;
@@ -57,8 +57,11 @@ fetch('${PREVIEW_PREFIX}launch',{method:'POST',headers:{'Content-Type':'applicat
       headers.set('x-preview-token', cap.token);
       headers.set('x-preview-origin', url.origin);
       headers.set('x-preview-path', url.pathname + url.search);
+      // WebSocket 升级返回 101 后原请求结束，不能把其 body/abort signal 绑定到长连接子请求。
+      const upgrade = request.headers.has('Upgrade');
       return await env.SSH_SESSIONS.get(env.SSH_SESSIONS.idFromString(cap.session)).fetch(new Request('https://session.internal/preview-http', {
-        method: request.method, headers, body: request.body, redirect: 'manual', signal: request.signal,
+        method: request.method, headers, redirect: 'manual',
+        ...(upgrade ? {} : { body: request.body, signal: request.signal }),
       }));
     } catch { return previewError('预览请求失败，请重新连接。', 502); }
   },
