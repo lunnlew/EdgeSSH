@@ -33,7 +33,7 @@
 .cli-token-entry-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .cli-token-entry-head strong { overflow-wrap: anywhere; }
 .cli-token-entry-meta { color: var(--home-ink); line-height: 1.5; overflow-wrap: anywhere; }
-.cli-token-entry-created { color: var(--home-muted); font-family: var(--home-mono); font-size: 10px; }
+.cli-token-entry-created, .cli-token-entry-used { color: var(--home-muted); font-family: var(--home-mono); font-size: 10px; }
 @media (max-width: 640px) {
   .security-dialog, #step-up-dialog { padding: 20px; }
   .security-dialog .host-form-grid :is(input, select, textarea), #step-up-dialog .host-form-grid :is(input, select, textarea) { font-size: 16px; }
