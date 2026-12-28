@@ -67,3 +67,26 @@ for (const signal of ['error-message', 'close-code', 'reconnect-close-code']) {
     await expect(page.locator('#files-connection-state')).toHaveText('SSH 已连接');
   });
 }
+
+test('主机离线导致连接失败时 SSH 重连次数递增并在上限后停止', async ({ page }) => {
+  await fileFixture(page);
+  const sockets: WebSocketRoute[] = [];
+  await page.routeWebSocket('**/api/ssh?*', (ws) => {
+    sockets.push(ws);
+    ws.onMessage((raw) => {
+      if (typeof raw !== 'string' || JSON.parse(raw).type !== 'connect') return;
+      ws.send(JSON.stringify({ type: 'error', event: 'connection_failed', message: '目标主机无法连接' }));
+      ws.close({ code: 1011, reason: 'SSH connection failed' });
+    });
+  });
+  await connectFiles(page);
+  const notice = page.locator('#files-notice');
+  await expect(notice).toHaveText('正在重连 SSH（1/3）…');
+  await expect(notice).toHaveText('正在重连 SSH（2/3）…');
+  await expect(notice).toHaveText('正在重连 SSH（3/3）…');
+  await expect(notice).toHaveText('SSH 重连失败，已达最大重试次数。');
+  await expect(page.locator('#files-connection-state')).toHaveText('连接失败');
+  expect(sockets.length).toBe(4);
+  await page.waitForTimeout(1200);
+  expect(sockets.length).toBe(4);
+});

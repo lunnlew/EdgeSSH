@@ -27,6 +27,11 @@ export interface ReconnectConfig {
   onLog?: (entry: ReconnectLogEntry) => void;
   /** 确定性失败不能靠重复连接恢复；默认不改变其他通道的重连策略。 */
   nonRetryableCloseCodes?: number[];
+  /**
+   * 是否在 WebSocket open 后立即算作重连成功。协议还有握手层的通道（如 SSH）
+   * 设为 false，并调用 markConnected() 确认业务就绪，避免握手失败被误计为新一轮重连。
+   */
+  confirmOnOpen?: boolean;
 }
 
 export interface ReconnectLogEntry {
@@ -56,6 +61,7 @@ export class WebSocketReconnectManager {
   private onConnect: (attempt: number) => WebSocket | Promise<WebSocket>;
   private onLog?: (entry: ReconnectLogEntry) => void;
   private nonRetryableCloseCodes: number[];
+  private confirmOnOpen: boolean;
   private socket: WebSocket | null = null;
   private destroyed = false;
   private reconnecting = false;
@@ -69,6 +75,7 @@ export class WebSocketReconnectManager {
     this.onConnect = config.onConnect;
     this.onLog = config.onLog;
     this.nonRetryableCloseCodes = config.nonRetryableCloseCodes ?? [];
+    this.confirmOnOpen = config.confirmOnOpen ?? true;
   }
 
   /**
@@ -107,6 +114,20 @@ export class WebSocketReconnectManager {
    */
   destroy(): void {
     this.reset();
+  }
+
+  /** 确认重连 socket 已完成协议握手并真正可用；confirmOnOpen=false 时使用。 */
+  markConnected(): void {
+    if (this.destroyed || !this.reconnecting) return;
+    const attempt = this.attempt;
+    this.reconnecting = false;
+    this.log({
+      timestamp: new Date().toISOString(),
+      id: this.id,
+      event: 'reconnect_success',
+      attempt,
+      maxAttempts: this.maxAttempts,
+    });
   }
 
   // ------------------------------------------------------------------ private
@@ -166,6 +187,7 @@ export class WebSocketReconnectManager {
 
     if (this.attempt > this.maxAttempts) {
       this.reconnecting = false;
+      this.socket = null;
       this.log({
         timestamp: new Date().toISOString(),
         id: this.id,
@@ -230,12 +252,14 @@ export class WebSocketReconnectManager {
       this.socket = newSocket;
       this.socket.addEventListener('close', (event: CloseEvent) => this.handleClose(event));
 
-      // Only declare success after the WebSocket actually opens —
-      // onConnect() may return while the socket is still CONNECTING.
-      if (newSocket.readyState === WebSocket.OPEN) {
-        onConnectSuccess();
-      } else {
-        newSocket.addEventListener('open', onConnectSuccess, { once: true });
+      if (this.confirmOnOpen) {
+        // Only declare success after the WebSocket actually opens —
+        // onConnect() may return while the socket is still CONNECTING.
+        if (newSocket.readyState === WebSocket.OPEN) {
+          onConnectSuccess();
+        } else {
+          newSocket.addEventListener('open', onConnectSuccess, { once: true });
+        }
       }
     } catch {
       if (this.destroyed) {

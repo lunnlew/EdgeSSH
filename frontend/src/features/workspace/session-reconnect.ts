@@ -37,12 +37,18 @@ export class SessionReconnectController {
       onConnect: this.createFactory(),
       onLog: (entry) => this.handleLog(entry),
       nonRetryableCloseCodes: [SERVER_CLOSE_AUTH_DEFECT],
+      // WebSocket 打开后还要完成 SSH 握手；服务端返回可重试的 connection_failed 时不能重置计数。
+      confirmOnOpen: false,
     });
     this.manager.attach(socket);
   }
 
   isActive(): boolean {
     return this.manager !== null;
+  }
+
+  markConnected(): void {
+    this.manager?.markConnected();
   }
 
   reset(): void {

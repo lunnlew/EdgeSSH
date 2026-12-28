@@ -164,6 +164,7 @@ export class SshSession {
 
   markReady(message = bilingual('交互式 Shell 已就绪', 'Interactive shell ready')): void {
     if (this.connectionState === 'connected') return;
+    this.reconnect.markConnected();
     this.deps.form.invalidateHistoryPasswordLoad();
     this.status.setState('connected');
     this.deps.chrome.setPanelOpen(false);
