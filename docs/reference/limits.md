@@ -18,8 +18,9 @@
 | 目录 | 浏览与当前目录名称筛选（本地过滤）、新建（网页支持 `a/b/c` 多级或绝对路径）、重命名、删除空目录；网页递归删除目录（单次最多 10,000 项、64 层，不跟随符号链接）；网页递归上传/下载目录（上传目录或由服务端流式打包为 ZIP 下载；单次最多 10,000 项、64 层，跳过符号链接与特殊文件，上传合计 2 GiB、目录 ZIP 下载合计 64 MiB） |
 | 主机管理 | 单管理员最多 200 台，切换登录方式共用同一份资料 |
 | 内网主机 | Cloudflare Mesh + Workers VPC `connect()`（需合规节点）；或多跳公网跳板机 ProxyJump（最多 4 跳，首跳公网、后续私网与目标） |
-| HTTP 端口转发 | Trusted / Isolated 两种模式 |
+| HTTP 端口转发 | Trusted / Isolated 两种模式：Trusted 走主 Worker 同源 `/_forward/<session>/`（不是沙箱，需界面风险确认）；Isolated 走独立预览 Worker（需运行 Actions「部署预览 Worker」且主站与预览跨 site，启动票据 60 秒一次性，授权 Cookie 为 HttpOnly/Secure/SameSite=Strict/Path=/）。授权仅存 DO 内存，最长 1 小时；管理页断开后保留 8 分钟；仅 HTTP/SSE、相对资源、表单、Cookie、重定向与 Basic 鉴权；HTTP 上游限 `127.0.0.1`，上传 16 MiB、CSS 重写 2 MiB、最多 24 并发通道、通道闲置 60 秒；无 HTTPS 上游、WebSocket/CONNECT、Service Worker；同一预览 origin 内不同目标站点不相互隔离 |
 | SFTP 权限 | 网页文件管理器 `chmod` 权限修改，接受 3–4 位八进制权限（000–7777）；是否生效取决于远端 SSH 账号与文件系统权限 |
+| 一次性命令（CLI `exec`） | CLI 0.22.0+：不申请 PTY；命令为单个参数，UTF-8 最多 4096 字节且可多行（不含 NUL）；stdin 默认立即 EOF，`--stdin`/`--stdin-file` 默认 16 MiB、`--max-stdin` 最高 64 MiB；输出默认 1 MiB、`--max-output` 最高 64 MiB（服务端硬上限 64 MiB）；可重复 `--env`（最多 32 项、单值 4096 字节、合计 8192 字节）；原始二进制帧配合 512 KiB 流控确认；不写审计 |
 | Agent CLI | 支持 GitHub OAuth 回环登录与 Cloudflare Access，支持 Mesh / ProxyJump 主机；CLI 0.25.0+ 使用命名、可按主机/操作限制（`read`/`connect`/`exec`/`sftp`/`manage`）、独立 1–365 天有效期、网页可撤销的不透明 CLI 令牌（默认 30 天、全部主机与操作，单账号最多 50 个有效令牌；`manage` 仅限全部主机）；`exec` 支持可配置上限的 `--stdin`/`--stdin-file`、`--max-output`/`--max-stdin`（默认输出 1 MiB、输入 16 MiB，最高均为 64 MiB）、可重复 `--env` 与多行命令（最多 4096 UTF-8 字节）；`git-ssh` 子命令（CLI 0.24.0+）通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`，默认输入 64 MiB、输出合计 64 MiB、最长 600 秒，不重试/不续传 |
 | 原生 SFTP 适配（CLI `edgessh-sftp`） | CLI 0.27.0+：供 OpenSSH `sftp -S edgessh-sftp` 与 9+ SFTP 模式 `scp -S edgessh-sftp` 使用，复用现有 `sftp` 模式 SSH 会话和 `/api/sftp` 附件，受控透传原始 SFTP 子系统字节；仅接受 `-s` + `sftp` 子系统（拒绝 `-i`、旧式 scp `-O`、exec 与未知参数）；原始数据 64 KiB 分块、双向 256 KiB 信用/确认窗口，硬时限 600 秒；不重试、不续传、不落盘、不写审计、无后台任务；`EDGESSH_HOST` 优先，否则取 OpenSSH 目标主机名去 `user@` |
 | 本地转发（CLI `forward`） | CLI 0.26.0+：在单条 forward 模式 SSH 会话上复用 `direct-tcpip` 通道，仅监听回环地址 `127.0.0.1`（默认）/`::1`/`localhost`；`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 可重复，端 0 临时分配；最多 24 个并发通道，每方向 256 KiB 确认窗口、单帧 64 KiB，默认/最长 600 秒；SOCKS5 仅无认证 CONNECT（IPv4/域名/IPv6）；无 UDP、无 `-R`、无后台任务/审计 |
@@ -34,7 +35,6 @@
 
 - 旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
-
 - UDP 转发与远程端口转发（`-R`）；CLI `forward` 的 SOCKS5 仅支持无认证 CONNECT，BIND/UDP ASSOCIATE 与不支持的方法会被拒绝，监听仅限回环地址。
 - 通用原生 `ssh`、`rsync`、SCP 协议（旧式 `scp -O` 或 `scp -S` exec 模式）命令；Git 仅通过 CLI `git-ssh` 适配器支持智能协议，原生文件客户端仅通过 CLI `edgessh-sftp` 的 SFTP 子系统透传支持 `sftp -S` 与 9+ SFTP 模式 `scp -S`，不等于提供本地 `ssh` 兼容实现。
 - SSH 压缩。

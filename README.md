@@ -156,7 +156,7 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 - 搜索与整理主机，收藏常用主机并用 `Ctrl/Cmd+K` 命令面板快速跳转（仅保存在当前浏览器）
 - 从本机 `~/.ssh/config` 本地解析 Host/地址/端口/用户/ProxyJump 元数据并预填新增主机表单（配置不上传、不读取私钥）
 - 在浏览器内以口令加密导出或恢复主机与密钥链（与 CLI `export/import` 格式互通；加解密均在本地完成）
-- 在新标签页打开主机的独立 SSH 会话（`?hostId=` 链接只含主机 ID）
+- 在新标签页打开主机的独立 SSH 会话（`/connect/<主机 ID>` 链接只含主机 ID）
 - 记录系统类型与服务器所在地
 - 在主机列表和地球视图查看 TCP 端口在线状态（不验证 SSH 登录）
 - 从 Dashboard 直接跳进 SSH
@@ -506,10 +506,12 @@ EdgeSSH 不开放注册,也没有多租户的数据隔离逻辑。
 
 Worker 会解析目标主机并拒绝私人、回环、链路本地等非公网地址，降低 SSRF 和 DNS 重绑定风险；实际建立 TCP 连接时使用的是校验过的 IP，而不是原始主机名。在线状态探测复用同一套公网目标校验，只做短时 TCP 连接后立即关闭，不读取或发送凭据，也不进行 SSH 握手；ProxyJump 仅探测第一跳公网入口。地理定位服务只接收服务器公网 IP，不接收 SSH 用户名、密码、私钥或命令；Mesh 地址不会被送去定位。
 
-**目标地址限制有两个明确的例外，均不改变 Worker 只对公网建立 TCP 连接的原则：**
+**目标地址限制有若干明确的受控例外，均不改变 Worker 默认只对公网建立 TCP 连接的原则：**
 
 1. **Cloudflare Mesh 地址 `100.96.0.0/12`**（该段属于 CGNAT `100.64/10`，默认被判为私有）：仅当 Worker 启用了 Workers VPC `MESH` 绑定时才放行，且只接受 IPv4 字面量、不经过公网 DNS 解析，由 `env.MESH.connect()` 直连。可达范围为本 Cloudflare 账户 Mesh 网络内的全部节点与设备（不限于向导创建的节点），端口沿用普通连接的 1–65535 校验（排除 25）。若不需要 Mesh，可不配置 `MESH` 绑定，此时该类地址一律拒绝。详见 [Cloudflare Mesh 私有节点](DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
 2. **公网跳板机后的内网目标（ProxyJump，最多 4 跳）**：Worker 用 `assertPublicTarget()` 校验并只拨号**第一跳公网地址**；后续跳板机与最终目标都必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名（不能是 Mesh 地址或公网地址），只作为上一层已认证会话的 `direct-tcpip` 通道参数逐级传递，Worker 不解析或直接连接。链中每一跳端口按 1–65535 校验（排除 25），禁止重复 `host:port` 形成回环，最多 4 跳。每一跳与目标都独立完成 SSH KEX、认证、主机指纹/主机证书校验，消息带 1 起始的 `hopIndex`；凭据逐跳加密存储，列表接口不回传，`/api/hosts/{id}/jump-credentials?hop=N` 按需取第 N 跳（0 起始）。链路关闭时反向依次关闭内层会话；任一跳故障或取消会清理整条链路。剩余风险是各跳被允许向内网发起转发，建议逐跳用 `PermitOpen` 白名单收敛。详见 [公网跳板机](DEPLOYMENT.md#公网跳板机proxyjump)。
+3. **CLI 本地转发（`forward`，CLI 0.26.0+）**：CLI 只监听本机回环地址；每个本地连接经当前已认证 SSH 会话的 `direct-tcpip` 通道交给远端 SSH 服务器解析并连接目标，Worker 不直接拨号这些目标。可达范围由远端 SSH 的 `AllowTcpForwarding` / `PermitOpen` 与网络权限决定；SOCKS5 仅支持无认证 CONNECT，不支持 UDP、远程 `-R` 或非回环监听，最多 24 个并发通道，无后台任务与审计。
+4. **CLI 原生 SFTP 适配（`edgessh-sftp`，CLI 0.27.0+）**：复用现有 `sftp` 会话透传原始 SFTP 子系统，不改变 SSH 目标地址校验，也不解析 SFTP 操作或路径；仅支持 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S`，拒绝 `-i`、旧式 scp `-O` 与 exec，单次硬时限 600 秒，不重试/不续传/不写审计。
 
 地理定位服务只接收公网 IP：Mesh 主机使用连接器 `origin_ip`，跳板机主机使用跳板机公网地址，私网目标地址永不外发。
 
@@ -575,6 +577,8 @@ ADMIN_EMAIL=<管理员邮箱>       # Variable
 
 Worker 默认关闭持久化日志、追踪、Issues 和 Workers Logpush。已有独立预览 Worker 需要一起更新，见[日志与计费](DEPLOYMENT.md#cloudflare-日志与计费)。
 
+需要网页 HTTP 端口转发的 isolated 模式时，再按[独立预览 Worker 与端口转发](DEPLOYMENT.md#独立预览-worker-与端口转发)运行 Actions「部署预览 Worker」；普通 `Deploy` 不会创建或更新预览 Worker。
+
 剩下的交给 EdgeSSH 自动完成:
 
 **Worker → Durable Object → D1 → Migration → Secrets → Deployment**
@@ -605,6 +609,7 @@ Random Encryption Key
 | SSH | SSH 2.0 / Shell / PTY / Resize / Keepalive |
 | SFTP | SFTP v3 |
 | SFTP 权限 | ✅ 网页文件管理器 `chmod` 权限修改（3–4 位八进制权限，000–7777） |
+| 命令执行（CLI `exec`） | ✅ CLI 0.22.0+：不申请 PTY；命令为单个参数，UTF-8 ≤4096 字节且可多行；stdin 默认立即 EOF，`--stdin`/`--stdin-file` 默认 16 MiB、`--max-stdin` 最高 64 MiB；输出默认 1 MiB、`--max-output` 最高 64 MiB（服务端硬上限 64 MiB）；可重复 `--env`（最多 32 项、单值 4096 字节、合计 8192 字节）；原始二进制帧与 512 KiB 输出确认流控；不写审计 |
 | Password | ✅ |
 | keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |
@@ -619,7 +624,7 @@ Random Encryption Key
 | 目录递归传输（网页） | ✅ 网页文件管理器上传目录、目录由服务端流式打包为 ZIP 下载；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
 | 加密备份/恢复 | ✅ CLI `export/import <file>` 与网页端「备份 / 恢复」格式互通；本地 scrypt + AES-256-GCM 加密全部主机凭据/跳板凭据/密钥链私钥；网页端口令不发给服务端、可仅校验，CLI 支持 `--dry-run`；非事务、最多 200 主机/100 密钥链/32 MiB |
 | 安全与审计 | ✅ 可选 TOTP（RFC 6238，6 位/30 秒）二次验证：查看主机/跳板机凭据、导出私钥、删除主机或密钥、修改主机连接目标/凭据/信任配置时要求动态验证码（每个验证码仅能成功使用一次），通过后 5 分钟内免重复输入；连续 5 次错误锁定 5 分钟；CLI 令牌（GitHub 模式）命名、按主机/操作限制、1–365 天独立有效期、可随时撤销，单账号最多 50 个，入口一次只读 D1 校验；Cloudflare 模式固定校验部署的管理员邮箱；每账号保留最近 200 条敏感操作审计（仅操作/目标/时间，不含凭据、命令或 IP） |
-| 主机新标签页打开 | ✅ 主机行链接使用 `?hostId=<ID>` 在新标签页进独立会话；只含主机 ID，自动清理地址栏参数，主机不存在时只提示 |
+| 主机新标签页打开 | ✅ 主机行链接使用 `/connect/<ID>` 在新标签页进独立会话；只含主机 ID，连接开始后地址栏替换为 `/workspace`，主机不存在时只提示 |
 | Recursive Delete | ✅ 网页文件管理器确认后递归删除，单次最多 10,000 项 / 64 层，不跟随符号链接 |
 | Process Monitor | ✅ |
 | OS Detection | ✅ |
@@ -628,9 +633,9 @@ Random Encryption Key
 | 收藏与命令面板 | ✅ 浏览器本地收藏与最近连接；`Ctrl/Cmd+K` 搜索主机和快捷操作；不额外请求 Worker 或 D1 |
 | SSH 配置导入 | ✅ 新增主机时浏览器本地解析 `~/.ssh/config`（`Host`/`HostName`/`User`/`Port`/`ProxyJump`/`IdentityFile` 预览）；不上传配置、不读取私钥、不额外请求 Worker / D1 |
 | Code Snippets | ✅ |
-| HTTP Port Forward | ✅ |
+| HTTP Port Forward | ✅ Trusted（主 Worker 同源 `/_forward/<session>/`，界面显示风险确认，不是沙箱）与 Isolated（独立预览 Worker，需运行 Actions「部署预览 Worker」且主站与预览跨 site）；仅 HTTP/SSE（无 WebSocket/HTTPS 上游），上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、通道闲置 60 秒；授权仅存 DO 内存，最长 1 小时，管理页断开后保留 8 分钟；Isolated 同一预览 origin 内不同目标站点不互相隔离 |
 | Multiple Admins | ❌ |
-| SCP | ❌ 通用 SCP 协议（含旧式 `scp -O`）不支持 |
+| SCP | ❌ 旧式 SCP 协议（`scp -O` / 通用 scp 协议）不支持；OpenSSH 9+ 的 SFTP 模式 `scp -S` 请使用 `edgessh-sftp` |
 | 原生 sftp / scp -S 适配 | ✅ CLI 0.27.0+ `edgessh-sftp` 供 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 使用，复用现有 `sftp` 会话与 `/api/sftp` 附件透传原始 SFTP 子系统（64 KiB 分块、256 KiB 窗口、600 秒硬时限）；拒绝 `-i`/`scp -O`/exec，不重试/不续传/无审计与后台任务 |
 | ProxyJump (多跳，最多 4 跳) | ✅ 首跳公网、后续私网，逐跳独立认证与指纹/主机证书校验 |
 | SSH Agent | ✅ CLI `--agent` 使用本机 SSH agent 公钥认证（私钥不离开本地）；ProxyJump 目标主机可用（跳板机链仍用已保存凭据）；暂不支持 agent 证书 key 与跳板机 hop 本身使用 agent，RSA 使用 SHA-2 签名 |
@@ -676,7 +681,9 @@ EdgeSSH 的 Port Forward 提供两种模式。
 
 > **没法完全信任的远程 Web 应用。**
 
-Preview Worker 和 EdgeSSH 主界面运行在不同的 Origin 上,能减少被代理页面反过来调用管理 API 的风险。
+Preview Worker 和 EdgeSSH 主界面运行在不同的 Origin 上,能减少被代理页面反过来调用管理 API 的风险。部署和跨 site 要求见 [DEPLOYMENT.md](DEPLOYMENT.md#独立预览-worker-与端口转发)；未部署预览 Worker 时 isolated 会明确拒绝连接，不会回退到 trusted。同一预览 origin 内同时打开不同目标站点不相互隔离，切换前先关闭旧预览窗口。
+
+两种模式都只在 Durable Object 内存中保存转发授权：最长 1 小时，管理页断开后保留 8 分钟；isolated 启动票据 60 秒内一次性兑换，兑换后的授权 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/。转发限制为 HTTP/SSE，不接受 WebSocket/CONNECT/Upgrade 或 HTTPS 上游；响应头会做同源改写与过滤，不承诺任意网站透明代理。
 
 完整的安全模型、生命周期、Cookie 处理和当前的代理兼容范围,请看:
 
@@ -724,8 +731,14 @@ npm run dev:web
 | `npm run typecheck` | TypeScript check |
 | `npm test` | Run tests |
 | `npm run test:browser` | Browser regression tests |
+| `npm run test:cli` | Run CLI unit tests |
+| `npm run test:cli:ssh` | Run CLI tests against a real SSH host |
+| `npm run test:proxy:jump` | Run ProxyJump integration tests |
+| `npm run docs:dev` | Start VitePress docs locally |
+| `npm run test:docs` | Build docs and verify static HTML, sitemap and metadata |
+| `npm run deploy:validate` | Validate deployment configuration |
 | `npm run showcase` | Regenerate privacy-safe README screenshots with local Chrome |
-| `npm run check` | Full validation |
+| `npm run check` | Typecheck, unit tests and Wrangler dry-run |
 | `npm run deploy` | Deploy to Cloudflare |
 
 ---
@@ -735,10 +748,13 @@ npm run dev:web
 ```text
 EdgeSSH/
 ├── .github/workflows/    GitHub Actions deployment
+├── cli/                  npm CLI and edgessh-sftp adapter
+├── docs/                 VitePress documentation source
 ├── frontend/             Web workspace
 ├── src/
 │   ├── accounts/         Authentication & encrypted storage
 │   ├── backend/          Sessions, SFTP & system detection
+│   ├── forwarding/       HTTP port forwarding routes
 │   ├── ssh/              SSH protocol implementation
 │   └── worker.ts         Worker entry
 ├── migrations/           D1 migrations

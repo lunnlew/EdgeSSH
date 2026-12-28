@@ -26,7 +26,7 @@ CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌�
 
 ### 1. 安装 npm 包
 
-官方包为 [@karoy/edgessh](https://www.npmjs.com/package/@karoy/edgessh)，安装后命令名为 `edgessh`。
+官方包为 [@karoy/edgessh](https://www.npmjs.com/package/@karoy/edgessh)，安装后提供 `edgessh` 与供 OpenSSH `-S` 使用的 `edgessh-sftp` 两个命令。当前功能基线为 CLI 0.27.0，服务端与 CLI 应成对更新；0.22.0 的 `exec` 协议与旧版不兼容，0.25.0+ 改用不透明 CLI 令牌、不再接受旧签名 JWT。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -186,7 +186,7 @@ edgessh import ./hosts-backup.json
 
 - `export <file>` 导出全部主机（含凭据）、每跳跳板机凭据和全部密钥链私钥；本地用口令 `scrypt(N=32768,r=8,p=1)` + `AES-256-GCM` 加密后写入 `format:"edgessh-backup", version:1` JSON（POSIX 0600；已存在需 `--force`）。文件 ≤32 MiB、最多 200 主机/100 密钥链；备份文件含全部敏感凭据，必须与口令分开保存。
 - 口令必须 12..1024 字节且不能含 NUL，通过 `EDGESSH_BACKUP_PASSPHRASE` 环境变量或 `--passphrase-file <file>`（优先、去末尾一个换行）提供；不会发送给服务端或写入文件。不要放进命令行参数或提交到仓库。
-- `import <file>` 解密并校验 envelope/KDF/密文认证/字段/密钥链引用；`--dry-run` 只校验并输出数量，不写入。实际导入先重建密钥链并把主机/跳板链的 `keychainId` 重映射到新 ID，再创建主机（不覆盖已有主机）；不是事务，中途 API/额度错误可能留下部分新密钥/主机。服务端会重新校验并加密存储；不导出 CLI 令牌/cookie，也不建立 SSH/DO 会话，只计入 API 请求配额；网页端暂无导入导出界面。
+- `import <file>` 解密并校验 envelope/KDF/密文认证/字段/密钥链引用；`--dry-run` 只校验并输出数量，不写入。实际导入先重建密钥链并把主机/跳板链的 `keychainId` 重映射到新 ID，再创建主机（不覆盖已有主机）；不是事务，中途 API/额度错误可能留下部分新密钥/主机。服务端会重新校验并加密存储；不导出 CLI 令牌/cookie，也不建立 SSH/DO 会话，只计入 API 请求配额；网页端首页「备份 / 恢复」提供同格式的本地加密导出、恢复与「仅校验」界面。
 
 ### SSH Agent 认证（--agent）
 

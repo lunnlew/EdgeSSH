@@ -21,13 +21,14 @@ EdgeSSH 设计为**一个管理员、一份主机库**。Cloudflare 与 GitHub �
 
 ## GitHub → Cloudflare
 
-先启用 Zero Trust，准备带 Access/IdP 权限的 Token 和 `ADMIN_EMAIL`，再把模式改为 `cloudflare`。Action 创建或复用 Access 应用并部署。旧 GitHub Cookie 不再被接受。
+先启用 Zero Trust，准备带 Access/IdP 权限的 Token 和 `ADMIN_EMAIL`，再把模式改为 `cloudflare`。Action 创建或复用 Access 应用并部署。旧 GitHub Cookie 和 GitHub 模式创建的 CLI 令牌不再被接受（切换会提升 `authRevision`）；Cloudflare 模式下 CLI 使用 `cloudflared` 与 Access 登录，不使用 CLI 令牌。
 
 ## 什么会保留
 
 - 同一个 D1 和所有已有主机。
 - 同一个资料所有者 ID，以及密文使用的 AAD。
 - 同一个 `ENCRYPTION_KEY`。
+- 管理员会话与 CLI 令牌不会跨登录方式保留，需要重新登录；EdgeSSH 不提供匿名访问。
 
 旧方式的 Worker Secret 可以暂时保留，但代码只读取当前方式的认证凭据，它们不是第二套有效授权状态。
 

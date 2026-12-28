@@ -6,7 +6,7 @@
 - 能使用 Workers、Durable Objects 与 D1 的 Cloudflare 账户和部署 API Token。
 - 一台你有权访问的公网 SSH 服务器。
 
-应用部署不要求 Cloudflare Pages。多数用户建议准备由同一 Cloudflare 账户管理的自定义域名和对应 Zone 权限；没有域名时仍可将 `CUSTOM_DOMAIN` 留空，使用账户的 `workers.dev` 地址。
+应用部署不要求 Cloudflare Pages。多数用户建议准备一个由同一 Cloudflare 账户管理的自定义域名；自定义域名使用 Workers 自定义域名 API，由 `Workers Scripts: Edit` 权限覆盖，不需要额外 Zone 权限。没有域名时仍可将 `CUSTOM_DOMAIN` 留空，使用账户的 `workers.dev` 地址。
 
 ## 按登录方式额外准备
 
@@ -23,7 +23,7 @@
 
 ## SSH 目标
 
-主机必须解析到公网 IP；私有、回环、链路本地地址不允许。准备低权限 SSH 测试账号、受支持的密码或私钥（OpenSSH / PEM / PKCS#8，未加密即可），或带可选用户证书的私钥，并从可信渠道确认服务器指纹。
+直连主机必须解析到公网 IP；私有、回环、链路本地地址默认不允许。Cloudflare Mesh 地址（`100.96.0.0/12`）、多跳 ProxyJump 的私网目标，以及 CLI `forward`/`edgessh-sftp` 等受控能力例外见[支持范围与限制](/reference/limits)与[架构与安全边界](/reference/security)。准备低权限 SSH 测试账号、受支持的密码或私钥（OpenSSH / PEM / PKCS#8，未加密即可），或带可选用户证书的私钥，并从可信渠道确认服务器指纹。
 
 ## 不需要提前做
 

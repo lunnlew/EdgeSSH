@@ -48,7 +48,7 @@ Access 应用策略决定哪些身份能完成登录，但 Worker 还会在服�
 
 ### 第 1 步：Fork 并确定唯一入口
 
-1. Fork 本仓库，打开**自己的 Fork** 的 **Actions** 页面，按页面提示启用工作流。首次部署使用最新 `main`，不要检出独立文档分支。
+1. Fork 本仓库，打开**自己的 Fork** 的 **Actions** 页面，按页面提示启用工作流。首次部署使用最新 `main`，文档源码同样位于 `main`。
 2. 二选一确定入口，不要把两种方案混填：
 
 | 方案 | Actions Variable `CUSTOM_DOMAIN` | OAuth App 的主页与回调 |
@@ -150,7 +150,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 EdgeSSH 的 `CUSTOM_DOMAIN` 使用账户级 **Workers 自定义域名（Workers Custom Domains）** API，该能力由 **Workers 脚本（Workers Scripts）：编辑（Edit）** 覆盖；现有配置不使用普通 Workers 路由。因此，无论使用 `workers.dev` 还是 `CUSTOM_DOMAIN`，都不需要模板自带的 **区域（Zone）> Workers 路由（Workers Routes）：编辑（Edit）** 或 **区域（Zone）：读取（Read）**。只有自行把 `wrangler` 配置改成普通 route pattern 时，才需要把这两项 Zone 权限加回并限定到目标 Zone。
 
-EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）** 或 **R2 存储（Workers R2 Storage）**；可以移除模板自带的 KV 权限，也不要额外授予 R2。维护者发布独立文档站时另需 **账户（Account）> Cloudflare Pages（Cloudflare Pages）：编辑（Edit）**，普通 EdgeSSH 部署不需要。
+EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）** 或 **R2 存储（Workers R2 Storage）**；可以移除模板自带的 KV 权限，也不要额外授予 R2。文档站由 GitHub Actions 自动发布到 GitHub Pages，使用 GitHub 内置 `GITHUB_TOKEN`（`pages: write` / `id-token: write`），不需要 Cloudflare API Token 或 Cloudflare Pages 权限。
 
 API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入框。不要将 Token 填到 Run workflow 的邮箱字段。
 
@@ -163,13 +163,15 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 
 同源路径、HttpOnly Cookie 和新窗口不是沙箱；恶意脚本仍可代发主站 SSH API。主站 Cookie 不会转发给远端，但不防同源 JavaScript 调用接口。界面会显示风险警告并要求信任确认；连接期间禁用切换，用户需先点击停止再切换。未部署预览 Worker 时选择 isolated 不会回退到标准转发，而是明确拒绝连接。
 
-普通 push 或 `Deploy` 只发布主 Worker，不新建 preview。需要 isolated 时，运行 Actions **部署预览 Worker**，该 workflow 先更新主 Worker 配置，再调用原可复用 Deploy 并传入 `deploy_preview=true`，仅该流程设置 `DEPLOY_PREVIEW_WORKER`；可选填写 `PREVIEW_DOMAIN`，留空默认 `<WORKER_NAME>-preview.<账户子域>.workers.dev`。它发布只绑定 `SSH_SESSIONS` 的预览 Worker，不绑定 D1、ASSETS、加密密钥或主站接口，并设置主站 `PREVIEW_ORIGIN`。已有 `PREVIEW_ORIGIN` 在常规发布中保留，不自动删除；普通发布不会更新预览代码，修改预览实现时须重新运行该 workflow，现有预览 Worker 无需重新部署即可在界面切换。
+普通 push 或 `Deploy` 只发布主 Worker，不新建 preview。需要 isolated 时，先按需在 Actions Variables 保存 `PREVIEW_DOMAIN`（留空默认 `<WORKER_NAME>-preview.<账户子域>.workers.dev`），再运行 Actions **部署预览 Worker**；该 workflow 先更新主 Worker 配置，再调用原可复用 Deploy 并传入 `deploy_preview=true`，仅该流程设置 `DEPLOY_PREVIEW_WORKER`。它发布只绑定 `SSH_SESSIONS` 的预览 Worker，不绑定 D1、ASSETS、加密密钥或主站接口，并设置主站 `PREVIEW_ORIGIN`。已有 `PREVIEW_ORIGIN` 在常规发布中保留，不自动删除；普通发布不会更新预览代码，修改预览实现时须重新运行该 workflow，现有预览 Worker 无需重新部署即可在界面切换。
 
 主站与预览必须跨 site：自定义域名加默认 `workers.dev` 可行；自定义域名加同站自定义域名会拒绝；同账户双 `workers.dev` 也会拒绝，主站只有 `workers.dev` 时需独立自定义域名。专用 preview 同一 origin 内不同目标网站不相互隔离，切换前关闭旧预览窗口。
 
 操作步骤：在端口转发页面选择主机和端口转发类型（如 `127.0.0.1` HTTP）→ 选择 `trusted` 或 `isolated`（trusted 需勾选界面信任确认，isolated 不需要）→ 确认指纹并连接。连接期间禁用模式切换，需先点击停止再切换。离开管理页或刷新后，Worker 保持 SSH 转发 8 分钟；期限内重新进入可恢复显示、重新打开预览或立即停止。8 分钟到期、用户点击停止、SSH 断线或 Durable Object 重启后预览失效；仅关闭目标预览 tab 不保证停止。isolated 票据 60 秒内只能兑换一次，兑换后的授权最长 1 小时；trusted 链接依赖主站登录及账户绑定，不使用一次性 fragment。
 
-标准实现改写 HTML 属性、`srcset`、CSS URL、`Location`、Cookie 名称与 Path，并注入常见 `fetch`/XHR/EventSource/history/cookie 兼容脚本；不承诺任意网站透明代理。严格 CSP、动态 ES 模块、写死的 location、复杂 inline CSS/JS 框架仍可能需要 baseURL 配置，优先使用 isolated。仅支持 HTTP/SSE、相对资源、表单、目标 Cookie、重定向和 HTTP Basic 鉴权；HTTP 上游限 `127.0.0.1`，上传 16 MiB，CSS 重写 2 MiB，最多 24 个并发通道，通道闲置 60 秒。HTTPS 上游、WebSocket、Service Worker、写死 `localhost`、OAuth 固定 callback 不支持；SFTP 上传上限为 2 GiB，下载上限仍为 64 MiB；网页与 CLI 的文件传输中断后会自动重连续传；网页文件管理器支持目录递归上传/下载（单次最多 10,000 项、64 层，上传合计 2 GiB、下载合计 64 MiB，目录下载在浏览器内打包为不压缩 ZIP）与单路径 `chmod` 权限修改；CLI `export/import` 支持本地口令加密的完整主机/凭据/密钥链备份与恢复（scrypt + AES-256-GCM，口令来自环境变量或文件，导入 `--dry-run` 只校验；备份文件需与口令分开保管）；CLI `--agent` 支持本机 SSH agent 公钥认证（私钥不离开本机；ProxyJump 目标主机可用而跳板机 hop 仍用已保存凭据；网页端不支持）；CLI 0.26.0+ `forward` 仅监听本机回环地址，经单条 forward SSH 会话复用最多 24 个 `direct-tcpip` 通道，支持 TCP 与 SOCKS5 CONNECT-only，默认/最长 600 秒，无 UDP/远程 `-R`/后台任务。
+标准实现改写 HTML 属性、`srcset`、CSS URL、`Location`、Cookie 名称与 Path，并注入常见 `fetch`/XHR/EventSource/history/cookie 兼容脚本；不承诺任意网站透明代理。严格 CSP、动态 ES 模块、写死的 location、复杂 inline CSS/JS 框架仍可能需要 baseURL 配置，优先使用 isolated。仅支持 HTTP/SSE、相对资源、表单、目标 Cookie、重定向和 HTTP Basic 鉴权；HTTP 上游限 `127.0.0.1`，上传 16 MiB，CSS 重写 2 MiB，最多 24 个并发通道，通道闲置 60 秒。HTTPS 上游、WebSocket、Service Worker、写死的 `localhost`、OAuth 固定 callback 不支持。转发响应只作用于当前转发会话，不提供通用代理；`trusted` 页面与主站同源，仍可能借浏览器会话调用主站 API。
+
+文件传输：SFTP 单文件上传与下载上限均为 2 GiB（网页与 CLI）；目录打包 ZIP 下载合计上限单独为 64 MiB，由服务端递归扫描并流式生成无压缩 ZIP、浏览器原生下载直接写盘（不在浏览器内打包）。网页上传与 CLI `get/put` 中断后自动重连续传，网页下载由浏览器原生 HTTP 流保存，断线后需重新发起。网页文件管理器支持目录递归上传/下载（单次最多 10,000 项、64 层，上传合计 2 GiB、目录 ZIP 下载合计 64 MiB，跳过符号链接与特殊文件）与单路径 `chmod` 权限修改。CLI `export/import` 支持本地口令加密的完整主机/凭据/密钥链备份与恢复（scrypt + AES-256-GCM，口令来自环境变量或文件，导入 `--dry-run` 只校验；备份文件需与口令分开保管）；CLI `--agent` 支持本机 SSH agent 公钥认证（私钥不离开本机；ProxyJump 目标主机可用而跳板机 hop 仍用已保存凭据；网页端不支持）；GitHub 模式 CLI 0.25.0+ 使用命名、可限定主机/操作、独立 1–365 天有效期、可在网页撤销的 CLI 令牌。`git-ssh`、`forward`、`edgessh-sftp` 的完整参数与边界见下文「CLI 调用」及 [CLI 文档](cli/README.md)。
 
 ## 自动执行顺序
 
@@ -258,7 +260,7 @@ remote = true
 
 ### 安全边界
 
-- `isMeshAddress()` 仅放行 `100.96.0.0/12` 的 IPv4 字面量；该段在 `isPrivateAddress()` 中属于私有地址，是「目标地址限制」的两个例外之一（另一个见下方「公网跳板机」）。非 Mesh 目标仍执行公网解析校验与已校验 IP 直连，防 DNS 重绑定。
+- `isMeshAddress()` 仅放行 `100.96.0.0/12` 的 IPv4 字面量；该段在 `isPrivateAddress()` 中属于私有地址，是「目标地址限制」的受控例外之一。其他受控例外（ProxyJump、CLI `forward`、`edgessh-sftp` 适配）见[架构与安全边界](docs/reference/security.md)与下文，均不放宽任意公网 SSRF；非 Mesh 目标仍执行公网解析校验与已校验 IP 直连，防 DNS 重绑定。
 - `env.MESH.connect()` 的范围是当前账户 `cf1:network` Mesh 网络，涵盖向导创建的节点以及账户内其他 Mesh 节点/设备（如 WARP 设备），不限于向导登记的 IP；端口沿用 1–65535（排除 25）校验，不强制为 22。
 - 地理定位 `locateHost()` 会先过滤私有地址，Mesh IP 不会发送给 ipwho.is / geojs.io；主机保存的 `locationHost` 仅来自 `origin_ip` 中的公网地址，解析不到位置时显示「位置未知」。
 - Mesh 管理 API 与主机 API 共用管理员认证、HTTPS 与同源 CSRF 检查；connector token 只在创建时返回给浏览器用于生成安装命令，不写入 D1，弹窗关闭时清空。
@@ -379,6 +381,9 @@ Cloudflare 模式仍可用 `ACCESS_IDP_IDS` 为新 Access 应用选择现成 IdP
 - Cloudflare 模式未登录跳 Access；GitHub 模式点击首页「登录」前往 GitHub，未授权账号不可进入。
 - 登录后 `/api/auth/me` 与主机列表可用；无令牌、伪造/过期/已撤销 JWT 或 CLI 令牌不可访问主机、票据或 WebSocket。
 - GitHub 模式安全面板可创建命名、限定主机与操作、独立有效期的 CLI 令牌；列表与撤销生效，CLI 令牌访问 `/api/cli-tokens` 被拒（403）；受限令牌连接范围外主机、越权操作或使用不匹配模式被拒；撤销后新请求立即被拒；退出登录作废全部 CLI 令牌。
+- CLI 0.26.0+ `forward` 与 CLI 0.27.0+ `edgessh-sftp`：验证仅回环监听、SOCKS5 CONNECT-only、受限令牌操作/主机范围、原始 SFTP 子系统透传、拒绝 `-i`/`scp -O`/exec、600 秒时限及不重试/不续传，详见[部署后验收](docs/deploy/verification.md)。
+- 网页 HTTP 端口转发：`trusted` 显示同源风险确认；`isolated` 需运行「部署预览 Worker」且主站与预览跨 site；验证最长 1 小时授权、管理页断开后 8 分钟保留、60 秒一次性启动票据，以及不支持 WebSocket/HTTPS 上游。
+- 文档与 CLI 自动检查：`npm run test:docs`、`npm run test:cli`；使用已授权真实主机时可运行 `npm run test:cli:ssh` 与 `npm run test:proxy:jump`（默认不在普通测试中连接真实主机）。
 - 加密资料跨部署保持可解密；测试不得清空生产 D1。
 - 真实 SSH、SFTP 与进程面板必须使用已获授权目标；未提供目标和登录会话时不声称验收完成。
 - 文件管理浏览器回归：`npx playwright install chromium` 后运行 `npm run test:browser`，覆盖桌面/375px 手机的入口、目录导航、上传/下载字节、新建/重命名/删除、主机切换、指纹确认与传输期间导航。测试只模拟 API 和 WebSocket，不替代真实服务器验收。

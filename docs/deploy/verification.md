@@ -87,7 +87,9 @@ https://ssh.example.com/api/auth/me
 
 ## 7. 端口转发
 
-- 网页 HTTP 端口转发可在已授权主机上访问测试用的回环 HTTP 服务（Trusted 模式会显示同源风险确认；Isolated 需要单独部署预览 Worker）。
+- 网页 HTTP 端口转发在已授权主机上访问测试回环 HTTP 服务：Trusted 首次显示同源风险警告并要求确认，连接期间禁用模式切换；离开管理页或刷新后 8 分钟内重新进入可恢复预览或停止，超过最长 1 小时授权失效。确认仅支持 HTTP/SSE，WebSocket/CONNECT/Upgrade 与 HTTPS 上游被拒绝，上传超过 16 MiB、CSS 重写超过 2 MiB 等超限行为明确失败。
+- 验证 Isolated：未运行「部署预览 Worker」时明确拒绝且不回退 Trusted；部署后确认主站与预览跨 site，启动票据 60 秒内只能兑换一次，转发 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/；核对同一预览 origin 内不同目标站点不相互隔离的使用限制。
+- CLI 0.26.0+ `edgessh forward HOST_ID --local 8080:127.0.0.1:<port> --socks 1080`：确认只监听回环地址、TCP 与 SOCKS5 CONNECT-only 可用，本地端口 `0` 可临时分配；BIND/UDP ASSOCIATE 返回 `0x07`，无支持方法返回 `0xFF`；非回环 `--bind`、UDP、远程 `-R`、`--json`/`--force`/`--env` 等被拒绝；`--timeout`（默认及最长 600 秒）或 Ctrl+C 后本地监听与连接均释放。远端 sshd 禁止转发或 `PermitOpen` 未放行时应明确失败，而不是绕过远端策略。受限 CLI 令牌需要 `connect` 操作并允许所选主机。
 
 ## 8. 进程与系统信息
 
@@ -126,7 +128,14 @@ https://ssh.example.com/api/auth/me
 - 验证归档管道：把一个小目录用 `tar czf - -C ./dir . | edgessh exec HOST_ID --stdin -- 'tar xzf - -C /tmp/edgessh-tools'` 上传，核对远端文件与 SHA-256；再用 `edgessh exec HOST_ID -- 'tar czf - -C /tmp/edgessh-tools .' > exported.tgz`（不要加 `--json`）下载，确认本地可解包且内容一致。EdgeSSH 只传字节，不解析目录或元数据。
 - 核对有意差异：不传 `--stdin` 的 `exec` 标准输入立即 EOF（类似 `ssh -n`）；`get/put` 对目录或特殊文件明确拒绝，默认拒绝覆盖，不保留 mtime/属主/ACL/xattr；网页递归上传/下载不删除目标中多余文件，不等价于 `rsync` 同步。需要 `-r`、`--delete`、权限或时间戳策略时，使用 `tar`/`touch`/`chmod` 或远端已有命令组合。
 
-## 13. 清理测试数据
+## 13. CLI 令牌治理与原生 SFTP 适配
+
+- GitHub 模式在网页「安全与审计 → CLI 令牌」创建令牌：验证名称、主机范围、操作（`read`/`connect`/`exec`/`sftp`/`manage`）与 1–365 天有效期；`manage` 仅能选择全部主机；单账号最多 50 个有效令牌。用受限令牌验证允许的主机/操作成功，范围外主机、缺少操作或模式不匹配被拒；CLI bearer 访问 `/api/cli-tokens` 与 `/api/auth/logout` 返回 403；撤销后下一次请求立即被拒；网页退出登录后该账号全部 CLI 令牌失效；CLI 0.24.0 及更早的签名 JWT 被拒；`GET /api/cli-token` 不再签发令牌。
+- 在测试主机安装 OpenSSH，验证 `sftp -S edgessh-sftp HOST_ID` 与 OpenSSH 9+ 的 `scp -S edgessh-sftp` 能经现有 `sftp` 会话读写测试文件；目标主机名不匹配时用 `EDGESSH_HOST=HOST_ID` 指定；OpenSSH 传入的 `user@host`、端口与 `-o` 不改变 EdgeSSH 主机选择。
+- 验证 `edgessh-sftp` 拒绝 `-i`、旧式 `scp -O`、exec/其它子系统与未知参数（`usage` 退出码 2）；超过 600 秒、断线或 Ctrl+C 时关闭通道与会话；不自动重试、不续传；受限令牌缺少 `sftp` 操作或主机范围不符时被拒。
+- 确认 CLI 与服务端版本不匹配或使用旧签名令牌时给出明确认证/协议错误，不静默降级。
+
+## 14. 清理测试数据
 
 删除本次创建的临时主机记录和目标服务器上的测试文件。不要清空整个 D1，也不要删除 `d1_migrations` 表。
 

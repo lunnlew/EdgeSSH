@@ -73,12 +73,11 @@ Worker 是 SSH 客户端，需要在内存中处理明文连接凭据。以下�
 
 直连模式下 Worker 会经 Cloudflare DoH 解析目标主机并拒绝私人、回环、链路本地等非公网地址，降低 SSRF 和 DNS 重绑定风险。地理定位服务只接收服务器公网 IP，不接收 SSH 用户名、密码、私钥或命令。
 
-本部署支持两个受控例外，均不会放宽任意公网 SSRF：
+本部署对默认的公网目标校验提供以下受控例外或适配边界，均不会放宽任意公网 SSRF：
 
 - **Cloudflare Mesh + Workers VPC**：`isMeshAddress()` 仅接受 `100.96.0.0/12` 的 IPv4 字面量，不做 DNS 解析，也不接受 IPv6 或域名；Mesh IP 永不发送到地理定位服务，位置来自 Mesh 节点连接的公网出口 IP（`origin_ip`）。
 - **公网跳板机链（ProxyJump，最多 4 跳）**：Worker 只经 `assertPublicTarget()` 拨号第一跳公网主机；后续跳板机与最终目标都必须是私网 IP 字面量或 `.internal` / `.local` / `.localhost` 后缀域名，拒绝公网地址与 Mesh 地址，仅作为上一跳已认证会话上的 `direct-tcpip` 通道参数逐级发送。链中 `host:port` 不得重复，每跳与目标各自独立进行 SSH KEX、认证、主机指纹/主机证书校验（1 起始 `hopIndex`），各跳信任状态互不污染，任一跳失败或取消会清理整条链。建议在每跳跳板机用 `AllowTcpForwarding yes` + `PermitOpen` 限定可达的下一跳或目标。
 - **CLI 本地转发（`forward`，CLI 0.26.0+）**：CLI 只监听本机回环地址（`127.0.0.1`/`::1`/`localhost`），每个本地 TCP 连接作为参数映射为当前已认证 SSH 会话上的 `direct-tcpip` 通道；Worker 不直接拨号转发目标，目标主机名/端口经长度、空白/控制字符与 1..65535 校验后由远端 SSH 服务器解析并连接，因此受远端 SSH 的 `AllowTcpForwarding`/`PermitOpen` 与网络权限约束，不受 Worker 侧公网 SSRF 地址校验限制，但也不新增 Worker 出站 TCP socket。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持 UDP、远程 `-R` 或非回环监听。Durable Object 内的 `ForwardBridge` 每会话限制 24 个在途通道、单帧 64 KiB、双向各 256 KiB 流控窗口；EOF/关闭按通道清理本地 socket 与 SSH 通道，不落盘、不写审计、不创建后台任务，SSH/CLI 结束时全部通道随会话关闭。
-
 - **CLI 原生 SFTP 适配（`edgessh-sftp`，CLI 0.27.0+）**：作为 OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S` 的 `-S` 程序，仅接受 `-s` 与 `sftp` 子系统并过滤 OpenSSH 传入的无害传输选项，拒绝 `-i`、旧式 scp 协议（`scp -O`）、exec 与未知参数；目标主机优先取 `EDGESSH_HOST`，否则取 OpenSSH 目标主机名去掉 `user@` 并可匹配的唯一已保存主机，OpenSSH 目标里的用户名/端口/`-o` 不参与拨号或认证，凭据、指纹/主机 CA、ProxyJump/Mesh 仍沿用所选主机。它在现有 `/api/sftp` 附件 WebSocket 的 SFTP 子系统通道上受控透传原始字节：Worker 只校验帧长/信用与累计输出确认、维护 SSH 本地窗口并解析远端 `exit-status`/`exit-signal`，不解析 SFTP 操作或路径、不做 D1 每帧查询、不写审计、不落盘、不创建后台任务；文件访问范围、权限和远端策略完全由所选主机的 SSH 账号与 OpenSSH 客户端决定。单次硬时限 600 秒，不重试/不续传，超时或断开即关闭通道与会话；受限 CLI 令牌仍要求 `sftp` 操作并允许所选主机。该例外不绕过 Worker 侧公网 SSRF 地址校验（SSH 目标仍按既有规则拨号），也不适用于更广的原生 `ssh`/`rsync`/旧式 scp 协议。
 
 加密私钥（OpenSSH 新格式 bcrypt KDF + AES-CTR/CBC，或 PKCS#8 PBES2/PBKDF2 + AES-CBC）的口令与私钥一并经 AES-256-GCM 加密存 D1，认证后从内存清零；可选 OpenSSH 用户证书随主机或密钥链凭据保存，使用时会先校验证书内嵌公钥与私钥匹配；网页端不支持旧式 OpenSSL 加密 PEM 与 SSH Agent；CLI 可通过 `--agent` 使用本机 SSH Agent，私钥不离开本机。
@@ -111,9 +110,17 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 
 协议握手、认证状态机与数据包分帧位于 `src/ssh/client.ts`；会话编排、SFTP 与进程面板分别位于 `src/backend/session.ts`、`src/backend/sftp-controller.ts` 与 `src/backend/process-controller.ts`。各层通过注入的主机回调通信，跨层主机字段统一来自 `src/shared/host-contracts.ts`，SFTP/进程控制消息契约位于 `src/shared/protocol.ts`。模块职责、算法支持矩阵、禁止降级规则与加固测试见[模块边界与协议约定](/development/architecture)。
 
+## 网页 HTTP 端口转发
+
+网页「端口转发」只在 Durable Object 内存中保存转发授权，不写 D1 或审计、不创建后台任务；同一 DO 同时只允许一个有效授权。授权最长 1 小时，管理页断开或刷新后保留 8 分钟，超时、点击停止、SSH 断线或 DO 重启即失效。
+
+- **Trusted**：代理入口位于主 Worker 的 `/_forward/<session>/`，与 EdgeSSH 管理界面同源。**同源不是沙箱**，恶意页面脚本仍可能借浏览器会话调用主站 API；主站 Cookie 不会转发给远端，但不阻止同源脚本主动发请求。界面会显示风险警告并要求用户确认，仅用于自己信任的网页；连接期间禁用模式切换，需先停止再切换。
+- **Isolated**：代理入口由独立预览 Worker 提供，必须与主站跨 site：自定义主站可搭配独立的预览域名或默认 `workers.dev` 预览；主站仅使用 `workers.dev` 时，预览必须使用独立自定义域名；同账户的两个 `workers.dev` 地址不满足跨 site 要求。主站提交一次性启动票据到 URL fragment，60 秒内仅可兑换一次，兑换后的转发授权 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/，最长 1 小时。预览 Worker 只绑定 `SSH_SESSIONS`，不绑定 D1、加密密钥或主站 API，因此减少被代理页面直接调用管理 API 的风险；但同一预览 origin 内同时打开的不同目标站点不相互隔离，切换前应关闭旧预览窗口。未部署预览 Worker 时明确拒绝 isolated，不会回退到 trusted。
+- 转发入口校验 Origin/Sec-Fetch-Site 等跨站条件，拒绝 Upgrade/WebSocket/CONNECT；请求 Host 被强制为 `127.0.0.1:<port>` 并过滤敏感头。仅支持 HTTP/SSE、相对资源、表单、目标 Cookie、重定向和 HTTP Basic 鉴权；HTTP 上游仅 `127.0.0.1`，上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、通道闲置 60 秒。HTTPS 上游、WebSocket、Service Worker、写死的 `localhost` 与固定 OAuth callback 不支持，也不承诺任意网站透明代理。
+
 ## 会话边界
 
-每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/跳板机内部转发会话不受此限制。
+每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/CLI `forward`/`edgessh-sftp` 与跳板机内部转发会话不受此限制，各自按操作时限结束。
 
 ## 操作建议
 

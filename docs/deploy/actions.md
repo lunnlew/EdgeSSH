@@ -71,8 +71,19 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 - Cloudflare 模式：入口先跳 Access，只允许指定邮箱登录。
 - GitHub 模式：首页点击「登录」前往 GitHub；只有 `GH_ADMIN` 对应账号可以进入。
 - 登录后检查主机列表，使用真实已授权目标验收 SSH、SFTP 与进程面板。
+- CLI 功能（`exec`、`git-ssh`、`forward`、`edgessh-sftp`、CLI 令牌）与网页端口转发按[部署后验收](/deploy/verification)检查。
 
 详见[部署后验收](/deploy/verification)。只看到网页，不代表登录与 SSH 已通过验收。
+
+## 可选：独立预览 Worker 与 Mesh
+
+网页 HTTP 端口转发的 `isolated` 模式需要独立预览 Worker，普通 `Deploy` 不会创建或更新它：
+
+1. 确认主站和预览入口跨 site：自定义主站可搭配独立的预览自定义域名或默认 `workers.dev` 预览；主站仅使用 `workers.dev` 时，预览必须使用独立自定义域名；同账户两个 `workers.dev` 地址不满足要求。
+2. 在 Fork 的 **Settings → Secrets and variables → Actions → Variables** 可选保存 `PREVIEW_DOMAIN`，然后运行 **Actions → 部署预览 Worker → Run workflow**；留空时默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`。
+3. 该流程会先更新主 Worker 配置（保留已有的 `PREVIEW_ORIGIN`），再部署只绑定 `SSH_SESSIONS`、设置 `PREVIEW_ORIGIN` 的预览 Worker；修改预览实现后需要重新运行，现有预览 Worker 无需重复部署即可在界面切换。未部署时选择 `isolated` 会明确拒绝，不会回退到 `trusted`。
+
+使用 Cloudflare Mesh 自动入网时，另在主 Token 添加 `Connectivity Directory, Accounts: Admin`，并配置独立的 `MESH_API_TOKEN` Secret（Cloudflare One Connector: WARP Edit + Zero Trust Read）与 `CLOUDFLARE_ACCOUNT_ID` Variable；详见 [Cloudflare Mesh 私有节点](https://github.com/lunnlew/EdgeSSH/blob/main/DEPLOYMENT.md#cloudflare-mesh-私有节点可选)。
 
 ## 更新与切换
 

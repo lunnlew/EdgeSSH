@@ -10,12 +10,14 @@
 npm run check
 ```
 
-如果修改了文档，在独立文档源码分支启动预览并构建检查；应用 main 不包含文档构建命令：
+修改文档后运行预览与构建校验（文档源码与 VitePress 依赖均位于 `main`）：
 
 ```bash
 npm run docs:dev
-npm run docs:build
+npm run test:docs
 ```
+
+修改 CLI 时在 `main` 运行 `npm --prefix cli ci` 后执行 `npm run test:cli`；有已授权 SSH 环境时再运行 `npm run test:cli:ssh` 与 `npm run test:proxy:jump`。浏览器回归使用 `npm run test:browser`。文档由 GitHub Actions 发布到 GitHub Pages。
 
 ## 变更范围
 

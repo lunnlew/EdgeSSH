@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-服务端须与 CLI 0.23.0 同步更新：单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB），服务端为单次下载增加 24 小时硬时限与同一 SFTP 会话单任务保护；旧 CLI 0.22.0 仍会在本地拒绝超过 64 MiB 的下载，请成对更新。0.22.0 的 `exec` 输出改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，0.22.0 与旧服务端、或旧 CLI 与新服务端的 `exec` 协议不兼容，请一起部署；0.23.0 至 0.25.0 沿用相同 `exec` 协议。CLI **0.25.0+** 改用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`）；旧 CLI 专属 JWT 不再接受，需成对升级 CLI 与服务端并重新登录或创建令牌。CLI **0.27.0+** 新增 `edgessh-sftp` 适配器，供本机 OpenSSH `sftp -S edgessh-sftp` 与 9+ 的 `scp -S edgessh-sftp` 复用现有 `sftp` 会话和 SFTP 附件 WebSocket，通过受控原始 SFTP 子系统透传实现原生客户端兼容（600 秒时限、256 KiB 流控窗口、仅 SFTP 子系统）。CLI **0.26.0+** 新增 `forward` 本地回环 TCP/SOCKS5 转发：复用单条 forward 模式 SSH 会话的 `direct-tcpip` 通道，最多 24 个并发通道、每方向 256 KiB 确认窗口、默认及最长 600 秒，仅回环监听、SOCKS5 仅 CONNECT，不支持 UDP 或远程 `-R`。CLI **0.24.0+** 新增 `git-ssh` 适配器，复用流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND` / `core.sshCommand` 智能传输（需配 `GIT_SSH_VARIANT=simple` 或 `ssh.variant=simple`）。0.22.0 同时支持可配置的输入/输出硬上限、`--env` 与多行命令。此前能力：自 CLI 0.18.0 起同步提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export` / `import` 主机库备份恢复；`get ... -` 标准输出由 CLI 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护由 CLI 0.20.0 和配套服务端提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600 私密默认；`put` 新文件沿用服务端默认 umask）；CLI 退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出由 CLI 0.21.0 和配套服务端提供。
+当前发布版本为 **0.27.0**，服务端与 CLI 应成对升级。主要版本边界：**0.27.0+** 提供 `edgessh-sftp`，供 OpenSSH `sftp -S edgessh-sftp` 与 9+ SFTP 模式 `scp -S` 复用现有 `sftp` 会话和 `/api/sftp` 附件，透传原始 SFTP 子系统（仅 `-s` + `sftp` 子系统，拒绝 `-i`/`scp -O`/exec，600 秒硬时限，256 KiB 流控窗口，不重试/不续传）；**0.26.0+** 提供 `forward` 本地回环 TCP/SOCKS5 转发（单条 forward 模式 SSH 会话复用 `direct-tcpip`，最多 24 个并发通道，默认及最长 600 秒，SOCKS5 仅无认证 CONNECT，不支持 UDP 或远程 `-R`）；**0.25.0+** 改用命名、可限定主机与操作、独立 1–365 天有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`），旧版签名 JWT 不再接受，需重新登录或创建令牌；**0.24.0+** 提供 `git-ssh` 适配器，经有界流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND`/`core.sshCommand` 智能传输（推荐 `GIT_SSH_VARIANT=simple` 或 `git config ssh.variant simple`）；**0.23.0+** 单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB，单次下载服务端硬时限 24 小时，同一 SFTP 会话同一时间只允许一个下载/在线文本读取任务）；**0.22.0** 的 `exec` 改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，同时支持可配置输入/输出硬上限、`--env` 与多行命令，与旧服务端协议不兼容，请一起部署。此前能力：自 0.18.0 起提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export`/`import` 备份恢复；`get ... -` 标准输出自 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护自 0.20.0 起提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600，`put` 新文件沿用服务端默认 umask）；退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出自 0.21.0 起提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -14,7 +14,7 @@ edgessh hosts
 
 安装后提供 `edgessh` 与用于 OpenSSH `-S` 的 `edgessh-sftp` 两个命令。不全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。源码开发仍可在仓库根目录执行 `npm --prefix cli ci` 后用 `node cli/bin.mjs`，或执行 `npm install --global ./cli` 从本地安装。
 
-`login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令通过 `cloudflared access token` 获取缓存令牌，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会复制到 CLI 配置。
+Cloudflare Access 模式下，`login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令通过 `cloudflared access token` 获取缓存令牌，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会复制到 CLI 配置。
 
 这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。
 

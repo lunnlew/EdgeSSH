@@ -26,10 +26,12 @@
 
 确认：
 
-- `CUSTOM_DOMAIN` 只有纯主机名。
-- 域名所在 Zone 已接入同一个 Cloudflare 账户。
-- Token 的 Zone Resources 包含这个 Zone。
-- Access 应用与 `CUSTOM_DOMAIN` 使用相同主机名。
+- `CUSTOM_DOMAIN` 只有纯主机名，不带 `https://`、路径或通配符。
+- 域名已接入同一个 Cloudflare 账户。
+- Token 具有 `Account → Workers Scripts → Edit`；Workers 自定义域名由该权限覆盖，不需要 Zone 权限。
+- Access 应用（Cloudflare 模式）与 `CUSTOM_DOMAIN` 使用相同主机名。
+
+独立预览 Worker 还要核对 `PREVIEW_DOMAIN` 为纯主机名、位于同一账户，并且主站与预览跨 site；同站预览会被界面拒绝。部署报 `10196` 时检查主部署 Token 的 **Connectivity Directory, Accounts：管理员（Admin）**（仅 Mesh VPC 绑定需要）。
 
 ## Action 成功，但打开后返回 503
 
@@ -84,11 +86,24 @@
 - 旧式 OpenSSL 加密 PEM（带 `Proc-Type` / `DEK-Info` 头，EVP_BytesToKey）；请先执行 `openssl pkcs8 -topk8 -v2 aes-256-cbc` 转成加密 PKCS#8。
 - P-256/P-384/P-521 以外的 ECDSA 曲线。
 - 证书内嵌公钥与私钥不匹配的用户证书、SHA-1 RSA 主机证书签名。
-- SSH Agent。
+- SSH Agent：网页端不支持；CLI 可通过 `--agent` 使用本机 SSH Agent（跳板机 hop 本身仍只使用已保存凭据）。
 
 需要多轮交互的 MFA 登录（keyboard-interactive）由网页终端、连接测试、端口转发弹窗和 CLI `connect` 支持；CLI `exec` / SFTP 等非交互操作遇到交互提示会明确失败，请改用 `edgessh connect` 或网页终端。
 
 加密私钥口令错误会明确提示 `Incorrect private key passphrase`；先在受信任终端用同一账号和密钥验证目标，再核对私钥格式与口令。
+
+## CLI 登录、令牌与协议不匹配
+
+- GitHub 模式 `edgessh login` 通过浏览器完成授权并用本机回环回调兑换不透明 CLI 令牌；令牌过期、被网页撤销、退出登录（提升 `authRevision` 作废全部 CLI 令牌）或超出主机/操作范围时会报 `auth`。重新执行 `edgessh login --url <站点>` 或在网页「安全与审计 → CLI 令牌」创建新令牌，经 `--token` / `EDGESSH_TOKEN` 传入。旧版 CLI 0.24.0 及更早使用的签名 JWT 不再接受，CLI 与服务端需成对更新。
+- `edgessh logout` 只清理本地站点、令牌和指纹配置，不撤销服务端令牌，也不删除 cloudflared 共享缓存。
+- 受限令牌访问范围外主机、缺少 `connect`（`forward` 使用）或 `sftp`（`edgessh-sftp` 使用）操作、或票据模式与目标不匹配时会被服务端拒绝；请在网页调整令牌或改用具备权限的令牌。
+- CLI 0.25.0+ 的令牌治理、0.26.0+ 的 `forward`、0.27.0+ 的 `edgessh-sftp` 都要求配套更新的服务端；出现未知协议、`exec` 输出异常或缺少新命令时，先确认 CLI 与服务端版本匹配。
+
+## CLI 本地转发或原生 sftp 适配失败
+
+- `edgessh forward` 仅监听 `127.0.0.1` / `::1` / `localhost`，目标由远端 SSH 服务器解析并连接，受其 `AllowTcpForwarding` 与 `PermitOpen` 约束；连接被拒时先检查远端 sshd 策略，而不是放宽本地监听地址。SOCKS5 仅支持无认证 CONNECT，UDP、远程 `-R` 与 SOCKS5 用户名密码认证不支持；单次默认/最长 600 秒，用完后 Ctrl+C 退出。
+- `edgessh-sftp` 仅支持 OpenSSH `sftp -S` 与 OpenSSH 9+ 的 SFTP 模式 `scp -S`；拒绝 `-i`、旧式 scp 协议（`scp -O`）、exec 或未知参数，单次硬时限 600 秒、不重试/不续传。目标主机名无法唯一匹配 EdgeSSH 主机时，用 `EDGESSH_HOST=<主机 ID 或唯一名称>` 指定；大文件或长时间传输改用 `edgessh get/put`。
+- 网页 HTTP 端口转发的 `isolated` 模式提示未部署预览 Worker 时，运行 Actions「部署预览 Worker」并按跨 site 要求填写 `PREVIEW_DOMAIN`；普通 `Deploy` 不会创建或更新预览 Worker。`trusted` 同源页面不是沙箱，只用于可信目标。
 
 ## 怎样提交有效 Issue
 

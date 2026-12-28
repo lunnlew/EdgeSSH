@@ -24,7 +24,7 @@ hero:
   </figure>
   <div class="home-workbench__note">
     <h2>你的服务器，一处管理。</h2>
-    <p>从 VPS 到云主机，公网 SSH、Cloudflare Mesh 节点或经公网跳板机转发的内网主机都能纳入你的个人工作台。在不同设备的浏览器中访问同一份主机库，不必重复整理连接信息。</p>
+    <p>从 VPS 到云主机，公网 SSH、Cloudflare Mesh 节点或经公网跳板机转发的内网主机都能纳入你的个人工作台。在不同设备的浏览器中访问同一份主机库，不必重复整理连接信息。本地 Agent 也可通过 <a class="home-link" href="/usage/agent-cli">Agent CLI</a> 复用同一份主机、终端、文件与回环转发能力。</p>
     <a class="home-link" href="/usage/hosts">了解主机管理</a>
   </div>
 </section>

@@ -24,6 +24,9 @@
 | `D1_DATABASE_ID` | Variable | 指定已有 D1；不存在时停止，不另建空库替代 |
 | `ACCESS_IDP_IDS` | Variable | 仅 Cloudflare 模式新建应用：逗号分隔的已有 IdP UUID |
 | `GH_ADMIN_ID` | Variable | 仅 GitHub 模式显式更换管理员时填写数字用户 ID；普通重部署留空 |
+| `MESH_API_TOKEN` | Secret | 仅启用 Mesh 节点自动入网时填写；权限仅需 Cloudflare One Connector: WARP Edit 与 Zero Trust Read，不能复用主部署 Token |
+| `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`，需与主站跨 site；普通 `Deploy` 不创建预览 Worker |
+| `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |
 | `ENCRYPTION_KEY` | Secret，仅高级恢复/首次自备 | 32 字节 Base64；已有 Worker 密钥不会被覆盖 |
 
 ## 自动生成的 Worker 配置
@@ -31,14 +34,16 @@
 - 共同 Secret：`ENCRYPTION_KEY`。
 - Cloudflare 模式 Secret：`ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`。
 - GitHub 模式 Secret：从 Actions 同步 `GH_CLIENT_SECRET`。
-- 普通变量：`AUTH_PROVIDER`、`APP_ORIGIN`、`ADMIN_ACCOUNT_ID`；GitHub 模式还有 `GH_CLIENT_ID`、解析得到的 `GH_ADMIN_ID`。
+- 可选 Secret：配置 `MESH_API_TOKEN` 时同步到主 Worker，用于 Mesh 节点自动入网。
+- 普通变量：`AUTH_PROVIDER`、`APP_ORIGIN`、解析得到的 `CLOUDFLARE_ACCOUNT_ID`；GitHub 模式还有 `GH_CLIENT_ID`、解析得到的 `GH_ADMIN_ID`。部署过独立预览 Worker 后，主 Worker 还会保留 `PREVIEW_ORIGIN`（常规发布不会自动删除）。
+- 独立预览 Worker：只绑定 `SSH_SESSIONS` Durable Object 并设置 `PREVIEW_ORIGIN`，不绑定 D1、`ASSETS`、`MESH` 或主站接口；每次运行 `部署预览 Worker` 会更新主站配置与预览 Worker。
 
 这些自动配置无需再去 Worker 控制台维护一遍。运行时 Secret 不写源码、普通变量或临时配置。旧模式的 Secret 可能保留，但运行时不读取另一种模式的认证凭据。
 
-`ADMIN_ACCOUNT_ID` 是资料归属，不是认证开关；只在外部身份验证成功后使用。切换登录方式不改变它。
+资料归属保存在 D1 `workspace_state`，不再通过 `ADMIN_ACCOUNT_ID` 变量配置；它是资料所有者，不是认证开关，只在外部身份验证成功后使用。切换登录方式不改变它。
 
 ## 绑定与本地开发
 
-`DB` 是 D1 binding，`SSH_SESSIONS` 是 Durable Object binding，`ASSETS` 是静态资源 binding，不要创建同名普通变量。
+`DB` 是 D1 binding，`SSH_SESSIONS` 是 Durable Object binding，`ASSETS` 是静态资源 binding，`MESH` 是可选 Workers VPC binding；不要创建同名普通变量。
 
 `CONNECT_TIMEOUT_MS` 默认 `10000`，范围 2000–30000 毫秒。本地将 `.env.example` 复制为 `.dev.vars`，仅填所选模式参数，不提供匿名绕过。
