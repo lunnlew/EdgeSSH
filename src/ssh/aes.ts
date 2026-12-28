@@ -13,6 +13,10 @@
  * 不是 PKCS#7（重复 N 字节）。WebCrypto 的 AES-CBC 强制校验 PKCS#7，会直接抛
  * "bad decrypt"，因此这里 vendor 一份纯 JS 的 AES 实现，用它做无填充的 CBC 解密。
  *
+ * 目前仅有 OpenSSH 私钥的 aes*-cbc 解密路径使用本文件：SSH 传输 AES-CTR/GCM、
+ * OpenSSH aes*-ctr 私钥段与 PKCS#8 AES-CBC 均已改用 WebCrypto（见 aes-webcrypto.ts
+ * 与 crypto.ts）。保留本文件是为了维持上述自定义填充 CBC 路径的语义等价。
+ *
  * upstream: https://github.com/ricmoo/aes-js（MIT）；
  * 本文件仅做了三项改动：解掉 UMD 包装、改为 ESM 导出、末尾补类型标注。
  * 算法与查找表部分逐字节保持原样，请勿手工改动。

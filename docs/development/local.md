@@ -58,6 +58,7 @@ npm run docs:dev
 | `npm run docs:build` | 构建 VitePress 文档 |
 | `npm run test:docs` | 构建文档并校验静态 HTML、站点地图与分享信息 |
 | `npm run test:cli` | 运行 CLI 单元测试（需先 `npm --prefix cli ci`） |
+| `npm run bench:crypto` | 运行纯 TS / WebCrypto 加密 CPU 基准（见[加密 CPU 实测与优化](/development/crypto-cpu)） |
 | `npm run test:cli:ssh` | 使用已授权真实 SSH 主机运行 CLI 集成测试 |
 | `npm run test:proxy:jump` | 使用已授权跳板机/目标运行 ProxyJump 集成测试 |
 | `npm run deploy:validate` | 校验部署配置 |
