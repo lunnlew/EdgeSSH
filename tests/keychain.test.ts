@@ -25,7 +25,7 @@ const { keychainRoute, readKeychainKey, generatePrivateKey, hostsRoute, parseCon
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql']) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql']) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   const prepare = (sql: string) => {
     let params: any[] = [];
     const query = sqlite.prepare(sql);
@@ -161,7 +161,7 @@ test('密钥链配额在 SQL 中执行，已有密钥可继续编辑', async (co
   const f = fixture(); context.after(() => f.sqlite.close());
   const key = await f.create();
   const encrypted = f.sqlite.prepare('SELECT encrypted_payload FROM keychain LIMIT 1').get()!.encrypted_payload;
-  for (let i = 1; i < 100; i++) f.sqlite.prepare('INSERT INTO keychain VALUES (?, ?, ?, ?)').run(crypto.randomUUID(), 'owner', encrypted, i);
+  for (let i = 1; i < 100; i++) f.sqlite.prepare('INSERT INTO keychain(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)').run(crypto.randomUUID(), 'owner', encrypted, i);
   await assert.rejects(f.request('POST', '', { name: '超额', generate: true }), /最多/);
   assert.equal((await f.request('PUT', key.id, { name: '仍可编辑' })).status, 200);
 });
@@ -178,7 +178,7 @@ test('主机仅保存密钥引用、凭据接口不泄露私钥，引用中的�
   const key = await f.create();
   const id = crypto.randomUUID();
   const old = { name: '主机', group: '个人', host: '8.8.8.8', port: 22, username: 'root', authMethod: 'password', password: 'old', initialCommand: '', termType: 'xterm', encoding: 'utf-8', fingerprint: '', location: { country: 'Test' } };
-  f.sqlite.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run(id, 'owner', await encryptHost(old, f.env.ENCRYPTION_KEY, 'owner', id), 1);
+  f.sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)').run(id, 'owner', await encryptHost(old, f.env.ENCRYPTION_KEY, 'owner', id), 1);
   const route = async (method: string, path: string, body?: unknown) => hostsRoute(new Request(`https://example.com${path}`, {
     method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
   }), f.env, 'owner', path);
@@ -216,7 +216,7 @@ test('主机只对同一凭据保留口令，更换私钥或密钥引用时清�
     { label: '更新口令', previous: inline, update: { privateKey: replacement.pem, keyPassphrase: replacement.passphrase }, expected: replacement.passphrase },
   ];
   for (const { label, previous, update, expected } of cases) {
-    f.sqlite.prepare('INSERT OR REPLACE INTO hosts VALUES (?, ?, ?, ?)').run(id, 'owner',
+    f.sqlite.prepare('INSERT OR REPLACE INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)').run(id, 'owner',
       await encryptHost({ ...base, ...previous }, f.env.ENCRYPTION_KEY, 'owner', id), 1);
     const path = `/api/hosts/${id}`;
     await hostsRoute(new Request(`https://example.com${path}`, {
@@ -502,7 +502,7 @@ test('系统信息写入遇到并发修改时返回冲突，不覆盖新主机�
     authMethod: 'password', password: 'race-secret', initialCommand: '', termType: 'xterm',
     encoding: 'utf-8', fingerprint: '', location: { country: 'Test' }, system: null,
   };
-  f.sqlite.prepare('INSERT INTO hosts VALUES (?, ?, ?, ?)').run(
+  f.sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)').run(
     id, 'owner', await encryptHost(base, f.env.ENCRYPTION_KEY, 'owner', id), 100,
   );
   // 路由读取主机后、写回前模拟另一处保存：updated_at 已变化，旧载荷必须写不进去。
@@ -517,7 +517,7 @@ test('系统信息写入遇到并发修改时返回冲突，不覆盖新主机�
           async first() { return target.first(); },
           async all() { return target.all(); },
           async run() {
-            if (sql.startsWith('UPDATE hosts SET encrypted_payload = ? WHERE id = ? AND account_id = ? AND updated_at = ?')) {
+            if (sql.startsWith('UPDATE hosts SET encrypted_payload = ?') && sql.includes('AND updated_at = ?')) {
               f.sqlite.prepare('UPDATE hosts SET updated_at = ? WHERE id = ?').run(200, id);
             }
             return target.run();
