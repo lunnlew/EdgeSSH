@@ -243,6 +243,7 @@ export async function cliTokenExchange(request: Request, env: Env): Promise<Resp
     accountId: workspace.accountId, username: payload.username, authRevision: workspace.authRevision,
     name, actions: [...CLI_TOKEN_ACTIONS], hostIds: null, expiresInDays: CLI_TOKEN_DEFAULT_DAYS,
   });
+  // CLI 授权码登录创建的默认令牌由 auth.login 覆盖，不重复记录 cli_token.create。
   await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli');
   return json({ token: created.token, username: payload.username, expiresIn: CLI_TOKEN_DEFAULT_DAYS * 24 * 60 * 60 });
 }

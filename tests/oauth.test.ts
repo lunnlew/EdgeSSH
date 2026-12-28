@@ -37,6 +37,7 @@ interface MemoryCliToken {
   auth_revision: number;
   expires_at: number;
   created_at: number;
+  last_used_at: number | null;
 }
 
 function environment(overrides: Partial<MemoryWorkspace> = {}) {
@@ -93,9 +94,17 @@ function environment(overrides: Partial<MemoryWorkspace> = {}) {
                 token_hash: params[0] as string, id: params[1] as string, account_id: accountId,
                 username: params[3] as string, name: params[4] as string, actions: params[5] as string,
                 host_ids: params[6] as string | null, auth_revision: params[7] as number,
-                expires_at: params[8] as number, created_at: params[9] as number,
+                expires_at: params[8] as number, created_at: params[9] as number, last_used_at: null,
               });
               changes = 1;
+            }
+          } else if (sql.startsWith('UPDATE cli_tokens SET last_used_at = ?')) {
+            for (const row of cliTokens.values()) {
+              if (row.id === params[1] && row.account_id === params[2]
+                && (row.last_used_at === null || row.last_used_at <= (params[3] as number))) {
+                row.last_used_at = params[0] as number;
+                changes = 1;
+              }
             }
           } else if (sql.includes('UPDATE workspace_state')
             && params[1] === state.auth_provider && params[2] === state.auth_revision) {
