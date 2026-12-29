@@ -62,3 +62,47 @@ export class SnippetStore extends EventTarget {
     this.notify();
   }
 }
+
+/** 已保存 Runbook 列表（/api/runbooks）：独立缓存，登出时清空以免残留私人定义。 */
+export class RunbookStore extends EventTarget {
+  items: Snippet[] = [];
+  loaded = false;
+  loading = false;
+  error = '';
+  private pending?: Promise<void>;
+  private generation = 0;
+
+  constructor() {
+    super();
+    window.addEventListener('auth-required', () => this.clear());
+  }
+
+  clear(): void {
+    this.generation++;
+    this.items = []; this.loaded = false; this.loading = false; this.pending = undefined; this.error = '';
+    this.notify();
+  }
+
+  private notify(): void { this.dispatchEvent(new Event('change')); }
+
+  load(force = false): Promise<void> {
+    if (this.pending) return this.pending;
+    if (this.loaded && !force) return Promise.resolve();
+    const generation = this.generation;
+    this.loading = true; this.error = ''; this.notify();
+    this.pending = (async () => {
+      try {
+        const { runbooks } = await api<{ runbooks: Snippet[] }>('/api/runbooks');
+        if (generation !== this.generation) return;
+        this.items = runbooks; this.loaded = true;
+      } catch (error) {
+        if (generation === this.generation) this.error = error instanceof Error ? error.message : 'Runbook 加载失败，请重试。';
+      } finally {
+        if (generation === this.generation) {
+          this.loading = false; this.pending = undefined; this.notify();
+        }
+      }
+    })();
+    return this.pending;
+  }
+}

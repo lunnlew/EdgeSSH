@@ -1,0 +1,334 @@
+/** 与 src/shared/batch-contracts.ts 对齐的前端只读视图，避免把 Worker 专属类型引入浏览器构建。 */
+export interface BatchSkippedStep {
+  id: string;
+  name?: string;
+  reason?: string;
+}
+
+export interface BatchStepResult {
+  id: string;
+  name?: string;
+  kind: 'command' | 'parallel';
+  command?: string;
+  dangerous?: boolean;
+  ok: boolean;
+  exitCode?: number | null;
+  signal?: string | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut?: boolean;
+  truncated?: boolean;
+  error?: string;
+  children?: BatchStepResult[];
+}
+
+export interface BatchHostResult {
+  hostId: string;
+  name: string;
+  ok: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  steps: BatchStepResult[];
+  skipped: BatchSkippedStep[];
+  timedOut?: boolean;
+  error?: string;
+}
+
+export interface BatchExecApiResponse {
+  jobId: string;
+  results: BatchHostResult[];
+  timedOut: boolean;
+  durationMs: number;
+  summary: { total: number; ok: number; failed: number; skipped: number };
+}
+
+export interface BatchParamView {
+  name: string;
+  required: boolean;
+  defaultValue?: string;
+  description?: string;
+}
+
+export const BATCH_LIMITS = {
+  maxHosts: 20,
+  minConcurrency: 1,
+  maxConcurrency: 5,
+  maxTimeoutSeconds: 600,
+  maxTaskTimeoutSeconds: 300,
+  maxOutputKiB: 256,
+  maxCommandBytes: 4096,
+} as const;
+
+export interface BatchExecPayload {
+  hosts: string[];
+  command?: string;
+  runbookId?: string;
+  params?: Record<string, string>;
+  concurrency: number;
+  timeoutMs: number;
+  taskTimeoutMs: number;
+  maxOutputBytes: number;
+  confirmDangerous?: boolean;
+}
+
+export interface BatchFormOptions {
+  hosts: string[];
+  source: 'command' | 'runbook';
+  command: string;
+  runbookId: string;
+  params: Record<string, string>;
+  requiredParams: readonly string[];
+  concurrency: number;
+  timeoutSeconds: number;
+  taskTimeoutSeconds: number;
+  maxOutputKiB: number;
+}
+
+export type BatchHostStatus = 'ok' | 'failed' | 'timeout';
+
+export interface BatchAuditSummary {
+  jobId: string;
+  total: number;
+  ok: number;
+  failed: number;
+  skipped: number;
+  durationMs: number;
+  timedOut: boolean;
+  truncatedHosts: number;
+}
+
+const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g;
+
+/** 内联命令中的 {{param}} 占位符，去重后按出现顺序返回。 */
+export function extractInlineParams(command: string): string[] {
+  const names: string[] = [];
+  for (const match of command.matchAll(PLACEHOLDER)) {
+    if (!names.includes(match[1])) names.push(match[1]);
+  }
+  return names;
+}
+
+function scalar(text: string): string | undefined {
+  const value = text.trim();
+  if (!value || value === 'null' || value === '~') return undefined;
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    return value.slice(1, -1);
+  }
+  return value;
+}
+
+function parseParamMetadata(source: string): Map<string, BatchParamView> {
+  const result = new Map<string, BatchParamView>();
+  const trimmed = source.trim();
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(trimmed); } catch { return result; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return result;
+    const raw = (parsed as Record<string, unknown>).params;
+    const entries: Array<[string, unknown]> = Array.isArray(raw)
+      ? raw.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => [String(item.name ?? ''), item])
+      : raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.entries(raw) : [];
+    for (const [name, value] of entries) {
+      if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(name)) continue;
+      if (typeof value === 'string') {
+        result.set(name, { name, required: false, defaultValue: value });
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const def = value as Record<string, unknown>;
+        result.set(name, {
+          name,
+          required: def.required === true,
+          ...(typeof def.default === 'string' ? { defaultValue: def.default } : {}),
+          ...(typeof def.description === 'string' ? { description: def.description } : {}),
+        });
+      }
+    }
+    return result;
+  }
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const start = lines.findIndex((line) => /^params:\s*(?:#.*)?$/.test(line));
+  if (start < 0) return result;
+  let current: BatchParamView | undefined;
+  const push = () => { if (current) result.set(current.name, current); current = undefined; };
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index];
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0 && line.trim()) break;
+    const content = line.trim().replace(/\s+#.*$/, '');
+    if (!content) continue;
+    if (content.startsWith('- ')) {
+      push();
+      const item = /^-\s+([A-Za-z_][A-Za-z0-9_-]{0,63})\s*:\s*(.*)$/.exec(content);
+      if (item && item[1] === 'name' && item[2]) current = { name: scalar(item[2])!, required: false };
+      continue;
+    }
+    const field = /^(required|default|description)\s*:\s*(.*)$/.exec(content);
+    if (field && current) {
+      if (field[1] === 'required') current.required = field[2].trim().toLowerCase() === 'true';
+      else if (field[1] === 'default') {
+        const value = scalar(field[2]);
+        if (value !== undefined) current.defaultValue = value;
+      } else if (field[1] === 'description') {
+        const value = scalar(field[2]);
+        if (value !== undefined) current.description = value;
+      }
+      continue;
+    }
+    const mapping = /^([A-Za-z_][A-Za-z0-9_-]{0,63})\s*:\s*(.*)$/.exec(content);
+    if (mapping && indent > 0) {
+      push();
+      current = { name: mapping[1], required: false, ...(mapping[2] ? { defaultValue: scalar(mapping[2]) } : {}) };
+    }
+  }
+  push();
+  return result;
+}
+
+/** 从已保存 Runbook 文本中提取参数定义与未声明的 {{param}} 占位符。 */
+export function parseRunbookParams(source: string): BatchParamView[] {
+  const declared = parseParamMetadata(source);
+  const params = [...declared.values()];
+  for (const name of extractInlineParams(source)) {
+    if (name.includes('.') || declared.has(name)) continue;
+    params.push({ name, required: true });
+  }
+  return params;
+}
+
+function integerInRange(value: number, min: number, max: number, label: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} 必须为 ${min}..${max} 的整数。`);
+  }
+  return value;
+}
+
+/** 把表单值校验并转换为 POST /api/batch/exec 请求体。 */
+export function buildBatchPayload(form: BatchFormOptions): BatchExecPayload {
+  if (form.hosts.length < 1 || form.hosts.length > BATCH_LIMITS.maxHosts) {
+    throw new Error(`请选择 1..${BATCH_LIMITS.maxHosts} 台主机。`);
+  }
+  const concurrency = integerInRange(form.concurrency, BATCH_LIMITS.minConcurrency, BATCH_LIMITS.maxConcurrency, '并发数');
+  const timeoutSeconds = integerInRange(form.timeoutSeconds, 1, BATCH_LIMITS.maxTimeoutSeconds, '总超时');
+  const taskTimeoutSeconds = integerInRange(form.taskTimeoutSeconds, 1, BATCH_LIMITS.maxTaskTimeoutSeconds, '单命令超时');
+  const maxOutputKiB = integerInRange(form.maxOutputKiB, 1, BATCH_LIMITS.maxOutputKiB, '输出上限');
+  const params: Record<string, string> = {};
+  for (const [key, value] of Object.entries(form.params)) {
+    if (typeof value === 'string' && value.length > 0) params[key] = value;
+  }
+  for (const name of form.requiredParams) {
+    if (!params[name]) throw new Error(`请填写必填参数：${name}。`);
+  }
+  const payload: BatchExecPayload = {
+    hosts: [...form.hosts],
+    concurrency,
+    timeoutMs: timeoutSeconds * 1000,
+    taskTimeoutMs: taskTimeoutSeconds * 1000,
+    maxOutputBytes: maxOutputKiB * 1024,
+  };
+  if (Object.keys(params).length > 0) payload.params = params;
+  if (form.source === 'command') {
+    const command = form.command.trim();
+    if (!command) throw new Error('请输入要批量执行的命令。');
+    if (new TextEncoder().encode(command).length > BATCH_LIMITS.maxCommandBytes) {
+      throw new Error(`命令超过 ${BATCH_LIMITS.maxCommandBytes} 字节上限。`);
+    }
+    payload.command = command;
+  } else {
+    if (!form.runbookId) throw new Error('请选择一个已保存的 Runbook。');
+    payload.runbookId = form.runbookId;
+  }
+  return payload;
+}
+
+export function hostStatus(result: BatchHostResult): BatchHostStatus {
+  if (result.timedOut) return 'timeout';
+  return result.ok ? 'ok' : 'failed';
+}
+
+export function hostStatusLabel(status: BatchHostStatus): string {
+  if (status === 'ok') return '成功';
+  if (status === 'timeout') return '超时';
+  return '失败';
+}
+
+function scanTruncated(steps: readonly BatchStepResult[]): boolean {
+  for (const step of steps) {
+    if (step.truncated === true || scanTruncated(step.children ?? [])) return true;
+  }
+  return false;
+}
+
+export function isHostTruncated(result: BatchHostResult): boolean {
+  return scanTruncated(result.steps);
+}
+
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0 ms';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export function summarize(response: BatchExecApiResponse): BatchAuditSummary {
+  return {
+    jobId: response.jobId,
+    total: response.summary.total,
+    ok: response.summary.ok,
+    failed: response.summary.failed,
+    skipped: response.summary.skipped,
+    durationMs: response.durationMs,
+    timedOut: response.timedOut,
+    truncatedHosts: response.results.filter(isHostTruncated).length,
+  };
+}
+
+/** 批次级告警：总超时、部分主机失败、输出截断与条件跳过均给出明确提示。 */
+export function batchAlerts(response: BatchExecApiResponse): string[] {
+  const alerts: string[] = [];
+  const summary = summarize(response);
+  if (summary.timedOut) alerts.push('批次总超时已触发，尚未完成的命令已中止，请核查各主机状态。');
+  if (summary.failed > 0) alerts.push(`有 ${summary.failed} 台主机执行失败，请展开对应主机查看退出码、错误与输出。`);
+  if (summary.truncatedHosts > 0) {
+    alerts.push(`有 ${summary.truncatedHosts} 台主机输出达到上限并已截断，导出文件仅包含保留部分。`);
+  }
+  if (summary.skipped > 0) alerts.push(`${summary.skipped} 个步骤按主机条件跳过。`);
+  return alerts;
+}
+
+export function csvCell(value: unknown): string {
+  const text = value === null || value === undefined ? '' : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+/** 导出为带 BOM 的 CSV，便于 Excel 正确显示中文与多行输出。 */
+export function batchCsv(response: BatchExecApiResponse): string {
+  const headers = [
+    'jobId', 'hostId', 'hostName', 'status', 'exitCode', 'durationMs',
+    'timedOut', 'truncated', 'skipped', 'stdout', 'stderr', 'error',
+  ];
+  const rows = response.results.map((result) => [
+    response.jobId,
+    result.hostId,
+    result.name,
+    hostStatusLabel(hostStatus(result)),
+    result.exitCode ?? '',
+    result.durationMs,
+    result.timedOut ? 'true' : 'false',
+    isHostTruncated(result) ? 'true' : 'false',
+    result.skipped.length,
+    result.stdout,
+    result.stderr,
+    result.error ?? '',
+  ].map(csvCell).join(','));
+  return `\uFEFF${[headers.join(','), ...rows].join('\r\n')}\r\n`;
+}
+
+export function batchJson(response: BatchExecApiResponse, request?: Partial<BatchExecPayload>): string {
+  return JSON.stringify({
+    exportedAt: new Date().toISOString(),
+    ...(request ? { request } : {}),
+    ...response,
+  }, null, 2);
+}

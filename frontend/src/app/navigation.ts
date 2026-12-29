@@ -120,6 +120,9 @@ export class AppNavigator {
       case 'agent-cli':
         await this.deps.shell.showAgentCli();
         return;
+      case 'batch':
+        await this.deps.shell.showBatch();
+        return;
       case 'connect':
         await this.enterConnect(to.params.hostId ?? '', generation);
         return;

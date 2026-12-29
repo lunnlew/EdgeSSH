@@ -6,6 +6,7 @@ import type { Keychain } from '../features/keychain/page';
 import type { ForwardPage } from '../features/forward/page';
 import type { AgentCliPage } from '../features/agent-cli/page';
 import type { RecordingsPage } from '../features/recordings/page';
+import type { BatchConsolePage } from '../features/batch/page';
 import type { RouteName, RouteParams } from './routes';
 
 export interface AppShellPages {
@@ -16,6 +17,7 @@ export interface AppShellPages {
   keychain: Keychain;
   recordings: RecordingsPage;
   agentCli: AgentCliPage;
+  batch: BatchConsolePage;
 }
 
 export type AppShellPageName = keyof AppShellPages;
@@ -28,7 +30,9 @@ export interface AppShellActions {
   notify(message: string): void;
 }
 
-const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'recordings', 'agentCli'];
+// 批量控制台仅按需动态 import，不加入首页空闲预加载列表，以控制首屏代码体积。
+const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'recordings', 'agentCli', 'batch'];
+const PREFETCH_PAGES = MANAGEMENT_PAGES.filter((name) => name !== 'batch');
 const PREFETCH_TIMEOUT_MS = 1500;
 
 /** 路由视图外壳：按路由懒加载页面、空闲时后台预加载管理页、挂载总览内嵌页面并处理登录失效。 */
@@ -109,7 +113,7 @@ export class AppShell {
 
   private async prefetchPages(generation: number): Promise<void> {
     try {
-      for (const name of MANAGEMENT_PAGES) {
+      for (const name of PREFETCH_PAGES) {
         if (generation !== this.prefetchGeneration || !this.account || this.signedOut) return;
         await this.load(name, true).catch(() => {});
       }
@@ -123,9 +127,10 @@ export class AppShell {
       const home = this.loaded.home!;
       if (!this.homeChromeReady) {
         this.homeChromeReady = true;
-        void import('lucide').then(({ createElement, KeyRound, Bot }) => {
+        void import('lucide').then(({ createElement, KeyRound, Bot, Layers }) => {
           home.root.querySelector('#rail-keychain')?.prepend(createElement(KeyRound));
           home.root.querySelector('#rail-agent-cli')?.prepend(createElement(Bot));
+          home.root.querySelector('#rail-batch')?.prepend(createElement(Layers));
         });
       }
       if (this.signedOut) home.handleSignedOut();
@@ -141,6 +146,7 @@ export class AppShell {
     }
     if (name === 'files' && this.hosts) this.loaded.files!.setHosts(this.hosts);
     if (name === 'forwarding' && this.hosts) this.loaded.forwarding!.setHosts(this.hosts);
+    if (name === 'batch' && this.hosts) this.loaded.batch!.setHosts(this.hosts);
     if (name === 'agentCli' && this.account) this.loaded.agentCli!.setProvider(this.account.provider);
     this.mountPage(name);
   }
@@ -153,7 +159,8 @@ export class AppShell {
         : name === 'forwarding' ? this.loaded.forwarding?.root
           : name === 'keychain' ? this.loaded.keychain?.root
             : name === 'recordings' ? this.loaded.recordings?.root
-              : this.loaded.agentCli?.root;
+              : name === 'batch' ? this.loaded.batch?.root
+                : this.loaded.agentCli?.root;
     if (!node) return;
     home.layout.append(node);
     this.mounted.add(name);
@@ -249,6 +256,14 @@ export class AppShell {
     recordings.show();
   }
 
+  async showBatch(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, batch] = await Promise.all([this.load('home'), this.load('batch')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-batch');
+    batch.show();
+  }
+
   async showAgentCli(): Promise<void> {
     const token = ++this.viewToken;
     const [home, agentCli] = await Promise.all([this.load('home'), this.load('agentCli')]);
@@ -278,6 +293,7 @@ export class AppShell {
     this.hosts = hosts;
     this.loaded.files?.setHosts(hosts);
     this.loaded.forwarding?.setHosts(hosts);
+    this.loaded.batch?.setHosts(hosts);
     this.loaded.home?.setHosts(hosts);
   }
 
