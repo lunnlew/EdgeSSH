@@ -116,7 +116,7 @@ test('重加密覆盖全部存密文表：v1 与旧 kid 转为写密钥，已是
   const payloads = new Map<string, unknown>();
   const ids: Array<[string, string]> = [
     ['hosts', 'host-1'], ['keychain', 'key-1'], ['snippets', 'snip-1'],
-    ['forward_rules', 'rule-1'], ['workspace_security', 'owner-a'],
+    ['forward_rules', 'rule-1'], ['workspace_security', 'owner-a'], ['account_metadata_index', 'owner-a'],
   ];
   for (const [table, id] of ids) {
     const payload = { table, id, secret: `secret-${table}` };
@@ -136,11 +136,11 @@ test('重加密覆盖全部存密文表：v1 与旧 kid 转为写密钥，已是
   assert.equal(report.activeKid, 'new');
   assert.deepEqual(report.failures, []);
   assert.deepEqual(report.missingTables, []);
-  assert.equal(report.totals.scanned, 7);
+  assert.equal(report.totals.scanned, 8);
   assert.equal(report.totals.skipped, 1);
-  assert.equal(report.totals.rotated, 6);
+  assert.equal(report.totals.rotated, 7);
   assert.equal(report.totals.failed, 0);
-  assert.equal(report.tables.length, 5);
+  assert.equal(report.tables.length, 6);
 
   // 所有行都能只用新写密钥解密，内容不变。
   for (const [table, id] of [...ids, ['hosts', 'host-v1'] as [string, string]]) {
@@ -308,7 +308,7 @@ test('表不存在时跳过并记录，表级统计与分页处理完整', async
   assert.equal(report.tables.length, 1);
   assert.equal(report.tables[0].table, 'hosts');
   assert.equal(report.tables[0].rotated, 7);
-  assert.deepEqual(report.missingTables, ['keychain', 'snippets', 'forward_rules', 'workspace_security']);
+  assert.deepEqual(report.missingTables, ['keychain', 'snippets', 'forward_rules', 'workspace_security', 'account_metadata_index']);
   for (let index = 0; index < 7; index++) {
     const spec = specByTable.get('hosts')!;
     const decrypted = await decryptHost(

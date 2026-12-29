@@ -59,6 +59,18 @@ Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建
 - 支持多密钥 `ENCRYPTION_KEYS`（第一项写密钥、其余仅解密）与重加密轮换；步骤见部署文档。未知 `kid` 或 AAD/密文不匹配时解密失败。
 - 列表响应不返回连接凭据。
 
+### 加密元数据索引（S-1）
+
+主机/密钥链的**列表展示元数据**（主机名、地址、端口、用户名、认证方式、密钥引用 ID、指纹、主机 CA 公钥、SSH 用户证书公钥行、名称/分组/标签/收藏、位置与系统信息摘要）不再写入 `hosts`/`keychain` 的明文列（迁移 `0010`），而是合并为一份**每账户加密 JSON 索引**，存入 `account_metadata_index`（每账户一行）：
+
+- 密文复用 `v2.<kid>.<iv>.<ciphertext>` 格式与 `ENCRYPTION_KEYS` 密钥体系；AAD 为 `edgessh:v2:<kid>:<accountId>:metadata-index:v1`，绑定账户（防跨账户重放）、固定用途（防与主机 UUID / `keychain:<id>` / `snippet:<id>` 等密文互换）与内容格式版本（`v1`）。行级乐观并发版本 `version` 不进入 AAD，由 SQL `WHERE version = ?` 保证不覆盖并发写入。
+- 索引内容为公开元数据白名单（不含密码/私钥/口令/跳板机凭据）与删除引用扫描所需的 host→keychain 引用关系（含跳板机链）。
+- **读取路径**（`GET /api/hosts`、`GET /api/keychain`、CLI 令牌 hostIds 范围过滤、密钥链删除引用扫描）只解密这一份索引（一次 AES-GCM），不逐条解密凭据载荷、也不读明文元数据列。基准（Node 24 / WebCrypto，`npm run bench:crypto`）：200 台主机 + 100 把密钥的索引约 122 KB 明文 / 124 KB 密文，单次解密中位约 **0.26 ms**（Free 10 ms CPU 预算的 3%）；对照逐条解密 200 个主机载荷约 **6.9 ms**，索引路径约快 27 倍。
+- **写入路径**（主机/密钥链 CRUD、location/system/host-key 更新）在凭据写回成功后同步索引（乐观并发 `WHERE version = ?`，冲突重读重算，最多 4 次；失败不回滚凭据一致性，下次读取按行 `updated_at` 自愈）。
+- **迁移与回填**：迁移 `0016` 创建索引表；代码惰性回填——索引缺失或某行过期时，优先用现有公开元数据（迁移前的旧行回退解密载荷一次）构建索引并写入；回填成功后**把旧明文元数据列置 NULL**（保留列结构以便回滚旧版本，不立即 `DROP COLUMN`）。索引损坏或无法解密时从仍可解密的行数据重建（自愈），单行解密失败只跳过该行不影响列表。
+- **密钥轮换**：`scripts/rekey.ts` 的 `ENCRYPTED_TABLES` 已包含 `account_metadata_index`，`npm run rotate:encryption` 会一并把索引重加密为新写密钥。
+- **威胁模型改善**：D1 泄露或备份外泄不再暴露部署拓扑（主机地址、用户名、端口、证书/指纹）。索引密文无密钥不可读（换密钥解密失败）；明文元数据列保持清空。
+
 所有旧密钥均丢失后，现有密文无法恢复。直接替换 `ENCRYPTION_KEY` 不会自动重加密数据，应按轮换流程保留旧密钥并使用 `npm run rotate:encryption`。
 
 ## 不是端到端加密

@@ -22,6 +22,7 @@ import { bcryptPbkdf } from '../src/ssh/bcrypt-pbkdf.ts';
 import { SSHAESCTRCipher, SSHAESGCMCipher } from '../src/ssh/crypto.ts';
 import { parseOpenSSHPrivateKeyEnvelope } from '../src/ssh/openssh-key.ts';
 import { parsePEMPrivateKey } from '../src/ssh/pem-key.ts';
+import { encryptHost, decryptHost } from '../src/accounts/crypto.ts';
 
 const args = new Set(process.argv.slice(2));
 const JSON_OUT = args.has('--json');
@@ -300,7 +301,6 @@ async function runNodeBench() {
   const pkcs8Rsa = generateEncryptedPKCS8('rsa');
   const pkcs8Rsa100k = generateEncryptedPKCS8('rsa', { iterations: 100000 });
   const pkcs8Iters = readArgNumber('pkcs8-iterations', 15);
-
   const pkcs8EdParse = await bench(
     () => parsePEMPrivateKey(pkcs8Ed.pem, 'ENCRYPTED PRIVATE KEY', pkcs8Ed.passphrase),
     { iterations: pkcs8Iters, warmup: 2 },
@@ -350,6 +350,66 @@ async function runNodeBench() {
     rows.push({ name: `AES-CBC 解密 ${label}：纯 TS aes-js（${ciphertext.length}B）`, ...pure, note: `${ciphertext.length} B/次` });
     rows.push({ name: `AES-CBC 解密 ${label}：WebCrypto AES-CBC（${ciphertext.length}B）`, ...wc, note: `${ciphertext.length} B/次` });
   }
+
+  // 4) 每账户加密元数据索引（S-1）：200 台主机 + 100 把密钥的索引一次 AES-GCM 加解密。
+  //    列表路径只解密这一份索引；对比逐条解密 200 个主机载荷的 CPU 开销。
+  //    索引形状与 src/accounts/metadata-index.ts 的 AccountMetadataIndex 一致（内联构造以独立运行基准）。
+  const index = { v: 1, hosts: {}, keychain: {} };
+  const secret = Buffer.alloc(32, 21).toString('base64');
+  for (let i = 0; i < 200; i++) {
+    const id = crypto.randomUUID();
+    index.hosts[id] = {
+      updatedAt: 1_700_000_000_000 + i,
+      metadata: {
+        name: `主机 ${i}`, group: '运维', host: `10.0.${Math.floor(i / 254)}.${(i % 254) + 1}`, port: 22,
+        username: 'ops', authMethod: 'publickey', keychainId: crypto.randomUUID(),
+        initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8',
+        fingerprint: `SHA256:${Buffer.alloc(32, i + 1).toString('base64').replace(/=+$/, '')}`,
+        sessionPlacement: 'auto', hasCredential: true,
+      },
+      keychainRefs: [crypto.randomUUID()],
+      locationCheckedAt: null,
+    };
+  }
+  for (let i = 0; i < 100; i++) {
+    const id = crypto.randomUUID();
+    index.keychain[id] = {
+      updatedAt: 1_700_000_000_000 + i,
+      metadata: {
+        name: `密钥 ${i}`, publicKey: `ssh-ed25519 ${Buffer.alloc(32, i + 1).toString('base64')}`,
+        fingerprint: `SHA256:${Buffer.alloc(32, i + 2).toString('base64').replace(/=+$/, '')}`,
+      },
+    };
+  }
+  const indexJson = JSON.stringify(index);
+  raw.metadataIndexJsonBytes = indexJson.length;
+  const indexKey = await subtleImport('AES-GCM', Buffer.from(secret, 'base64'), ['encrypt', 'decrypt']);
+  const indexIv = randomBytes(12);
+  const indexCipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: indexIv }, indexKey, new TextEncoder().encode(indexJson)));
+  raw.metadataIndexCiphertextBytes = indexCipher.length;
+  const indexDecrypt = await bench(
+    () => crypto.subtle.decrypt({ name: 'AES-GCM', iv: indexIv }, indexKey, indexCipher),
+    { iterations: aesKeyIters, warmup: 5, bytes: indexCipher.length },
+  );
+  rows.push({ name: `加密元数据索引单次 AES-GCM 解密（200 主机 + 100 密钥，${indexJson.length}B 明文 / ${indexCipher.length}B 密文）`, ...indexDecrypt, note: `${indexJson.length} B/次` });
+
+  // 对照：逐条解密 200 个主机载荷（每个载荷是含证书/跳板机的典型 v2 密文）。
+  const perHostIv = randomBytes(12);
+  const perHostKey = await subtleImport('AES-GCM', Buffer.from(secret, 'base64'), ['encrypt', 'decrypt']);
+  const perHostPayload = new TextEncoder().encode(JSON.stringify({
+    name: '主机', group: '运维', host: '10.0.0.5', port: 22, username: 'ops', authMethod: 'publickey',
+    privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----mock-----END OPENSSH PRIVATE KEY-----',
+    certificate: 'ssh-ed25519-cert-v01 MOCK',
+    initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8', fingerprint: 'SHA256:mock', sessionPlacement: 'auto',
+    jump: { host: '1.1.1.1', port: 2222, username: 'jump', authMethod: 'password', password: 'x', fingerprint: '' },
+  }));
+  const perHostCipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: perHostIv }, perHostKey, perHostPayload));
+  const perHostDecrypt = await bench(
+    () => Promise.all(Array.from({ length: 200 }, () =>
+      crypto.subtle.decrypt({ name: 'AES-GCM', iv: perHostIv }, perHostKey, perHostCipher))),
+    { iterations: aesKeyIters, warmup: 5, bytes: perHostCipher.length * 200 },
+  );
+  rows.push({ name: `逐条解密 200 个主机载荷（各 ${perHostCipher.length}B 密文，共 ${perHostCipher.length * 200}B）`, ...perHostDecrypt, note: `${perHostCipher.length * 200} B/次` });
 
   return { rows, raw };
 }
@@ -466,6 +526,9 @@ async function main() {
   if (!JSON_OUT) {
     printTable(`Node.js ${process.version} · ${process.platform}/${process.arch}（${process.env.PROCESSOR_ARCHITECTURE ?? 'unknown'}）`, rows);
     console.log(`\n语义校验：WebCrypto/纯 TS OpenSSH CTR 输出一致=${raw.opensshCtrAesEqual}，PKCS#7 CBC 输出一致=${raw.pkcs8CbcEqual}，OpenSSH benchmark KDF rounds=${raw.opensshRounds}`);
+    if (raw.metadataIndexJsonBytes) {
+      console.log(`加密元数据索引：200 主机 + 100 密钥 => ${raw.metadataIndexJsonBytes}B 明文 / ${raw.metadataIndexCiphertextBytes}B 密文；列表路径只解密这一份（对比逐条 200 个主机载荷）。`);
+    }
     console.log('说明：Workers Free 单请求 CPU 上限约 10ms；表中倍数为中位数 / 10ms。bcrypt 是故意昂贵的口令 KDF，纯 JS 下 rounds=16 已远超该预算（新版 OpenSSH 默认 24 轮更甚）。');
   }
 

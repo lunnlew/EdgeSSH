@@ -47,7 +47,7 @@ function backgroundContext(): BackgroundContext {
 
 async function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0015_audit_source.sql']) {
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0015_audit_source.sql', '0016_metadata_index.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   const prepare = (sql: string) => {
@@ -119,23 +119,30 @@ test('列表在外部定位挂起时立即返回，后台 waitUntil 完成回填
   assert.equal(body.hosts[0].location, null);
   assert.equal(ctx.pending.length, 1);
 
-  // 后台任务已发起外部定位但尚未完成，此时 D1 中仍是旧位置。
+  // 后台任务已发起外部定位但尚未完成，此时索引中仍是旧位置。
   await Promise.race([
     started,
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error('后台定位未启动')), 1000)),
   ]);
-  assert.equal(JSON.parse(f.row().metadata_json).location, null);
+  const indexBefore = await decryptHost(
+    f.sqlite.prepare('SELECT encrypted_payload FROM account_metadata_index WHERE account_id = ?').get('owner').encrypted_payload,
+    encryptionKey, 'owner', 'metadata-index:v1',
+  );
+  assert.equal(indexBefore.hosts[hostId].metadata.location, null);
 
   release();
   await Promise.all(ctx.pending);
 
   const after = f.row();
-  const metadata = JSON.parse(after.metadata_json);
-  assert.deepEqual(metadata.location, {
+  const indexAfter = await decryptHost(
+    f.sqlite.prepare('SELECT encrypted_payload FROM account_metadata_index WHERE account_id = ?').get('owner').encrypted_payload,
+    encryptionKey, 'owner', 'metadata-index:v1',
+  );
+  assert.deepEqual(indexAfter.hosts[hostId].metadata.location, {
     ip: '8.8.8.8', city: 'Mountain View', region: 'California', country: 'United States',
     countryCode: 'US', latitude: 37.386, longitude: -122.0838,
   });
-  assert.ok(after.location_checked_at > 0);
+  assert.ok(indexAfter.hosts[hostId].locationCheckedAt > 0);
   const stored = await decryptHost(after.encrypted_payload, encryptionKey, 'owner', hostId);
   assert.equal(stored.location.city, 'Mountain View');
   assert.ok(stored.locationCheckedAt > 0);
@@ -162,8 +169,12 @@ test('外部定位全部失败时后台任务吞掉错误，列表仍成功且�
   await Promise.all(ctx.pending);
 
   const after = f.row();
-  assert.equal(JSON.parse(after.metadata_json).location, null);
-  assert.ok(after.location_checked_at > 0);
+  const indexAfter = await decryptHost(
+    f.sqlite.prepare('SELECT encrypted_payload FROM account_metadata_index WHERE account_id = ?').get('owner').encrypted_payload,
+    encryptionKey, 'owner', 'metadata-index:v1',
+  );
+  assert.equal(indexAfter.hosts[hostId].metadata.location, null);
+  assert.ok(indexAfter.hosts[hostId].locationCheckedAt > 0);
   const stored = await decryptHost(after.encrypted_payload, encryptionKey, 'owner', hostId);
   assert.equal(stored.location, null);
   assert.ok(stored.locationCheckedAt > 0);
@@ -183,5 +194,9 @@ test('未提供 ExecutionContext 时退回同步回填，保持直接调用路�
   assert.equal(response.status, 200);
   const body = await response.json() as any;
   assert.equal(body.hosts[0].location.city, 'Osaka');
-  assert.equal(JSON.parse(f.row().metadata_json).location.countryCode, 'JP');
+  const indexAfter = await decryptHost(
+    f.sqlite.prepare('SELECT encrypted_payload FROM account_metadata_index WHERE account_id = ?').get('owner').encrypted_payload,
+    encryptionKey, 'owner', 'metadata-index:v1',
+  );
+  assert.equal(indexAfter.hosts[hostId].metadata.location.countryCode, 'JP');
 });

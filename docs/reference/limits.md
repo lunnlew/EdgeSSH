@@ -56,6 +56,7 @@
 - SSH 配置导入仅在浏览器本地解析（单次最多 256 KiB、预览最多 200 个具体 Host 别名），只读取 `Host`/`HostName`/`User`/`Port`/`ProxyJump`/`IdentityFile` 元数据，不读取本机私钥、不上传配置文件、不发起 Worker 请求、不写入 D1；`Include`/`Match`/`ProxyCommand` 及其他指令不导入。点击「填入表单」只预填新增主机表单，仍需用户补充凭据并显式保存，保存时每个主机产生一次现有 D1 写入。
 - 同一城市的多个点位可能接近，主机列表始终是完整入口。
 - Worker 处理明文 SSH 凭据，因此不是端到端加密。
+- 加密元数据索引：主机/密钥链的**列表展示元数据**不再写入 `hosts`/`keychain` 的明文列，而是合并为每账户一行、AES-256-GCM 加密的 `account_metadata_index`（迁移 0016，详见[安全文档](/reference/security)「加密元数据索引」）。读取列表、搜索/过滤、CLI 令牌 hostIds 范围过滤与密钥链删除引用扫描只解密这一份索引，不逐条解密凭据载荷；单账户 200 台主机 + 100 把密钥的索引约 122 KB 明文 / 124 KB 密文，单次解密中位约 0.17–0.26 ms（Workers Free 10 ms CPU 预算的 2–3%）。写入（主机/密钥链 CRUD、location/system/host-key 更新）在凭据写回成功后同步索引，乐观并发（`WHERE version = ?`，最多 4 次重试）；索引写入失败**不回滚已存的凭据一致性**，只标记为未持久化，下次读取按行 `updated_at` 与条目比对自动重建（自愈），单行解密失败只跳过该行。旧明文元数据列在回填后置 NULL 但保留列结构（不立即 `DROP COLUMN`），以便旧版本回滚时自行回退解密；旧版本部署在明文列被清空后仍能按其原有读取路径回退解密载荷，行为不变。
 - `workers.dev` 和自定义域名均可作为正式入口，使用所选模式的认证保护。
 - 同一个固定来源 IP 白名单通常不适用于 Cloudflare Workers 出站连接。
 - 交互终端在无输入、无 PTY 输出且无窗口变化 30 分钟后自动断开，以控制 Workers Free 的 Durable Object duration 配额；心跳 `ping` 不算活动，CLI `exec` / SFTP / 跳板机内部转发不受影响。
