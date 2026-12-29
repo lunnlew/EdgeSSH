@@ -21,6 +21,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh status                             Show authenticated workspace
   edgessh logout                             Forget local CLI configuration
   edgessh hosts                              List hosts (JSON, no credentials)
+  edgessh audit verify                       Verify the account audit log hash chain
   edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
   edgessh import <file> [--dry-run] [--on-conflict create|skip|overwrite|rename]
                                              Restore hosts/keychain from encrypted backup
@@ -48,6 +49,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
 
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
+  --record                 Record terminal or exec output (encrypted, redacted, bounded)
   --json                   Exec: one JSON object with stdout/stderr/exitCode
   --json-stream            Exec: NDJSON events on stdout (start/stdout/stderr/exit/error; data is base64)
   --stdin                  Exec: stream local stdin to the remote command (16 MiB default max)
@@ -148,7 +150,7 @@ try {
   let parsed;
   try {
     parsed = parseArgs({ allowPositionals: true, options: {
-      url: { type: 'string' }, json: { type: 'boolean' }, 'json-stream': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      url: { type: 'string' }, json: { type: 'boolean' }, 'json-stream': { type: 'boolean' }, record: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
@@ -171,14 +173,16 @@ try {
   else {
     const forwardSubcommands = new Set(['save', 'list', 'run', 'check', 'remove']);
     const forwardSub = command === 'forward' && args.length > 0 && forwardSubcommands.has(args[0]) ? args[0] : null;
+    const auditSub = command === 'audit' && args.length > 0 && args[0] === 'verify' ? 'verify' : null;
     const arity = {
-      login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
+      login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], audit: [1, 1], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
       runbook: [0, 1],
       connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], completions: [1, 1],
     }[command] ?? (command === 'forward'
       ? (forwardSub === 'save' ? [3, 3] : forwardSub === 'list' ? [1, 1] : forwardSub === null ? [1, 1] : [2, 2])
       : null);
     if (!arity || args.length < arity[0] || args.length > arity[1]) throw usageError('Invalid command or arguments. Run edgessh --help');
+    if (command === 'audit' && auditSub !== 'verify') throw usageError('Usage: edgessh audit verify');
     if (wantsJsonStream && command !== 'exec') throw usageError('--json-stream is only valid with exec');
     if (wantsJsonStream && json) throw usageError('Use either --json or --json-stream, not both');
     jsonStream = wantsJsonStream;
@@ -226,13 +230,14 @@ try {
     if (options['max-output'] !== undefined && !(execLike || runbookCommand)) throw usageError('--max-output is only valid with exec, git-ssh or runbook');
     if (options['max-stdin'] !== undefined && !(gitSsh || (command === 'exec' && (options.stdin || options['stdin-file'] !== undefined)))) throw usageError('--max-stdin requires --stdin, --stdin-file or git-ssh');
     if (options.env !== undefined && command !== 'exec') throw usageError('--env is only valid with exec');
+    if (options.record && command !== 'connect' && command !== 'exec') throw usageError('--record is only valid with connect or exec');
     const fileTransfer = command === 'get' || command === 'put';
     if (options.retries !== undefined && !fileTransfer) throw usageError('--retries is only valid with get/put');
     const stdoutDownload = command === 'get' && args[2] === '-';
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts', 'export', 'import'].includes(command)) throw usageError('--agent is only valid for host connection commands');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
@@ -344,6 +349,13 @@ try {
         } else if (command === 'status') {
           const identity = await client.request('/api/auth/me');
           process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
+        } else if (command === 'audit') {
+          const result = await client.request('/api/audit/verify');
+          process.stdout.write(`${JSON.stringify(result)}\n`);
+          if (!result.valid) {
+            process.stderr.write('edgessh: [remote] Audit chain verification failed\n');
+            process.exitCode ||= 4;
+          }
         } else if (command === 'hosts') {
           const { hosts } = await client.request('/api/hosts');
           process.stdout.write(`${JSON.stringify({ hosts: hosts.map(({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint, jump }) => ({

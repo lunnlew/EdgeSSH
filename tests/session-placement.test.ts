@@ -48,6 +48,7 @@ function fixture(envOverrides: Record<string, unknown> = {}) {
   sqlite.exec(readFileSync(new URL('../migrations/0001_accounts.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0006_security_audit.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0015_audit_source.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0020_audit_chain_and_recordings.sql', import.meta.url), 'utf8'));
   const prepare = (sql: string) => {
     let params: any[] = [];
     const query = sqlite.prepare(sql);

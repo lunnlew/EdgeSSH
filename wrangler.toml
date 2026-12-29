@@ -54,6 +54,10 @@ class_name = "SSHSessionDO"
 name = "HOST_HEALTH"
 class_name = "HostHealthDO"
 
+[[durable_objects.bindings]]
+name = "AUDIT_CHAIN"
+class_name = "AuditChainDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SSHSessionDO"]
@@ -61,6 +65,14 @@ new_sqlite_classes = ["SSHSessionDO"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["HostHealthDO"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["AuditChainDO"]
+
+[[r2_buckets]]
+binding = "RECORDINGS"
+bucket_name = "edgessh-recordings"
 
 [[d1_databases]]
 binding = "DB"

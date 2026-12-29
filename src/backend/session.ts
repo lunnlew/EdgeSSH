@@ -26,6 +26,7 @@ import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch'
 import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, sshFailureStage, type ErrorClassification } from '../observability/classify';
+import { SessionRecorder, type RecordingContext } from '../accounts/recording';
 
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -40,6 +41,8 @@ export class SSHSession {
   private readonly forwards = new Map<number, ForwardChannel>();
   private readonly config: SSHConnectionConfig;
   private readonly hostIdInput: string;
+  readonly recorder?: SessionRecorder;
+  private readonly waitUntil?: (promise: Promise<unknown>) => void;
   private readonly startedAt = Date.now();
   private failureClassification: ErrorClassification | undefined;
   private readonly ws: WebSocket | null;
@@ -87,12 +90,17 @@ export class SSHSession {
   private execOutputAcknowledged = 0;
   private pendingHostConfirmation: { fingerprint: string; resolve: (accepted: boolean) => void } | null = null;
 
-  constructor(ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks, options?: { hostId?: string }) {
+  constructor(
+    ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks,
+    options?: { hostId?: string; recording?: RecordingContext; waitUntil?: (promise: Promise<unknown>) => void },
+  ) {
     this.ws = ws;
     this.socket = socket;
     this.config = config;
     this.hostIdInput = options?.hostId ?? config.host;
     this.hooks = hooks;
+    this.waitUntil = options?.waitUntil;
+    this.recorder = config.record && options?.recording ? new SessionRecorder(options.recording) : undefined;
     this.ready = new Promise<void>((resolve, reject) => {
       this.settleReady = resolve;
       this.rejectReady = reject;
@@ -365,6 +373,13 @@ export class SSHSession {
   close(normal = false, failureCode = 1011, reason?: string): void {
     if (this.state === 'closed') return;
     this.state = 'closed';
+    // 录制收尾（刷新剩余分片 + 写入元数据）可能涉及加密/R2/D1 异步操作；关闭路径不阻塞断开，
+    // 在 DO 中通过 waitUntil 保证请求结束后仍完成落盘。
+    if (this.recorder) {
+      const finalize = this.recorder.finalize().catch(() => undefined);
+      if (this.waitUntil) this.waitUntil(finalize);
+      else void finalize;
+    }
     const closeReason = reason ?? this.failureClassification?.errorCode ?? (normal ? 'session_closed' : 'connection_failed');
     logObservabilityEvent({
       event: 'ssh.session_closed',
@@ -534,6 +549,7 @@ export class SSHSession {
     }
     this.execOutputBytes += output.length;
     if (output.length === 0) return;
+    this.recorder?.record(stderr ? 'stderr' : 'stdout', output);
     if (this.hooks?.execOutput) {
       this.hooks.execOutput(output, stderr);
       return;
@@ -655,6 +671,7 @@ export class SSHSession {
     else this.sendJson({ type: 'status', event, message });
   }
   private sendRaw(output: Uint8Array): void {
+    if (output.length > 0) this.recorder?.record('terminal', output);
     if (this.ws?.readyState === WebSocket.OPEN) {
       // 解密后的载荷视图基于独立 ArrayBuffer，Workers WebSocket.send 会直接发送该视图，无需整包复制。
       this.ws.send(output as Uint8Array<ArrayBuffer>);

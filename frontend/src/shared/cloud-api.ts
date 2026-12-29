@@ -225,6 +225,26 @@ export async function fetchAuditExport(
   };
 }
 
+export interface RecordingMetadata {
+  id: string;
+  hostId: string | null;
+  sessionId: string | null;
+  mode: 'terminal' | 'exec';
+  storage: 'r2' | 'd1';
+  status: 'complete' | 'truncated' | 'failed';
+  sizeBytes: number;
+  chunkCount: number;
+  startedAt: number;
+  endedAt: number;
+  expiresAt: number;
+  redactedCount: number;
+  truncated: boolean;
+}
+export interface RecordingEvent { t: number; s: 't' | 'o' | 'e'; d: string }
+export interface RecordingDetail { recording: RecordingMetadata; events: RecordingEvent[]; truncated: boolean }
+export const listRecordings = (): Promise<{ recordings: RecordingMetadata[] }> => api('/api/recordings');
+export const getRecording = (id: string): Promise<RecordingDetail> => api(`/api/recording/${encodeURIComponent(id)}`);
+
 export type CliTokenAction = 'read' | 'connect' | 'exec' | 'sftp' | 'manage';
 export interface CliToken {
   id: string;

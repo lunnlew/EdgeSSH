@@ -5,6 +5,10 @@ import { APIError, json } from './http.ts';
 import { logObservabilityEvent, resetObservabilitySamplingForTests, shouldSample } from '../observability/log.ts';
 import { auditCsv } from './audit-csv.ts';
 import { AUDIT_ACTIONS, type AuditAction } from '../shared/audit-actions.ts';
+import {
+  commitFallbackAuditChainHead, computeAuditChainFields, fallbackAuditChainHead, insertChainedAudit,
+  verifyAuditChain, type AuditChainFields, type AuditChainRecordInput,
+} from './audit-chain.ts';
 
 export { AUDIT_ACTIONS, type AuditAction };
 
@@ -119,15 +123,20 @@ export function resetAuditSamplingForTests(): void {
   resetObservabilitySamplingForTests();
 }
 
+export type AuditRecordEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'AUDIT_CHAIN' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>>;
+
 /**
  * 仅记录敏感操作的类型、资源 ID 与来源类别；不记录凭据、命令内容、IP 或请求体。
  * 审计写入失败不应破坏已经完成的主操作，仅输出不含秘密的服务端日志。
  *
  * 写入始终只有单条 INSERT：每账户硬上限由迁移 0015 的 audit_log_trim 触发器按
  * audit_retention 中同步的保留上限（缺省 1000）条件裁剪，不在写入路径附带 DELETE。
+ *
+ * 防篡改哈希链（N-4）：配置 AUDIT_CHAIN DO 时由每账户单写者 DO 串行计算 seq/prev_hash/HMAC
+ * 并执行单条 INSERT（不在请求内重算整链）；未绑定 DO 的测试/兼容路径使用 isolate 内回退链头。
  */
 export async function recordAudit(
-  env: Pick<Env, 'DB'>,
+  env: AuditRecordEnv,
   accountId: string,
   action: AuditAction,
   targetType: string,
@@ -135,12 +144,29 @@ export async function recordAudit(
   source?: string | null,
 ): Promise<void> {
   const safeTargetId = typeof targetId === 'string' && targetId.length > 0 && targetId.length <= 128 ? targetId : null;
+  const record: AuditChainRecordInput = {
+    id: crypto.randomUUID(),
+    accountId,
+    action,
+    targetType: targetType.slice(0, 32),
+    targetId: safeTargetId,
+    createdAt: Date.now(),
+    source: normalizeAuditSource(source),
+  };
   try {
-    await env.DB.prepare(
-      'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).bind(
-      crypto.randomUUID(), accountId, action, targetType.slice(0, 32), safeTargetId, Date.now(), normalizeAuditSource(source),
-    ).run();
+    if (env.AUDIT_CHAIN) {
+      const id = env.AUDIT_CHAIN.idFromName(accountId);
+      const response = await env.AUDIT_CHAIN.get(id).fetch(new Request('https://audit-chain.internal/append', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+      }));
+      if (!response.ok) throw new Error('Audit chain append failed');
+      return;
+    }
+    const fields: AuditChainFields = await computeAuditChainFields(env, record, fallbackAuditChainHead(accountId));
+    await insertChainedAudit(env, record, fields);
+    commitFallbackAuditChainHead(accountId, fields);
   } catch {
     logObservabilityEvent({
       event: 'audit.write_failed',
@@ -337,10 +363,14 @@ export function parseAuditPagination(params: URLSearchParams): { limit: number; 
  * GET /api/audit：列出保留窗口内最近记录，支持 action（可重复或逗号分隔）、
  * from/to（闭区间，ISO 8601 或 Unix 秒）、limit/offset 分页。
  * GET /api/audit/export?format=json|csv：复用相同筛选条件，导出当前窗口内全部匹配记录。
+ * GET /api/audit/verify：校验当前账户审计哈希链，返回被篡改记录与链头信息。
  */
 export async function auditRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
-  if (pathname !== '/api/audit' && pathname !== '/api/audit/export') throw new APIError('接口不存在。', 404);
+  if (pathname !== '/api/audit' && pathname !== '/api/audit/export' && pathname !== '/api/audit/verify') {
+    throw new APIError('接口不存在。', 404);
+  }
   if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
+  if (pathname === '/api/audit/verify') return json(await verifyAuditChain(env, accountId));
   const params = new URL(request.url).searchParams;
   const filter = parseAuditFilters(params);
   if (pathname === '/api/audit/export') {

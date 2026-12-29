@@ -6,6 +6,7 @@ export type RouteName =
   | 'snippets'
   | 'forward'
   | 'keychain'
+  | 'recordings'
   | 'agent-cli';
 
 export interface RouteParams {
@@ -31,6 +32,7 @@ const ROUTE_DEFINITIONS: readonly RouteDefinition[] = [
   { name: 'snippets', pattern: /^\/snippets\/?$/, keys: [] },
   { name: 'forward', pattern: /^\/forward\/?$/, keys: [] },
   { name: 'keychain', pattern: /^\/keychain\/?$/, keys: [] },
+  { name: 'recordings', pattern: /^\/recordings\/?$/, keys: [] },
   { name: 'agent-cli', pattern: /^\/agent-cli\/?$/, keys: [] },
 ];
 
@@ -70,6 +72,8 @@ export function routePath(name: RouteName, params: RouteParams = {}): string {
       return '/forward';
     case 'keychain':
       return '/keychain';
+    case 'recordings':
+      return '/recordings';
     case 'agent-cli':
       return '/agent-cli';
   }

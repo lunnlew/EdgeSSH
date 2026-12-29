@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse, stringify } from 'smol-toml';
 import { ensureDatabase } from '../scripts/cloudflare-d1.ts';
+import { ensureR2Bucket } from '../scripts/cloudflare-r2.ts';
 import { createDeploymentConfig, createPreviewDeploymentConfig, readDeploymentSettings } from '../scripts/deployment-config.ts';
 
 const templateText = await readFile(new URL('../wrangler.toml', import.meta.url), 'utf8');
@@ -363,4 +364,26 @@ test('workflows gate deployments and run only the required scopes on push', asyn
   assert.ok(deploy.includes("if: needs.changes.outputs.deploy == 'true'"));
   assert.equal(deploy.includes('run: npm run check'), false);
   assert.ok(docs.includes('npm run test:docs'));
+});
+
+test('R2 recording bucket lookup reuses existing bucket and creates it once when missing', async () => {
+  const r2Settings = { accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_API_TOKEN, bucketName: 'edgessh-recordings' };
+  const calls: string[] = [];
+  let created = false;
+  const fetcher: typeof fetch = async (input, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
+    if (init?.method === 'GET') {
+      return json({ buckets: created ? [{ name: 'edgessh-recordings' }] : [] });
+    }
+    assert.deepEqual(JSON.parse(String(init?.body)), { name: 'edgessh-recordings' });
+    created = true;
+    return json({ name: 'edgessh-recordings' });
+  };
+  assert.deepEqual(await ensureR2Bucket(r2Settings, fetcher), { name: 'edgessh-recordings' });
+  assert.deepEqual(await ensureR2Bucket(r2Settings, fetcher), { name: 'edgessh-recordings' });
+  assert.deepEqual(calls, [
+    `GET https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/buckets?per_page=100&page=1`,
+    `POST https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/buckets`,
+    `GET https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/buckets?per_page=100&page=1`,
+  ]);
 });

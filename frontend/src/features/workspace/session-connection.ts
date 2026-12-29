@@ -20,6 +20,7 @@ export function buildConnectionConfig(params: ConnectionParams, cols: number, ro
   if (params.authMethod === 'publickey' && params.keyPassphrase) config.keyPassphrase = params.keyPassphrase;
   if (params.expectedFingerprint) config.expectedFingerprint = params.expectedFingerprint;
   if (params.hostCaKey) config.hostCaKey = params.hostCaKey;
+  if (params.record) config.record = true;
   if (params.jump) config.jump = toWireJump(params.jump);
   return config;
 }

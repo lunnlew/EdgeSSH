@@ -50,6 +50,7 @@ export interface ConnectionConfig {
   term: string;
   expectedFingerprint?: string;
   hostCaKey?: string;
+  record?: boolean;
   jump?: Record<string, unknown>;
 }
 
@@ -67,6 +68,7 @@ export interface ConnectionParams {
   hostCaKey?: string;
   jump?: JumpHostInput;
   term: string;
+  record?: boolean;
 }
 
 export interface ReconnectParams extends ConnectionParams {
@@ -84,6 +86,7 @@ export interface SessionElements {
   fullscreenFiles: HTMLButtonElement;
   host: HTMLInputElement;
   hostCaKey: HTMLTextAreaElement;
+  recordSession: HTMLInputElement;
   hostKeyDescription: HTMLElement;
   hostKeyDialog: HTMLDialogElement;
   hostKeyExpectedFingerprint: HTMLElement;

@@ -1,0 +1,28 @@
+body[data-route='recordings'] { height: auto; min-height: 100dvh; overflow-y: auto; background: var(--home-bg); }
+body[data-route='recordings'] #dashboard :is(.home-search, .header-add) { display: none; }
+body[data-route='recordings'] .home-account { margin-left: auto; }
+.recordings-page { min-width: 0; width: 100%; max-width: 1200px; margin-inline: auto; padding: 32px; letter-spacing: 0; }
+.recordings-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.recordings-heading h1 { margin: 0; font-size: 26px; letter-spacing: 0; }
+.recordings-page p { color: var(--home-muted); line-height: 1.8; overflow-wrap: anywhere; }
+.recordings-heading p { margin: 8px 0 0; }
+.recordings-status { min-height: 26px; margin: 16px 0; }
+.recordings-layout { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 20px; align-items: start; }
+.recordings-list { display: grid; gap: 8px; min-width: 0; }
+.recording-item { display: grid; gap: 4px; width: 100%; padding: 12px; border: 1px solid var(--home-line); border-radius: 6px; background: var(--home-surface); color: var(--home-ink); text-align: left; cursor: pointer; }
+.recording-item:hover, .recording-item.selected { border-color: var(--home-accent); }
+.recording-item strong { font-size: 13px; }
+.recording-item small { color: var(--home-muted); font-size: 11px; overflow-wrap: anywhere; }
+.recordings-player { min-width: 0; padding: 16px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-surface); }
+.recordings-meta { margin-bottom: 12px; color: var(--home-muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.recordings-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+.recordings-controls label { display: flex; align-items: center; gap: 6px; color: var(--home-muted); font-size: 12px; }
+.recordings-controls progress { flex: 1; min-width: 120px; height: 8px; }
+.recordings-time { color: var(--home-muted); font: 12px/1 var(--home-mono); white-space: nowrap; }
+.recordings-terminal { min-height: 360px; height: 55vh; max-height: 720px; border: 1px solid var(--home-line); border-radius: 6px; background: #080d12; padding: 8px; overflow: hidden; }
+@media (max-width: 800px) {
+  .recordings-page { padding: 20px 12px; }
+  .recordings-heading { flex-wrap: wrap; }
+  .recordings-layout { grid-template-columns: minmax(0, 1fr); }
+  .recordings-terminal { min-height: 280px; height: 45vh; }
+}

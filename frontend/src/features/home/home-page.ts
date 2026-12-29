@@ -126,6 +126,7 @@ export class HomePage {
     this.get('#rail-snippets').addEventListener('click', () => { void this.actions.navigate('snippets'); });
     this.get('#rail-keychain').addEventListener('click', () => { void this.actions.navigate('keychain'); });
     this.get('#rail-forward').addEventListener('click', () => { void this.actions.navigate('forward'); });
+    this.get('#rail-recordings').addEventListener('click', () => { void this.actions.navigate('recordings'); });
     this.get('#rail-agent-cli').addEventListener('click', () => { void this.actions.navigate('agent-cli'); });
     for (const id of ['#quick-connect', '#bottom-quick']) this.get(id).addEventListener('click', () => { void this.quickConnect(); });
     const rotationButton = this.get('#pause-globe');

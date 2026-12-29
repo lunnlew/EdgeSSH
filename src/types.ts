@@ -59,6 +59,8 @@ export interface SSHConnectionConfig {
   maxStdinBytes?: number;
   env?: Record<string, string>;
   timeoutMs?: number;
+  /** 可选会话录制（仅终端与 exec 模式）；录制输出流而非输入/凭据。 */
+  record?: boolean;
   jump?: JumpConnectionConfig;
 }
 
@@ -151,11 +153,21 @@ export interface Env {
   CRON_WEBHOOK_CHAT_ID?: string;
   CRON_WEBHOOK_RETRIES?: string;
   CRON_WEBHOOK_RETRY_DELAY_MS?: string;
+  /** 每账户单写者审计哈希链 DO（N-4）。 */
+  AUDIT_CHAIN?: DurableObjectNamespace;
+  /** 录制正文 R2 存储（优先）；未绑定时退回 D1 分片。 */
+  RECORDINGS?: R2Bucket;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
   AUDIT_LIMIT?: string;
   /** session.create 审计开关/采样：on（默认，逐条记录）、off（不记录）、或 N（每 N 条记录 1 条）。 */
   AUDIT_SESSION_CREATE?: string;
+  /** 会话录制总开关：off/0/false 关闭；默认开启（需客户端显式请求 record=true）。 */
+  RECORDING_ENABLED?: string;
+  RECORDING_MAX_BYTES?: string;
+  RECORDING_QUOTA_BYTES?: string;
+  RECORDING_D1_MAX_BYTES?: string;
+  RECORDING_RETENTION_DAYS?: string;
   MESH?: { connect(address: string): Promise<Socket> };
   MESH_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
@@ -283,9 +295,11 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
   if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) throw new Error('Invalid SSH port');
   if (typeof raw.username !== 'string' || raw.username.length < 1 || raw.username.length > 128 || /[\0\r\n]/.test(raw.username)) throw new Error('Invalid SSH username');
   if (raw.authMethod !== 'password' && raw.authMethod !== 'publickey' && raw.authMethod !== 'agent') throw new Error('Invalid authentication method');
-  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'stdin', 'maxOutputBytes', 'maxStdinBytes', 'env', 'timeoutMs', 'jump']);
+  const allowedFields = new Set(['type', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate', 'keychainId', 'keyPassphrase', 'agentPublicKey', 'cols', 'rows', 'term', 'expectedFingerprint', 'hostCaKey', 'mode', 'command', 'stdin', 'maxOutputBytes', 'maxStdinBytes', 'env', 'timeoutMs', 'record', 'jump']);
   if (Object.keys(raw).some((field) => !allowedFields.has(field))) throw new Error('Unsupported connection field');
   if (raw.mode !== undefined && (typeof raw.mode !== 'string' || !['forward', 'exec', 'sftp'].includes(raw.mode))) throw new Error('Invalid connection mode');
+  if (raw.record !== undefined && typeof raw.record !== 'boolean') throw new Error('Invalid recording setting');
+  if (raw.record === true && raw.mode !== undefined && raw.mode !== 'exec') throw new Error('Recording is only supported for terminal and exec sessions');
   if (raw.mode === 'exec' ? typeof raw.command !== 'string' || !raw.command.length || raw.command.includes('\0') || execEncoder.encode(raw.command).length > MAX_EXEC_COMMAND_BYTES : raw.command !== undefined) throw new Error('Invalid exec command');
   if (raw.stdin !== undefined && (typeof raw.stdin !== 'boolean' || raw.mode !== 'exec')) throw new Error('Invalid exec stdin setting');
   if (raw.maxOutputBytes !== undefined && raw.mode !== 'exec') throw new Error('Invalid exec output limit');
@@ -371,6 +385,7 @@ export function parseConnectMessage(value: unknown): SSHConnectionConfig {
     } : {}),
     ...(raw.timeoutMs !== undefined || raw.mode === 'exec' || raw.mode === 'sftp'
       ? { timeoutMs: (raw.timeoutMs as number | undefined) ?? (raw.mode === 'exec' ? 60_000 : 600_000) } : {}),
+    ...(raw.record === true ? { record: true } : {}),
     ...(jump ? { jump } : {}),
   };
 }

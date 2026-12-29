@@ -316,6 +316,27 @@ export async function encryptHost(
 export async function decryptHost<T>(
   value: string, keys: EncryptionKeyInput, accountId: string, hostId: string,
 ): Promise<T> {
+  return JSON.parse(new TextDecoder().decode(await decryptBytes(value, keys, accountId, hostId))) as T;
+}
+
+/**
+ * 通用二进制加密（N-4 录制分片复用现有 AES-256-GCM 密钥体系）：
+ * 输出仍为 `v2.<kid>.<iv>.<ciphertext>`，AAD 绑定 accountId 与用途上下文，防止跨账户/跨分片重放。
+ */
+export async function encryptBytes(
+  data: Uint8Array, keys: EncryptionKeyInput, accountId: string, context: string,
+): Promise<string> {
+  const ring = await resolveEncryptionKeys(keys);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({
+    name: 'AES-GCM', iv, additionalData: aad('v2', accountId, context, ring.activeKid),
+  }, await encryptionKey(ring.activeSecret), data as Uint8Array<ArrayBuffer>);
+  return `v2.${ring.activeKid}.${base64(iv)}.${base64(new Uint8Array(ciphertext))}`;
+}
+
+export async function decryptBytes(
+  value: string, keys: EncryptionKeyInput, accountId: string, context: string,
+): Promise<Uint8Array> {
   const parts = value.split('.');
   const version = parts[0];
   if (version !== 'v1' && version !== 'v2') throw new Error('Unsupported ciphertext version');
@@ -330,7 +351,7 @@ export async function decryptHost<T>(
   if (version === 'v1') {
     const iv = unbase64(parts[1]);
     const ciphertext = unbase64(parts[2]);
-    const additionalData = aad('v1', accountId, hostId);
+    const additionalData = aad('v1', accountId, context);
     let plaintext: ArrayBuffer | undefined;
     let lastError: unknown;
     for (const secret of ring.legacySecrets) {
@@ -346,14 +367,14 @@ export async function decryptHost<T>(
     if (plaintext === undefined) {
       throw lastError instanceof Error ? lastError : new Error('Failed to decrypt v1 ciphertext');
     }
-    return JSON.parse(new TextDecoder().decode(plaintext)) as T;
+    return new Uint8Array(plaintext);
   }
 
   const kid = parts[1];
   const secret = ring.keys.get(kid);
   if (secret === undefined) throw new Error(`Unknown encryption key id: ${kid}`);
   const plaintext = await crypto.subtle.decrypt({
-    name: 'AES-GCM', iv: unbase64(parts[2]), additionalData: aad('v2', accountId, hostId, kid),
+    name: 'AES-GCM', iv: unbase64(parts[2]), additionalData: aad('v2', accountId, context, kid),
   }, await encryptionKey(secret), unbase64(parts[3]));
-  return JSON.parse(new TextDecoder().decode(plaintext)) as T;
+  return new Uint8Array(plaintext);
 }

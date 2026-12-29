@@ -15,6 +15,7 @@ import { SSHAuthDefectError } from '../ssh/client';
 import type { JumpPromptController } from './jump-prompts';
 import { readKeychainKey } from '../accounts/keychain';
 import { APIError } from '../accounts/http';
+import { recordingEnabled, type RecordingContext } from '../accounts/recording';
 import type { ForwardChannel } from '../forwarding/channel';
 
 export interface PendingConnection {
@@ -163,7 +164,27 @@ export class ConnectionPipeline {
       this.assertActive(ws, pending, socket as Socket);
     }
     const { jump: _jump, ...targetConfig } = config;
-    const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined, hostId ? { hostId } : undefined);
+    let recording: RecordingContext | undefined;
+    if (config.record && recordingEnabled(host.env)) {
+      const accountId = await host.state.storage.get<string>('account-id');
+      if (accountId) {
+        recording = {
+          env: host.env,
+          accountId,
+          ...(hostId ? { hostId } : {}),
+          sessionId: host.state.id?.toString(),
+          mode: config.mode === 'exec' ? 'exec' : 'terminal',
+        };
+      }
+    }
+    const waitUntil = (host.state as { waitUntil?: (promise: Promise<unknown>) => void }).waitUntil
+      ? (promise: Promise<unknown>) => (host.state as { waitUntil: (promise: Promise<unknown>) => void }).waitUntil(promise)
+      : undefined;
+    const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined, {
+      ...(hostId ? { hostId } : {}),
+      ...(recording ? { recording } : {}),
+      ...(waitUntil ? { waitUntil } : {}),
+    });
     const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
     if (sftpAttachUrl) ssh.setSFTPAttachUrl(sftpAttachUrl);
     const processAttachUrl = host.processAttachments.bindSession(ws, ssh);
