@@ -2,7 +2,7 @@ import type { Env } from '../types.ts';
 import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { APIError, json } from './http.ts';
-import { logObservabilityEvent } from '../observability/log.ts';
+import { logObservabilityEvent, resetObservabilitySamplingForTests, shouldSample } from '../observability/log.ts';
 import { auditCsv } from './audit-csv.ts';
 import { AUDIT_ACTIONS, type AuditAction } from '../shared/audit-actions.ts';
 
@@ -82,6 +82,41 @@ export function auditRetentionLimit(env: Pick<Env, 'AUDIT_LIMIT'>): number {
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < AUDIT_MIN_LIMIT || value > AUDIT_HARD_LIMIT) return AUDIT_LIMIT;
   return value;
+}
+
+/**
+ * session.create 审计采样模式：
+ * - `on`（缺省或非法值）：逐条记录（保持现有行为）；
+ * - `off`：完全不记录 session.create（其它安全敏感审计动作不受影响）；
+ * - 整数 N ≥ 2：每 N 条记录 1 条。
+ */
+export type AuditSessionCreateMode = { on: true } | { on: false } | { on: true; sampleEvery: number };
+
+export function auditSessionCreateMode(env: Pick<Env, 'AUDIT_SESSION_CREATE'>): AuditSessionCreateMode {
+  const raw = env.AUDIT_SESSION_CREATE?.trim().toLowerCase();
+  if (!raw) return { on: true };
+  if (raw === 'off') return { on: false };
+  if (raw === 'on' || raw === '1') return { on: true };
+  if (/^\d+$/.test(raw)) {
+    const value = Number(raw);
+    if (Number.isSafeInteger(value) && value >= 2) return { on: true, sampleEvery: value };
+  }
+  // 非法值回退默认逐条记录。
+  return { on: true };
+}
+
+/** 判断本次 session.create 是否应记录审计（采样计数在模块内维护，按账号聚合）。 */
+export function shouldAuditSessionCreate(env: Pick<Env, 'AUDIT_SESSION_CREATE'>): boolean {
+  const mode = auditSessionCreateMode(env);
+  if (!mode.on) return false;
+  const every = 'sampleEvery' in mode ? mode.sampleEvery : 1;
+  if (every <= 1) return true;
+  return shouldSample('audit:session.create', every);
+}
+
+/** 仅用于测试隔离 session.create 采样计数。 */
+export function resetAuditSamplingForTests(): void {
+  resetObservabilitySamplingForTests();
 }
 
 /**

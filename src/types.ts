@@ -117,6 +117,8 @@ export interface Env {
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
   AUDIT_LIMIT?: string;
+  /** session.create 审计开关/采样：on（默认，逐条记录）、off（不记录）、或 N（每 N 条记录 1 条）。 */
+  AUDIT_SESSION_CREATE?: string;
   MESH?: { connect(address: string): Promise<Socket> };
   MESH_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;

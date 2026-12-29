@@ -180,6 +180,22 @@ test('invalid account, resource, domain and runtime configuration fail validatio
   }, env), /Secret/);
 });
 
+test('AUDIT_SESSION_CREATE 校验 on/off/采样整数，缺省保持 on 且不写入 vars', () => {
+  const defaults = readDeploymentSettings(template, env);
+  assert.equal(defaults.auditSessionCreate, undefined);
+  assert.equal((createDeploymentConfig(template, defaults, database).vars as Record<string, string>).AUDIT_SESSION_CREATE, undefined);
+
+  for (const value of ['on', 'off', '1', '2', '5', '10', ' 10 ']) {
+    const configured = readDeploymentSettings(template, { ...env, AUDIT_SESSION_CREATE: value });
+    assert.equal(configured.auditSessionCreate, value.trim().toLowerCase(), value);
+    assert.equal((createDeploymentConfig(template, configured, database).vars as Record<string, string>).AUDIT_SESSION_CREATE, value.trim().toLowerCase(), value);
+  }
+
+  for (const invalid of ['0', '-3', 'abc', 'sometimes', '10.5']) {
+    assert.throws(() => readDeploymentSettings(template, { ...env, AUDIT_SESSION_CREATE: invalid }), /AUDIT_SESSION_CREATE/, invalid);
+  }
+});
+
 test('preview validation and main-only config follow DEPLOY_PREVIEW_WORKER', () => {
   const disabled = readDeploymentSettings(template, { ...env, DEPLOY_PREVIEW_WORKER: 'false', PREVIEW_DOMAIN: 'not a domain' });
   assert.equal(disabled.deployPreview, false);

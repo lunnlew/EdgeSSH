@@ -78,16 +78,75 @@ export function rateLimitDecision(rule: RateLimitRule, count: number, windowStar
 }
 
 /**
- * 原子 UPSERT：同一窗口累加，窗口变化时重置为 1 并更新过期时间。
+ * 混合限流器：isolate 内存快速计数 + D1 共享计数聚合写。
+ *
+ * 设计目标：把每个受保护请求的 1 次 D1 写（原子 UPSERT）降为 ~1/F 次。
+ * 每个 isolate 对每个 key/窗口维护一个内存桶 `{ shared, local }`：
+ * - `shared`：最近一次观察到的 D1 共享计数（窗口内单调不减，仅作下界）；
+ * - `local`：本 isolate 已放行但尚未聚合写入 D1 的增量（精确）。
+ * 判定使用 `shared + local`，因此隔离区内精确；跨 isolate 的最坏超额为
+ * 各 isolate 尚未 flush 的增量之和（每个 < F），即 ≤ (并发 isolate 数) × (F-1)。
+ *
+ * 写入时机：每个 key/窗口首次访问时读一次 D1（初始化 `shared`，廉价读配额），
+ * 之后每累计 F 次请求做一次增量 UPSERT（`count = count + delta`，窗口变化时重置为
+ * delta）刷新 `shared`。D1 的读配额（Free 约 500 万/日）远高于写配额（约 10 万/日），
+ * 因此以「读多写少」换取写放大收敛。
+ *
+ * fail-open：D1 读/写异常时记录结构化错误日志并放行当前请求，不阻断认证/解密/
+ * Durable Object 调用；init 读失败时不保留内存桶（下次重试），flush 失败时丢弃未
+ * 落盘增量，保证故障期间不累积不可持久化的状态。
+ */
+
+/** 每累计多少次本地计数才向 D1 聚合写入一次（写放大 ≈ 1/F）。 */
+export const RATE_LIMIT_FLUSH_EVERY = 8;
+/** 每个 isolate 内存桶上限，超出后先清理过期窗口桶，避免无界增长。 */
+export const RATE_LIMIT_MAX_BUCKETS = 4096;
+
+interface RateLimitBucket {
+  windowStart: number;
+  /** 最近一次观察到的 D1 共享计数（本窗口，仅下界）。 */
+  shared: number;
+  /** 本 isolate 尚未聚合写入 D1 的本地计数（精确）。 */
+  local: number;
+}
+
+/** 限流器隔离状态；测试可注入两个独立状态模拟两个 isolate 共享同一 fake D1。 */
+export interface RateLimitState {
+  buckets: Map<string, RateLimitBucket>;
+}
+
+export function createRateLimitState(): RateLimitState {
+  return { buckets: new Map() };
+}
+
+const defaultState = createRateLimitState();
+
+/** 测试隔离：清空默认内存桶并重置清理节流。 */
+export function resetRateLimitForTests(): void {
+  defaultState.buckets.clear();
+  lastCleanupAt = 0;
+}
+
+let flushEvery = RATE_LIMIT_FLUSH_EVERY;
+
+/** 测试注入 flush 阈值（1 时退化为每请求写，即旧语义）。 */
+export function setFlushEveryForTests(value: number): void {
+  flushEvery = Math.max(1, Math.floor(value));
+}
+
+/**
+ * 增量聚合 UPSERT：同一窗口累加 delta；窗口变化时重置为 delta 并推进过期时间。
  * SQLite 的 SET 表达式读取更新前的行值，因此三个分支判断的都是旧 window_start。
  */
-const CONSUME_SQL = `INSERT INTO rate_limits (key, window_start, count, expires_at)
-VALUES (?, ?, 1, ?)
+const FLUSH_SQL = `INSERT INTO rate_limits (key, window_start, count, expires_at)
+VALUES (?, ?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET
-  count = CASE WHEN rate_limits.window_start < excluded.window_start THEN 1 ELSE rate_limits.count + 1 END,
+  count = CASE WHEN rate_limits.window_start < excluded.window_start THEN excluded.count ELSE rate_limits.count + excluded.count END,
   window_start = CASE WHEN rate_limits.window_start < excluded.window_start THEN excluded.window_start ELSE rate_limits.window_start END,
   expires_at = CASE WHEN rate_limits.window_start < excluded.window_start THEN excluded.expires_at ELSE rate_limits.expires_at END
 RETURNING count, window_start`;
+
+const INIT_READ_SQL = 'SELECT count, window_start FROM rate_limits WHERE key = ?';
 
 const CLEANUP_SQL = 'DELETE FROM rate_limits WHERE key IN (SELECT key FROM rate_limits WHERE expires_at <= ? LIMIT 100)';
 const CLEANUP_INTERVAL_MS = 60_000;
@@ -107,18 +166,80 @@ interface RateLimitRow {
   window_start: number;
 }
 
-export async function consumeRateLimit(
-  env: Pick<Env, 'DB'>, rule: RateLimitRule, dimension: RateLimitDimension, value: string, now = Date.now(),
-): Promise<RateLimitDecision> {
-  const key = rateLimitKey(rule, dimension, value);
-  const currentWindow = windowStartFor(now, rule.windowMs);
-  const expiresAt = currentWindow + rule.windowMs;
-  const row = await env.DB.prepare(CONSUME_SQL).bind(key, currentWindow, expiresAt).first<RateLimitRow>();
+function logRateLimitFailure(): void {
+  logObservabilityEvent({
+    event: 'rate-limit.check_failed',
+    level: 'error',
+    stage: 'rate_limit',
+    errorKind: 'storage',
+    errorCode: 'fail_open',
+    retryable: true,
+  });
+}
+
+/** 初始化窗口时读取 D1 共享计数；无行或旧窗口视为 0（新窗口）。 */
+async function readSharedCount(env: Pick<Env, 'DB'>, key: string, windowStart: number): Promise<number> {
+  const row = await env.DB.prepare(INIT_READ_SQL).bind(key).first<RateLimitRow>();
+  if (row && Number.isFinite(row.count) && Number.isFinite(row.window_start) && row.window_start === windowStart) {
+    return row.count;
+  }
+  return 0;
+}
+
+/** 把本地增量聚合写入 D1，返回写入后的共享计数。 */
+async function flushDelta(env: Pick<Env, 'DB'>, key: string, windowStart: number, windowMs: number, delta: number): Promise<number> {
+  const expiresAt = windowStart + windowMs;
+  const row = await env.DB.prepare(FLUSH_SQL).bind(key, windowStart, delta, expiresAt).first<RateLimitRow>();
   if (!row || !Number.isFinite(row.count) || !Number.isFinite(row.window_start)) {
     throw new Error('Rate limit storage returned an invalid row');
   }
+  return row.count;
+}
+
+export async function consumeRateLimit(
+  env: Pick<Env, 'DB'>, rule: RateLimitRule, dimension: RateLimitDimension, value: string,
+  now = Date.now(), state: RateLimitState = defaultState,
+): Promise<RateLimitDecision> {
+  const key = rateLimitKey(rule, dimension, value);
+  const windowStart = windowStartFor(now, rule.windowMs);
+  let bucket = state.buckets.get(key);
+  if (!bucket || bucket.windowStart !== windowStart) {
+    // 新窗口（或首次）：重置桶并初始化 D1 共享计数。
+    // 读失败时向上抛给 enforceRateLimits 统一 fail-open，且不缓存桶，下次重试。
+    const shared = await readSharedCount(env, key, windowStart);
+    bucket = { windowStart, shared, local: 0 };
+    if (state.buckets.size >= RATE_LIMIT_MAX_BUCKETS) evictExpiredBuckets(state, windowStart);
+    state.buckets.set(key, bucket);
+  }
+  bucket.local += 1;
+  const count = bucket.shared + bucket.local;
+  const allowed = count <= rule.limit;
+  const retryAfter = allowed ? 0 : retryAfterSeconds(windowStart, rule.windowMs, now);
+  if (bucket.local >= flushEvery) {
+    try {
+      bucket.shared = await flushDelta(env, key, windowStart, rule.windowMs, bucket.local);
+      bucket.local = 0;
+    } catch {
+      // flush 失败只影响共享精度：丢弃未落盘增量（不累积不可持久化状态），当前请求已放行。
+      logRateLimitFailure();
+      bucket.local = 0;
+    }
+  }
   await maybeCleanupExpired(env, now);
-  return rateLimitDecision(rule, row.count, row.window_start, now);
+  return { allowed, limit: rule.limit, count, windowStart, retryAfter };
+}
+
+/** 有界内存：优先淘汰已过期窗口的桶；仍超限时淘汰最旧插入的桶。 */
+function evictExpiredBuckets(state: RateLimitState, currentWindowStart: number): void {
+  for (const [key, bucket] of state.buckets) {
+    if (state.buckets.size < RATE_LIMIT_MAX_BUCKETS) break;
+    if (bucket.windowStart < currentWindowStart) state.buckets.delete(key);
+  }
+  while (state.buckets.size >= RATE_LIMIT_MAX_BUCKETS) {
+    const oldest = state.buckets.keys().next();
+    if (oldest.done) break;
+    state.buckets.delete(oldest.value);
+  }
 }
 
 /**
@@ -134,14 +255,7 @@ export async function enforceRateLimits(
       if (!decision.allowed) return { allowed: false, retryAfter: decision.retryAfter };
     }
   } catch {
-    logObservabilityEvent({
-      event: 'rate-limit.check_failed',
-      level: 'error',
-      stage: 'rate_limit',
-      errorKind: 'storage',
-      errorCode: 'fail_open',
-      retryable: true,
-    });
+    logRateLimitFailure();
     return { allowed: true, retryAfter: 0 };
   }
   return { allowed: true, retryAfter: 0 };

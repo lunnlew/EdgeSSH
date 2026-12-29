@@ -43,7 +43,7 @@ test('主机位置映射到 Cloudflare Durable Object 区域', () => {
   assert.equal(sessionPlacementHint(undefined, tokyo), 'apac-ne');
 });
 
-function fixture() {
+function fixture(envOverrides: Record<string, unknown> = {}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(readFileSync(new URL('../migrations/0001_accounts.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0006_security_audit.sql', import.meta.url), 'utf8'));
@@ -83,6 +83,7 @@ function fixture() {
         };
       },
     },
+    ...envOverrides,
   };
   const insertHost = async (id: string, payload: Record<string, unknown>, accountId = 'owner') => {
     const encrypted = await encryptHost(payload, secret, accountId, id);
@@ -93,7 +94,10 @@ function fixture() {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' },
     body: raw ?? JSON.stringify(body),
   }), env, 'owner');
-  return { sqlite, placements, ticketHeaders, insertHost, issue };
+  const auditCount = () => Number(sqlite.prepare(
+    'SELECT COUNT(*) AS n FROM audit_log WHERE action = ?',
+  ).get('session.create')?.n ?? 0);
+  return { sqlite, placements, ticketHeaders, insertHost, issue, auditCount };
 }
 
 const hostId = '11111111-1111-4111-8111-111111111111';
@@ -157,4 +161,27 @@ test('session ticket 仅在提供 hostId 时附带可观测性主机标识头', 
   assert.equal(f.ticketHeaders[0]['x-host-id'], hostId);
   assert.equal('x-host-id' in f.ticketHeaders[1], false);
   assert.equal(f.ticketHeaders[1]['x-account-id'], 'owner');
+});
+
+test('session.create 审计：缺省逐条记录（保持现有行为）', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostId, { location: tokyo });
+  await f.issue({ hostId });
+  await f.issue({});
+  assert.equal(f.auditCount(), 2);
+});
+
+test('session.create 审计：AUDIT_SESSION_CREATE=off 不记录，其余审计动作不受影响', async (context) => {
+  const f = fixture({ AUDIT_SESSION_CREATE: 'off' }); context.after(() => f.sqlite.close());
+  await f.insertHost(hostId, { location: tokyo });
+  await f.issue({ hostId });
+  await f.issue({});
+  assert.equal(f.auditCount(), 0);
+});
+
+test('session.create 审计：AUDIT_SESSION_CREATE=N 时每 N 条记录 1 条', async (context) => {
+  const f = fixture({ AUDIT_SESSION_CREATE: '3' }); context.after(() => f.sqlite.close());
+  await f.insertHost(hostId, { location: tokyo });
+  for (let i = 0; i < 6; i++) await f.issue({});
+  assert.equal(f.auditCount(), 2);
 });
