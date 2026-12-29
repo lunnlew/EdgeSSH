@@ -114,6 +114,31 @@ export interface Env {
   GH_CLIENT_SECRET?: string;
   GH_ADMIN_ID?: string;
   SSH_SESSIONS: DurableObjectNamespace;
+  /** 主机健康历史聚合 Durable Object；未绑定时 cron 回退为直接批量写 D1。 */
+  HOST_HEALTH?: DurableObjectNamespace;
+  HOST_HEALTH_ENABLED?: string;
+  HOST_HEALTH_MAX_PROBES?: string;
+  HOST_HEALTH_PROBE_TIMEOUT_MS?: string;
+  HOST_HEALTH_FLUSH_INTERVAL_MINUTES?: string;
+  HOST_HEALTH_RETENTION_DAYS?: string;
+  HOST_HEALTH_OFFLINE_THRESHOLD?: string;
+  HOST_HEALTH_ONLINE_RATE_THRESHOLD?: string;
+  HOST_HEALTH_RATE_WINDOW?: string;
+  HOST_HEALTH_RATE_MIN_SAMPLES?: string;
+  HOST_HEALTH_ALERT_COOLDOWN_MINUTES?: string;
+  HOST_HEALTH_WEBHOOK_URL?: string;
+  HOST_HEALTH_WEBHOOK_TYPE?: string;
+  HOST_HEALTH_WEBHOOK_TOKEN?: string;
+  HOST_HEALTH_WEBHOOK_CHAT_ID?: string;
+  HOST_HEALTH_WEBHOOK_RETRIES?: string;
+  HOST_HEALTH_WEBHOOK_RETRY_DELAY_MS?: string;
+  /** 兼容 N-1 cron Webhook 配置名（HOST_HEALTH_WEBHOOK_* 未配置时回退）。 */
+  CRON_WEBHOOK_URL?: string;
+  CRON_WEBHOOK_TYPE?: string;
+  CRON_WEBHOOK_TOKEN?: string;
+  CRON_WEBHOOK_CHAT_ID?: string;
+  CRON_WEBHOOK_RETRIES?: string;
+  CRON_WEBHOOK_RETRY_DELAY_MS?: string;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
   AUDIT_LIMIT?: string;

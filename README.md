@@ -174,6 +174,7 @@ EdgeSSH 把散落各处的服务器连接信息，收进统一的主机库。
 - 在新标签页打开主机的独立 SSH 会话（`/connect/<主机 ID>` 链接只含主机 ID）
 - 记录系统类型与服务器所在地
 - 在主机列表和地球视图查看 TCP 端口在线状态（不验证 SSH 登录）
+- 可选启用主机健康历史（`HOST_HEALTH_ENABLED`）：每 5 分钟低频率轮转 TCP 探测，按天/周聚合在线率、平均/P95 延迟与离线事件，在主机编辑对话框查看健康趋势图表；连续离线或在线率过低时通过 Webhook 提醒；数据保留 30–90 天并自动清理（默认关闭）
 - 从 Dashboard 直接跳进 SSH
 - 用密码、上传的 SSH 私钥（可附加 OpenSSH 用户证书）或密钥链中的已有密钥认证
 - 在高级设置中配置主机 CA 公钥，自动验证 OpenSSH 主机证书
@@ -645,6 +646,7 @@ Random Encryption Key
 | OS Detection | ✅ |
 | 在线状态 | ✅ 列表与地球圆点同步显示 TCP 端口探测状态；无凭据、无 SSH 握手；ProxyJump 仅第一跳入口，Mesh 经 VPC 绑定 |
 | 离线提醒 | ✅ 可选浏览器本地通知：复用首页现有按需探测，连续两次离线才提醒、恢复时也提醒；偏好仅存 `localStorage`；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
+| 主机健康历史 | ✅ 可选（`HOST_HEALTH_ENABLED`，默认关闭）：Cron 每 5 分钟轮转探测最多 8 台主机（默认，可配 1–20），复用现有 TCP 探测（不建 SSH 会话、不读凭据）；`HostHealthDO` 聚合在线率/延迟直方图/离线事件并默认每 60 分钟批量落 D1，不逐请求写库；`GET /api/host-health/<hostId>?range=24h\|7d\|30d\|90d` 查询，主机编辑对话框内以轻量 SVG 展示趋势与离线事件；连续离线 N 次、在线率低于阈值及恢复经 HTTPS Webhook 提醒（仅主机哈希与计数）；保留 30–90 天（默认 90），每 24 小时分批清理 |
 | 收藏与命令面板 | ✅ 浏览器本地收藏与最近连接；`Ctrl/Cmd+K` 搜索主机和快捷操作；不额外请求 Worker 或 D1 |
 | SSH 配置导入 | ✅ 新增主机时浏览器本地解析 `~/.ssh/config`（`Host`/`HostName`/`User`/`Port`/`ProxyJump`/`IdentityFile` 预览）；不上传配置、不读取私钥、不额外请求 Worker / D1 |
 | Code Snippets | ✅ |

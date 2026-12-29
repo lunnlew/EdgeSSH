@@ -3,7 +3,7 @@ import type { PasskeyCreationOptionsJSON, PasskeyRequestOptionsJSON } from './we
 import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
-import type { CloudHost, CloudHostJump, HostStatusResult, HostSystemInfo } from '../../../src/shared/host-contracts';
+import type { CloudHost, CloudHostJump, HostHealthHistory, HostHealthRange, HostStatusResult, HostSystemInfo } from '../../../src/shared/host-contracts';
 import type { JumpHostInput } from './jump';
 
 export { jumpAtHop, jumpHopCount, toWireJump } from './jump';
@@ -109,6 +109,10 @@ export async function probeHostStatus(id: string): Promise<HostStatusResult> {
   if (!isHostStatusResult(result)) throw new APIError('在线状态检测暂不可用。', 502);
   return result;
 }
+
+/** 读取主机健康历史（在线率、延迟分位、离线事件）；只读 D1 索引。 */
+export const getHostHealth = (id: string, range: HostHealthRange): Promise<HostHealthHistory> =>
+  api<HostHealthHistory>(`/api/host-health/${encodeURIComponent(id)}?range=${encodeURIComponent(range)}`);
 export const updateHostSystem = async (id: string, system: HostSystemInfo): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/system`, 'POST', system)).host;
 export const saveHost = async (input: HostInput, id?: string): Promise<CloudHost> =>

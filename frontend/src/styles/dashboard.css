@@ -412,6 +412,46 @@ body[data-route]:not([data-route='workspace']) .toast-region {
 #mesh-command { font-family: var(--home-mono); font-size: 11px; min-height: 190px; resize: vertical; }
 .host-form-error { color: var(--home-danger); font-size: 12px; }
 .host-form-error.is-success { color: var(--home-success, #15803d); }
+.host-health { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--home-line); }
+.host-health-head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.host-health-head .home-eyebrow { margin: 0 0 2px; }
+.host-health-head h3 { margin: 0; font-family: var(--home-display); font-size: 14px; line-height: 1.4; }
+.host-health-ranges { display: flex; flex-wrap: wrap; gap: 4px; }
+#dashboard .host-health-ranges .home-button { min-height: 28px; padding: 4px 8px; font-size: 11px; }
+#dashboard .host-health-ranges .home-button.is-active { border-color: var(--home-accent); color: var(--home-accent-hover); background: var(--home-accent-soft); }
+.host-health-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.host-health-stat { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-bg); }
+.host-health-stat strong { font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+.host-health-stat span { color: var(--home-muted); font-size: 10px; line-height: 1.4; }
+.host-health-chart { margin-top: 10px; padding: 8px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-bg); }
+.host-health-chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.host-health-empty { margin: 4px 0; color: var(--home-muted); font-size: 11px; line-height: 1.6; }
+.host-health-chart .health-chart-axis { fill: var(--home-muted); font-size: 9px; }
+.host-health-chart .health-chart-grid { stroke: var(--home-line); stroke-width: 1; }
+.host-health-chart .health-chart-bar { opacity: .9; }
+.host-health-chart .health-rate-good { fill: var(--home-success); }
+.host-health-chart .health-rate-warn { fill: var(--home-warning); }
+.host-health-chart .health-rate-bad { fill: var(--home-danger); }
+.host-health-chart .health-rate-unknown { fill: var(--home-line); }
+.host-health-chart .health-chart-line { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.host-health-chart .health-line-avg { stroke: var(--home-accent); }
+.host-health-chart .health-line-p95 { stroke: var(--home-muted); stroke-dasharray: 3 3; }
+.host-health-chart .health-chart-dot { stroke: var(--home-surface); stroke-width: 1; }
+.host-health-chart .health-dot-avg { fill: var(--home-accent); }
+.host-health-chart .health-dot-p95 { fill: var(--home-muted); }
+.host-health-legend { display: flex; justify-content: flex-end; gap: 12px; margin-top: 6px; color: var(--home-muted); font-size: 10px; }
+.host-health-legend span::before { content: ""; display: inline-block; width: 14px; height: 2px; margin-right: 4px; vertical-align: middle; background: var(--home-accent); }
+.host-health-legend .legend-p95::before { background: var(--home-muted); }
+.host-health-events { margin-top: 12px; }
+.host-health-events h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; }
+.host-health-event-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.host-health-event-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 7px 9px; border: 1px solid var(--home-line); border-radius: 6px; background: var(--home-bg); font-size: 11px; }
+.host-health-event-list li.is-ongoing { border-color: var(--home-danger); }
+.host-health-event-time { font-family: var(--home-mono); font-size: 10px; }
+.host-health-event-duration { color: var(--home-muted); }
+.host-health-event-detail { color: var(--home-danger); }
+.host-health-status { margin: 8px 0 0; color: var(--home-muted); font-size: 11px; }
+@media (max-width: 560px) { .host-health-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
 .host-list-footer-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 12px; }
 .host-list-footer { gap: 8px; flex-wrap: wrap; }

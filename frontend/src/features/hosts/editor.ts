@@ -9,6 +9,7 @@ import { HostEditorDom } from './editor-dom';
 import { HostJumpEditor } from './editor-jump';
 import { HostMeshOnboarding } from './editor-mesh';
 import { HostSshImport } from './editor-ssh-import';
+import { HostHealthPanel } from './health-panel';
 import { inspectCertificate } from './certificate-expiry';
 import { certificateHint } from './certificate-expiry-labels';
 
@@ -26,6 +27,7 @@ export class HostEditor {
   private readonly jump: HostJumpEditor;
   private readonly mesh: HostMeshOnboarding;
   private readonly sshImport: HostSshImport;
+  private readonly health: HostHealthPanel;
   private editing?: CloudHost;
   private busy = false;
   private returnFocus?: HTMLElement;
@@ -54,6 +56,7 @@ export class HostEditor {
       updateJumpFields: () => this.jump.updateFields(),
       showFormResult: (message, ok) => this.dom.showResult(message, ok),
     });
+    this.health = new HostHealthPanel(deps.root);
 
     this.deps.keychain.addEventListener('change', () => {
       fillKeychainSelect(this.dom.field('keychainId') as HTMLSelectElement, this.deps.keychain.keys);
@@ -68,6 +71,7 @@ export class HostEditor {
     this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
     this.dialog.addEventListener('close', () => {
       this.mesh.reset();
+      this.health.reset();
       this.dom.form.reset();
       this.editing = undefined;
       this.returnFocus?.focus();
@@ -142,6 +146,8 @@ export class HostEditor {
     }
     this.dom.get('#host-form-error').hidden = true;
     this.updateCredentialFields(); this.mesh.updateFields(); this.jump.updateFields();
+    if (host) this.health.open(host.id);
+    else this.health.reset();
     this.dialog.showModal(); this.dom.field('name').focus();
   }
 
