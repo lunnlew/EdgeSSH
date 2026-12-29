@@ -171,6 +171,36 @@ export interface Env {
   MESH?: { connect(address: string): Promise<Socket> };
   MESH_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
+  /** 定时任务总开关；缺省或非真值均关闭（默认关闭）。 */
+  CRON_ENABLED?: string;
+  /** `/__cron` 手动触发路由的共享密钥；未配置时该 HTTP 入口始终拒绝。 */
+  CRON_SECRET?: string;
+  /** 可选文本模板，支持 {{title}} / {{body}} / {{time}} / {{counts}} 占位符。 */
+  CRON_WEBHOOK_TEMPLATE?: string;
+  CRON_MAX_PROBES?: string;
+  CRON_OFFLINE_THRESHOLD?: string;
+  CRON_CERT_WARNING_DAYS?: string;
+  CRON_INTERVAL_MINUTES?: string;
+  CRON_OFFLINE_INTERVAL_MINUTES?: string;
+  CRON_CERT_INTERVAL_MINUTES?: string;
+  CRON_ANOMALY_INTERVAL_MINUTES?: string;
+  CRON_CLEANUP_INTERVAL_MINUTES?: string;
+  CRON_ANOMALY_WINDOW_MINUTES?: string;
+  CRON_AUDIT_MAX_AGE_DAYS?: string;
+  CRON_PROBE_TIMEOUT_MS?: string;
+  CRON_NOTIFY_EMPTY?: string;
+  CRON_EMAIL_TO?: string;
+  CRON_EMAIL_FROM?: string;
+  /** 可选 Workers 邮件发送绑定（send_email）。 */
+  EMAIL?: {
+    send(message: {
+      from: string | { address: string; name?: string };
+      to: string | string[];
+      subject: string;
+      text?: string;
+      html?: string;
+    }): Promise<unknown>;
+  };
 }
 
 export const SSH_MSG_DISCONNECT = 1;

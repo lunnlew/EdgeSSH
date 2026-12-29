@@ -1,0 +1,513 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+import type { Env } from '../src/types.ts';
+import { generateSSHCertificate } from './fixtures/ssh-certificates.ts';
+
+const bundle = await build({
+  stdin: {
+    contents: `export { default as worker } from './src/worker.ts';
+      export * from './src/observability/cron.ts';
+      export { encryptHost } from './src/accounts/crypto.ts';`,
+    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    loader: 'ts',
+  },
+  plugins: [{
+    name: 'no-real-sockets',
+    setup(build) {
+      build.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({ path: 'sockets', namespace: 'test' }));
+      build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
+        contents: 'export function connect() { throw Error("Real sockets forbidden"); }',
+      }));
+    },
+  }],
+  bundle: true, format: 'esm', platform: 'neutral', write: false,
+});
+const {
+  worker, runCron, cronEnabled, cronTaskIntervalMs, authorizeCronRequest,
+  runCertificateTask, runAnomalyTask, runCleanupTask,
+  resolveWebhookType, buildWebhookPayload, buildCronNotification, sendWebhook, encryptHost,
+} = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
+
+const origin = 'https://ssh.example.com';
+const encryptionKey = Buffer.alloc(32, 17).toString('base64');
+const base = 1_800_000_000_000;
+const baseSeconds = Math.floor(base / 1000);
+
+const MIGRATIONS = [
+  '0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0008_cli_auth_codes.sql',
+  '0009_cli_tokens.sql', '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
+  '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
+  '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql',
+];
+
+function fixture(overrides: Partial<Env> = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  for (const name of MIGRATIONS) {
+    sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+  }
+  const prepare = (sql: string) => {
+    let params: any[] = [];
+    const query = sqlite.prepare(sql);
+    const statement: any = {
+      bind(...values: any[]) { params = values; return statement; },
+      async first() { return query.get(...params) ?? null; },
+      async all() { return { results: query.all(...params) }; },
+      async run() { return { meta: { changes: Number(query.run(...params).changes) } }; },
+    };
+    return statement;
+  };
+  const env = {
+    ENCRYPTION_KEY: encryptionKey,
+    DB: { prepare, batch: async (statements: any[]) => Promise.all(statements.map((statement) => statement.run())) },
+    ...overrides,
+  } as unknown as Env;
+  return { sqlite, env };
+}
+
+interface HostSeed {
+  id: string;
+  accountId?: string;
+  name?: string;
+  host?: string;
+  port?: number;
+  updatedAt?: number;
+  certificate?: string;
+  jump?: { host: string; port: number; certificate?: string };
+}
+
+function hostMetadata(seed: HostSeed) {
+  return {
+    name: seed.name ?? `host-${seed.id}`,
+    group: 'test',
+    host: seed.host ?? '8.8.8.8',
+    port: seed.port ?? 22,
+    username: 'root',
+    authMethod: 'password',
+    ...(seed.certificate ? { certificate: seed.certificate } : {}),
+    initialCommand: '',
+    termType: 'xterm-256color',
+    encoding: 'utf-8',
+    fingerprint: 'SHA256:test',
+    location: null,
+    sessionPlacement: 'auto',
+    hasCredential: true,
+    ...(seed.jump ? {
+      jump: {
+        host: seed.jump.host, port: seed.jump.port, username: 'jump', authMethod: 'publickey',
+        ...(seed.jump.certificate ? { certificate: seed.jump.certificate } : {}),
+        fingerprint: 'SHA256:jump', hasCredential: true,
+      },
+    } : {}),
+  };
+}
+
+function insertHost(sqlite: DatabaseSync, seed: HostSeed) {
+  const accountId = seed.accountId ?? 'owner';
+  const metadata = hostMetadata(seed);
+  sqlite.prepare(`INSERT INTO hosts(id, account_id, updated_at, name, group_name, host, port, username, auth_method, metadata_json, encrypted_payload)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    seed.id, accountId, seed.updatedAt ?? 100, metadata.name, metadata.group, metadata.host, metadata.port,
+    metadata.username, metadata.authMethod, JSON.stringify(metadata), 'cipher',
+  );
+  return { accountId, metadata };
+}
+
+async function insertEncryptedIndexHost(sqlite: DatabaseSync, seed: HostSeed) {
+  const accountId = seed.accountId ?? 'owner';
+  const updatedAt = seed.updatedAt ?? 100;
+  const metadata = hostMetadata(seed);
+  sqlite.prepare(`INSERT INTO hosts(id, account_id, updated_at, name, group_name, host, port, username, auth_method, metadata_json, encrypted_payload)
+    VALUES (?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)`).run(seed.id, accountId, updatedAt, 'cipher');
+  const index = {
+    v: 1,
+    hosts: { [seed.id]: { updatedAt, metadata, keychainRefs: [], locationCheckedAt: null } },
+    keychain: {},
+  };
+  const encrypted = await encryptHost(index, encryptionKey, accountId, 'metadata-index:v1');
+  sqlite.prepare(`INSERT INTO account_metadata_index(account_id, encrypted_payload, version, updated_at)
+    VALUES (?, ?, 1, ?) ON CONFLICT(account_id) DO UPDATE SET encrypted_payload = excluded.encrypted_payload, version = version + 1`)
+    .run(accountId, encrypted, updatedAt);
+}
+
+function insertRateLimit(
+  sqlite: DatabaseSync, key: string, count: number, windowStart = base - 1000, expiresAt = windowStart + 60_000,
+) {
+  sqlite.prepare('INSERT OR REPLACE INTO rate_limits(key, window_start, count, expires_at) VALUES (?, ?, ?, ?)')
+    .run(key, windowStart, count, expiresAt);
+}
+
+test('CRON_ENABLED 默认关闭且关闭时不访问 D1 或网络', async () => {
+  assert.equal(cronEnabled({}), false);
+  assert.equal(cronEnabled({ CRON_ENABLED: '' }), false);
+  assert.equal(cronEnabled({ CRON_ENABLED: 'false' }), false);
+  assert.equal(cronEnabled({ CRON_ENABLED: 'off' }), false);
+  assert.equal(cronEnabled({ CRON_ENABLED: 'true' }), true);
+  assert.equal(cronEnabled({ CRON_ENABLED: '1' }), true);
+  let touched = 0;
+  const env = {
+    DB: { prepare() { touched += 1; throw new Error('DB must not be touched when disabled'); } },
+  } as unknown as Env;
+  const summary = await runCron(env, { cron: '0 * * * *', now: base });
+  assert.equal(touched, 0);
+  assert.equal(summary.enabled, false);
+  assert.equal(summary.skipped, true);
+  assert.equal(summary.reason, 'disabled');
+  assert.equal(summary.notified, false);
+  assert.equal(summary.notification.skipped, 'disabled');
+  assert.deepEqual(summary.skippedTasks, ['offline', 'cert', 'anomaly', 'cleanup']);
+});
+
+test('任务间隔默认小时/天级且可由配置覆盖', () => {
+  assert.equal(cronTaskIntervalMs({} as Env, 'offline'), 60 * 60_000);
+  assert.equal(cronTaskIntervalMs({} as Env, 'cert'), 1440 * 60_000);
+  assert.equal(cronTaskIntervalMs({} as Env, 'anomaly'), 60 * 60_000);
+  assert.equal(cronTaskIntervalMs({} as Env, 'cleanup'), 1440 * 60_000);
+  assert.equal(cronTaskIntervalMs({ CRON_OFFLINE_INTERVAL_MINUTES: '15' } as Env, 'offline'), 15 * 60_000);
+  assert.equal(cronTaskIntervalMs({ CRON_INTERVAL_MINUTES: '120' } as Env, 'offline'), 120 * 60_000);
+  assert.equal(cronTaskIntervalMs({ CRON_INTERVAL_MINUTES: '120' } as Env, 'cert'), 120 * 60_000);
+  // 非法值回退默认。
+  assert.equal(cronTaskIntervalMs({ CRON_OFFLINE_INTERVAL_MINUTES: 'abc' } as Env, 'offline'), 60 * 60_000);
+});
+
+test('cron 路由校验触发来源：方法、cron 参数与共享密钥', async () => {
+  const { env } = fixture({ CRON_ENABLED: 'false', CRON_SECRET: 'cron-shared-secret' });
+  const call = (method: string, path: string, headers: Record<string, string> = {}) =>
+    worker.fetch(new Request(`${origin}${path}`, { method, headers }), env);
+  assert.equal((await call('GET', '/__cron?cron=hourly', { 'x-cron-secret': 'cron-shared-secret' })).status, 405);
+  assert.equal((await call('POST', '/__cron', { 'x-cron-secret': 'cron-shared-secret' })).status, 400);
+  assert.equal((await call('POST', '/__cron?cron=hourly')).status, 403);
+  assert.equal((await call('POST', '/__cron?cron=hourly', { 'x-cron-secret': 'wrong' })).status, 403);
+  const ok = await call('POST', '/__cron?cron=hourly', { 'x-cron-secret': 'cron-shared-secret' });
+  assert.equal(ok.status, 200);
+  const body = await ok.json() as any;
+  assert.equal(body.ok, true);
+  assert.equal(body.enabled, false);
+  assert.equal(body.skipped, true);
+  assert.equal(body.cron, 'hourly');
+  // 未配置 CRON_SECRET 时即使带任意头也拒绝，避免把路由暴露为普通 HTTP 入口。
+  const noSecret = fixture({ CRON_ENABLED: 'true' });
+  const denied = await worker.fetch(new Request(`${origin}/__cron?cron=hourly`, {
+    method: 'POST', headers: { 'x-cron-secret': 'anything' },
+  }), noSecret.env);
+  assert.equal(denied.status, 403);
+  assert.equal(authorizeCronRequest(new Request(`${origin}/__cron?cron=x`, { headers: { 'x-cron-secret': 'a' } }), { CRON_SECRET: 'b' }), false);
+});
+
+test('scheduled handler 校验事件并在启用时执行任务写入状态', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true', CRON_SECRET: 'secret' });
+  // 缺少 cron 的异常事件直接忽略。
+  await worker.scheduled({ scheduledTime: base }, env);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS total FROM cron_state').get() as any).total, 0);
+  await worker.scheduled({ cron: '0 * * * *', scheduledTime: base }, env);
+  const rows = sqlite.prepare('SELECT task, last_run_at, last_status FROM cron_state ORDER BY task').all() as any[];
+  assert.deepEqual(rows.map((row) => row.task), ['anomaly', 'cert', 'cleanup', 'offline']);
+  assert.ok(rows.every((row) => row.last_run_at === base && row.last_status === 'ok'));
+});
+
+test('cron 任务按配置间隔跳过未到期任务', async () => {
+  const { env } = fixture({ CRON_ENABLED: 'true' });
+  const first = await runCron(env, { cron: 'hourly', now: base });
+  assert.equal(first.enabled, true);
+  assert.deepEqual(Object.keys(first.tasks).sort(), ['anomaly', 'cert', 'cleanup', 'offline']);
+  const second = await runCron(env, { cron: 'hourly', now: base });
+  assert.deepEqual(second.tasks, {});
+  assert.deepEqual([...second.skippedTasks].sort(), ['anomaly', 'cert', 'cleanup', 'offline']);
+  // 60 分钟后仅小时级任务到期，天级任务继续跳过。
+  const third = await runCron(env, { cron: 'hourly', now: base + 61 * 60_000 });
+  assert.deepEqual(Object.keys(third.tasks).sort(), ['anomaly', 'offline']);
+  assert.deepEqual([...third.skippedTasks].sort(), ['cert', 'cleanup']);
+});
+
+test('离线探测按连续失败阈值标记离线、批量写回并支持恢复', async () => {
+  const { sqlite, env } = fixture({
+    CRON_ENABLED: 'true', CRON_OFFLINE_THRESHOLD: '2', CRON_MAX_PROBES: '5',
+  });
+  insertHost(sqlite, { id: 'host-a', name: 'secret-host-a', host: '10.0.0.5', port: 22, jump: { host: '8.8.4.4', port: 2022 } });
+  const targets: any[] = [];
+  const probe = async (_env: Env, target: any) => {
+    targets.push(target);
+    return { status: 'offline', scope: target.scope, host: target.host, port: target.port, checkedAt: base, detail: '连接被拒绝' };
+  };
+  const first = await runCron(env, { now: base, probe });
+  assert.deepEqual(first.offline, { checked: 1, online: 0, offline: 0, newlyOffline: 0, unknown: 0, hosts: [] });
+  // 跳板机主机探测第一跳公网入口。
+  assert.deepEqual(targets[0], { scope: 'gateway', host: '8.8.4.4', port: 2022 });
+  let row = sqlite.prepare('SELECT status, consecutive_failures, offline_since FROM cron_host_status WHERE host_id = ?').get('host-a') as any;
+  assert.equal(row.status, 'unverified');
+  assert.equal(row.consecutive_failures, 1);
+  assert.equal(row.offline_since, null);
+
+  const secondNow = base + 61 * 60_000;
+  const second = await runCron(env, { now: secondNow, probe });
+  assert.equal(second.offline.offline, 1);
+  assert.equal(second.offline.newlyOffline, 1);
+  assert.equal(second.offline.hosts.length, 1);
+  assert.match(second.offline.hosts[0], /^[a-f0-9]{16}$/);
+  assert.equal(JSON.stringify(second).includes('secret-host-a'), false);
+  assert.equal(JSON.stringify(second).includes('8.8.4.4'), false);
+  row = sqlite.prepare('SELECT status, consecutive_failures, offline_since FROM cron_host_status WHERE host_id = ?').get('host-a') as any;
+  assert.equal(row.status, 'offline');
+  assert.equal(row.consecutive_failures, 2);
+  assert.equal(row.offline_since, secondNow);
+
+  const third = await runCron(env, { now: secondNow + 61 * 60_000, probe });
+  assert.equal(third.offline.offline, 1);
+  assert.equal(third.offline.newlyOffline, 0);
+
+  const fourthNow = secondNow + 122 * 60_000;
+  const fourth = await runCron(env, {
+    now: fourthNow,
+    probe: async (_env, target) => ({ status: 'online', scope: target.scope, host: target.host, port: target.port, checkedAt: fourthNow, latencyMs: 12 }),
+  });
+  assert.equal(fourth.offline.offline, 0);
+  assert.equal(fourth.offline.online, 1);
+  row = sqlite.prepare('SELECT status, consecutive_failures, offline_since FROM cron_host_status WHERE host_id = ?').get('host-a') as any;
+  assert.equal(row.status, 'online');
+  assert.equal(row.consecutive_failures, 0);
+  assert.equal(row.offline_since, null);
+});
+
+test('离线探测每轮只检查最久未探测的有限主机并轮转', async () => {
+  const { sqlite, env } = fixture({
+    CRON_ENABLED: 'true', CRON_MAX_PROBES: '1', CRON_OFFLINE_THRESHOLD: '3',
+  });
+  insertHost(sqlite, { id: 'host-a', host: '8.8.8.8', port: 22 });
+  insertHost(sqlite, { id: 'host-b', host: '1.1.1.1', port: 22 });
+  const checked: string[] = [];
+  const probe = async (_env: Env, target: any) => {
+    checked.push(target.host);
+    return { status: 'online', scope: target.scope, host: target.host, port: target.port, checkedAt: base };
+  };
+  await runCron(env, { now: base, probe });
+  await runCron(env, { now: base + 61 * 60_000, probe });
+  assert.deepEqual(checked, ['8.8.8.8', '1.1.1.1']);
+});
+
+test('证书临期汇总复用解析逻辑并读取加密元数据索引，输出脱敏主机哈希', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true' });
+  const nowSec = BigInt(baseSeconds);
+  const expiring = generateSSHCertificate('expiring', 'ed25519', {}, {
+    validAfter: nowSec - 60n, validBefore: nowSec + 5n * 86_400n,
+  }).certificate;
+  const expired = generateSSHCertificate('expired', 'ed25519', {}, {
+    validAfter: nowSec - 120n, validBefore: nowSec - 10n,
+  }).certificate;
+  const far = generateSSHCertificate('far', 'ed25519', {}, {
+    validAfter: nowSec - 60n, validBefore: nowSec + 20n * 86_400n,
+  }).certificate;
+  insertHost(sqlite, { id: 'host-expiring', name: 'secret-host-expiring', host: '8.8.8.8', certificate: expiring });
+  insertHost(sqlite, { id: 'host-expired', name: 'secret-host-expired', host: '1.1.1.1', jump: { host: '8.8.4.4', port: 2022, certificate: expired } });
+  await insertEncryptedIndexHost(sqlite, { id: 'host-far', name: 'secret-host-far', host: '9.9.9.9', certificate: far });
+  const summary = await runCertificateTask(env, base);
+  assert.equal(summary.checked, 3);
+  assert.equal(summary.expiring, 1);
+  assert.equal(summary.expired, 1);
+  assert.equal(summary.invalid, 0);
+  assert.equal(summary.hosts.length, 2);
+  for (const hash of summary.hosts) assert.match(hash, /^[a-f0-9]{16}$/);
+  assert.equal(JSON.stringify(summary).includes('secret-host'), false);
+  assert.equal(JSON.stringify(summary).includes('8.8.8.8'), false);
+});
+
+test('限流与登录异常按窗口聚合且不泄露 IP/账号键', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true', CRON_ANOMALY_WINDOW_MINUTES: '60' });
+  insertRateLimit(sqlite, 'auth:ip:203.0.113.9', 25);
+  insertRateLimit(sqlite, 'auth:ip:203.0.113.10', 5);
+  insertRateLimit(sqlite, 'session:account:owner', 70);
+  insertRateLimit(sqlite, 'unknown:ip:x', 999);
+  // 窗口外的旧行不计入。
+  insertRateLimit(sqlite, 'auth:ip:old', 99, base - 3 * 60 * 60_000, base - 2 * 60 * 60_000);
+  sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run('a1', 'owner', 'auth.login', 'auth', 'github', base - 5000, 'web');
+  sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run('a2', 'owner', 'auth.login', 'auth', 'github', base - 4000, 'web');
+  sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run('a3', 'owner', 'auth.logout', 'auth', 'github', base - 3000, 'web');
+  const summary = await runAnomalyTask(env, base);
+  assert.equal(summary.windowMinutes, 60);
+  assert.equal(summary.rateLimitWindows, 3);
+  assert.equal(summary.exceededWindows, 2);
+  assert.equal(summary.rejectedRequests, 15);
+  assert.equal(summary.loginFailures, 5);
+  assert.equal(summary.loginEvents, 2);
+  assert.deepEqual(summary.byRule.auth, { windows: 2, exceededWindows: 1, rejectedRequests: 5 });
+  assert.deepEqual(summary.byRule.session, { windows: 1, exceededWindows: 1, rejectedRequests: 10 });
+  assert.equal(summary.byRule.unknown, undefined);
+  assert.equal(JSON.stringify(summary).includes('203.0.113.9'), false);
+  assert.equal(JSON.stringify(summary).includes('owner'), false);
+});
+
+test('过期数据清理删除各表过期行并保留有效行', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true', CRON_AUDIT_MAX_AGE_DAYS: '90' });
+  insertHost(sqlite, { id: 'host-live', host: '8.8.8.8' });
+  insertRateLimit(sqlite, 'expired', 1, base - 120_000, base - 1);
+  insertRateLimit(sqlite, 'live', 1, base, base + 60_000);
+  sqlite.prepare('INSERT INTO step_up_uses(jti, account_id, expires_at) VALUES (?, ?, ?)').run('old', 'owner', baseSeconds - 1);
+  sqlite.prepare('INSERT INTO step_up_uses(jti, account_id, expires_at) VALUES (?, ?, ?)').run('live', 'owner', baseSeconds + 300);
+  sqlite.prepare('INSERT INTO revoked_sessions(jti, account_id, expires_at, revoked_at) VALUES (?, ?, ?, ?)').run('old', 'owner', baseSeconds - 1, baseSeconds - 100);
+  sqlite.prepare('INSERT INTO revoked_sessions(jti, account_id, expires_at, revoked_at) VALUES (?, ?, ?, ?)').run('live', 'owner', baseSeconds + 300, baseSeconds - 100);
+  sqlite.prepare('INSERT INTO cli_auth_codes(code_hash, account_id, expires_at) VALUES (?, ?, ?)').run('old', 'owner', base - 1);
+  sqlite.prepare('INSERT INTO cli_auth_codes(code_hash, account_id, expires_at) VALUES (?, ?, ?)').run('live', 'owner', base + 60_000);
+  const insertToken = sqlite.prepare(`INSERT INTO cli_tokens(token_hash, id, account_id, username, name, actions, host_ids, auth_revision, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  insertToken.run('old', 't1', 'owner', 'admin', 'old', 'read', null, 1, base - 1, base - 1000);
+  insertToken.run('live', 't2', 'owner', 'admin', 'live', 'read', null, 1, base + 86_400_000, base - 1000);
+  const insertAudit = sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  insertAudit.run('audit-old', 'owner', 'auth.login', 'auth', 'github', base - 100 * 86_400_000, 'web');
+  insertAudit.run('audit-live', 'owner', 'auth.login', 'auth', 'github', base - 1000, 'web');
+  sqlite.prepare(`INSERT INTO cron_host_status(host_id, account_id, status, consecutive_failures, last_checked_at)
+    VALUES ('orphan', 'owner', 'offline', 3, ?)`).run(base);
+  sqlite.prepare(`INSERT INTO cron_host_status(host_id, account_id, status, consecutive_failures, last_checked_at)
+    VALUES ('host-live', 'owner', 'online', 0, ?)`).run(base);
+  const summary = await runCleanupTask(env, base);
+  assert.deepEqual(summary, {
+    rateLimits: 1, stepUpUses: 1, revokedSessions: 1, cliAuthCodes: 1, cliTokens: 1, auditLog: 1, orphanHostStatus: 1,
+  });
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM rate_limits WHERE key = 'live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM step_up_uses WHERE jti = 'live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM revoked_sessions WHERE jti = 'live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cli_auth_codes WHERE code_hash = 'live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cli_tokens WHERE token_hash = 'live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM audit_log WHERE id = 'audit-live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cron_host_status WHERE host_id = 'host-live'").get() as any).total, 1);
+});
+
+test('webhook 类型推断、模板渲染与各平台载荷', async () => {
+  assert.equal(resolveWebhookType({ CRON_WEBHOOK_URL: 'https://open.feishu.cn/open-apis/bot/v2/hook/x' } as any), 'feishu');
+  assert.equal(resolveWebhookType({ CRON_WEBHOOK_URL: 'https://hooks.slack.com/services/x' } as any), 'slack');
+  assert.equal(resolveWebhookType({ CRON_WEBHOOK_URL: 'https://discord.com/api/webhooks/x' } as any), 'discord');
+  assert.equal(resolveWebhookType({ CRON_WEBHOOK_URL: 'https://api.telegram.org/botx/sendMessage' } as any), 'telegram');
+  assert.equal(resolveWebhookType({ CRON_WEBHOOK_URL: 'https://hooks.example.com/x' } as any), 'generic');
+  assert.equal(resolveWebhookType({ CRON_WEBHOOK_URL: 'https://hooks.example.com/x', CRON_WEBHOOK_TYPE: 'slack' } as any), 'slack');
+
+  const notification = { title: 'EdgeSSH 定时巡检', text: '摘要', counts: { offline: 2 }, timestamp: base };
+  assert.deepEqual(buildWebhookPayload('feishu', notification), { msg_type: 'text', content: { text: '摘要' } });
+  assert.deepEqual(buildWebhookPayload('slack', notification), { text: '摘要' });
+  assert.deepEqual(buildWebhookPayload('discord', notification), { content: '摘要' });
+  assert.deepEqual(buildWebhookPayload('telegram', notification, '123'), { chat_id: '123', text: '摘要' });
+  const generic = buildWebhookPayload('generic', notification);
+  assert.equal(generic.source, 'edgessh');
+  assert.equal(generic.event, 'cron.summary');
+  assert.deepEqual(generic.counts, { offline: 2 });
+
+  const summary = await runCron(fixture({ CRON_ENABLED: 'true' }).env, { now: base });
+  const templated = buildCronNotification({
+    CRON_WEBHOOK_TEMPLATE: '{{title}}|{{time}}|{{counts}}|{{body}}',
+  } as any, { ...summary, hasAlerts: false }, base);
+  assert.ok(templated.text.includes('EdgeSSH 定时巡检|'));
+  assert.ok(templated.text.includes('"offline":0'));
+  assert.ok(templated.text.includes('本次巡检未发现异常'));
+});
+
+test('webhook 发送成功、有限重试、失败静默与跳过条件', async () => {
+  const notification = { title: 'EdgeSSH 定时巡检', text: '摘要内容', counts: { offline: 1 }, timestamp: base };
+  const calls: Array<{ url: string; init: any }> = [];
+  const okFetch = (async (url: any, init: any) => {
+    calls.push({ url: String(url), init });
+    return new Response('ok', { status: 200 });
+  }) as typeof fetch;
+  const env = {
+    CRON_WEBHOOK_URL: 'https://hooks.example.com/cron', CRON_WEBHOOK_TYPE: 'generic', CRON_WEBHOOK_TOKEN: 'hook-token',
+  } as unknown as Env;
+  const sent = await sendWebhook(env, notification, { fetchImpl: okFetch });
+  assert.equal(sent.sent, true);
+  assert.equal(sent.attempts, 1);
+  assert.equal(sent.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://hooks.example.com/cron');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer hook-token');
+  const payload = JSON.parse(calls[0].init.body);
+  assert.equal(payload.title, 'EdgeSSH 定时巡检');
+  assert.deepEqual(payload.counts, { offline: 1 });
+
+  // 失败两次后第三次成功。
+  let attempts = 0;
+  const flaky = (async () => {
+    attempts += 1;
+    if (attempts < 3) throw new Error('network down');
+    return new Response('ok', { status: 200 });
+  }) as typeof fetch;
+  const retried = await sendWebhook({
+    CRON_WEBHOOK_URL: 'https://hooks.example.com/cron', CRON_WEBHOOK_RETRIES: '2', CRON_WEBHOOK_RETRY_DELAY_MS: '0',
+  } as unknown as Env, notification, { fetchImpl: flaky, sleep: async () => undefined });
+  assert.equal(retried.sent, true);
+  assert.equal(retried.attempts, 3);
+  assert.equal(attempts, 3);
+
+  // 持续失败不抛错，有限重试后返回 sent=false。
+  let failingAttempts = 0;
+  const failing = (async () => {
+    failingAttempts += 1;
+    return new Response('fail', { status: 500 });
+  }) as typeof fetch;
+  const failed = await sendWebhook({
+    CRON_WEBHOOK_URL: 'https://hooks.example.com/cron', CRON_WEBHOOK_RETRIES: '1', CRON_WEBHOOK_RETRY_DELAY_MS: '0',
+  } as unknown as Env, notification, { fetchImpl: failing, sleep: async () => undefined });
+  assert.equal(failed.sent, false);
+  assert.equal(failed.attempts, 2);
+  assert.equal(failed.status, 500);
+  assert.equal(failingAttempts, 2);
+
+  // 跳过条件。
+  assert.equal((await sendWebhook({} as Env, notification)).skipped, 'not_configured');
+  assert.equal((await sendWebhook({ CRON_WEBHOOK_URL: 'http://insecure.example.com/hook' } as Env, notification)).skipped, 'insecure_url');
+  assert.equal((await sendWebhook({ CRON_WEBHOOK_URL: 'not a url' } as Env, notification)).skipped, 'invalid_url');
+  assert.equal((await sendWebhook({ CRON_WEBHOOK_URL: 'https://api.telegram.org/botx/sendMessage' } as Env, notification)).skipped, 'missing_chat_id');
+});
+
+test('runCron 汇总告警后发送 webhook；未配置 webhook 或无告警时不报错', async () => {
+  const { sqlite, env } = fixture({
+    CRON_ENABLED: 'true', CRON_WEBHOOK_URL: 'https://hooks.example.com/cron', CRON_WEBHOOK_TYPE: 'generic',
+  });
+  const calls: Array<{ url: string; body: any }> = [];
+  const fetchImpl = (async (url: any, init: any) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    return new Response('ok', { status: 200 });
+  }) as typeof fetch;
+
+  // 无告警：不发送 webhook。
+  const quiet = await runCron(env, { now: base, fetchImpl, sleep: async () => undefined });
+  assert.equal(quiet.hasAlerts, false);
+  assert.equal(quiet.notified, false);
+  assert.equal(quiet.notification.skipped, 'no_alerts');
+  assert.equal(calls.length, 0);
+
+  // 产生限流异常告警后发送摘要，且不包含 IP 键。
+  const alertNow = base + 61 * 60_000;
+  insertRateLimit(sqlite, 'auth:ip:203.0.113.9', 25, alertNow - 1000, alertNow + 60_000);
+  const alert = await runCron(env, { now: alertNow, fetchImpl, sleep: async () => undefined });
+  assert.equal(alert.hasAlerts, true);
+  assert.equal(alert.notified, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.event, 'cron.summary');
+  assert.equal(calls[0].body.counts.loginFailures, 5);
+  assert.equal(JSON.stringify(calls[0].body).includes('203.0.113.9'), false);
+
+  // 未配置 webhook 时静默跳过，不抛错。
+  const noWebhook = fixture({ CRON_ENABLED: 'true' });
+  insertRateLimit(noWebhook.sqlite, 'auth:ip:203.0.113.9', 25);
+  const skipped = await runCron(noWebhook.env, { now: base });
+  assert.equal(skipped.hasAlerts, true);
+  assert.equal(skipped.notified, false);
+  assert.equal(skipped.notification.skipped, 'not_configured');
+});
+
+test('可选 send_email 绑定作为通知补充', async () => {
+  const { sqlite, env } = fixture({
+    CRON_ENABLED: 'true', CRON_EMAIL_TO: 'admin@example.com', CRON_EMAIL_FROM: 'bot@example.com',
+    EMAIL: { async send() { sentMessages += 1; } },
+  });
+  let sentMessages = 0;
+  insertRateLimit(sqlite, 'session:account:owner', 70);
+  const summary = await runCron(env, { now: base });
+  assert.equal(summary.hasAlerts, true);
+  assert.equal(summary.notified, true);
+  assert.equal(summary.notification.email, true);
+  assert.equal(sentMessages, 1);
+});

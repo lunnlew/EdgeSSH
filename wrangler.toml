@@ -39,12 +39,16 @@ run_worker_first = true
 # 主机健康历史（N-6）：每 5 分钟触发 scheduled handler，按时间槽轮转探测少量主机，
 # 采样在 HostHealthDO 聚合后批量落 D1；默认关闭（HOST_HEALTH_ENABLED="false"），
 # 开启前不探测主机、不写 D1。Webhook 等敏感值请用 wrangler secret / 控制台 Secret 配置。
+# 定时任务（N-1）：Workers Cron Trigger 每小时触发 scheduled handler。
+# Free 套餐建议小时/天级触发；默认关闭（CRON_ENABLED="false"），开启前不会执行任何任务或写入 D1。
+# 详细配置（webhook URL 等敏感值请用 wrangler secret put 或 Cloudflare 控制台 Secret）见 DEPLOYMENT.md。
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["0 * * * *", "*/5 * * * *"]
 
 [vars]
 CONNECT_TIMEOUT_MS = "10000"
 HOST_HEALTH_ENABLED = "false"
+CRON_ENABLED = "false"
 
 [[durable_objects.bindings]]
 name = "SSH_SESSIONS"
