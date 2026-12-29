@@ -103,6 +103,7 @@ export default defineConfig({
         items: [
           { text: '配置项', link: '/reference/configuration' },
           { text: '架构与安全边界', link: '/reference/security' },
+          { text: '威胁模型与安全基线', link: '/reference/threat-model' },
           { text: '支持范围与限制', link: '/reference/limits' },
           { text: '截图清单', link: '/reference/screenshots' },
         ],

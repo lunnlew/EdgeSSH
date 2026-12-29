@@ -1,0 +1,37 @@
+name: Weekly audit
+
+on:
+  schedule:
+    # 每周一凌晨：非阻塞依赖审计通知，不因开发依赖残留告警使 CI 变红。
+    - cron: '23 1 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: npm audit (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 该任务仅报告，不阻断工作流；发现结果写入日志，需人工跟进。
+    continue-on-error: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.12.0
+
+      - name: Audit root dependencies
+        run: npm audit --audit-level=high || true
+
+      - name: Audit CLI dependencies
+        run: npm --prefix cli audit --audit-level=high || true
+
+      - name: Summarize
+        run: |
+          echo '## Dependency audit' >> "$GITHUB_STEP_SUMMARY"
+          echo '每周定时扫描，结果见上方步骤日志。生产依赖（--omit=dev）在 CI 门禁 `npm run audit:ci` 中以 --audit-level=high 强制检查。' >> "$GITHUB_STEP_SUMMARY"

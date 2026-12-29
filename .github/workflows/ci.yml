@@ -49,8 +49,14 @@ jobs:
       - name: Build web app and check bundle budget
         run: npm run build:web:check
 
+      - name: Audit production dependencies (root)
+        run: npm run audit:ci
+
       - name: Install CLI dependencies
         run: npm --prefix cli ci
+
+      - name: Audit production dependencies (CLI)
+        run: npm run audit:ci:cli
 
       - name: CLI unit tests
         run: npm --prefix cli test

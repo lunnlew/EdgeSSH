@@ -1,0 +1,203 @@
+# 威胁模型与安全基线
+
+## 1. 目的与范围
+
+本文档描述 EdgeSSH 的安全态势、已实施的控制措施、已接受的残余风险、运维安全 runbook 与事件处置清单。范围涵盖 Cloudflare Workers、Durable Object、D1 数据库、Web 前端、CLI、供应链与部署基础设施。
+
+## 2. 资产清单
+
+| 资产 | 存储位置 | 保护措施 | CIA 影响 |
+| --- | --- | --- | --- |
+| **管理员凭据**（Access 邮箱、GitHub 管理员身份） | D1 `workspace_state`（明文写入，受管理员 ID 固定），GitHub OAuth 流程 | - Access：JWT RS256 + Team Domain/Issuer/Audience/Aexp 校验，管理员邮箱固定写入；- GitHub：PKCE S256，随机 state，管理员数字 ID 校验，`jti` Cookie（30 天，HttpOnly Secure SameSite=Lax） | **机密性** 高；**完整性** 中；**可用性** 高 |
+| **主机凭据**（密码、私钥、口令、跳板链） | D1 `hosts`/`keychain`，AES-256-GCM，`v2.<kid>.<iv>.<cipher+tag>` 密文，AAD `edgessh:v2:<kid>:<accountId>:<hostId>` | - 每条记录绑定固定管理员 ID；- 旧库沿用唯一原所有者；- 新写入使用随机 96-bit IV；- 支持多密钥 ENCRYPTION_KEYS，第一项为写密钥，其余仅解密；- 兼容解密历史 `v1.<iv>.<cipher+tag>` 密文 | **机密性** 高；**完整性** 高；**可用性** 中 |
+| **终端输入输出**（SSH/SFTP 会话字节） | Durable Object 内存，仅在活跃会话期间存在 | - 写入 D1 前会先从内存清零凭据；- 不落盘、不写入审计；- 会话关闭即释放 | **机密性** 高；**完整性** 高；**可用性** 中 |
+| **会话 Cookie**（GitHub 模式） | 浏览器 HttpOnly Secure SameSite=Lax Cookie，载荷含唯一 `jti` | - 服务端仅保存被吊销的 `jti`、账号、到期与吊销时间于 D1 `revoked_sessions`；- 点查合并进 `workspace_state` 查询，无缓存，下次请求立即生效 | **机密性** 高；**完整性** 高；**可用性** 高 |
+| **CLI 令牌**（GitHub 模式） | D1 `cli_tokens`：仅存 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID、`authRevision`、`createdAt`、`expiresAt`、`last_used_at` | - 每请求入口做一次 D1 校验，不在 WebSocket 每帧查库；- 验证成功时仅在 `last_used_at` 为空或超过 60 秒节流窗口条件 UPDATE；- 撤销直接删除 D1 行立即生效 | **机密性** 高；**完整性** 高；**可用性** 高 |
+| **主机元数据**（地址、指纹、跳板链） | D1：明文列，正在 S-1 中迁移为加密索引 | - 访问需管理员身份校验；- 旧库切换不重写密文；- Worker 入口单读 D1，不缓存 | **机密性** 中；**完整性** 高；**可用性** 高 |
+| **审计日志**（敏感操作记录） | D1 `audit_log`：id/account_id/action/target_type/target_id/source/created_at | - 单条 INSERT，由触发器在超过上限时条件裁剪；- `source` 仅保存类别（web/access/cli:<令牌名>/cli），不记录 Cookie/令牌/IP；- 支持动作/时间过滤、分页与 JSON/CSV 导出 | **机密性** 中；**完整性** 高；**可用性** 高 |
+| **ENCRYPTION_KEY**（加密密钥） | GitHub Actions Secret / Cloudflare Workers Secret | - 32 字节 Base64 或 ENCRYPTION_KEYS 列表（kid:key）第一项为写密钥；- 已有 Worker 密钥不会被覆盖；- 需运维妥善备份，失陷即密文恢复困难 | **机密性** 极高；**完整性** 极高；**可用性** 中 |
+
+## 3. 信任边界
+
+```
+客户端浏览器
+  │
+  ├── Cloudflare Access / GitHub OAuth（二选一，由 Worker 验证身份）
+  ▼
+Cloudflare Worker（Node.js + Cloudflare SDK）
+  ├─ jose JWT RS256 校验 / GitHub PKCE S256 校验
+  ├─ API：按固定管理员 ID 读写 D1（workspace_state/hosts/keychain）
+  ├─ D1：读写 AES-256-GCM 密文
+  └─ 一次性会话票据 → Durable Object
+        ▼
+Durable Object（隔离每 SSH 会话）
+  ├─ SSH 传输、认证与终端通道
+  ├─ SFTP 辅助通道（控制协议与原始 SFTP 子系统桥）
+  ├─ 本地转发桥（direct-tcpip 模式）
+  └─ 进程与系统信息通道
+        ▼
+公网 SSH 服务器 / Mesh 地址（100.96.0.0/12）
+  │
+  内网 SSH 目标
+```
+
+**信任边界说明**：
+
+- **浏览器**：可被视为受信任的客户端，但仍可能受 XSS 影响；所有敏感操作均经 Worker 身份校验，浏览器 Cookie/令牌由 Worker 校验后使用。
+- **Cloudflare Worker**：代码与 Secret（`ENCRYPTION_KEY`、`ACCESS_*`、`GH_*`）在同一账户下受信任；任何能读取 Worker Secret 者均可解密所有存储密文。
+- **Durable Object**：每个 SSH 会话隔离，但单管理员模型意味着所有会话共享同一管理员权限。
+- **D1 数据库**：存储加密密文与元数据；D1 管理面有写入权限的任何人（包括运维）可读写表数据。
+- **Cloudflare Access / GitHub OAuth**：外部身份提供商；EdgeSSH 不信任 Access Cookie 或 GitHub access token，仅验证 JWT 签名、issuer/audience/exp 与管理员固定值。
+- **本地 CLI**：信任本机环境（`SSH_AUTH_SOCK`、`ENCRYPTION_KEY`、用户口令），私钥始终留在本地；`--agent` 使用本机 SSH agent 公钥，私钥不离开本机。
+- **SSH 远端主机**：被连接的目标服务器；其 `AllowTcpForwarding`、`PermitOpen` 与文件系统权限决定转发与文件操作范围，不受 EdgeSSH Worker 直接控制。
+
+## 4. 攻击面与已实施控制
+
+| 攻击向量 | 已实施控制 | 代码/测试证据 |
+| --- | --- | --- |
+| **身份冒充 / 未授权访问** | Cloudflare Access JWT RS256 校验（签名、issuer、audience、exp、admin email）；GitHub OAuth PKCE S256 + random state + 管理员数字 ID 校验；`jti` Cookie 合并进 `revoked_sessions`/`workspace_state` 查询 | `src/accounts/auth.ts`、 `src/accounts/github-auth.ts`、`src/accounts/access-token.ts`；`tests/auth.test.ts`、`tests/oauth.test.ts` |
+| **会话劫持 / 重放** | `jti` Cookie 为唯一标识；`DELETE /api/auth/session` 单设备吊销；`revoked_sessions` 点查合并；旧版无 `jti` Cookie 受 `authRevision` 约束，需重新登录 | `src/accounts/sessions.ts`、`src/backend/durable-object.ts`；`tests/session-revocation.test.ts`、`tests/cli-session.test.ts` |
+| **令牌滥用 / 摘要泄露** | CLI 令牌仅在 D1 中存 SHA-256 摘要；每次请求入口做一次 D1 校验，60秒节流窗口条件更新 `last_used_at`；撤销即行删除；网页创建/撤销写入审计（仅令牌 ID，不含明文/摘要） | `src/accounts/cli-tokens.ts`、`src/accounts/cli-session.ts`；`tests/cli-tokens.test.ts`、`tests/cli-session.test.ts` |
+| **凭据泄露** | 主机凭据 AES-256-GCM 加密；Worker 只在认证后从内存清零；`v2 kid` 版本化防止错误密钥使用；私钥口令与私钥一起加密 | `src/accounts/crypto.ts`、`src/accounts/key-generation.ts`；`tests/encryption.test.ts`、`tests/encryption-versioning.test.ts` |
+| **SSRF / 非法目标拨号** | `assertPublicTarget()` 校验目标拒绝私网/回环/链路本地；`MESH.connect()` 仅在 Workers VPC 绑定时放行 IPv4 字面量；ProxyJump 首跳公网、后续私网/IP/.local/localhost；CLI 本机转发目标由远端 SSH 服务器决定，不直接拨号 | `src/http-security.ts`、`src/rate-limit.ts`、`src/preview-worker.ts`；`tests/forwarding-*.test.ts`、`tests/rate-limit.test.ts` |
+| **跨站 / 转发劫持** | Origin/Sec-Fetch-Site 校验，Trusted 模式显示风险确认；Isolated 模式需跨 site（自定义域名或 workers.dev + 主站不跨 site）且启动票据 60 秒一次性；HttpOnly Secure SameSite=Strict 授权 Cookie；转发拒绝 CONNECT/Service Worker/非 WS Upgrade | `src/preview-worker.ts`、`src/backend/forward-bridge.ts`；`tests/forwarding-websocket.test.ts`、`tests/forwarding-http.test.ts` |
+| **D1 故障 / 限流失效** | 固定窗口计数（`src/rate-limit.ts`）；D1 不可用时 fail-open（带外限流不应让整体工作台不可用）；错误记录但不阻断鉴权 | `src/rate-limit.ts` line 126 “D1 不可用或限流状态异常时 fail-open”；`tests/rate-limit.test.ts` |
+| **审计被篡改 / 删除** | 单条 INSERT 写入；触发器仅在超过上限时条件裁剪（`migrations/0012_audit_retention.sql`、`migrations/0015_audit_source.sql`）；`source` 只保存类别，不保存 Cookie/令牌/IP；写入路径不附加 DELETE 子查询 | `migrations/0006_security_audit.sql`、`migrations/0012_audit_retention.sql`、`migrations/0015_audit_source.sql`；`tests/audit.test.ts`、`tests/audit-format.test.ts` |
+| **供应链 / 依赖风险** | `package-lock.json` 锁定版本；Dependabot（npm + github-actions）每周扫描更新；CodeQL（javascript-typescript）安全查询；CI 门禁 `npm audit --omit=dev --audit-level=high` | `.github/dependabot.yml`、`.github/workflows/codeql.yml`、`.github/workflows/audit.yml`、`package.json#audit:ci` |
+| **Worker 结构化日志** | 默认关闭 Observability（`OBSERVABILITY_ENABLED`）；开启时仅输出脱敏元数据（事件、阶段、错误分类、主机标识哈希、协商算法、耗时、关闭码），不包含密码/私钥/令牌/命令/文件路径/主机地址/Cookie | `src/observability`、配置 `OBSERVABILITY_ENABLED` 环境变量；`docs/deploy/logs-billing.md` |
+
+## 4.1 供应链与持续安全扫描
+
+| 控制 | 说明 |
+| --- | --- |
+| `npm audit`（CI 门禁） | 生产依赖（`--omit=dev`）以 `--audit-level=high` 强制检查，根目录 `npm run audit:ci`、CLI `npm run audit:ci:cli`；失败即中断 CI，不放过生产依赖高危/严重告警。开发依赖（vite、wrangler、vitepress、smol-toml 等）残留的告警不阻塞 CI，由每周 `audit.yml` 非阻塞任务与 `npm audit` 人工跟进。 |
+| 每周 `audit.yml` | 定时完整 `npm audit --audit-level=high`（根目录 + cli），`continue-on-error: true`，结果写入日志与 step summary，需人工跟进，不使 CI 变红。 |
+| Dependabot（`dependabot.yml`） | npm（根目录 + cli）与 github-actions 每周一检查，`@cloudflare/workers-types` 忽略大版本更新（保留 minor/patch），分组 `@cloudflare/*`，PR 标签 `dependencies`/`npm`/`github-actions`。 |
+| CodeQL（`codeql.yml`） | `javascript-typescript`，`security-and-quality` 查询，on push main / pull_request / 每周 schedule；`security-events: write` 权限上传 SARIF 到 GitHub Security 面板；未启用 `fail-on`，结果仅供面板展示与人工跟进（如需门禁可后续追加）。 |
+| 官方 Action 版本 | 所有 workflow 固定 GitHub Actions 官方 Action 提交 SHA（`actions/checkout@11d5960...`、`actions/setup-node@49933e...`、`actions/cache@005785...`、`actions/configure-pages@983d77...`、`actions/upload-pages-artifact@56afc...`、`actions/deploy-pages@d6db90...`、`github/codeql-action@faf3e3...`），不引入不可信第三方 Action。 |
+| 供应链风险与残余 | 生产依赖经 `--omit=dev --audit-level=high` 全绿；开发依赖（vite、wrangler、vitepress、smol-toml、esbuild、semver 等）为开发/构建期告警，不进入生产运行时，需在依赖升级时跟进。生产依赖 `dompurify` 已升级至 3.5.2、CLI `ws` 已升级至 8.23.4 以修复生产高危。 |
+
+## 5. 已接受的残余风险
+
+| 风险描述 | S 项 | 缓解/后续计划 |
+| --- | --- | --- |
+| 单管理员模型无 RBAC/多租户；无独立 WebAuthn/账号级登录锁定（依赖 GitHub/Access 上游） | — | 已接受；短期内无计划引入多租户 |
+| Free plan 10ms CPU 限制下带口令私钥（bcrypt）不可用；文档建议无口令私钥或 Workers Paid；`ENCRYPTION_KEY` 自动生成/备份责任在运维 | S-1 | 文档已写「设计取舍与迁移方向」；合并后可微调部署指南 |
+| 已建立 SSH/SFTP/WS 连接不因单设备吊销立即断开（另一并行任务 S-3 正在处理，本任务只需在威胁模型中写明现状与待办） | S-3 | 记录于此；S-3 并行改进 |
+| 限流在 D1 故障时 fail-open、固定窗口约 2× 突发（并行任务 S-2 在优化写放大） | S-2 | 记录于此；S-2 并行优化中 |
+| 隔离预览的多个目标共享同一 origin（互不隔离）；Trusted 模式需用户确认风险 | — | 用户手册已明确风险提示 |
+| 旧无 jti Cookie 最长 30 天内不可单设备吊销 | — | 已接受；`/api/auth/logout` 仍全量吊销并作废全部 CLI 令牌 |
+| 审计非防篡改（D1 管理面可改）、保留最多 1000 条 | — | 已接受；S-1 加密元数据索引合并后可微调 |
+| 基础设施元数据明文列（并行任务 S-1 正在改为加密元数据索引；写文档时请写「设计取舍与迁移方向」，可在合并后微调） | S-1 | 记录于此；S-1 并行改进中 |
+| 无第三方渗透测试/正式审计；无自动依赖/代码安全扫描 | — | **本任务补齐一部分**：Dependabot/CodeQL 工作流将在 PR 中上线 |
+| CLI 令牌治理：每账号最多 50 个有效令牌，manage 只能配全部主机；`manage` 令牌创建时顺带清理过期与旧 revision 行 | — | 已接受；无短期扩大上限计划 |
+| TOTP 启用后修改主机连接目标、认证方式、凭据、证书、指纹、主机 CA 或跳板机链需 `X-Step-Up-Token`；`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT，网页只存页面内存、CLI 只存当前进程内存 | — | 已接受；机制已设计防重放（lastUsedStep） |
+| Cloudflare Free plan 对 Durable Object 单次请求 10ms 配额；带口令私钥 bcrypt KDF 约 0.2–0.4 秒 CPU，超出 Free 限制；PKCS#8 PBKDF2 2048 次约 0.7–1.2ms，100000 次约 25ms | — | 建议 Workers Paid 或改用无口令私钥；实测优化文档见 `/development/crypto-cpu` |
+| ProxyJump 最多 4 跳：第一跳必须是公网主机，后续跳板机与最终目标必须是私网 IP 字面量或 `.internal`/`.local`/`.localhost` 后缀域名（不能是 Mesh 地址或公网地址）；链路中不得重复 `host:port`；任一跳故障或取消会清理整条链路 | — | 已接受；链路安全建议逐跳 `PermitOpen` 收敛 |
+
+## 6. 运维安全 runbook
+
+### 6.1 ENCRYPTION_KEY 备份与多密钥轮换
+
+- **备份**：请将 `ENCRYPTION_KEY`（32 字节 Base64）与 `ENCRYPTION_KEYS`（如有配置的多密钥）妥善保管，建议分开保存（口令与密钥分离）。可通过 `npm run rotate:encryption -- --dry-run` 校验现有密钥配置与密文兼容性。
+- **轮换**：见 `DEPLOYMENT.md#密钥生命周期与旧版升级` 与 `runtime-secrets.md#多密钥与轮换`。步骤摘要：
+  1. 确认当前 `ENCRYPTION_KEYS` 列表（第一项为写密钥，其余仅解密）。
+  2. 生成新写密钥：`node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`。
+  3. 更新 GitHub Actions Secret / Cloudflare Workers Secret `ENCRYPTION_KEYS` 为 `newkid:newkey,oldkid:oldkey`（保留旧写密钥兼容历史密文）。
+  4. 运行 `npm run rotate:encryption`（或 `npm run rotate:encryption -- --batch-size 50`）进行全库重加密，将旧密文轮换为新 `v2.<newkid>...` 格式。
+  5. 如需回滚：保留旧密钥入 `ENCRYPTION_KEYS`，运行再次轮换恢复旧写密钥；旧密文仍可通过旧 `kid` 解密。
+- **文档链接**：`DEPLOYMENT.md#密钥生命周期与旧版升级`、`runtime-secrets.md#多密钥与轮换`、`scripts/rotate-encryption-key.ts`（源码实现）。
+
+### 6.2 ENCRYPTION_KEY 丢失的处理
+
+- 若 `ENCRYPTION_KEY` 丢失，**现有密文无法恢复**（所有旧密钥均丢失后密文不可解密）。
+- 若有 **备份文件**（CLI `export` 或网页端备份），可通过备份口令在本地解密并恢复主机/凭据。
+- 若无备份：仅能通过 **重新录入** 所有主机凭据与私钥，或从 Git 历史中恢复旧 `ENCRYPTION_KEY`（若曾提交过而未被 Git 清理）。
+- 建议：定期将 `ENCRYPTION_KEY` 与 `ENCRYPTION_KEYS` 保存至企业密钥管理系统或物理保管（如密码管理器 + 纸质备份），**绝不建议仅依赖单一运维人员的记忆**。
+
+### 6.3 会话吊销与 step-up 配置
+
+- **GitHub 模式**：
+  - 单设备吊销：`DELETE /api/auth/session`（浏览器「安全与审计 → 当前会话 → 退出此设备」）仅吊销当前浏览器会话，D1 `revoked_sessions` 仅保存 `jti`、账号、到期与吊销时间；下一次 Worker 请求立即生效。
+  - 全量吊销：`/api/auth/logout` 提升 `authRevision`，作废该账号**全部**浏览器会话与 CLI 令牌（由 `auth.logout` 审计覆盖）。
+  - CLI 令牌撤销：`DELETE /api/cli-tokens/:id` 直接删除 D1 行，立即生效；或通过网页「安全与审计 → CLI 令牌」撤销。
+- **Cloudflare Access 模式**：不支持单独退出此设备；退出登录 `/api/auth/logout` 仍提升 `authRevision` 作废全部浏览器会话与 CLI 令牌。
+- **TOTP 步骤**：启用后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，由 `ENCRYPTION_KEY` HKDF 派生签名密钥，issuer `edgessh`，audience `edgessh:step-up:<accountId>`）；网页只存页面内存、CLI 只存当前进程内存。
+
+### 6.4 审计导出与保留
+
+- **查询**：`GET /api/audit?action=host.create&from=2026-01-01T00:00:00.000Z&to=2026-12-31T23:59:59.999Z&limit=50&offset=0`
+- **导出**：`GET /api/audit/export?format=json|csv`，复用相同过滤条件，导出保留窗口内全部匹配记录（不分页）。
+  - JSON 响应：`{ exportedAt, retentionLimit, count, entries }` 其中 `entries` 含 `id/action/targetType/targetId/source`（旧记录 `source` 为 `null`）。
+  - CSV 响应：`text/csv; charset=utf-8`，列为 `id,createdAt,action,targetType,targetId,source`；RFC 4180 双引号转义、`= + - @` 开头单元格前置单引号防公式注入。
+- **保留上限**：默认每账号 200 条（`AUDIT_LIMIT` 环境变量配置 50–1000，非法值部署时拒绝，运行时回退 200）。数据库硬上限 1000。写入路径仍为单条 INSERT + 条件触发器裁剪。
+
+### 6.5 Free/Paid 计划安全与 CPU 取舍
+
+| 项目 | Free | Paid |
+| --- | --- | --- |
+| `bcrypt` 私钥 KDF（OpenSSH 新格式） | ❌ 超出 10ms/请求配额，不可用 | ✅ 可用 |
+| `PBKDF2` 迭代次数 | 2048 次约 0.7–1.2ms；100000 次约 25ms | 同上，但配额宽松 |
+| AES-256-GCM 写入/读取 | ✅ 在 10ms 以内 | ✅ 无限制 |
+| 结构化日志持久化 | ❌ 默认关闭；开启后计入 Workers Logpush 费用 | ✅ 计入观测预算 |
+| Durable Object 单次请求时长系数 | 1×（免费配额已包含） | 较宽松配额 |
+
+**建议**：
+- 若需要加密私钥带口令（bcrypt OpenSSH 新格式），请部署在 **Workers Paid** 计划或使用 **无口令私钥**（Ed25519/RSA 明文格式，仍由 `ENCRYPTION_KEY + AES-256-GCM` 存储 D1）。
+- 若必须在 Free 计划运行，请使用 **无口令私钥** 或 **PKCS#8 非 bcrypt 格式**（PBKDF2 迭代 2048 次在配额内）。
+
+### 6.6 部署检查清单（逐项可勾选）
+
+- [ ] `AUTH_PROVIDER` 已在 GitHub Actions Variables 中设置（`cloudflare` 或 `github`）。
+- [ ] `CLOUDFLARE_API_TOKEN` 已在 GitHub Secrets 中配置，具备 D1 编辑权限。
+- [ ] `CUSTOM_DOMAIN`（如有）已在 Variables 中配置，推荐 `ssh.example.com`；使用 `workers.dev` 时留空。
+- [ ] `ADMIN_EMAIL` 已在 Variables 中配置（Cloudflare 模式必填），GitHub 模式可留空或配置 `GH_ADMIN`/`GH_ADMIN_ID`。
+- [ ] `ENCRYPTION_KEY`（32 字节 Base64）已在 Secrets 中配置；首次部署会自动生成并写入。
+- [ ] `AUDIT_LIMIT`（可选）已配置为 50–1000 的整数，默认 200。
+- [ ] `MESH_API_TOKEN`（仅启用 Mesh 时）已在 Secrets 中配置，权限 `Cloudflare One Connector: WARP Edit & Zero Trust Read`。
+- [ ] Zero Trust Access / GitHub OAuth App 已创建并配置回调（`/auth/callback`）指向正式入口。
+- [ ] D1 数据库已迁移（`npx wrangler d1 migrations apply`，见 `DEPLOYMENT.md`）。
+- [ ] Workers `OBSERVABILITY_ENABLED`（如需排障）已按需开启，部署后关闭。
+- [ ] 预览 Worker（如需 isolated 端口转发）已通过 Actions「部署预览 Worker」部署，且主站与预览跨 site（自定义域名或独立 workers.dev）。
+- [ ] Cloudflare Access IdP 已添加管理员邮箱对应的 Team Domain，或 GitHub OAuth App 已设置正确的 Client ID/Secret。
+- [ ] 已通过 `npm run typecheck && npm run lint && npm run test:docs` 通过。
+- [ ] PR 已提交，CI 全绿后再进行后续操作。
+
+## 7. 安全响应/事件处置清单
+
+### 7.1 撤销密钥 / Cookie / 加密密钥
+
+| 事件 | 操作步骤 | 负责人 |
+| --- | --- | --- |
+| **检测到可疑会话** | 1. 登录管理员控制台 →「安全与审计 → 当前会话 → 退出此设备」或 `DELETE /api/auth/session`（单设备）<br>2. 若范围扩大，执行 `/api/auth/logout` 提升 `authRevision`，作废全部会话与 CLI 令牌 | 管理员 / 运维 |
+| **检测到 CLI 令牌被滥用** | 1. `DELETE /api/cli-tokens/:id` 删除指定令牌<br>2. 若全量吊销，执行 `/api/auth/logout` 提升 `authRevision` | 管理员 |
+| **ENCRYPTION_KEY 可能泄露** | 1. 立即轮换 `ENCRYPTION_KEYS`（保留旧写密钥兼容历史密文）<br>2. 运行 `npm run rotate:encryption` 重加密所有密文<br>3. 若旧密钥已被滥用，需人工确认哪些主机密文可能被解密，并重新录入受信任的主机 | 运维 |
+| **GitHub OAuth Client Secret / Access 应用被泄露** | 1. 在 GitHub 控制台生成新的 Client Secret / 重新创建 Access 应用<br>2. 更新 GitHub Actions Secret `GH_CLIENT_SECRET` / Cloudflare Workers Secret `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`<br>3. 如有需要，轮换 `ENCRYPTION_KEY` 以防密文被旧 Secret 解密 | 运维 |
+
+### 7.2 轮换
+
+| 项目 | 频率 | 操作 |
+| --- | --- | --- |
+| `ENCRYPTION_KEYS` 轮换 | 根据风险评估，建议每 90 天或密钥变动时 | `npm run rotate:encryption -- --dry-run` 校验后正式运行 |
+| GitHub OAuth Client Secret | 每年一次或检测到泄露时 | 更新 GitHub Actions Secret |
+| Cloudflare Access 应用 | 每年一次或检测到泄露时 | 重新创建应用，更新 Team Domain / Audience |
+
+### 7.3 审计核查步骤
+
+1. 登录管理员控制台 →「安全与审计 → 敏感操作审计」。
+2. 设置 `from`/`to` 时间范围与 `action` 动作过滤。
+3. 确认 `source` 类别（web/access/cli:<令牌名>/cli）是否符合预期。
+4. 点击「导出」→ JSON/CSV，核对记录条数与 `retentionLimit` 是否符合 `AUDIT_LIMIT` 配置。
+5. 若记录异常（来源未知、大量相同动作），检查是否为自动化脚本或权限范围外操作。
+6. 导出记录保存至本地或 SIEM，用于取证与合规审计。
+
+## 8. 参考
+
+- [EdgeSSH 安全政策 (SECURITY.md)](https://github.com/lunnlew/EdgeSSH/blob/main/SECURITY.md) — 仓库根部安全概览。
+- [威胁模型与安全基线](/reference/threat-model) — 本文档。
+- [部署后验收](/deploy/verification) — 可勾选的部署核对项。
+- [密钥生命周期与轮换](/deploy/runtime-secrets#多密钥与轮换) — ENCRYPTION_KEY 管理。
+- [Cloudflare Access 文档](https://developers.cloudflare.com/access/) — 外部身份提供商配置。
+- [GitHub OAuth 指南](/deploy/github-oauth) — OAuth App 创建与配置。
+- [GitHub Security Advisories 报告流程](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability) — 漏洞私密报告入口。
+- [npm audit 文档](https://docs.npmjs.com/cli/audit) — 依赖安全审计工具。
