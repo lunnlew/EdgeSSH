@@ -9,7 +9,8 @@ import type { Env } from '../src/types.ts';
 import {
   AUDIT_ACTIONS, AUDIT_LIMIT, AUDIT_HARD_LIMIT, AUDIT_MAX_PAGE_SIZE, auditRetentionLimit,
   requestAuditSource, normalizeAuditSource, recordAudit, listAudit, queryAudit, auditRoute,
-  parseAuditFilters, parseAuditPagination,
+  parseAuditFilters, parseAuditPagination, auditSessionCreateMode, shouldAuditSessionCreate,
+  resetAuditSamplingForTests,
 } from '../src/accounts/audit.ts';
 import { auditCsv, csvCell, AUDIT_CSV_HEADER } from '../src/accounts/audit-csv.ts';
 import { createCliToken } from '../src/accounts/cli-tokens.ts';
@@ -140,6 +141,32 @@ test('AUDIT_LIMIT 解析仅接受 50–1000 的整数，缺省或非法值回退
   for (const invalid of ['49', '1001', '07.5', 'abc', '-1', '']) {
     assert.equal(auditRetentionLimit({ AUDIT_LIMIT: invalid }), 200, invalid);
   }
+});
+
+test('AUDIT_SESSION_CREATE 解析：缺省 on、off 关闭、N 采样、非法回退 on', () => {
+  assert.deepEqual(auditSessionCreateMode({}), { on: true });
+  assert.deepEqual(auditSessionCreateMode({ AUDIT_SESSION_CREATE: 'on' }), { on: true });
+  assert.deepEqual(auditSessionCreateMode({ AUDIT_SESSION_CREATE: '1' }), { on: true });
+  assert.deepEqual(auditSessionCreateMode({ AUDIT_SESSION_CREATE: 'off' }), { on: false });
+  assert.deepEqual(auditSessionCreateMode({ AUDIT_SESSION_CREATE: '5' }), { on: true, sampleEvery: 5 });
+  assert.deepEqual(auditSessionCreateMode({ AUDIT_SESSION_CREATE: ' 10 ' }), { on: true, sampleEvery: 10 });
+  for (const invalid of ['0', '-3', 'abc', 'sometimes', '10.5', '']) {
+    assert.deepEqual(auditSessionCreateMode({ AUDIT_SESSION_CREATE: invalid }), { on: true }, invalid);
+  }
+});
+
+test('AUDIT_SESSION_CREATE 采样：off 从不记录，N 时每 N 次记录 1 次', () => {
+  // 采样计数为模块内共享状态，先重置。
+  resetAuditSamplingForTests();
+  assert.equal(shouldAuditSessionCreate({}), true);
+  assert.equal(shouldAuditSessionCreate({ AUDIT_SESSION_CREATE: 'off' }), false);
+  assert.equal(shouldAuditSessionCreate({ AUDIT_SESSION_CREATE: '1' }), true);
+  assert.equal(shouldAuditSessionCreate({ AUDIT_SESSION_CREATE: 'on' }), true);
+
+  resetAuditSamplingForTests();
+  const sampled: boolean[] = [];
+  for (let i = 0; i < 10; i++) sampled.push(shouldAuditSessionCreate({ AUDIT_SESSION_CREATE: '5' }));
+  assert.deepEqual(sampled, [true, false, false, false, false, true, false, false, false, false]);
 });
 
 test('审计来源归类：Web Cookie、CLI 令牌名称、Cloudflare Access 与旧记录空值', () => {

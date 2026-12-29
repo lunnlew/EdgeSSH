@@ -107,12 +107,28 @@ CLI SSH Agent 认证（`--agent`）只把本机 agent 中的公钥 blob 与签�
 
 PWA 离线外壳的信任边界与在线页面不同：Service Worker（`frontend/public/sw.js`、`pwa-sw-policy.js`）只处理同源 GET 静态请求，缓存没有 Cookie / 凭据的回退外壳与内容哈希静态资源；它从不拦截或缓存 `/api/*`、`/auth/*`、`/cli-auth`、`/_forward/*` 与 SSH/SFTP/进程 WebSocket，也不缓存带 `Authorization`、`Range`、`Set-Cookie` 的请求。Service Worker 与策略模块自身不进入缓存，更新由浏览器校验脚本内容；manifest 与图标是公开静态文件，离线提示横幅与安装提示不携带任何服务端数据。缓存位于浏览器 Cache Storage，可在清除站点数据或卸载 PWA 时移除，不增加 Worker / D1 / Durable Object 的存储或定时任务。
 
+## 请求限流存储
+
+受保护入口（会话票据 `/api/session`、CLI 授权兑换、WebSocket 升级、安全验证等）在鉴权/解密/Durable Object 调用之前按 IP 与账号双维度固定窗口限流；只有 `CF-Connecting-IP` 被视为可信来源 IP（Worker 不会回退信任 `X-Forwarded-For` 或其它请求头）。判定超限返回 `429 + Retry-After`，不执行后续昂贵操作。
+
+- **混合计数（内存 + D1）**：每个 isolate 在内存中为每个 key/窗口维护一个桶 `{ shared, local }`——`shared` 是最近一次观察到的 D1 共享计数（窗口内只作单调下界），`local` 是本 isolate 已放行但尚未聚合写入 D1 的精确增量。判定使用 `shared + local`，因此单 isolate 内计数精确、阈值行为与旧实现一致。
+- **写放大收敛**：旧实现每个受保护请求执行一次原子 UPSERT（写放大 1/请求，Free 计划 D1 写配额约 10 万/日很快被单账号高频使用耗尽）。现在每个 key/窗口首次访问做一次 `SELECT`（廉价读配额，Free 约 500 万/日），之后每累计 `F = 8` 次请求才做一次增量 UPSERT（`count = count + delta`，窗口变化时重置为 delta）。实际写放大 ≈ 1/F，100 次请求约 12 次 D1 写而非 100 次。
+- **最坏超额上界**：跨 isolate 共享同一 D1 时，各 isolate 尚未 flush 的增量最多 `F - 1`，因此最坏超额 ≤ (并发 isolate 数) × (F - 1)。即限流仍是"宽松上界"而非全局精确计数；如需更紧，可下调 `RATE_LIMIT_FLUSH_EVERY`（测试可注入，1 时退化为每请求写）。
+- **fail-open**：D1 读或写异常时记录结构化错误日志（`rate-limit.check_failed`，`errorCode: fail_open`）并放行当前请求，带外限流不阻断认证/解密/Durable Object 调用。init 读失败时不保留内存桶（下次请求重试），flush 失败时丢弃未落盘增量，故障期间不累积不可持久化的状态。
+- **内存有界**：每个 isolate 内存桶上限 `RATE_LIMIT_MAX_BUCKETS = 4096`，超过时先驱逐已过期窗口的桶，仍满则驱逐最旧，避免无界增长与内存泄漏；`expires_at` 由 SQL 与内存窗口共同推进。
+- **安全决策不依赖未完成写入**：可选 `ctx.waitUntil` 异步 flush 不改变判定——放行/拒绝只依据已确认的 `shared + local`，未完成的异步写不影响本次决策。
+
 ## 审计日志
 
 管理员安全面板（「安全与审计 → 敏感操作审计」）按需读取当前账号的审计记录；后端只在登录/退出、会话创建、主机与密钥链增删改、凭据/私钥读取、OAuth 令牌创建与撤销、二次验证启停以及 CLI 登录等敏感操作成功后写入一条 `audit_log`。
 
 - **来源标识**：迁移 `0015_audit_source.sql` 为 `audit_log` 增加可空 `source` 列。GitHub 模式下浏览器 Cookie 会话记为 `web`，CLI bearer 令牌记为 `cli:<令牌名称>`；Cloudflare Access 模式记为 `access`（该模式下无法区分网页与经 Access 的 CLI）；CLI 授权码兑换登录记为 `cli`。旧记录或无法判定时为 `NULL`。来源只保存上述类别标签，不保存 Cookie、令牌明文/摘要或 IP；`recordAudit` 写入前会去除控制字符并截断至 128 字符。
 - **保留窗口可配置**：每账号默认保留最近 200 条，可通过部署环境变量 / GitHub Actions Variable `AUDIT_LIMIT` 配置为 50–1000 的整数（缺省或非法值回退 200）。为避免 T-13 的写放大回退，应用层写入仍只执行单条 `INSERT`：迁移 0015 新增 `audit_retention` 表并把 `audit_log_trim` 触发器阈值改为读取该表（未同步前以硬上限 1000 兜底）；仅在列出或导出审计（低频读路径）时同步一次保留上限并顺带裁剪当前超出部分，此后新插入由触发器在超过同步上限时条件裁剪。因此任何账号在数据库中最多保留 1000 条，首次读取后按 `AUDIT_LIMIT` 自动维持窗口，写入路径不附加 `DELETE` 子查询。
+- **`session.create` 可配置/采样**：会话创建通常是最高频的敏感审计动作，可通过部署环境变量 / GitHub Actions Variable `AUDIT_SESSION_CREATE` 控制，缺省 `on` 保持逐条记录：
+  - `on`（或 `1`，或未设置/非法值）：每个会话创建记录一条 `session.create` 审计（现有行为）。
+  - `off`：完全不记录 `session.create`。仅关闭该动作，登录/退出、令牌创建与撤销、主机与密钥链增删改、凭据/私钥读取、会话吊销、二次验证启停等其它安全敏感动作仍逐条记录。
+  - 整数 `N ≥ 2`：每 `N` 次会话创建记录 1 条（模块内按账号聚合的循环计数器，`1` 等价于 `on`），用于高频使用场景下按 `1/N` 收敛 D1 审计写放大。
+  - 该配置只影响 `session.create`，不改变 `recordAudit` 的单条 `INSERT` 语义；其余动作与保留窗口裁剪不受影响。
 - **查询参数**（`GET /api/audit`，默认行为向后兼容，仍返回最近记录与 `limit` 保留窗口字段）：
   - `action`：按动作过滤，可重复（`action=host.create&action=host.delete`）或逗号分隔；值必须在动作白名单内，非法值返回 400。
   - `from` / `to`：时间范围，**闭区间**（`from <= createdAt <= to`）。支持带时区的 ISO 8601 时间戳（如 `2026-01-01T00:00:00.000Z`）或 Unix 秒（如 `1767225600`）；格式非法或 `from > to` 返回 400。

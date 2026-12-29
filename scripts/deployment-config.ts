@@ -21,6 +21,8 @@ export interface DeploymentSettings {
   adminEmail?: string;
   identityProviderIds: string[];
   auditLimit?: string;
+  /** session.create 审计采样：on / off / N（每 N 条记录 1 条）；缺省 on。 */
+  auditSessionCreate?: string;
   secrets: Partial<RuntimeSecrets>;
 }
 
@@ -92,6 +94,11 @@ export function readDeploymentSettings(
   if (auditLimit && (!/^\d+$/.test(auditLimit) || Number(auditLimit) < 50 || Number(auditLimit) > 1000)) {
     throw new Error('AUDIT_LIMIT 必须是 50 到 1000 之间的整数。');
   }
+  const auditSessionCreate = env.AUDIT_SESSION_CREATE?.trim().toLowerCase() || undefined;
+  if (auditSessionCreate && !['on', 'off'].includes(auditSessionCreate)
+    && !(/^\d+$/.test(auditSessionCreate) && Number(auditSessionCreate) >= 1)) {
+    throw new Error('AUDIT_SESSION_CREATE 只能是 on、off 或 ≥1 的采样整数（N 表示每 N 条记录 1 条，1 等价于 on）。');
+  }
   const githubClientId = authProvider === 'github' ? env.GH_CLIENT_ID!.trim() : undefined;
   const githubAdmin = authProvider === 'github' ? env.GH_ADMIN?.trim().toLowerCase() || undefined : undefined;
   if (githubAdmin && !/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(githubAdmin)) {
@@ -135,7 +142,7 @@ export function readDeploymentSettings(
     accountId, apiToken: env.CLOUDFLARE_API_TOKEN!.trim(), workerName,
     databaseName, databaseId, customDomain, previewDomain, deployPreview, observabilityEnabled,
     authProvider, githubClientId, githubAdmin, githubAdminId,
-    adminEmail, identityProviderIds, auditLimit, secrets,
+    adminEmail, identityProviderIds, auditLimit, auditSessionCreate, secrets,
   };
 }
 
@@ -173,6 +180,7 @@ export function createDeploymentConfig(
       AUTH_PROVIDER: settings.authProvider,
       CLOUDFLARE_ACCOUNT_ID: settings.accountId,
       ...(settings.auditLimit ? { AUDIT_LIMIT: settings.auditLimit } : {}),
+      ...(settings.auditSessionCreate ? { AUDIT_SESSION_CREATE: settings.auditSessionCreate } : {}),
       ...(runtime ? { APP_ORIGIN: `https://${runtime.hostname}` } : {}),
       ...(runtime?.previewOrigin ? { PREVIEW_ORIGIN: runtime.previewOrigin } : {}),
       ...(settings.authProvider === 'github' ? {

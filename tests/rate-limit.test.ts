@@ -28,6 +28,7 @@ const bundle = await build({
 const {
   RATE_LIMIT_RULES, nextFixedWindow, windowStartFor, retryAfterSeconds, rateLimitKey, rateLimitDecision,
   consumeRateLimit, enforceRateLimits, guardRateLimit, authRateLimitRule, protectedRateLimit,
+  createRateLimitState, resetRateLimitForTests, setFlushEveryForTests, RATE_LIMIT_FLUSH_EVERY,
   createCliToken, worker,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
@@ -140,6 +141,7 @@ test('限流 key 包含规则与维度，入口策略映射到对应规则', () 
 test('D1 固定窗口累计、跨窗口重置、按维度隔离并清理过期行', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
   const rule = { name: 'unit', limit: 2, windowMs: 60_000 };
+  // 前两次在内存本地计数，尚未达到 flush 阈值（默认 8），不写 D1。
   assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base)).allowed, true);
   assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base + 1000)).allowed, true);
   const denied = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base + 2000);
@@ -148,16 +150,123 @@ test('D1 固定窗口累计、跨窗口重置、按维度隔离并清理过期�
   // 不同 IP、不同维度使用独立 key，互不影响。
   assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.2', base + 2000)).allowed, true);
   assert.equal((await consumeRateLimit(f.env, rule, 'account', '203.0.113.1', base + 2000)).allowed, true);
-  // 跨窗口后计数重置为 1，过期时间推进到新窗口末尾。
+  // 未达 flush 阈值前 D1 不落盘：跨窗口后计数重置为 1，行尚不存在。
   const nextWindow = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.1', base + 60_000);
   assert.deepEqual({ allowed: nextWindow.allowed, count: nextWindow.count, windowStart: nextWindow.windowStart },
     { allowed: true, count: 1, windowStart: base + 60_000 });
   const row = f.sqlite.prepare('SELECT window_start, count, expires_at FROM rate_limits WHERE key = ?')
     .get('unit:ip:203.0.113.1') as any;
-  assert.deepEqual({ ...row }, { window_start: base + 60_000, count: 1, expires_at: base + 120_000 });
-  // 低频清理删除已过期窗口的行，只保留刚刷新的 key。
+  assert.equal(row, undefined);
   const remaining = f.sqlite.prepare("SELECT key FROM rate_limits WHERE key LIKE 'unit:%' ORDER BY key").all() as any[];
-  assert.deepEqual(remaining.map((item) => item.key), ['unit:ip:203.0.113.1']);
+  assert.deepEqual(remaining.map((item) => item.key), []);
+});
+
+test('本地计数达到阈值时把增量聚合写入 D1，且写次数远低于请求次数', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  setFlushEveryForTests(4);
+  context.after(() => setFlushEveryForTests(RATE_LIMIT_FLUSH_EVERY));
+  resetRateLimitForTests();
+  context.after(() => resetRateLimitForTests());
+  const rule = { name: 'flush', limit: 100, windowMs: 60_000 };
+  // 前 3 次只本地计数，D1 无行；第 4 次触发 flush，D1 写入 count=4。
+  for (let i = 1; i <= 3; i++) {
+    assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.5', base + i * 1000)).allowed, true);
+    assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM rate_limits WHERE key = ?').get('flush:ip:203.0.113.5').n, 0, `no row before ${i}`);
+  }
+  assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.5', base + 4000)).allowed, true);
+  let row = f.sqlite.prepare('SELECT count FROM rate_limits WHERE key = ?').get('flush:ip:203.0.113.5') as any;
+  assert.equal(row.count, 4);
+  // 再 4 次（第 5–8 次）后再次 flush，D1 累加为 8。
+  for (let i = 5; i <= 7; i++) {
+    assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.5', base + i * 1000)).allowed, true);
+  }
+  assert.equal((await consumeRateLimit(f.env, rule, 'ip', '203.0.113.5', base + 8000)).allowed, true);
+  row = f.sqlite.prepare('SELECT count FROM rate_limits WHERE key = ?').get('flush:ip:203.0.113.5') as any;
+  assert.equal(row.count, 8);
+  // 写次数统计：100 次请求（单 key）只产生 ~100/F 次 flush，D1 仅 1 行。
+  setFlushEveryForTests(RATE_LIMIT_FLUSH_EVERY);
+  resetRateLimitForTests();
+  f.sqlite.exec('DELETE FROM rate_limits');
+  const rule2 = { name: 'count', limit: 1000, windowMs: 60_000 };
+  const writeLog: string[] = [];
+  const originalPrepare = f.prepare;
+  const preparedWrites: string[] = [];
+  f.env.DB = { prepare(sql: string) {
+    if (/INSERT INTO rate_limits/.test(sql)) preparedWrites.push(sql);
+    return originalPrepare(sql);
+  } } as any;
+  for (let i = 0; i < 100; i++) {
+    await consumeRateLimit(f.env, rule2, 'ip', '203.0.113.6', base + i);
+  }
+  // 100 次请求、flushEvery=8 → 12 次 flush（第 8、16…96 次），加上首次窗口初始化读（无写）。
+  const flushWrites = preparedWrites.filter((sql) => sql.includes('INSERT INTO rate_limits'));
+  assert.ok(flushWrites.length <= 13, `flush writes ${flushWrites.length} <= 13`);
+  const totalRows = f.sqlite.prepare('SELECT COUNT(*) AS n FROM rate_limits WHERE key = ?').get('count:ip:203.0.113.6').n;
+  assert.equal(totalRows, 1);
+});
+
+test('内存 + D1 混合：单 isolate 正常限流并在阈值处收敛共享计数', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  setFlushEveryForTests(5);
+  context.after(() => setFlushEveryForTests(RATE_LIMIT_FLUSH_EVERY));
+  resetRateLimitForTests();
+  context.after(() => resetRateLimitForTests());
+  const rule = { name: 'mixed', limit: 10, windowMs: 60_000 };
+  const state = createRateLimitState();
+  for (let i = 1; i <= 10; i++) {
+    const d = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.7', base + i * 100, state);
+    assert.equal(d.allowed, true, `request ${i}`);
+  }
+  const denied = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.7', base + 11 * 100, state);
+  assert.deepEqual({ allowed: denied.allowed, count: denied.count, retryAfter: denied.retryAfter },
+    { allowed: false, count: 11, retryAfter: 59 });
+});
+
+test('模拟两个 isolate 共享同一 D1：最坏超额受未 flush 增量限制', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  setFlushEveryForTests(8);
+  context.after(() => setFlushEveryForTests(RATE_LIMIT_FLUSH_EVERY));
+  const rule = { name: 'iso', limit: 10, windowMs: 60_000 };
+  const isolateA = createRateLimitState();
+  const isolateB = createRateLimitState();
+  // 最坏情形：两个 isolate 都在任何 flush 前初始化（各自读到 shared=0）。
+  const firstA = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.8', base + 100, isolateA);
+  const firstB = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.8', base + 100, isolateB);
+  assert.equal(firstA.allowed, true);
+  assert.equal(firstB.allowed, true);
+  // 交替推进 A 与 B，让双方在共享计数尚未反映对方提交时各自放行。
+  let aAllowed = 0;
+  let bAllowed = 0;
+  for (let i = 2; i <= 20; i++) {
+    const da = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.8', base + i * 100, isolateA);
+    if (da.allowed) aAllowed++; else break;
+    const db = await consumeRateLimit(f.env, rule, 'ip', '203.0.113.8', base + i * 100, isolateB);
+    if (db.allowed) bAllowed++; else break;
+  }
+  // 各自放行数不超过 limit；合计可短暂超过 limit，但最坏超额有界：≤ N×(F-1)。
+  assert.ok(aAllowed <= 10);
+  assert.ok(bAllowed <= 10);
+  const total = aAllowed + bAllowed + 2; // + 首次请求各 1
+  assert.ok(total <= 10 + 2 * (8 - 1), `total ${total} ≤ limit + N×(F-1)`);
+});
+
+test('flushEvery=1 时退化为每请求写（旧语义），100 次请求写入 100 次', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  setFlushEveryForTests(1);
+  context.after(() => setFlushEveryForTests(RATE_LIMIT_FLUSH_EVERY));
+  resetRateLimitForTests();
+  context.after(() => resetRateLimitForTests());
+  const rule = { name: 'one', limit: 1000, windowMs: 60_000 };
+  let flushWrites = 0;
+  const originalPrepare = f.prepare;
+  f.env.DB = { prepare(sql: string) {
+    if (/ON CONFLICT\(key\)/.test(sql)) flushWrites++;
+    return originalPrepare(sql);
+  } } as any;
+  for (let i = 0; i < 100; i++) {
+    await consumeRateLimit(f.env, rule, 'ip', '203.0.113.9', base + i);
+  }
+  assert.equal(flushWrites, 100);
 });
 
 test('D1 抛错或返回异常行时限流器 fail-open 并记录错误', async (context) => {
@@ -171,7 +280,8 @@ test('D1 抛错或返回异常行时限流器 fail-open 并记录错误', async 
   assert.equal(await guardRateLimit(throwing, checks, { now: base }), null);
   const empty = { DB: { prepare() { return { bind() { return this; }, async first() { return null; } }; } } } as any;
   assert.deepEqual(await enforceRateLimits(empty, checks, base), { allowed: true, retryAfter: 0 });
-  assert.ok(errors.length >= 3);
+  // throwing 的两次 enforce 各记录一次；empty 视为新窗口不再报错，仅记录 storage 失败。
+  assert.ok(errors.length >= 2);
   assert.match(String(errors[0][0]), /rate-limit/);
 });
 
