@@ -15,6 +15,10 @@ export const AUDIT_ACTIONS = [
   'session.create',
   'security.otp.enable',
   'security.otp.disable',
+  'security.passkey.add',
+  'security.passkey.remove',
+  'security.recovery.generate',
+  'security.recovery.use',
   'cli_token.create',
   'cli_token.revoke',
 ] as const;

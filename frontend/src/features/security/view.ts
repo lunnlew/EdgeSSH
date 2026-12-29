@@ -1,7 +1,7 @@
 export function securityDialogTemplate(): string {
   return `
       <div class="dialog-heading"><div><p class="home-eyebrow">SECURITY &amp; AUDIT</p><h2 id="security-dialog-title">安全与审计</h2></div><button type="button" class="home-button" id="close-security-dialog" aria-label="关闭">×</button></div>
-      <p class="dialog-intro">可选启用 TOTP 二次验证，保护查看凭据、导出私钥、删除主机或密钥等敏感操作；下方同时展示账号最近的敏感操作记录。</p>
+      <p class="dialog-intro">可选启用 TOTP 二次验证与 Passkey（WebAuthn），保护登录及查看凭据、导出私钥、删除主机或密钥等敏感操作；Passkey 或 TOTP 不可时可用一次性恢复码；下方同时展示账号最近的敏感操作记录。</p>
       <section class="security-section" aria-labelledby="security-otp-title">
         <div class="security-section-head"><h3 id="security-otp-title">TOTP 二次验证</h3></div>
         <p id="security-otp-status" class="security-status" role="status">正在读取二次验证状态…</p>
@@ -25,6 +25,28 @@ export function securityDialogTemplate(): string {
           <div class="security-actions"><button type="button" class="home-button" id="security-otp-disable-button">关闭二次验证</button></div>
         </div>
         <p class="credential-help">验证码连续错误 5 次将锁定 5 分钟。TOTP 密钥由 Worker 加密后保存在 D1；验证状态仅缓存在当前页面内存中，不会增加定时任务或日志写入。</p>
+      </section>
+      <section class="security-section" aria-labelledby="security-passkey-title">
+        <div class="security-section-head"><h3 id="security-passkey-title">Passkey（WebAuthn）</h3></div>
+        <p id="security-passkey-status" class="security-status" role="status">正在读取 Passkey 状态…</p>
+        <p id="security-passkey-message" class="backup-status" role="status" hidden></p>
+        <p class="credential-help">注册 Passkey 后，登录时需再通过 Passkey、TOTP 或恢复码验证；敏感操作也可用 Passkey 完成二次验证。私钥只保存在你的设备上，服务器仅保存公钥与签名计数器。</p>
+        <div class="host-form-grid">
+          <label class="wide">Passkey 名称<input id="security-passkey-name" maxlength="80" autocomplete="off" placeholder="例如：MacBook Touch ID"></label>
+        </div>
+        <div class="security-actions"><button type="button" class="home-button primary" id="security-passkey-register-button">注册 Passkey</button></div>
+        <div id="security-passkey-list" class="cli-token-list security-passkey-list" role="list"></div>
+      </section>
+      <section class="security-section" aria-labelledby="security-recovery-title">
+        <div class="security-section-head"><h3 id="security-recovery-title">恢复码</h3></div>
+        <p id="security-recovery-status" class="security-status" role="status">正在读取恢复码状态…</p>
+        <p id="security-recovery-message" class="backup-status" role="status" hidden></p>
+        <p class="credential-help">Passkey 或 TOTP 不可用时，可使用一次性恢复码登录或完成二次验证；每个恢复码只能使用一次。生成恢复码需要先通过二次验证，新码会作废旧码，明文只显示一次。</p>
+        <div class="security-actions"><button type="button" class="home-button" id="security-recovery-generate-button">生成恢复码</button></div>
+        <div id="security-recovery-codes-wrap" hidden>
+          <div id="security-recovery-codes" class="security-recovery-codes" role="list" aria-label="一次性恢复码"></div>
+          <div class="security-actions"><button type="button" class="home-button" id="security-recovery-copy">复制</button><button type="button" class="home-button" id="security-recovery-download">下载</button></div>
+        </div>
       </section>
       <section class="security-section" aria-labelledby="session-revoke-title">
         <div class="security-section-head"><h3 id="session-revoke-title" data-i18n-zh="当前会话" data-i18n-en="Current session">当前会话</h3></div>

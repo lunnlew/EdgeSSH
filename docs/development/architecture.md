@@ -116,7 +116,7 @@ SSHSession（src/backend/session.ts）
 - `view.ts`、`elements.ts`：工作台视图模板字符串与元素索引；模板在入口装配阶段挂载到 `#app` 后再收集元素。
 - `connection-types.ts`、`ui-state.ts`、`ws-reconnect.ts`：连接状态类型、面板控件状态解析与 WebSocket 重连管理。
 - `features/keychain/select.ts`：密钥下拉填充的轻量共享工具，避免连接表单与主机编辑静态引入密钥链页面模块。
-- `shared/i18n.ts`：中英文文案表、消息翻译与服务端事件文本；`shared/auth-prompt.ts`、`shared/step-up.ts` 承载跨页面认证/二次验证对话框，`shared/cloud-api.ts` 是 Worker API 客户端。
+- `shared/i18n.ts`：中英文文案表、消息翻译与服务端事件文本；`shared/auth-prompt.ts`、`shared/step-up.ts`、`shared/webauthn.ts`、`shared/login-mfa.ts` 承载跨页面认证、Passkey 与二次验证对话框，`shared/cloud-api.ts` 是 Worker API 客户端。
 
 首页拆为 `features/home/home-page.ts`（视图模板与配色定义在 `features/home/view.ts`，配色选择器在 `features/home/palette-picker.ts`，地球视图在 `features/home/globe.ts`）与 `app/shell.ts`：`HomePage` 只同步组合首页模板与首屏控制器，主机编辑、备份恢复和安全中心对话框都在首次打开时再动态加载模板与控制器，主机编辑器由 `features/hosts/editor-loader.ts` 延迟挂载；`AppShell` 负责挂载内嵌页面、切换首页/管理页/工作台可见性、顶部按钮与登录失效清理。主机列表渲染、命令面板、离线提醒、主机编辑表单与模板、状态探测队列、SSH 配置解析、连接测试、加密备份/恢复与图标分别位于 `features/hosts/list.ts`、`command-palette.ts`、`alerts.ts`、`status-alerts.ts`、`editor.ts`、`editor-loader.ts`、`view.ts`、`status.ts`、`ssh-config.ts`、`connection-test.ts`、`backup/dialog.ts`、`backup/view.ts`、`backup/client.ts`、`backup/crypto.ts`、`os-icons.ts` 与按需加载的发行版图标数据 `os-icon-data.ts`（仅在主机已有系统信息时动态加载并补全列表图标，避免首页首屏携带 `simple-icons` 路径数据），共享 SVG 图标在 `shared/icons.ts`。`HostStatusController` 管理探测队列与 TTL，`HostListView` 负责行 DOM 与筛选，`HostAlertsController` 管理浏览器偏好和系统通知，`PalettePicker` 管理首页配色菜单，`HomeCommandMenu` 组装主机与快捷操作项。主机编辑对话框由 `editor.ts` 负责打开/保存/测试编排，SSH 配置导入在 `editor-ssh-import.ts`，Mesh 入网向导在 `editor-mesh.ts`，跳板机链表单与嵌套输入构建在 `editor-jump.ts`，共享 DOM 访问在 `editor-dom.ts`。
 

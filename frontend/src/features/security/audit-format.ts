@@ -15,6 +15,10 @@ export const AUDIT_ACTIONS = [
   'session.create',
   'security.otp.enable',
   'security.otp.disable',
+  'security.passkey.add',
+  'security.passkey.remove',
+  'security.recovery.generate',
+  'security.recovery.use',
   'cli_token.create',
   'cli_token.revoke',
 ] as const;
@@ -35,6 +39,10 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'session.create': '建立会话',
   'security.otp.enable': '启用二次验证',
   'security.otp.disable': '关闭二次验证',
+  'security.passkey.add': '注册 Passkey',
+  'security.passkey.remove': '移除 Passkey',
+  'security.recovery.generate': '生成恢复码',
+  'security.recovery.use': '使用恢复码',
   'cli_token.create': '创建 CLI 令牌',
   'cli_token.revoke': '撤销 CLI 令牌',
 };

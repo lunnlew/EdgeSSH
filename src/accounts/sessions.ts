@@ -1,5 +1,10 @@
 import type { Env } from '../types.ts';
 
+/** GitHub 浏览器会话 Cookie 名（HttpOnly/Secure/SameSite=Lax）。 */
+export const GITHUB_SESSION_COOKIE = '__Host-edgessh-session';
+/** 登录二次验证（Passkey/TOTP/恢复码）待完成状态 Cookie 名，短时有效。 */
+export const GITHUB_LOGIN_MFA_COOKIE = '__Host-edgessh-login';
+
 /** 浏览器会话 JWT 的 jti 使用 crypto.randomUUID()，限制字符集防止异常值写入 D1。 */
 export const SESSION_JTI_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 

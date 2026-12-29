@@ -228,7 +228,12 @@ async function initialize(): Promise<void> {
     confirmLeaveFiles: () => runtime?.confirmLeave() ?? true,
     leaveWorkspace,
   });
+  const loginMfa = new URLSearchParams(location.search).get('login') === 'mfa';
   await navigation.boot();
+  if (loginMfa) {
+    const { showLoginMfa } = await import('./shared/login-mfa');
+    await showLoginMfa();
+  }
 }
 
 void initialize().catch((error) => {

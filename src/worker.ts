@@ -184,7 +184,7 @@ export default {
       }
       if (url.pathname.startsWith('/api/security/')) {
         // 二次验证兑换只要求有效令牌；其余安全设置只能由 manage 令牌或浏览器会话修改。
-        if (url.pathname !== '/api/security/step-up') assertCliTokenAction(cliToken, 'manage');
+        if (url.pathname !== '/api/security/step-up' && url.pathname !== '/api/security/step-up/passkey/options') assertCliTokenAction(cliToken, 'manage');
         return corsResponse(await securityRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken)));
       }
       if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export') {

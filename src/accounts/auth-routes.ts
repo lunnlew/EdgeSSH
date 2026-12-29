@@ -1,15 +1,18 @@
 import type { Env } from '../types.ts';
 import { authProvider } from './auth-provider.ts';
-import { githubAccountForRequest, githubCallback, githubLogin, clearGithubCookies, cliAuthPage, cliTokenExchange } from './github-auth.ts';
+import {
+  githubAccountForRequest, githubCallback, githubLogin, githubLoginMfaOptions, githubLoginMfaVerify,
+  clearGithubCookies, cliAuthPage, cliTokenExchange,
+} from './github-auth.ts';
 import { APIError, json } from './http.ts';
 import { currentAccount } from './auth.ts';
 import { revokeWorkspaceSessions, workspaceState } from './workspace.ts';
-import { revokeBrowserSession } from './sessions.ts';
+import { GITHUB_LOGIN_MFA_COOKIE, revokeBrowserSession } from './sessions.ts';
 import { recordAudit, requestAuditSource } from './audit.ts';
 
 export async function authRoute(request: Request, env: Env): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!['/auth/login', '/auth/callback', '/api/auth/logout', '/api/auth/session', '/api/cli-token', '/cli-auth'].includes(path)) return null;
+  if (!['/auth/login', '/auth/callback', '/api/auth/logout', '/api/auth/session', '/api/cli-token', '/cli-auth', '/api/auth/login/options', '/api/auth/login/verify'].includes(path)) return null;
   const provider = authProvider(env);
   if (path === '/api/auth/logout') {
     if (request.method !== 'POST') return json({ error: '请使用 POST 退出登录。' }, 405);
@@ -18,7 +21,11 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
     const workspace = await workspaceState(env);
     await revokeWorkspaceSessions(env, workspace);
     await recordAudit(env, workspace.accountId, 'auth.logout', 'auth', provider, requestAuditSource(env, account.cliToken));
-    return clearGithubCookies(json({ redirect: provider === 'cloudflare' ? '/cdn-cgi/access/logout' : '/' }));
+    const response = clearGithubCookies(json({ redirect: provider === 'cloudflare' ? '/cdn-cgi/access/logout' : '/' }));
+    if (request.headers.get('Cookie')?.includes(`${GITHUB_LOGIN_MFA_COOKIE}=`)) {
+      response.headers.append('Set-Cookie', `${GITHUB_LOGIN_MFA_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`);
+    }
+    return response;
   }
   if (path === '/api/auth/session') {
     if (request.method !== 'DELETE') return json({ error: 'Method not allowed' }, 405);
@@ -41,6 +48,13 @@ export async function authRoute(request: Request, env: Env): Promise<Response | 
     // 只能用一次性授权码与 PKCE verifier 兑换 CLI 令牌；令牌创建与撤销由浏览器管理界面负责。
     if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
     return await cliTokenExchange(request, env);
+  }
+  if (path === '/api/auth/login/options' || path === '/api/auth/login/verify') {
+    if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+    if (provider !== 'github') return json({ error: '当前未启用 GitHub 登录。' }, 404);
+    return path === '/api/auth/login/options'
+      ? await githubLoginMfaOptions(request, env)
+      : await githubLoginMfaVerify(request, env);
   }
   if (request.method !== 'GET') return json({ error: 'Method not allowed' }, 405);
   if (provider === 'github') {
