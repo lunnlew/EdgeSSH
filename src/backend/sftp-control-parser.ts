@@ -13,6 +13,16 @@ export interface UploadStartFields {
   options: UploadResumeOptions;
 }
 
+export interface SearchRequestFields {
+  path: string;
+  query: string;
+}
+
+export interface SymlinkRequestFields {
+  linkPath: string;
+  target: string;
+}
+
 export function parseSftpRequestId(value: unknown): string;
 export function parseSftpRequestId(value: unknown, required: true): string;
 export function parseSftpRequestId(value: unknown, required: false): string | undefined;
@@ -74,4 +84,14 @@ export function parseUploadStart(value: Record<string, unknown>): UploadStartFie
 export function parsePermissionMode(value: unknown): number {
   if (typeof value !== 'number') throw new Error('Invalid permission mode');
   return value;
+}
+
+export function parseSearchRequest(value: Record<string, unknown>): SearchRequestFields {
+  const path = parseSftpPath(value.path);
+  if (typeof value.query !== 'string') throw new Error('Invalid search query');
+  return { path, query: value.query };
+}
+
+export function parseSymlinkRequest(value: Record<string, unknown>): SymlinkRequestFields {
+  return { linkPath: parseSftpPath(value.linkPath), target: parseSftpPath(value.target) };
 }

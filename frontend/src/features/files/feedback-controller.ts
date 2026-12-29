@@ -105,7 +105,7 @@ export class FileFeedbackController {
     this.updateControls();
   }
 
-  showProgress(operation: 'upload' | 'download', name: string, percent: number): void {
+  showProgress(operation: 'upload' | 'download' | 'search', name: string, percent: number): void {
     this.elements.progress.dataset.operation = operation;
     this.elements.progress.dataset.name = name;
     this.elements.progress.hidden = false;
@@ -116,6 +116,12 @@ export class FileFeedbackController {
 
   updateProgressLanguage(): void {
     if (this.elements.progress.hidden) return;
+    if (this.elements.progress.dataset.operation === 'search') {
+      this.elements.progressLabel.textContent = this.elements.progress.dataset.name ?? '';
+      this.elements.progressCancel.disabled = false;
+      this.elements.progressCancel.textContent = this.localize({ zh: '取消', en: 'Cancel' });
+      return;
+    }
     const operation = this.elements.progress.dataset.operation === 'upload' ? 'upload' : 'download';
     const { cancelling, endSent } = this.progressFlags(operation);
     const name = this.elements.progress.dataset.name ?? '';

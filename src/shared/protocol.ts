@@ -99,6 +99,8 @@ export type SftpClientMessage =
   | { type: 'sftp_init' }
   | { type: 'sftp_close' }
   | { type: 'sftp_list'; requestId: string; path: string }
+  | { type: 'sftp_search'; requestId: string; path: string; query: string }
+  | { type: 'sftp_search_cancel'; requestId: string }
   | { type: 'sftp_read_text'; requestId: string; path: string }
   | { type: 'sftp_download_cancel'; requestId: string }
   | { type: 'sftp_upload_end'; requestId: string }
@@ -108,6 +110,8 @@ export type SftpClientMessage =
   | { type: 'sftp_delete' | 'sftp_rmdir' | 'sftp_rmtree' | 'sftp_mkdir' | 'sftp_mkdirp'; requestId: string; path: string }
   | { type: 'sftp_rename'; requestId: string; oldPath: string; newPath: string }
   | { type: 'sftp_chmod'; requestId: string; path: string; mode: number }
+  | { type: 'sftp_readlink'; requestId: string; path: string }
+  | { type: 'sftp_symlink'; requestId: string; linkPath: string; target: string }
   | { type: 'sftp_raw_init' }
   | { type: 'sftp_raw_output_ack'; bytes: number }
   | { type: 'sftp_raw_eof' }
@@ -124,6 +128,19 @@ export interface SftpListEntry {
   gid?: number;
   owner?: string;
   group?: string;
+  /** 符号链接目标（来自 longname 或 READLINK）。 */
+  target?: string;
+}
+
+export interface SftpSearchMatch {
+  /** 相对搜索根目录的路径，用作列表显示名称。 */
+  name: string;
+  /** 完整远端路径，可直接用于打开、下载与管理。 */
+  path: string;
+  type: 'file' | 'directory' | 'symlink' | 'other';
+  size?: number | string;
+  mtime?: number;
+  target?: string;
 }
 
 export type SftpServerMessage =
@@ -131,6 +148,14 @@ export type SftpServerMessage =
   | { type: 'sftp_ready'; version: number; cwd?: string }
   | { type: 'sftp_closed'; message: string }
   | { type: 'sftp_list_result'; requestId: string; path: string; isTruncated: boolean; entries: SftpListEntry[] }
+  | {
+    type: 'sftp_search_progress'; requestId: string; visited: number; matches: number; depth: number;
+    maxDepth: number; maxResults: number; maxDurationMs: number;
+  }
+  | { type: 'sftp_search_result'; requestId: string; path: string; query: string; matches: SftpSearchMatch[]; visited: number; durationMs: number }
+  | { type: 'sftp_search_cancelled'; requestId: string }
+  | { type: 'sftp_readlink_result'; requestId: string; path: string; target: string }
+  | { type: 'sftp_symlink_result'; requestId: string; linkPath: string; target: string; resolvedTarget: string; success: true }
   | { type: 'sftp_read_text_start'; requestId: string; path: string }
   | { type: 'sftp_read_text_result'; requestId: string; path: string; size: number; mtime: number | null }
   | {

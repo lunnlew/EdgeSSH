@@ -92,6 +92,7 @@ const SFTP_OPERATIONS = new Set([
   'list', 'read_text', 'download', 'upload', 'upload_start', 'upload_end', 'upload_cancel',
   'delete', 'rmdir', 'rmtree', 'mkdir', 'mkdirp', 'rename', 'chmod', 'init', 'close',
   'raw', 'raw_init', 'protocol', 'download_cancel',
+  'search', 'search_cancel', 'readlink', 'symlink',
 ]);
 
 export function normalizeSftpOperation(operation: unknown): string {

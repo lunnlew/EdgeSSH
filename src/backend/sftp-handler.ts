@@ -8,10 +8,10 @@ import {
   type SFTPDirEntry,
 } from '../ssh/sftp';
 import { TextFileError } from './text-file';
-import { SFTPConflictError } from './sftp-errors';
+import { SFTPConflictError, SearchCancelledError } from './sftp-errors';
 import { SftpDownloadManager, type DownloadStreamResult } from './sftp-download';
 import { SftpUploadManager, type UploadResumeOptions } from './sftp-upload';
-import { SftpDirectoryOperations } from './sftp-directory-ops';
+import { SftpDirectoryOperations, parseSymlinkTargetFromLongname } from './sftp-directory-ops';
 import {
   MAX_DIRECTORY_ENTRIES,
   MAX_DIRECTORY_RESPONSE_BYTES,
@@ -34,6 +34,7 @@ export class SFTPHandler {
   private readonly downloads: SftpDownloadManager;
   private readonly uploads: SftpUploadManager;
   private readonly directories: SftpDirectoryOperations;
+  private readonly searches = new Map<string, AbortController>();
 
   constructor(channel: SSHChannel, sendChannelData: SendChannelData, sendJSON: SendJSON, sendBinary: SendBinary) {
     this.channel = channel;
@@ -147,6 +148,30 @@ export class SFTPHandler {
     }
   }
 
+  async search(requestId: string, path: string, query: string): Promise<void> {
+    this.searches.get(requestId)?.abort();
+    const controller = new AbortController();
+    this.searches.set(requestId, controller);
+    try {
+      await this.directories.search(requestId, path, query, controller.signal);
+    } catch (error) {
+      if (this.disposed) return;
+      if (error instanceof SearchCancelledError) {
+        if (this.searches.get(requestId) === controller) {
+          this.sendJSON({ type: 'sftp_search_cancelled', requestId });
+        }
+      } else {
+        this.reportError('search', error, requestId);
+      }
+    } finally {
+      if (this.searches.get(requestId) === controller) this.searches.delete(requestId);
+    }
+  }
+
+  cancelSearch(requestId: string): void {
+    this.searches.get(requestId)?.abort();
+  }
+
   download(
     requestId: string,
     path: string,
@@ -220,10 +245,20 @@ export class SFTPHandler {
     return this.directories.chmod(requestId, path, mode);
   }
 
+  readlink(requestId: string, path: string): Promise<void> {
+    return this.directories.readlink(requestId, path);
+  }
+
+  symlink(requestId: string, linkPath: string, target: string): Promise<void> {
+    return this.directories.symlink(requestId, linkPath, target);
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.ready = false;
+    for (const controller of this.searches.values()) controller.abort();
+    this.searches.clear();
     // 连接中断时保留远端半文件与临时文件，供重连后按偏移续传；显式取消/错误才清理。
     this.uploads.dispose();
     this.downloads.dispose();
@@ -290,6 +325,7 @@ export class SFTPHandler {
       gid: attrs.gid,
       owner: identity.owner,
       group: identity.group,
+      ...(kind === 'symlink' ? { target: parseSymlinkTargetFromLongname(entry.longname) } : {}),
     };
   }
 

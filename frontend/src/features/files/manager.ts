@@ -12,7 +12,7 @@ import { FileRequestTracker } from './request-tracker';
 import { FileMessageRouter } from './message-router';
 import { FileConnectionController, type FileConnectionData } from './connection-controller';
 import {
-  normalizePath, joinPath,
+  entryPath, normalizePath,
   type LocalizedText, type SFTPEntry, type JsonRecord,
 } from './model';
 
@@ -90,8 +90,19 @@ export class FileManager {
       elements: this.elements,
       getLanguage: () => this.getLanguage(),
       isReady: () => this.ready,
+      hasTransfer: () => this.hasTransfer(),
+      cwd: () => this.directory.cwd,
+      generation: () => this.connection.generation,
+      createRequest: (operation, path) => this.requests.create(this.connection.generation, operation, path),
+      deletePending: (requestId) => { this.requests.delete(requestId); },
+      pendingOperation: (requestId) => this.requests.get(requestId),
+      send: (message) => this.connection.send(message),
       setStatus: (copy) => this.feedback.setStatus(copy),
       updateStatusText: (copy) => this.feedback.updateStatusText(copy),
+      showError: (message) => this.feedback.showError(message),
+      showProgress: (operation, label, percent) => this.feedback.showProgress(operation, label, percent),
+      hideProgress: () => this.feedback.hideProgress(),
+      updateProgressLanguage: () => this.feedback.updateProgressLanguage(),
       updateControls: () => this.controls.update(),
       activate: (entry) => this.activateEntry(entry),
     });
@@ -132,9 +143,9 @@ export class FileManager {
       hasEditorActivity: () => this.editorSession.hasPendingActivity(),
       selectedEntry: () => this.browser.selectedEntry(),
       selectedEntries: () => this.browser.selectedEntries(),
-      findListedEntry: (path) => this.browser.entries.find((entry) => joinPath(this.directory.cwd, entry.name) === path) ?? null,
+      findListedEntry: (path) => this.browser.entries.find((entry) => entryPath(this.directory.cwd, entry) === path) ?? null,
       updateListedEntry: (path, size, mtime) => {
-        const entry = this.browser.entries.find((item) => joinPath(this.directory.cwd, item.name) === path);
+        const entry = this.browser.entries.find((item) => entryPath(this.directory.cwd, item) === path);
         if (!entry) return;
         entry.size = size;
         if (mtime !== null) entry.mtime = mtime;
@@ -203,6 +214,7 @@ export class FileManager {
       requests: this.requests,
       feedback: this.feedback,
       directory: this.directory,
+      browser: this.browser,
       editorSession: this.editorSession,
       transfer: this.transfer,
       actions: this.actions,
@@ -222,6 +234,7 @@ export class FileManager {
       editHint: (entry) => this.editorSession.editHint(entry),
       hasEditorSession: () => this.editorSession.hasSession(),
       isUploadConfirmationPending: () => this.transfer.isUploadConfirmationPending(),
+      isSearchActive: () => this.browser.searchActive,
       localize: (copy) => this.feedback.localize(copy),
       showError: (message) => this.feedback.showError(message),
       navigate: (path) => this.directory.navigate(path),
@@ -234,8 +247,14 @@ export class FileManager {
       uploadFolder: (files) => { void this.transfer.uploadFolder(files); },
       downloadSelected: () => this.transfer.downloadSelected(),
       editSelected: () => this.editorSession.editSelected(),
-      cancelTransfer: () => this.transfer.cancelTransfer(),
+      cancelTransfer: () => {
+        if (this.browser.searchActive) this.browser.cancelRemoteSearch();
+        else this.transfer.cancelTransfer();
+      },
       createDirectory: () => { void this.actions.createDirectory(); },
+      createSymlink: () => { void this.actions.createSymlink(); },
+      readlinkSelected: () => this.actions.readlinkSelected(),
+      search: () => this.browser.startRemoteSearch(),
       renameSelected: () => { void this.actions.renameSelected(); },
       chmodSelected: () => { void this.actions.chmodSelected(); },
       deleteSelected: () => { void this.actions.deleteSelected(); },
@@ -369,7 +388,7 @@ export class FileManager {
   private activateEntry(entry: SFTPEntry | null): void {
     if (!entry) return;
     if (entry.type === 'directory' || entry.type === 'symlink') {
-      this.directory.navigate(joinPath(this.directory.cwd, entry.name));
+      this.directory.navigate(entryPath(this.directory.cwd, entry));
     } else if (this.editorSession.canEdit(entry)) {
       this.editorSession.openEntry(entry);
     } else {

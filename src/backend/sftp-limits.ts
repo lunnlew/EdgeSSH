@@ -20,3 +20,10 @@ export const DOWNLOAD_WINDOW_CHUNKS = 8;
 export const RMTREE_CONCURRENCY = 16;
 export const MAX_KNOWN_DIRECTORIES = 4096;
 export const UPLOAD_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
+// M-3 有界递归搜索：深度从起始目录的 0 层算起，命中/遍历/时限任一超限即明确报错。
+export const MAX_SEARCH_DEPTH = 12;
+export const MAX_SEARCH_RESULTS = 500;
+export const MAX_SEARCH_ENTRIES = 5_000;
+export const MAX_SEARCH_DURATION_MS = 15_000;
+export const MAX_SEARCH_QUERY_BYTES = 256;
+export const SEARCH_PROGRESS_INTERVAL_MS = 250;

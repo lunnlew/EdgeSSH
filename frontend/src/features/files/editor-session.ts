@@ -6,7 +6,7 @@ import type { EditorDocument, EditorUploadRequest } from './editor-types';
 import { EditorSaveController } from './editor-save';
 import { nextMtimeBaseline } from './mtime';
 import {
-  joinPath, normalizePath, numberValue, transferSize,
+  entryPath, joinPath, normalizePath, numberValue, transferSize,
   type JsonRecord, type LocalizedText, type SFTPEntry,
 } from './model';
 import type { FileManagerElements } from './elements';
@@ -239,7 +239,7 @@ export class FileEditorSession {
     if (!this.deps.isSocketOpen()) return;
     let path: string;
     try {
-      path = normalizePath(joinPath(this.deps.cwd(), entry.name));
+      path = entryPath(this.deps.cwd(), entry);
     } catch {
       this.deps.showError(this.deps.localize({ zh: '文件名无效。', en: 'The file name is invalid.' }));
       return;

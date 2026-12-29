@@ -1,18 +1,148 @@
 import {
+  SFTP_STATUS,
   SFTPStatusError,
   getSFTPFileKind,
   type SFTPAttrs,
   type SFTPClient,
 } from '../ssh/sftp';
-import { SFTPConflictError } from './sftp-errors';
+import {
+  SFTPConflictError,
+  SearchCancelledError,
+  SearchTimeoutError,
+} from './sftp-errors';
 import {
   MAX_FILENAME_BYTES,
   MAX_KNOWN_DIRECTORIES,
+  MAX_PATH_BYTES,
   MAX_RMTREE_DEPTH,
   MAX_RMTREE_ENTRIES,
+  MAX_SEARCH_DEPTH,
+  MAX_SEARCH_DURATION_MS,
+  MAX_SEARCH_ENTRIES,
+  MAX_SEARCH_QUERY_BYTES,
+  MAX_SEARCH_RESULTS,
   RMTREE_CONCURRENCY,
+  SEARCH_PROGRESS_INTERVAL_MS,
 } from './sftp-limits';
+import type { SftpSearchMatch } from '../shared/protocol';
 import type { SendJSON } from './sftp-types';
+
+const encoder = new TextEncoder();
+
+export interface SearchOptions {
+  /** 注入虚拟时钟，便于确定性测试深度 / 条数 / 时限边界。 */
+  readonly now?: () => number;
+  readonly progressIntervalMs?: number;
+}
+
+function assertSafeRemotePathSyntax(path: string, label: string): void {
+  if (typeof path !== 'string' || path.length === 0 || /[\0-\x1f\x7f]/.test(path)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (encoder.encode(path).length > MAX_PATH_BYTES) throw new Error(`${label} exceeds the maximum length`);
+}
+
+function splitPathSegments(path: string): string[] {
+  return path.split('/').filter((segment) => segment !== '' && segment !== '.');
+}
+
+/**
+ * 词法解析符号链接目标并校验边界：
+ * 相对目标只能解析到链接所在目录的子树内，绝对目标从根目录解析，均不允许向上越界；
+ * 同时拒绝自指链接，避免创建环或借软链逃逸到未授权目录。
+ */
+export function resolveSymlinkTarget(linkPath: string, target: string): string {
+  assertSafeRemotePathSyntax(linkPath, 'symbolic link path');
+  assertSafeRemotePathSyntax(target, 'symbolic link target');
+  if (target.length === 0) throw new Error('Invalid symbolic link target');
+  const absoluteLink = linkPath.startsWith('/');
+  const absoluteTarget = target.startsWith('/');
+  const linkSegments = splitPathSegments(linkPath);
+  if (linkSegments.length === 0) throw new Error('Invalid symbolic link path');
+  const baseSegments = absoluteTarget || (!absoluteLink && linkSegments.length === 1)
+    ? []
+    : linkSegments.slice(0, -1);
+  const resolvedSegments = [...baseSegments];
+  // 相对目标最远只能回退到链接所在目录；绝对目标最远只能回退到根目录。
+  let relativeDepth = 0;
+  for (const segment of target.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (relativeDepth === 0) {
+        throw new Error('Symbolic link target escapes its allowed directory');
+      }
+      relativeDepth--;
+      resolvedSegments.pop();
+      continue;
+    }
+    relativeDepth++;
+    resolvedSegments.push(segment);
+  }
+  if (resolvedSegments.length === 0) throw new Error('Invalid symbolic link target');
+  const prefix = absoluteLink || absoluteTarget ? '/' : '';
+  const resolved = `${prefix}${resolvedSegments.join('/')}`;
+  const resolvedLink = `${absoluteLink ? '/' : ''}${linkSegments.join('/')}`;
+  if (resolved === resolvedLink) throw new Error('Symbolic link target must not point to itself');
+  if (encoder.encode(resolved).length > MAX_PATH_BYTES) {
+    throw new Error('Symbolic link target exceeds the maximum length');
+  }
+  return resolved;
+}
+
+function sanitizeSymlinkTarget(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || /[\0-\x1f\x7f]/.test(value)) return undefined;
+  if (encoder.encode(value).length > MAX_PATH_BYTES) return undefined;
+  return value;
+}
+
+/** 从 POSIX longname（`link -> target`）中提取符号链接目标；不可信或不存在时返回 undefined。 */
+export function parseSymlinkTargetFromLongname(longname: string): string | undefined {
+  if (!longname || longname.length > 4096) return undefined;
+  const match = /\s->\s(.+)$/.exec(longname.trim());
+  return match ? sanitizeSymlinkTarget(match[1].trim()) : undefined;
+}
+
+/** SFTP v3 服务器对 SYMLINK/READLINK 失败返回的状态码并不一致（2/3/4/8），统一为可读文案并保留原始 code。 */
+function explainSymlinkStatus(error: unknown): unknown {
+  if (!(error instanceof SFTPStatusError)) return error;
+  const unsupported = error.code === SFTP_STATUS.OP_UNSUPPORTED
+    || (error.code === SFTP_STATUS.FAILURE
+      && /unsupport|not supported|not implemented|not permitted/i.test(error.description));
+  if (unsupported) {
+    return new SFTPStatusError(
+      error.code, error.requestId, 'This SFTP server does not support symbolic link operations', error.language,
+    );
+  }
+  return error;
+}
+
+/** 写 / 删 / 递归路径的每一级已存在祖先必须是真实目录，绝不借助软链父目录越界。 */
+async function assertNoSymlinkAncestors(client: SFTPClient, path: string): Promise<void> {
+  const trimmed = path.replace(/\/+$/, '');
+  let slash = trimmed.lastIndexOf('/');
+  while (slash > 0) {
+    const ancestor = trimmed.slice(0, slash);
+    let attrs: SFTPAttrs;
+    try {
+      attrs = await client.lstat(ancestor);
+    } catch (error) {
+      if (error instanceof SFTPStatusError && error.code === SFTP_STATUS.NO_SUCH_FILE) return;
+      throw error;
+    }
+    const kind = getSFTPFileKind(attrs);
+    if (kind === 'symlink') {
+      throw new SFTPStatusError(
+        SFTP_STATUS.PERMISSION_DENIED, 0, 'Refusing to traverse a symbolic link in the remote path', '',
+      );
+    }
+    // 仅拦截软链祖先；非目录祖先由各操作自身的 lstat / mkdir 冲突校验处理。
+    slash = ancestor.lastIndexOf('/');
+  }
+}
+
+function relativeSearchName(root: string, child: string): string {
+  return root === '/' ? child.slice(1) : child.slice(root.length + 1);
+}
 
 export interface SftpDirectoryHost {
   client(): SFTPClient;
@@ -37,6 +167,7 @@ export class SftpDirectoryOperations {
     try {
       this.host.assertReady();
       this.host.validatePath(path);
+      await assertNoSymlinkAncestors(this.host.client(), path);
       if (directory) {
         await this.host.client().rmdir(path);
         this.forgetKnownDirectories(path);
@@ -65,6 +196,7 @@ export class SftpDirectoryOperations {
       const segments = target.split('/');
       if (segments.includes('.') || segments.includes('..')) throw new Error('Invalid remote path for recursive delete');
       this.host.validatePath(target);
+      await assertNoSymlinkAncestors(this.host.client(), target);
       if (getSFTPFileKind(await this.host.client().lstat(target)) !== 'directory') {
         throw new Error('Recursive delete requires a directory');
       }
@@ -140,6 +272,7 @@ export class SftpDirectoryOperations {
     try {
       this.host.assertReady();
       this.host.validatePath(path);
+      await assertNoSymlinkAncestors(this.host.client(), path);
       await this.host.client().mkdir(path, { permissions: 0o755 });
       this.remember(path);
       this.host.sendJSON({ type: 'sftp_mkdir_result', requestId, path, success: true });
@@ -230,6 +363,205 @@ export class SftpDirectoryOperations {
     }
   }
 
+
+  /**
+   * 有界递归文件名搜索：深度命中、条数、总条目与时间任一超限即显式报错；
+   * 遍历绝不进入符号链接目录，命中符号链接时附带其目标供展示。
+   */
+  async search(
+    requestId: string,
+    path: string,
+    query: string,
+    signal: AbortSignal,
+    options: SearchOptions = {},
+  ): Promise<void> {
+    const now = options.now ?? Date.now;
+    const progressIntervalMs = options.progressIntervalMs ?? SEARCH_PROGRESS_INTERVAL_MS;
+    const startedAt = now();
+    try {
+      this.host.assertReady();
+      this.host.validatePath(path);
+      const trimmedQuery = query.trim();
+      if (!trimmedQuery || encoder.encode(trimmedQuery).length > MAX_SEARCH_QUERY_BYTES
+        || /[\0-\x1f\x7f]/.test(trimmedQuery)) {
+        throw new Error('Invalid search query');
+      }
+      const root = path.replace(/\/+$/, '') || '/';
+      const segments = root.split('/');
+      if (segments.includes('.') || segments.includes('..')) throw new Error('Invalid remote path for search');
+      this.host.validatePath(root);
+      const rootAttrs = await this.bounded(this.host.client().lstat(root), startedAt, signal, now);
+      if (getSFTPFileKind(rootAttrs) !== 'directory') throw new Error('Remote search root must be a directory');
+
+      const needle = trimmedQuery.toLocaleLowerCase();
+      const matches: SftpSearchMatch[] = [];
+      const stack: Array<{ path: string; depth: number }> = [{ path: root, depth: 0 }];
+      let visited = 0;
+      let lastProgressAt = startedAt;
+      let lastProgressVisited = 0;
+      let lastProgressPath = '';
+      const checkBounds = (): void => {
+        if (signal.aborted) throw new SearchCancelledError();
+        if (now() - startedAt >= MAX_SEARCH_DURATION_MS) throw new SearchTimeoutError();
+      };
+      const emitProgress = (depth: number, currentPath: string, force = false): void => {
+        if (!force && currentPath === lastProgressPath
+          && now() - lastProgressAt < progressIntervalMs && visited - lastProgressVisited < 100) return;
+        lastProgressAt = now();
+        lastProgressVisited = visited;
+        lastProgressPath = currentPath;
+        this.host.sendJSON({
+          type: 'sftp_search_progress', requestId, visited, matches: matches.length, depth,
+          maxDepth: MAX_SEARCH_DEPTH, maxResults: MAX_SEARCH_RESULTS, maxDurationMs: MAX_SEARCH_DURATION_MS,
+        });
+      };
+      emitProgress(0, root, true);
+
+      while (stack.length > 0) {
+        checkBounds();
+        const current = stack.pop()!;
+        const handle = await this.bounded(this.host.client().openDir(current.path), startedAt, signal, now);
+        try {
+          for (;;) {
+            checkBounds();
+            const batch = await this.bounded(this.host.client().readDir(handle), startedAt, signal, now);
+            if (batch === null || batch.length === 0) break;
+            for (const entry of batch) {
+              checkBounds();
+              if (entry.filename === '.' || entry.filename === '..') continue;
+              const filenameBytes = encoder.encode(entry.filename).length;
+              if (filenameBytes < 1 || filenameBytes > MAX_FILENAME_BYTES
+                || entry.filename.includes('\0') || entry.filename.includes('/')) {
+                throw new Error('SFTP server returned an invalid filename');
+              }
+              if (++visited > MAX_SEARCH_ENTRIES) {
+                throw new Error(`Remote search exceeded ${MAX_SEARCH_ENTRIES} entries`);
+              }
+              const child = current.path.endsWith('/')
+                ? `${current.path}${entry.filename}`
+                : `${current.path}/${entry.filename}`;
+              this.host.validatePath(child);
+              let kind = getSFTPFileKind(entry.attrs);
+              if (kind === 'unknown') {
+                kind = getSFTPFileKind(await this.bounded(this.host.client().lstat(child), startedAt, signal, now));
+              }
+              const name = relativeSearchName(root, child);
+              const matched = entry.filename.toLocaleLowerCase().includes(needle);
+              if (matched && matches.length >= MAX_SEARCH_RESULTS) {
+                throw new Error(`Remote search exceeded ${MAX_SEARCH_RESULTS} matches`);
+              }
+              if (kind === 'symlink') {
+                if (matched) {
+                  let target: string | undefined;
+                  try {
+                    target = sanitizeSymlinkTarget(await this.bounded(this.host.client().readlink(child), startedAt, signal, now));
+                  } catch (error) {
+                    if (error instanceof SearchCancelledError || error instanceof SearchTimeoutError) throw error;
+                    target = parseSymlinkTargetFromLongname(entry.longname);
+                  }
+                  matches.push({ name, path: child, type: 'symlink', ...(target ? { target } : {}) });
+                }
+                continue;
+              }
+              if (kind === 'directory') {
+                if (current.depth + 1 > MAX_SEARCH_DEPTH) {
+                  throw new Error(`Remote search exceeded the maximum depth of ${MAX_SEARCH_DEPTH} levels`);
+                }
+                stack.push({ path: child, depth: current.depth + 1 });
+              }
+              if (matched) {
+                matches.push({
+                  name, path: child,
+                  type: kind === 'directory' ? 'directory' : kind === 'file' ? 'file' : 'other',
+                  ...(entry.attrs.size !== undefined ? { size: entry.attrs.size } : {}),
+                  ...(entry.attrs.mtime !== undefined ? { mtime: entry.attrs.mtime } : {}),
+                });
+              }
+            }
+            emitProgress(current.depth, current.path);
+          }
+        } finally {
+          await this.host.client().closeHandle(handle).catch(() => undefined);
+        }
+        emitProgress(current.depth, current.path);
+      }
+      checkBounds();
+      matches.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+      this.host.sendJSON({
+        type: 'sftp_search_result', requestId, path: root, query: trimmedQuery,
+        matches, visited, durationMs: now() - startedAt,
+      });
+    } catch (error) {
+      if (error instanceof SearchCancelledError || error instanceof SearchTimeoutError) throw error;
+      throw error;
+    }
+  }
+
+  /** 查看符号链接目标；先以 lstat 确认条目确实是软链，不跟随目标。 */
+  async readlink(requestId: string, path: string): Promise<void> {
+    try {
+      this.host.assertReady();
+      this.host.validatePath(path);
+      assertSafeRemotePathSyntax(path, 'remote path');
+      const attrs = await this.host.client().lstat(path);
+      if (getSFTPFileKind(attrs) !== 'symlink') {
+        throw new SFTPStatusError(SFTP_STATUS.FAILURE, 0, 'Remote path is not a symbolic link', '');
+      }
+      const target = sanitizeSymlinkTarget(await this.host.client().readlink(path));
+      if (!target) throw new Error('SFTP server returned an invalid symbolic link target');
+      this.host.sendJSON({ type: 'sftp_readlink_result', requestId, path, target });
+    } catch (error) {
+      this.host.reportError('readlink', explainSymlinkStatus(error), requestId);
+    }
+  }
+
+  /** 创建符号链接；拒绝越界目标、软链父目录与已存在的目标路径，绝不覆盖。 */
+  async symlink(requestId: string, linkPath: string, target: string): Promise<void> {
+    try {
+      this.host.assertReady();
+      this.host.validatePath(linkPath);
+      this.host.validatePath(target);
+      const resolvedTarget = resolveSymlinkTarget(linkPath, target);
+      await assertNoSymlinkAncestors(this.host.client(), linkPath);
+      try {
+        await this.host.client().lstat(linkPath);
+      } catch (error) {
+        if (!(error instanceof SFTPStatusError) || error.code !== SFTP_STATUS.NO_SUCH_FILE) throw error;
+        await this.host.client().symlink(linkPath, target);
+        this.host.sendJSON({
+          type: 'sftp_symlink_result', requestId, linkPath, target, resolvedTarget, success: true,
+        });
+        return;
+      }
+      throw new SFTPConflictError('Symbolic link path already exists');
+    } catch (error) {
+      this.host.reportError('symlink', explainSymlinkStatus(error), requestId);
+    }
+  }
+
+  private bounded<T>(
+    promise: Promise<T>,
+    startedAt: number,
+    signal: AbortSignal,
+    now: () => number,
+  ): Promise<T> {
+    if (signal.aborted) return Promise.reject(new SearchCancelledError());
+    const remaining = MAX_SEARCH_DURATION_MS - (now() - startedAt);
+    if (remaining <= 0) return Promise.reject(new SearchTimeoutError());
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new SearchTimeoutError()), remaining);
+      const onAbort = () => reject(new SearchCancelledError());
+      signal.addEventListener('abort', onAbort, { once: true });
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      };
+      promise.then(
+        (value) => { cleanup(); resolve(value); },
+        (error) => { cleanup(); reject(error); },
+      );
+    });
+  }
 
   remember(path: string): void {
     if (!path || path === '.') return;

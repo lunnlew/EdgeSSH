@@ -1,9 +1,11 @@
+import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import type { FileListView } from './list-view';
 import { fileListColumnValues, isChineseLanguage } from './file-list-format';
 import { isFileSortKey, loadFileSort, nextFileSort, saveFileSort, sortFileEntries, type FileSort, type FileSortKey } from './sort';
-import type { LocalizedText, SFTPEntry } from './model';
+import { entryPath, type JsonRecord, type LocalizedText, type SFTPEntry } from './model';
 import { NativeFileTable, NATIVE_TABLE_VIRTUALIZE_THRESHOLD } from './native-file-table';
 import type { FileManagerElements } from './elements';
+import type { RemoteSearchController } from './search-controller';
 
 const FILTER_DEBOUNCE_MS = 100;
 
@@ -11,8 +13,19 @@ interface FileBrowserDeps {
   elements: FileManagerElements;
   getLanguage(): string;
   isReady(): boolean;
+  hasTransfer(): boolean;
+  cwd(): string;
+  generation(): number;
+  createRequest(operation: string, path: string): string;
+  deletePending(requestId: string): void;
+  pendingOperation(requestId: string): { generation: number; operation: string; path: string } | undefined;
+  send(message: SftpClientMessage): void;
   setStatus(copy: LocalizedText): void;
   updateStatusText(copy: LocalizedText): void;
+  showError(message: string): void;
+  showProgress(operation: 'search', label: string, percent: number): void;
+  hideProgress(): void;
+  updateProgressLanguage(): void;
   updateControls(): void;
   activate(entry: SFTPEntry): void;
 }
@@ -33,6 +46,8 @@ export class FileBrowserController {
   private filterTimer: ReturnType<typeof setTimeout> | null = null;
   private tableScrollFrame: number | null = null;
   private readonly table: NativeFileTable;
+  private search: RemoteSearchController | null = null;
+  private searchLoad: Promise<RemoteSearchController> | null = null;
 
   constructor(private readonly deps: FileBrowserDeps) {
     this.table = new NativeFileTable({
@@ -50,13 +65,21 @@ export class FileBrowserController {
       this.scheduleFilterApply();
     }, { signal });
     this.deps.elements.filter.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        this.cancelFilterTimer();
+        this.startRemoteSearch();
+        return;
+      }
       if (event.key !== 'Escape' || this.deps.elements.filter.value === '') return;
       event.preventDefault();
       event.stopPropagation();
+      if (this.searchActive) this.cancelRemoteSearch();
       this.deps.elements.filter.value = '';
       this.cancelFilterTimer();
       this.applyFilter('');
     }, { signal });
+    this.deps.elements.search.addEventListener('click', () => this.startRemoteSearch(), { signal });
     this.deps.elements.tableWrap.addEventListener('scroll', () => {
       if (this.listView || this.visibleIndices.length <= NATIVE_TABLE_VIRTUALIZE_THRESHOLD) return;
       if (this.tableScrollFrame !== null) return;
@@ -137,6 +160,8 @@ export class FileBrowserController {
 
   cancelPending(): void {
     this.cancelFilterTimer();
+    this.search?.abortState();
+    this.searchLoad = null;
     if (this.tableScrollFrame !== null) {
       window.cancelAnimationFrame(this.tableScrollFrame);
       this.tableScrollFrame = null;
@@ -233,6 +258,7 @@ export class FileBrowserController {
   }
 
   applyListing(entries: SFTPEntry[], isTruncated: boolean, directoryChanged: boolean): LocalizedText {
+    if (this.searchActive) this.cancelRemoteSearch(true);
     this.items = this.sortedEntries(entries);
     if (directoryChanged) {
       this.clearFilterInput();
@@ -250,6 +276,8 @@ export class FileBrowserController {
   }
 
   resetListing(): void {
+    this.search?.abortState();
+    this.searchLoad = null;
     this.items = [];
     this.selectedIndex = -1;
     this.selectedIndices = new Set();
@@ -265,6 +293,7 @@ export class FileBrowserController {
     this.updateFilteredEntries();
     this.updateEmptyState();
     this.renderEntries();
+    if (this.searchActive) this.deps.updateProgressLanguage();
   }
 
   render(): void {
@@ -286,6 +315,69 @@ export class FileBrowserController {
       return primary ? [primary] : [];
     }
     return entries;
+  }
+
+  get searchActive(): boolean {
+    return this.search?.active ?? false;
+  }
+
+  /** 搜索控制器按需加载，避免把远端搜索代码塞进文件管理首屏 chunk。 */
+  private loadSearch(): Promise<RemoteSearchController> {
+    if (this.search) return Promise.resolve(this.search);
+    if (!this.searchLoad) {
+      this.searchLoad = import('./search-controller.ts').then(({ createSearchController }) => {
+        this.search = createSearchController(this.deps, {
+          applySearchResults: (entries) => {
+            this.filterQuery = '';
+            this.deps.elements.filter.value = '';
+            this.applyListing(entries, false, false);
+          },
+          renderEntries: () => this.renderEntries(),
+          setSymlinkTarget: (path, target) => {
+            const entry = this.items.find((item) => entryPath(this.deps.cwd(), item) === path);
+            if (entry) entry.target = target;
+          },
+        });
+        return this.search;
+      });
+    }
+    return this.searchLoad;
+  }
+
+  private withSearch(task: (search: RemoteSearchController) => void): Promise<void> {
+    if (this.search) {
+      task(this.search);
+      return Promise.resolve();
+    }
+    return this.loadSearch().then(task);
+  }
+
+  startRemoteSearch(query?: string): Promise<void> {
+    return this.withSearch((search) => search.start(query));
+  }
+
+  cancelRemoteSearch(silent = false): void {
+    this.search?.cancel(silent);
+  }
+
+  handleSearchProgress(message: JsonRecord): Promise<void> {
+    return this.withSearch((search) => search.progress(message));
+  }
+
+  handleSearchResult(message: JsonRecord): Promise<void> {
+    return this.withSearch((search) => search.result(message));
+  }
+
+  handleSearchCancelled(message: JsonRecord): Promise<void> {
+    return this.withSearch((search) => search.cancelled(message));
+  }
+
+  handleSearchError(requestId: string): void {
+    this.search?.error(requestId);
+  }
+
+  handleReadlinkResult(message: JsonRecord): Promise<void> {
+    return this.withSearch((search) => search.readlinkResult(message));
   }
 
   private updateSortHeaders(): void {
@@ -419,6 +511,13 @@ export class FileBrowserController {
 
   /** 更新已渲染行与虚拟列表的选中视觉，不重建原生表格（避免打断焦点）。 */
   private syncSelectionDom(): void {
+    const selected = this.selectedEntry();
+    if (this.deps.isReady() && !this.searchActive && selected?.type === 'symlink' && selected.target) {
+      this.deps.updateStatusText({
+        zh: `符号链接 ${selected.name} → ${selected.target}`,
+        en: `Symbolic link ${selected.name} → ${selected.target}`,
+      });
+    }
     if (this.listView) {
       this.listView.setSelection(
         this.visibleIndices

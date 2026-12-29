@@ -15,6 +15,7 @@ export interface FileControlsDeps {
   editHint: (entry: SFTPEntry | null) => string;
   hasEditorSession: () => boolean;
   isUploadConfirmationPending: () => boolean;
+  isSearchActive: () => boolean;
   localize: (copy: LocalizedText) => string;
   showError: (message: string) => void;
   navigate: (path: string) => void;
@@ -29,6 +30,9 @@ export interface FileControlsDeps {
   editSelected: () => void;
   cancelTransfer: () => void;
   createDirectory: () => void;
+  createSymlink: () => void;
+  readlinkSelected: () => void;
+  search: () => void;
   renameSelected: () => void;
   chmodSelected: () => void;
   deleteSelected: () => void;
@@ -80,6 +84,9 @@ export class FileControlsController {
     elements.edit.addEventListener('click', () => this.deps.editSelected(), { signal });
     elements.progressCancel.addEventListener('click', () => this.deps.cancelTransfer(), { signal });
     elements.mkdir.addEventListener('click', () => this.deps.createDirectory(), { signal });
+    elements.symlink.addEventListener('click', () => this.deps.createSymlink(), { signal });
+    elements.readlink.addEventListener('click', () => this.deps.readlinkSelected(), { signal });
+    elements.search.addEventListener('click', () => this.deps.search(), { signal });
     elements.rename.addEventListener('click', () => this.deps.renameSelected(), { signal });
     elements.chmod.addEventListener('click', () => this.deps.chmodSelected(), { signal });
     elements.delete.addEventListener('click', () => this.deps.deleteSelected(), { signal });
@@ -102,9 +109,12 @@ export class FileControlsController {
     // 列目录失败时 cwd 仍是上次成功路径，允许用主目录按钮恢复，而不把错误页锁在原处。
     elements.home.disabled = !ready || (this.deps.atHome() && elements.error.hidden);
     elements.refresh.disabled = !ready;
+    elements.search.disabled = !ready || this.deps.isSearchActive() || this.deps.hasTransfer();
     elements.upload.disabled = !idle;
     elements.uploadFolder.disabled = !idle;
     elements.mkdir.disabled = !idle;
+    elements.symlink.disabled = !idle;
+    elements.readlink.disabled = !idle || multi || selected?.type !== 'symlink';
     elements.chmod.disabled = !idle || multi || !selected || (selected.type !== 'file' && selected.type !== 'directory');
     const downloadableEntries = selectedEntries.filter((entry) => (
       entry.type === 'directory' || (entry.type === 'file' && !sizeExceedsLimit(entry.size))
