@@ -114,6 +114,9 @@ export class AppNavigator {
       case 'keychain':
         await this.deps.shell.showKeychain();
         return;
+      case 'recordings':
+        await this.deps.shell.showRecordings();
+        return;
       case 'agent-cli':
         await this.deps.shell.showAgentCli();
         return;

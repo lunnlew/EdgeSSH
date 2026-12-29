@@ -3,13 +3,13 @@ import { usageError } from './errors.mjs';
 export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 
 export const CLI_COMMANDS = [
-  'login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh',
+  'login', 'status', 'logout', 'hosts', 'audit', 'export', 'import', 'exec', 'git-ssh',
   'runbook', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
   'completions', 'help',
 ];
 
 export const CLI_OPTIONS = [
-  '--url', '--json', '--json-stream', '--stdin', '--stdin-file', '--env', '--timeout',
+  '--url', '--json', '--json-stream', '--record', '--stdin', '--stdin-file', '--env', '--timeout',
   '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
   '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
@@ -48,6 +48,12 @@ _edgessh_completions() {
         return 0
       fi
       ;;
+    audit)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "verify" -- "$cur") )
+        return 0
+      fi
+      ;;
   esac
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -76,6 +82,7 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '(-h --help)'{-h,--help}'[Show help]' \\
     '--json[Exec: one JSON object with stdout/stderr/exitCode]' \\
     '--json-stream[Exec: NDJSON streaming start/stdout/stderr/exit events]' \\
+    '--record[Record terminal or exec output (encrypted, redacted)]' \\
     '--stdin[Exec: stream local stdin to the remote command]' \\
     '--stdin-file[Exec: stream a local file to the remote command stdin]:file:_files' \\
     '--env[Exec: set an SSH environment variable KEY=VALUE]:env:' \\
@@ -124,6 +131,11 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
             _files
           fi
           ;;
+        audit)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'audit command' verify
+          fi
+          ;;
         export|import)
           _files
           ;;
@@ -142,6 +154,7 @@ function fishScript() {
     status: 'Show authenticated workspace',
     logout: 'Forget local CLI configuration',
     hosts: 'List hosts (JSON, no credentials)',
+    audit: 'Verify the account audit log hash chain',
     export: 'Encrypted backup of hosts, credentials and keychain',
     import: 'Restore hosts/keychain from encrypted backup',
     exec: 'Run once, preserve SSH exit code',
@@ -165,6 +178,7 @@ function fishScript() {
   const optionDescriptions = {
     '--json': 'Exec: one JSON result object',
     '--json-stream': 'Exec: NDJSON streaming events',
+    '--record': 'Record terminal or exec output',
     '--stdin': 'Exec: stream local stdin',
     '--stdin-file': 'Exec: stream a local file to stdin',
     '--env': 'Exec: SSH environment variable KEY=VALUE',
@@ -208,6 +222,7 @@ function fishScript() {
   }
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from completions' -a '${COMPLETION_SHELLS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from forward' -n 'not __fish_seen_subcommand_from ${FORWARD_SUBCOMMANDS.join(' ')}' -a '${FORWARD_SUBCOMMANDS.join(' ')}'`);
+  lines.push("complete -c edgessh -n '__fish_seen_subcommand_from audit' -a 'verify'");
   return `${lines.join('\n')}\n`;
 }
 

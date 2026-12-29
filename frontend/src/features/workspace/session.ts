@@ -358,6 +358,7 @@ export class SshSession {
       if (keychainId || privateKey) connectionParams.keyPassphrase = keyPassphrase;
       if (pinnedKey) connectionParams.expectedFingerprint = pinnedKey;
       if (hostCaKey) connectionParams.hostCaKey = hostCaKey;
+      if (this.ui.recordSession.checked) connectionParams.record = true;
       if (this.activeJump) connectionParams.jump = this.activeJump;
       this.reconnect.start(connectionParams, activeSocket);
 

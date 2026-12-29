@@ -166,6 +166,10 @@ async function initialize(): Promise<void> {
     const { AgentCliPage } = await import('./features/agent-cli/page');
     return new AgentCliPage();
   };
+  const loadRecordings = async () => {
+    const { RecordingsPage } = await import('./features/recordings/page');
+    return new RecordingsPage();
+  };
   const navigate = (name: RouteName, params?: RouteParams): Promise<boolean> =>
     navigation ? navigation.navigate(name, params) : Promise.resolve(false);
   const loadHome = async () => {
@@ -194,6 +198,7 @@ async function initialize(): Promise<void> {
     snippets: loadSnippets,
     forwarding: loadForward,
     keychain: ensureKeychain,
+    recordings: loadRecordings,
     agentCli: loadAgentCli,
   }, {
     navigate,

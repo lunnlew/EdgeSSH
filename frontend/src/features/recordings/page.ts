@@ -1,0 +1,298 @@
+import type { Terminal } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
+import './page.css';
+import { currentColorScheme, terminalTheme } from '../workspace/theme';
+import { getRecording, listRecordings, type RecordingEvent, type RecordingMetadata } from '../../shared/cloud-api';
+
+function formatTime(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function formatDate(ms: number): string {
+  try { return new Date(ms).toLocaleString(); } catch { return String(ms); }
+}
+
+/** 会话录制回放页：列出账号录制，复用 xterm 主题/引擎按时间戳重放脱敏后的输出事件。 */
+export class RecordingsPage {
+  readonly root = document.createElement('section');
+  private readonly list: HTMLElement;
+  private readonly status: HTMLElement;
+  private readonly player: HTMLElement;
+  private readonly meta: HTMLElement;
+  private readonly terminalHost: HTMLElement;
+  private readonly playButton: HTMLButtonElement;
+  private readonly progress: HTMLProgressElement;
+  private readonly timeLabel: HTMLElement;
+  private readonly speedSelect: HTMLSelectElement;
+  private term: Terminal | null = null;
+  private fit: FitAddon | null = null;
+  private events: RecordingEvent[] = [];
+  private index = 0;
+  private playing = false;
+  private offsetMs = 0;
+  private startWall = 0;
+  private speed = 1;
+  private eventTimer: number | null = null;
+  private progressTimer: number | null = null;
+  private selectedId: string | null = null;
+  private loadToken = 0;
+
+  constructor() {
+    this.root.className = 'recordings-page';
+    this.root.hidden = true;
+    this.root.setAttribute('aria-labelledby', 'recordings-heading');
+    this.root.innerHTML = `
+      <header class="recordings-heading">
+        <div><h1 id="recordings-heading" tabindex="-1">录制回放</h1>
+        <p>回放已录制并脱敏的终端 / exec 输出。录制文件加密保存，访问仅限当前账号与授权令牌。</p></div>
+        <button type="button" class="home-button" id="recordings-refresh">刷新 ↻</button>
+      </header>
+      <p class="recordings-status" id="recordings-status" role="status">正在加载录制列表…</p>
+      <div class="recordings-layout">
+        <div class="recordings-list" id="recordings-list" role="list"></div>
+        <section class="recordings-player" id="recording-player" hidden aria-label="录制回放">
+          <div class="recordings-meta" id="recording-meta"></div>
+          <div class="recordings-controls">
+            <button type="button" class="home-button primary" id="recording-play">播放</button>
+            <button type="button" class="home-button" id="recording-restart">重播</button>
+            <label>速度 <select id="recording-speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+            <progress id="recording-progress" max="1" value="0"></progress>
+            <span id="recording-time" class="recordings-time">00:00 / 00:00</span>
+          </div>
+          <div id="recording-terminal" class="recordings-terminal" aria-label="录制终端回放"></div>
+        </section>
+      </div>`;
+    this.list = this.root.querySelector('#recordings-list')!;
+    this.status = this.root.querySelector('#recordings-status')!;
+    this.player = this.root.querySelector('#recording-player')!;
+    this.meta = this.root.querySelector('#recording-meta')!;
+    this.terminalHost = this.root.querySelector('#recording-terminal')!;
+    this.playButton = this.root.querySelector('#recording-play')!;
+    this.progress = this.root.querySelector('#recording-progress')!;
+    this.timeLabel = this.root.querySelector('#recording-time')!;
+    this.speedSelect = this.root.querySelector('#recording-speed')!;
+    this.root.querySelector('#recordings-refresh')!.addEventListener('click', () => { void this.load(); });
+    this.playButton.addEventListener('click', () => { if (this.playing) this.pause(); else this.play(); });
+    this.root.querySelector('#recording-restart')!.addEventListener('click', () => this.restart());
+    this.speedSelect.addEventListener('change', () => {
+      this.speed = Number(this.speedSelect.value) || 1;
+      if (this.playing) {
+        this.offsetMs = this.currentOffset();
+        this.startWall = performance.now();
+        this.clearEventTimer();
+        this.scheduleNext();
+      }
+    });
+    window.addEventListener('resize', () => { if (!this.root.hidden) this.fitTerminal(); });
+  }
+
+  show(): void {
+    this.root.hidden = false;
+    this.root.querySelector<HTMLElement>('h1')!.focus({ preventScroll: true });
+    void this.load();
+  }
+
+  hide(): void {
+    this.pause();
+    this.root.hidden = true;
+  }
+
+  private setStatus(message: string): void {
+    this.status.textContent = message;
+  }
+
+  private async load(): Promise<void> {
+    const token = ++this.loadToken;
+    this.setStatus('正在加载录制列表…');
+    try {
+      const { recordings } = await listRecordings();
+      if (token !== this.loadToken || this.root.hidden) return;
+      this.renderList(recordings);
+      this.setStatus(recordings.length ? `共 ${recordings.length} 条未过期录制` : '暂无录制。连接时在高级选项勾选「录制会话输出」即可开始录制。');
+      if (this.selectedId && recordings.some((item) => item.id === this.selectedId)) {
+        // 保留当前选择；若正在播放则不打断。
+      } else if (recordings.length > 0) {
+        void this.select(recordings[0].id);
+      } else {
+        this.player.hidden = true;
+        this.selectedId = null;
+      }
+    } catch (error) {
+      if (token !== this.loadToken) return;
+      this.setStatus(error instanceof Error ? error.message : '加载录制失败，请重试。');
+    }
+  }
+
+  private renderList(recordings: RecordingMetadata[]): void {
+    this.list.replaceChildren();
+    for (const item of recordings) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `recording-item${item.id === this.selectedId ? ' selected' : ''}`;
+      button.setAttribute('role', 'listitem');
+      const title = document.createElement('strong');
+      title.textContent = `${item.mode === 'exec' ? 'exec' : '终端'} · ${item.hostId ? item.hostId.slice(0, 8) : '直连'}`;
+      const detail = document.createElement('small');
+      detail.textContent = `${formatDate(item.startedAt)} · ${formatBytes(item.sizeBytes)}${item.truncated ? ' · 已截断' : ''}${item.redactedCount > 0 ? ` · 脱敏 ${item.redactedCount}` : ''}`;
+      button.append(title, detail);
+      button.addEventListener('click', () => { void this.select(item.id); });
+      this.list.append(button);
+    }
+  }
+
+  private async ensureTerminal(): Promise<void> {
+    if (this.term) return;
+    const [xterm, _css, fitModule] = await Promise.all([
+      import('@xterm/xterm'),
+      import('@xterm/xterm/css/xterm.css'),
+      import('@xterm/addon-fit'),
+    ]);
+    const term = new xterm.Terminal({
+      convertEol: false,
+      cursorBlink: false,
+      disableStdin: true,
+      fontFamily: 'Cascadia Code, SFMono-Regular, Consolas, Liberation Mono, monospace',
+      fontSize: 13,
+      lineHeight: 1.18,
+      scrollback: 10_000,
+      theme: terminalTheme(currentColorScheme()),
+    });
+    const fitAddon = new fitModule.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(this.terminalHost);
+    this.term = term;
+    this.fit = fitAddon;
+    this.fitTerminal();
+  }
+
+  private fitTerminal(): void {
+    try { this.fit?.fit(); } catch { /* 容器暂不可见时忽略 */ }
+  }
+
+  private async select(id: string): Promise<void> {
+    const token = ++this.loadToken;
+    this.pause();
+    this.selectedId = id;
+    this.root.querySelectorAll<HTMLElement>('.recording-item').forEach((node) => {
+      node.classList.toggle('selected', node.dataset.recordingId === id);
+    });
+    this.setStatus('正在加载录制内容…');
+    try {
+      const detail = await getRecording(id);
+      if (token !== this.loadToken || this.root.hidden) return;
+      await this.ensureTerminal();
+      if (token !== this.loadToken) return;
+      this.events = [...detail.events].sort((left, right) => left.t - right.t);
+      this.index = 0;
+      this.offsetMs = 0;
+      this.term?.reset();
+      this.fitTerminal();
+      this.renderMeta(detail.recording);
+      this.player.hidden = false;
+      this.playButton.textContent = '播放';
+      this.updateProgress();
+      this.setStatus(detail.recording.truncated
+        ? '录制内容因大小/配额上限已截断，回放仅包含已保存部分。'
+        : `已加载 ${this.events.length} 个回放事件。`);
+    } catch (error) {
+      if (token !== this.loadToken) return;
+      this.player.hidden = true;
+      this.setStatus(error instanceof Error ? error.message : '加载录制失败，请重试。');
+    }
+  }
+
+  private renderMeta(item: RecordingMetadata): void {
+    const parts = [
+      `模式：${item.mode === 'exec' ? 'exec' : '终端'}`,
+      `存储：${item.storage === 'r2' ? 'R2' : 'D1'}`,
+      `状态：${item.status}`,
+      `大小：${formatBytes(item.sizeBytes)}`,
+      `开始：${formatDate(item.startedAt)}`,
+      `到期：${formatDate(item.expiresAt)}`,
+    ];
+    if (item.redactedCount > 0) parts.push(`脱敏命中：${item.redactedCount}`);
+    if (item.truncated) parts.push('已截断');
+    this.meta.textContent = parts.join(' · ');
+  }
+
+  private duration(): number {
+    return this.events.length ? this.events[this.events.length - 1].t : 0;
+  }
+
+  private currentOffset(): number {
+    if (!this.playing) return this.offsetMs;
+    return this.offsetMs + (performance.now() - this.startWall) * this.speed;
+  }
+
+  private clearEventTimer(): void {
+    if (this.eventTimer !== null) { window.clearTimeout(this.eventTimer); this.eventTimer = null; }
+  }
+
+  private clearProgressTimer(): void {
+    if (this.progressTimer !== null) { window.clearInterval(this.progressTimer); this.progressTimer = null; }
+  }
+
+  private play(): void {
+    if (this.events.length === 0) return;
+    if (this.index >= this.events.length) this.restart();
+    this.playing = true;
+    this.startWall = performance.now();
+    this.playButton.textContent = '暂停';
+    this.clearProgressTimer();
+    this.progressTimer = window.setInterval(() => this.updateProgress(), 100);
+    this.scheduleNext();
+  }
+
+  private pause(finished = false): void {
+    if (!this.playing) return;
+    const offset = this.currentOffset();
+    this.playing = false;
+    this.offsetMs = finished ? this.duration() : offset;
+    this.clearEventTimer();
+    this.clearProgressTimer();
+    this.playButton.textContent = finished ? '重播' : '继续';
+    this.updateProgress();
+  }
+
+  private restart(): void {
+    this.pause();
+    this.index = 0;
+    this.offsetMs = 0;
+    this.term?.reset();
+    this.playButton.textContent = '播放';
+    this.updateProgress();
+    this.play();
+  }
+
+  private scheduleNext(): void {
+    if (!this.playing || !this.term) return;
+    const offset = this.currentOffset();
+    while (this.index < this.events.length && this.events[this.index].t <= offset) {
+      this.term.write(this.events[this.index].d);
+      this.index++;
+    }
+    this.updateProgress();
+    if (this.index >= this.events.length) {
+      this.pause(true);
+      return;
+    }
+    const delay = Math.max(0, (this.events[this.index].t - offset) / this.speed);
+    this.eventTimer = window.setTimeout(() => this.scheduleNext(), delay);
+  }
+
+  private updateProgress(): void {
+    const duration = this.duration();
+    const offset = Math.min(duration, Math.max(0, this.currentOffset()));
+    this.progress.max = duration > 0 ? duration : 1;
+    this.progress.value = duration > 0 ? offset : (this.index >= this.events.length && this.events.length > 0 ? 1 : 0);
+    this.timeLabel.textContent = `${formatTime(offset)} / ${formatTime(duration)}`;
+  }
+}

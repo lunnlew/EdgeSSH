@@ -36,6 +36,7 @@ export function dashboardTemplate(): string {
           <button class="rail-item" id="rail-snippets">${icon('snippets')}<span>代码片段</span></button>
           <button class="rail-item" id="rail-keychain"><span>密钥链</span></button>
           <button class="rail-item" id="rail-forward">${icon('forward')}<span>端口转发</span></button>
+          <button class="rail-item" id="rail-recordings">${icon('play')}<span>录制回放</span></button>
           <button class="rail-item" id="rail-agent-cli"><span>Agent CLI</span></button>
           <button class="rail-item" id="quick-connect">${icon('terminal')}<span>快速连接</span></button>
           <span class="rail-security" title="管理员身份认证">${icon('shield')}<span id="auth-provider-label">身份<br>保护</span></span>

@@ -20,6 +20,7 @@ Cloudflare 中文界面仍可能显示部分英文产品名或权限名，按括
 | --- | --- | --- | --- | --- |
 | 账户（Account） | Workers 脚本（Workers Scripts） | 编辑（Edit） | **始终需要** | 部署主/预览 Worker、Durable Object、变量和 Secret；管理 `workers.dev` 子域；绑定 Workers 自定义域名（Custom Domains） |
 | 账户（Account） | D1（D1） | 编辑（Edit） | **始终需要** | 查找/创建 D1、检查旧数据、查询工作区状态和执行 migration |
+| 账户（Account） | R2 存储（Workers R2 Storage） | 编辑（Edit） | **始终需要**（会话录制桶） | 查找/创建录制桶 `edgessh-recordings`，供 Worker 绑定 `RECORDINGS` 写入加密录制分片 |
 | 账户（Account） | 账户设置（Account Settings） | 读取（Read） | 未配置 `CLOUDFLARE_ACCOUNT_ID` 时需要 | 通过 `/accounts` 自动发现唯一账户；显式配置账户 ID 后可省略 |
 | 账户（Account） | 连接目录、帐户（Connectivity Directory, Accounts） | 管理员（Admin） | 启用 Mesh VPC 绑定时 | 允许 Worker 绑定 Workers VPC 网络（`vpc_networks`）；缺失时部署报 `10196` |
 | 账户（Account） | Access：应用和策略（Access: Apps and Policies） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 查找/创建 Access 应用，读取及更新邮箱策略 |
@@ -33,7 +34,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 ### GitHub 登录用户可直接核对的清单
 
-1. **Permissions** 添加 `Account → Workers Scripts → Edit` 和 `Account → D1 → Edit`。
+1. **Permissions** 添加 `Account → Workers Scripts → Edit`、`Account → D1 → Edit` 和 `Account → Workers R2 Storage → Edit`（会话录制桶 `edgessh-recordings`）。
 2. 默认自动发现账户时，再添加 `Account → Account Settings → Read`；如果已在 Fork 的 Actions **Variables** 设置 `CLOUDFLARE_ACCOUNT_ID`，可省略此项。该值是 32 位 **Account ID**，不是 Zone ID。
 3. 使用自定义域名或独立预览 Worker 时无需添加 Zone 权限；Workers 自定义域名由 `Workers Scripts → Edit` 覆盖。`PREVIEW_DOMAIN` 留空时默认使用预览 Worker 的 `workers.dev` 地址。
 4. 只有启用 Mesh VPC 绑定（`MESH`）时才添加 `Account → Connectivity Directory, Accounts → Admin`；缺失时部署报 `10196`。若还要自动创建 Mesh 节点，再配置独立的 `MESH_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`。
@@ -44,7 +45,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 不需要额外的 GitHub PAT、`repo`/组织权限、Access/IdP 权限或 Global API Key。不要为解决浏览器登录错误直接扩大所有权限。
 
-EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）** 或 **R2 存储（Workers R2 Storage）**。可以移除模板自带的 KV 权限，不要额外授予 R2。
+EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**；可以移除模板自带的 KV 权限。会话录制正文优先写入 **R2 存储（Workers R2 Storage）** 的 `edgessh-recordings` 桶（D1 仅存元数据，未绑定 R2 时回退 D1 分片），部署脚本会查找或创建该桶，因此需要 R2 权限。
 
 <ScreenshotPlaceholder
   title="API Token 权限与资源范围"

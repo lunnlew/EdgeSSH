@@ -35,6 +35,7 @@ export function collectWorkspaceElements() {
     encoding: element<HTMLSelectElement>('encoding'),
     fingerprint: element<HTMLInputElement>('fingerprint'),
     hostCaKey: element<HTMLTextAreaElement>('host-ca-key'),
+    recordSession: element<HTMLInputElement>('record-session'),
     formError: element<HTMLElement>('form-error'),
     connect: element<HTMLButtonElement>('connect-button'),
     shareLink: element<HTMLButtonElement>('share-link'),

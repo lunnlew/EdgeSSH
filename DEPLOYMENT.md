@@ -137,6 +137,7 @@ GitHub OAuth App 必须由用户在 GitHub 创建；普通 GitHub Token 没有�
 | --- | --- | --- | --- | --- |
 | 账户（Account） | Workers 脚本（Workers Scripts） | 编辑（Edit） | **始终需要** | 部署主/预览 Worker、Durable Object、变量和 Secret；读取或注册 `workers.dev` 子域；绑定 Workers 自定义域名（Custom Domains） |
 | 账户（Account） | D1（D1） | 编辑（Edit） | **始终需要** | 查找/创建数据库、检查旧数据、查询工作区状态和执行 migration |
+| 账户（Account） | R2 存储（Workers R2 Storage） | 编辑（Edit） | **始终需要**（会话录制桶） | 查找/创建录制桶 `edgessh-recordings`，供 Worker 绑定 `RECORDINGS` 写入加密录制分片 |
 | 账户（Account） | 账户设置（Account Settings） | 读取（Read） | 未配置 `CLOUDFLARE_ACCOUNT_ID` 时需要 | 通过 `/accounts` 自动发现唯一账户；显式配置账户 ID 后可省略 |
 | 账户（Account） | Access：应用和策略（Access: Apps and Policies） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 查找/创建 Access 应用，读取及更新邮箱策略 |
 | 账户（Account） | Access：组织、身份提供程序和组（Access: Organizations, Identity Providers, and Groups） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 读取 Zero Trust 团队域，查找身份提供程序，缺少时创建 OTP |
@@ -150,7 +151,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 EdgeSSH 的 `CUSTOM_DOMAIN` 使用账户级 **Workers 自定义域名（Workers Custom Domains）** API，该能力由 **Workers 脚本（Workers Scripts）：编辑（Edit）** 覆盖；现有配置不使用普通 Workers 路由。因此，无论使用 `workers.dev` 还是 `CUSTOM_DOMAIN`，都不需要模板自带的 **区域（Zone）> Workers 路由（Workers Routes）：编辑（Edit）** 或 **区域（Zone）：读取（Read）**。只有自行把 `wrangler` 配置改成普通 route pattern 时，才需要把这两项 Zone 权限加回并限定到目标 Zone。
 
-EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）** 或 **R2 存储（Workers R2 Storage）**；可以移除模板自带的 KV 权限，也不要额外授予 R2。文档站由 GitHub Actions 自动发布到 GitHub Pages，使用 GitHub 内置 `GITHUB_TOKEN`（`pages: write` / `id-token: write`），不需要 Cloudflare API Token 或 Cloudflare Pages 权限。
+EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**；可以移除模板自带的 KV 权限。会话录制正文优先写入 **R2 存储（Workers R2 Storage）** 的 `edgessh-recordings` 桶（免费套餐额度内，D1 仅存元数据），部署脚本会查找或创建该桶，因此需要 R2 权限；未绑定 R2 时录制会回退 D1 分片。文档站由 GitHub Actions 自动发布到 GitHub Pages，使用 GitHub 内置 `GITHUB_TOKEN`（`pages: write` / `id-token: write`），不需要 Cloudflare API Token 或 Cloudflare Pages 权限。
 
 API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入框。不要将 Token 填到 Run workflow 的邮箱字段。
 
@@ -180,7 +181,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 3. 有 `CUSTOM_DOMAIN` 时使用该入口；否则读取账户 `workers.dev` 子域，未注册时自动注册确定性名称。已有子域不改名，避免影响其他 Worker。
 4. 根据 `AUTH_PROVIDER` 仅准备所选认证：Cloudflare 普通重部署核对实际入口仍有 Access 网关，首次启用或从 GitHub 切回时核对应用、策略、Team Domain 与 AUD；GitHub 首次解析并固定管理员数字 ID，后续直接复用。
 5. GitHub 模式不调用 Zero Trust API；Cloudflare 模式不需要 GitHub OAuth 参数。既有 Access 应用不重写人工 IdP 配置。
-6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。
+6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。查找或创建 R2 录制桶 `edgessh-recordings`（已存在则复用）。
 7. 已有 `ENCRYPTION_KEY` 或 `ENCRYPTION_KEYS` 则保留；显式配置 `ENCRYPTION_KEYS` 时同步写入该 Secret（不覆盖、不删除已有 `ENCRYPTION_KEY`）；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节 `ENCRYPTION_KEY`。
 8. 执行远程 migration，仅应用增量 schema，不清空数据；单行 `workspace_state` 永久保存资料所有者、当前认证方式和会话代次。
 9. 自动沿用旧库唯一资料所有者 ID，新库使用固定 `admin`。即使主机表后来清空，工作区 ID 也不再重新推断。新增 Secret 通过标准输入交给 Wrangler；若配置了 `MESH_API_TOKEN` 会一并写入 Worker Secret，`CLOUDFLARE_ACCOUNT_ID` 作为运行时变量写入。部署后核对当前模式必需的 Secret，并输出入口和 GitHub 回调地址。
@@ -222,8 +223,15 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空为 `<WORKER_NAME>-preview.<账户子域>.workers.dev` |
 | `ENCRYPTION_KEY` | Secret，仅恢复/迁移使用 | 仅 Worker 尚无密钥时使用；已有密钥不会覆盖 |
 | `ENCRYPTION_KEYS` | Secret，仅轮换/多密钥 | `kid:key[,kid:key...]` 或 JSON 数组；第一项为写密钥，其余仅解密；显式配置时同步到 Worker，留空或删除则保留 Worker 现有值 |
+| `AUDIT_LIMIT` | Variable | 每账号审计保留条数 50–1000（默认 200） |
+| `AUDIT_SESSION_CREATE` | Variable | `on`（默认）/`off`/整数 N（每 N 条 `session.create` 记录 1 条） |
+| `RECORDING_ENABLED` | Variable | `off`/`0`/`false` 关闭会话录制；默认开启（仍需客户端显式 `record: true`） |
+| `RECORDING_MAX_BYTES` | Variable | 单会话录制上限，默认 1 MiB，硬上限 5 MiB |
+| `RECORDING_QUOTA_BYTES` | Variable | 每账户未过期录制总量上限，默认 16 MiB，硬上限 64 MiB（0 禁用新录制） |
+| `RECORDING_D1_MAX_BYTES` | Variable | 无 R2 回退 D1 时的单会话上限，默认 256 KiB |
+| `RECORDING_RETENTION_DAYS` | Variable | 录制保留天数 1–30（默认 7） |
 
-`DB`、`SSH_SESSIONS`、`ASSETS`、`MESH` 是资源绑定，不是需要用户创建的变量。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
+`DB`、`AUDIT_CHAIN`、`SSH_SESSIONS`、`ASSETS`、`MESH`、`RECORDINGS` 是资源绑定，不是需要用户创建的变量；部署脚本自动查找/创建 D1 数据库与 R2 录制桶 `edgessh-recordings`。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
 
 ## Cloudflare Mesh 私有节点（可选）
 

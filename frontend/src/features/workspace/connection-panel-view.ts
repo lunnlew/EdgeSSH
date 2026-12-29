@@ -168,6 +168,13 @@ export function connectionPanelTemplate(): string {
               spellcheck="false"
             />
           </label>
+          <label class="field cli-token-check">
+            <input id="record-session" name="recordSession" type="checkbox" />
+            <span>
+              <span data-i18n-zh="录制会话输出" data-i18n-en="Record session output">录制会话输出</span>
+              <small data-i18n-zh="加密存储、自动脱敏、按上限截断，可在「录制回放」中重放" data-i18n-en="Encrypted, redacted, size-bounded; replay under Recordings">加密存储、自动脱敏、按上限截断，可在「录制回放」中重放</small>
+            </span>
+          </label>
           <label class="field">
             <span>
               <span data-i18n-zh="主机 CA 公钥（可选）" data-i18n-en="Host CA public key (optional)">主机 CA 公钥（可选）</span>

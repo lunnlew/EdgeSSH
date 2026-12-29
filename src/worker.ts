@@ -1,5 +1,6 @@
 import type { Env } from './types';
 import { SSHSessionDO } from './backend/durable-object';
+import { AuditChainDO } from './backend/audit-chain-do';
 import { corsPreflightResponse, corsResponse, hasValidWebSocketOrigin, httpsRedirect, isProductionHttp, jsonError, secureResponse } from './http-security';
 import { currentAccount } from './accounts/auth';
 import { authRoute } from './accounts/auth-routes';
@@ -12,6 +13,7 @@ import { forwardRulesRoute } from './accounts/forward-rules';
 import { meshRoute } from './accounts/mesh';
 import { securityRoute } from './accounts/security';
 import { auditRoute, requestAuditSource } from './accounts/audit';
+import { recordingRoute } from './accounts/recording';
 import { assertCliTokenAction, assertCliTokenConnection, cliTokensRoute } from './accounts/cli-tokens';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
@@ -25,7 +27,7 @@ import { HostHealthDO } from './health/host-health-do';
 import { hostHealthRoute } from './health/host-health-route';
 import { runHostHealthCron } from './health/host-health-cron';
 
-export { SSHSessionDO, HostHealthDO };
+export { SSHSessionDO, HostHealthDO, AuditChainDO };
 
 async function sshUpgrade(request: Request, env: Env, accountId: string): Promise<Response> {
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError('WebSocket upgrade required', 426);
@@ -195,9 +197,12 @@ export default {
         if (url.pathname !== '/api/security/step-up' && url.pathname !== '/api/security/step-up/passkey/options') assertCliTokenAction(cliToken, 'manage');
         return corsResponse(await securityRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken)));
       }
-      if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export') {
+      if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export' || url.pathname === '/api/audit/verify') {
         assertCliTokenAction(cliToken, 'manage');
         return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
+      }
+      if (url.pathname === '/api/recordings' || url.pathname.startsWith('/api/recording/')) {
+        return corsResponse(await recordingRoute(request, env, account!.id, url.pathname, cliToken));
       }
       if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
       if (url.pathname.startsWith('/api/host-health/')) {

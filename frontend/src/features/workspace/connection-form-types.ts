@@ -25,6 +25,7 @@ export interface ConnectionFormElements {
   encoding: HTMLSelectElement;
   fingerprint: HTMLInputElement;
   hostCaKey: HTMLTextAreaElement;
+  recordSession: HTMLInputElement;
   formError: HTMLElement;
   profileList: HTMLElement;
   profileCount: HTMLElement;

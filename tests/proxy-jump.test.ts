@@ -103,6 +103,7 @@ function fixture() {
   sqlite.exec(readFileSync(new URL('../migrations/0010_host_metadata.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0015_audit_source.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0016_metadata_index.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0020_audit_chain_and_recordings.sql', import.meta.url), 'utf8'));
   const prepare = (sql: string) => {
     let params: any[] = [];
     const query = sqlite.prepare(sql);

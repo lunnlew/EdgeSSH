@@ -49,7 +49,7 @@ const migrationNames = [
   '0005_keychain.sql', '0006_security_audit.sql', '0007_access_admin.sql', '0008_cli_auth_codes.sql',
   '0009_cli_tokens.sql', '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
-  '0016_metadata_index.sql', '0017_step_up_uses.sql',
+  '0016_metadata_index.sql', '0017_step_up_uses.sql', '0020_audit_chain_and_recordings.sql',
 ];
 
 const hostAConfig = {

@@ -224,6 +224,7 @@ export async function connect(client, host, options, mode, command, agentIdentit
     ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
     ...(wireJump ? { jump: wireJump } : {}),
     ...(mode ? { mode } : {}), ...(command ? { command } : {}),
+    ...(options.record === true && (mode === undefined || mode === 'exec') ? { record: true } : {}),
     ...(wantsExecInput ? { stdin: true } : {}),
     ...(mode === 'exec' ? {
       maxOutputBytes: options['max-output'] ?? EXEC_DEFAULT_OUTPUT_BYTES,

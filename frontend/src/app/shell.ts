@@ -1,5 +1,3 @@
-import { createElement, KeyRound, Bot } from 'lucide';
-import { HostPreferences } from '../shared/host-preferences';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import type { HomePage } from '../features/home/home-page';
 import type { FilePage } from '../features/files/page';
@@ -7,6 +5,7 @@ import type { Snippets } from '../features/snippets/page';
 import type { Keychain } from '../features/keychain/page';
 import type { ForwardPage } from '../features/forward/page';
 import type { AgentCliPage } from '../features/agent-cli/page';
+import type { RecordingsPage } from '../features/recordings/page';
 import type { RouteName, RouteParams } from './routes';
 
 export interface AppShellPages {
@@ -15,6 +14,7 @@ export interface AppShellPages {
   snippets: Snippets;
   forwarding: ForwardPage;
   keychain: Keychain;
+  recordings: RecordingsPage;
   agentCli: AgentCliPage;
 }
 
@@ -28,7 +28,7 @@ export interface AppShellActions {
   notify(message: string): void;
 }
 
-const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'agentCli'];
+const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'recordings', 'agentCli'];
 const PREFETCH_TIMEOUT_MS = 1500;
 
 /** 路由视图外壳：按路由懒加载页面、空闲时后台预加载管理页、挂载总览内嵌页面并处理登录失效。 */
@@ -122,9 +122,11 @@ export class AppShell {
     if (name === 'home') {
       const home = this.loaded.home!;
       if (!this.homeChromeReady) {
-        home.root.querySelector('#rail-keychain')!.prepend(createElement(KeyRound));
-        home.root.querySelector('#rail-agent-cli')!.prepend(createElement(Bot));
         this.homeChromeReady = true;
+        void import('lucide').then(({ createElement, KeyRound, Bot }) => {
+          home.root.querySelector('#rail-keychain')?.prepend(createElement(KeyRound));
+          home.root.querySelector('#rail-agent-cli')?.prepend(createElement(Bot));
+        });
       }
       if (this.signedOut) home.handleSignedOut();
       else if (this.account) home.setAccount(this.account.account, this.account.provider);
@@ -150,7 +152,8 @@ export class AppShell {
       : name === 'snippets' ? this.loaded.snippets?.page
         : name === 'forwarding' ? this.loaded.forwarding?.root
           : name === 'keychain' ? this.loaded.keychain?.root
-            : this.loaded.agentCli?.root;
+            : name === 'recordings' ? this.loaded.recordings?.root
+              : this.loaded.agentCli?.root;
     if (!node) return;
     home.layout.append(node);
     this.mounted.add(name);
@@ -237,6 +240,15 @@ export class AppShell {
     keychain.show();
   }
 
+  async showRecordings(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, recordings] = await Promise.all([this.load('home'), this.load('recordings')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-recordings');
+    home.root.querySelector('#rail-recordings')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    recordings.show();
+  }
+
   async showAgentCli(): Promise<void> {
     const token = ++this.viewToken;
     const [home, agentCli] = await Promise.all([this.load('home'), this.load('agentCli')]);
@@ -272,7 +284,7 @@ export class AppShell {
   recordHostOpen(hostId: string): void {
     if (this.loaded.home) this.loaded.home.recordHostOpen(hostId);
     // 直达路由可能尚未加载首页；最近连接偏好直接落盘，首页稍后创建时会从存储读取。
-    else new HostPreferences().recordRecent(hostId);
+    else void import('../shared/host-preferences').then(({ HostPreferences }) => new HostPreferences().recordRecent(hostId));
   }
 
   notice(message: string): void {
@@ -291,6 +303,7 @@ export class AppShell {
 
   private hidePages(): void {
     this.loaded.agentCli?.hide();
+    this.loaded.recordings?.hide();
     this.loaded.keychain?.hide();
     this.loaded.forwarding?.hide();
     this.loaded.files?.hide();
