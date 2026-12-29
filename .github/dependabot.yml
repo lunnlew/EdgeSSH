@@ -1,0 +1,49 @@
+# 依赖与工作流自动更新
+# npm（根目录与 cli/）与 GitHub Actions 每周检查一次；保守策略：@cloudflare/workers-types 仅忽略大版本升级。
+version: 2
+updates:
+  # 根目录 npm 依赖（Worker + 前端 + 文档 + 部署脚本）。
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - npm
+    groups:
+      cloudflare:
+        patterns:
+          - '@cloudflare/*'
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # @cloudflare/workers-types 跟随 Cloudflare 平台发布，大版本常伴随不兼容 API 变化。
+      # 保留 minor/patch 更新通知，仅忽略大版本，避免意外破坏 typecheck。
+      - dependency-name: '@cloudflare/workers-types'
+        update-types:
+          - version-update:semver-major
+
+  # CLI npm 依赖（@karoy/edgessh 发布包）。
+  - package-ecosystem: npm
+    directory: /cli
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - npm
+
+  # GitHub Actions（官方 action 版本更新；仓库约定固定提交 SHA，合并后由依赖扫描跟进）。
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+      - github-actions

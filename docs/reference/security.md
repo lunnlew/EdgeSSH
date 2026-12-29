@@ -149,3 +149,5 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 - 不在日志、截图、Issue 中泄露凭据或 Access 信息。
 - 结构化日志按白名单只输出受控元数据（事件、阶段、错误分类、主机标识哈希、协商算法、耗时、关闭码等），不包含密码/私钥/令牌/命令/文件路径/主机地址/Cookie，且只在显式开启 `OBSERVABILITY_ENABLED` 时持久化到 Workers Logs；排障结束后应关闭并清理不再需要的日志。
 - 真实操作前核对服务器指纹。
+- 安全响应与漏洞报告流程见仓库根 [SECURITY.md](https://github.com/lunnlew/EdgeSSH/blob/main/SECURITY.md)；资产、信任边界、残余风险与运维 runbook 见[威胁模型与安全基线](/reference/threat-model)。
+- 依赖安全：`npm run audit:ci`（生产依赖，--audit-level=high）作为 CI 门禁，`npm run audit:ci:cli` 针对 CLI 包；每周定时完整审计与 Dependabot/CodeQL 持续扫描，见 `.github/dependabot.yml` 与 `.github/workflows/codeql.yml`。

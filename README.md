@@ -46,7 +46,7 @@
 
 - **了解产品**：[为什么是 EdgeSSH](#为什么是-edgessh) · [功能特性](#功能特性) · [当前支持](#当前支持)
 - **开始使用**：[快速部署](#快速部署) · [认证方式](#认证) · [完整部署指南](https://lunnlew.github.io/EdgeSSH/deploy/actions)
-- **了解边界**：[安全设计](#安全设计) · [信任边界](#信任边界) · [端口转发安全](#端口转发安全)
+- **了解边界**：[安全设计](#安全设计) · [信任边界](#信任边界) · [端口转发安全](#端口转发安全) · [安全政策与漏洞报告](SECURITY.md) · [威胁模型与安全基线](https://lunnlew.github.io/EdgeSSH/reference/threat-model)
 - **参与开发**：[本地开发](#本地开发) · [项目结构](#项目结构) · [Contributing](#contributing)
 
 </details>
