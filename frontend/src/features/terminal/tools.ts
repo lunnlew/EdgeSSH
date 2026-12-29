@@ -73,9 +73,14 @@ function currentLine(textarea: HTMLTextAreaElement): string {
 
 export function createTerminalTools(options: TerminalToolsOptions): TerminalToolsController {
   const root = byId<HTMLElement>('terminal-tools');
-  const keyScroll = root.querySelector<HTMLElement>('.terminal-key-scroll')!;
-  const modifierButtons = [...root.querySelectorAll<HTMLButtonElement>('[data-terminal-modifier]')];
-  const keyButtons = [...root.querySelectorAll<HTMLButtonElement>('[data-terminal-key]')];
+  const modifierButtons = [
+    ...root.querySelectorAll<HTMLButtonElement>('[data-terminal-modifier]'),
+    ...root.querySelectorAll<HTMLButtonElement>('[data-mobile-terminal-modifier]'),
+  ];
+  const keyButtons = [
+    ...root.querySelectorAll<HTMLButtonElement>('[data-terminal-key]'),
+    ...root.querySelectorAll<HTMLButtonElement>('[data-mobile-terminal-key]'),
+  ];
   const editor = byId<HTMLElement>('command-editor');
   const editorToggle = byId<HTMLButtonElement>('command-editor-toggle');
   const editorClose = byId<HTMLButtonElement>('command-editor-close');
@@ -101,7 +106,7 @@ export function createTerminalTools(options: TerminalToolsOptions): TerminalTool
 
   const refreshModifierButtons = () => {
     for (const button of modifierButtons) {
-      const modifier = button.dataset.terminalModifier as keyof typeof modifiers;
+      const modifier = (button.dataset.terminalModifier ?? button.dataset.mobileTerminalModifier) as keyof typeof modifiers;
       button.setAttribute('aria-pressed', String(modifiers[modifier]));
     }
   };
@@ -158,18 +163,18 @@ export function createTerminalTools(options: TerminalToolsOptions): TerminalTool
     sendMenuButton.setAttribute('aria-expanded', String(open));
   };
 
-  keyScroll.addEventListener('click', (event) => {
+  root.addEventListener('click', (event) => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button');
     if (!button || button.disabled) return;
-    const modifier = button.dataset.terminalModifier as keyof typeof modifiers | undefined;
+    const modifier = (button.dataset.terminalModifier ?? button.dataset.mobileTerminalModifier) as keyof typeof modifiers | undefined;
+    const sequence = KEY_SEQUENCES[button.dataset.terminalKey ?? button.dataset.mobileTerminalKey ?? ''];
+    if (!modifier && sequence === undefined) return;
     if (modifier) {
       modifiers = { ...modifiers, [modifier]: !modifiers[modifier] };
       refreshModifierButtons();
-      options.focusTerminal();
-      return;
+    } else {
+      handleTerminalData(sequence);
     }
-    const sequence = KEY_SEQUENCES[button.dataset.terminalKey ?? ''];
-    if (sequence !== undefined) handleTerminalData(sequence);
     options.focusTerminal();
   });
 

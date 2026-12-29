@@ -834,6 +834,66 @@
   }
 }
 
+/* 粗指针设备：独立虚拟按键区与触控手势边界，避免误触、下拉刷新与滚动冲突。 */
+.terminal-mobile-keys {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  html,
+  body,
+  #app {
+    height: var(--visual-viewport-height, 100%);
+    overscroll-behavior-y: none;
+  }
+
+  .terminal-stage,
+  .terminal-key-scroll,
+  .command-editor,
+  .event-log,
+  .connection-panel {
+    overscroll-behavior: contain;
+  }
+
+  .terminal-stage,
+  .terminal-stage .xterm,
+  .terminal-stage .xterm-viewport,
+  .terminal-stage .xterm-screen {
+    touch-action: pan-y;
+  }
+
+  .terminal-key-scroll {
+    touch-action: pan-x;
+  }
+
+  .terminal-key-scroll .terminal-key,
+  .command-editor-toggle,
+  .terminal-mobile-keys .terminal-key {
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    touch-action: manipulation;
+  }
+
+  .terminal-mobile-keys {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(44px, 1fr));
+    gap: 6px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    border-bottom: 1px solid var(--term-border);
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .terminal-mobile-keys .terminal-key {
+    font-size: 13px;
+  }
+
+  .terminal-mobile-keys .terminal-key-arrow {
+    font-size: 20px;
+  }
+}
+
 .xterm,
 .xterm-viewport,
 .xterm-screen {

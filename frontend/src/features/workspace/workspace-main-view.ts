@@ -148,6 +148,17 @@ export function workspaceMainTemplate(): string {
             </button>
           </div>
 
+          <div id="terminal-mobile-keys" class="terminal-mobile-keys" role="toolbar" aria-label="移动端终端快捷键" data-i18n-aria-label-zh="移动端终端快捷键" data-i18n-aria-label-en="Mobile terminal shortcuts">
+            <button class="terminal-key terminal-key-fn" type="button" data-mobile-terminal-key="esc" aria-label="Esc">Esc</button>
+            <button class="terminal-key terminal-key-fn" type="button" data-mobile-terminal-key="tab" aria-label="Tab">Tab</button>
+            <button class="terminal-key terminal-key-modifier" type="button" data-mobile-terminal-modifier="ctrl" aria-pressed="false" aria-label="Ctrl，下一次输入使用 Ctrl 组合键" data-i18n-aria-label-zh="Ctrl，下一次输入使用 Ctrl 组合键" data-i18n-aria-label-en="Ctrl, apply to the next input">Ctrl</button>
+            <button class="terminal-key terminal-key-modifier" type="button" data-mobile-terminal-modifier="alt" aria-pressed="false" aria-label="Alt，下一次输入使用 Alt 组合键" data-i18n-aria-label-zh="Alt，下一次输入使用 Alt 组合键" data-i18n-aria-label-en="Alt, apply to the next input">Alt</button>
+            <button class="terminal-key terminal-key-arrow" type="button" data-mobile-terminal-key="up" aria-label="上方向键" data-i18n-aria-label-zh="上方向键" data-i18n-aria-label-en="Up arrow">↑</button>
+            <button class="terminal-key terminal-key-arrow" type="button" data-mobile-terminal-key="down" aria-label="下方向键" data-i18n-aria-label-zh="下方向键" data-i18n-aria-label-en="Down arrow">↓</button>
+            <button class="terminal-key terminal-key-arrow" type="button" data-mobile-terminal-key="left" aria-label="左方向键" data-i18n-aria-label-zh="左方向键" data-i18n-aria-label-en="Left arrow">←</button>
+            <button class="terminal-key terminal-key-arrow" type="button" data-mobile-terminal-key="right" aria-label="右方向键" data-i18n-aria-label-zh="右方向键" data-i18n-aria-label-en="Right arrow">→</button>
+          </div>
+
           <section id="command-editor" class="command-editor" aria-labelledby="command-editor-title">
             <header class="command-editor-header">
               <strong id="command-editor-title" data-i18n-zh="命令编辑器" data-i18n-en="Command editor">命令编辑器</strong>
