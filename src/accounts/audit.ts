@@ -154,6 +154,48 @@ export async function recordAudit(
   }
 }
 
+export interface AuditBatchEntry {
+  action: AuditAction;
+  targetType: string;
+  targetId?: string;
+}
+
+/**
+ * 批量写入审计（批量执行：批次来源 + 每主机结果 + 危险命令）：
+ * 单次 D1 batch 聚合写入，避免每条结果一次往返；失败只记录服务端日志，不破坏主操作。
+ */
+export async function recordAuditBatch(
+  env: Pick<Env, 'DB'>,
+  accountId: string,
+  entries: readonly AuditBatchEntry[],
+  source?: string | null,
+): Promise<void> {
+  if (entries.length === 0) return;
+  const now = Date.now();
+  const normalizedSource = normalizeAuditSource(source);
+  try {
+    const statements = entries.map((entry) => {
+      const safeTargetId = typeof entry.targetId === 'string' && entry.targetId.length > 0 && entry.targetId.length <= 128
+        ? entry.targetId : null;
+      return env.DB.prepare(
+        'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).bind(crypto.randomUUID(), accountId, entry.action, entry.targetType.slice(0, 32), safeTargetId, now, normalizedSource);
+    });
+    if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
+    else for (const statement of statements) await statement.run();
+  } catch {
+    logObservabilityEvent({
+      event: 'audit.write_failed',
+      level: 'error',
+      stage: 'audit',
+      operation: 'batch',
+      errorKind: 'storage',
+      errorCode: 'audit_write_failed',
+      retryable: true,
+    });
+  }
+}
+
 /**
  * 低频同步可配置保留窗口：在列出/导出审计时写入 audit_retention 并按当前上限裁剪一次。
  * 之后新插入由触发器按同一上限自动裁剪；在首次同步前触发器仍以硬上限 1000 兜底。

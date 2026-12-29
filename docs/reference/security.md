@@ -157,6 +157,7 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
   - `limit`：页大小，1–200 的整数，默认 200；`offset`：非负整数偏移，默认 0。只读取保留窗口内的记录。
   - 响应包含 `entries`（每条含 `id`/`action`/`targetType`/`targetId`/`createdAt`/`source`，旧记录 `source` 为 `null`）、`limit`（当前保留窗口上限）、`pageSize`、`offset`、`total`（窗口内匹配总数）、`hasMore` 与 `nextOffset`（无更多时为 `null`）。
 - **导出**（`GET /api/audit/export?format=json|csv`，缺省 `json`）：复用与列表相同的 `action`/`from`/`to` 过滤条件，导出保留窗口内全部匹配记录（不分页）。鉴权与列表一致（浏览器会话或 `manage` CLI 令牌），不新增敏感字段。响应带 `Content-Disposition: attachment`、`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`；`json` 返回 `{ exportedAt, retentionLimit, count, entries }`，`csv` 返回 `text/csv; charset=utf-8`，列为 `id,createdAt,action,targetType,targetId,source`。CSV 按 RFC 4180 用双引号包裹含逗号、引号或换行的单元格并转义引号；对以 `=`、`+`、`-`、`@`（以及制表符/换行）开头的单元格前置单引号，降低电子表格公式注入风险。
+- **批量执行与危险命令审计**：`POST /api/batch/exec` 成功后通过 `recordAuditBatch` 以一次 `env.DB.batch`（不可用时回退逐条）写入 `batch.exec`（目标 `batch:<jobId>`）以及每台主机的 `batch.exec.host_ok` / `batch.exec.host_failed`（目标 `host:<hostId>`）；检测到危险命令时写入 `dangerous_command`，无论被拒绝还是经 step-up / 显式确认后放行都会记录。审计只含动作、目标与来源标签，不含命令内容或每主机输出。
 - **隐私边界**：审计记录仍不包含凭据、私钥、命令内容、请求体、Cookie、令牌或 IP；导出内容等同于安全面板可读信息。审计写入失败只记录不含秘密的服务端错误，不阻断主操作，读取/导出也不新增后台任务。
 
 ## Remote MCP
@@ -184,6 +185,16 @@ Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable
   - **上游头与响应校验**：升级请求复用 HTTP 转发的 Host/Cookie/Origin/Referer 重写与敏感头过滤（主站 Cookie 不转发，只保留目标 Cookie），Worker 为上游生成新的随机 `Sec-WebSocket-Key` 并校验上游 `101`、`Upgrade`/`Connection` 与 `Sec-WebSocket-Accept`；上游返回任何 WebSocket 扩展即拒绝，`Sec-WebSocket-Protocol` 只能在浏览器请求列表内选择。转发帧由 Worker 自行解析/编码（客户端帧必须掩码、校验控制帧/分片/UTF-8/关闭码），WebSocket 不设空闲超时但受 1 小时授权上限约束，授权停止或 SSH 断开时活动连接以 1001 关闭；单条消息上限 4 MiB、待写队列上限 8 MiB，超限以 1009 关闭。
   - **CSP 与页面边界**：`101 Switching Protocols` 响应本身不附加 CSP，但同一预览下后续 HTTP 页面继续应用原有 CSP 叠加与资源重写；WebSocket 不能用于绕过页面同源策略。
   - 普通 HTTP 上游仅 `127.0.0.1`，上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、普通 HTTP 通道闲置 60 秒。HTTPS 上游不支持：SSH `direct-tcpip` 只是透明字节流，Workers 运行时没有可在任意 `DuplexStream` 上发起 TLS 客户端握手的 API（`cloudflare:sockets` 的 `startTls` 仅适用于 `connect()` 创建的 socket，无法用于 DO 内的 SSH 通道），因此不做明文降级或跳过证书校验；需要访问远端 TLS 服务时请转发其本地 HTTP 端口，或使用 CLI `edgessh forward` 建立本地隧道。Service Worker、写死的 `localhost` 与固定 OAuth callback 不支持，也不承诺任意网站透明代理。
+
+## 批量多主机执行（runbook）
+
+`POST /api/batch/exec` 允许已登录网页会话或具有 `exec` 操作的 CLI 令牌在最多 20 台主机上执行同一命令或参数化 runbook：
+
+- **授权与范围**：入口先校验 `exec` 操作；CLI 令牌只能选择其 `hostIds` 范围内的主机，范围外主机按不存在处理。主机选择器与 runbook 解析均基于当前账号的加密元数据索引，不接受任意连接目标或凭据。请求体大小上限 160 KiB，字段白名单固定，未知字段直接返回 400。
+- **危险命令二次确认**：Worker 在每个主机完成参数替换后扫描危险命令（`rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、`>`/`>>`/`&>` 文件重定向，排除 `>&` 与 `/dev/null`）。命中时默认拒绝：启用 TOTP 的账号必须通过现有 step-up 验证（复用 `requireStepUp` 与 5 分钟会话绑定令牌，校验失败写 `dangerous_command` 审计）；未启用 TOTP 时必须显式 `confirmDangerous: true`，否则返回 403 `dangerous_command_confirmation_required` 并写审计。只有未被条件跳过的步骤参与检测。
+- **执行边界**：Worker 只向**一个**新建 Durable Object 发送内部 `/batch-exec` 请求（带 `x-account-id`，DO 拒绝账户不匹配的请求）；DO 使用有界全局信号量（1..5，默认 4）并发建立独立的 SSH 无头会话（复用现有认证、主机指纹/CA、ProxyJump、SSH Agent 与 `exec` 通道），每条命令受单命令超时与整批总超时约束。主机凭据仅在 Worker→DO 内部 binding 传输，不写入 D1、响应或审计。结果仅保存在 DO 内存中，每主机输出默认 64 KiB、最高 256 KiB，超出按 UTF-8 截断并标记 `truncated`；不按主机新建 DO，不在 DO 内重新加密，也不为每主机写 D1。
+- **限流**：该入口纳入受保护限流（每 IP 与账号双维度，20 次/分钟，内存+D1 混合计数）。
+- **审计来源**：沿用 `requestAuditSource`（`cli:<令牌名>` / `web` / `access`），记录批次与每主机结果以及危险命令事件。
 
 ## 会话边界
 

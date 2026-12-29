@@ -17,6 +17,7 @@ export const RATE_LIMIT_RULES = {
   session: { name: 'session', limit: 60, windowMs: 60_000 },
   wsUpgrade: { name: 'ws-upgrade', limit: 60, windowMs: 60_000 },
   securityVerify: { name: 'security-verify', limit: 10, windowMs: 5 * 60_000 },
+  batchExec: { name: 'batch-exec', limit: 20, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 export type RateLimitRuleName = keyof typeof RATE_LIMIT_RULES;
@@ -297,6 +298,9 @@ const SECURITY_VERIFY_PATHS = new Set([
 export function protectedRateLimit(method: string, pathname: string): ProtectedRateLimit | null {
   if (method === 'POST' && pathname === '/api/session') {
     return { rule: RATE_LIMIT_RULES.session, dimensions: ['ip', 'account'] };
+  }
+  if (method === 'POST' && pathname === '/api/batch/exec') {
+    return { rule: RATE_LIMIT_RULES.batchExec, dimensions: ['ip', 'account'] };
   }
   if (method === 'GET' && UPGRADE_PATHS.has(pathname)) {
     return { rule: RATE_LIMIT_RULES.wsUpgrade, dimensions: ['ip', 'account'] };

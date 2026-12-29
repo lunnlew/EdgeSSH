@@ -175,6 +175,129 @@ export class ConnectionPipeline {
     await ssh.start();
   }
 
+  /**
+   * 无头连接（批量 exec / runbook）：复用凭据解析、跳板机串接、SSRF 校验与 exec 通道，
+   * 不注册 WebSocket/附件；返回已开始握手的 SSHSession（调用方 await session.ready）。
+   */
+  async establishHeadless(
+    config: SSHConnectionConfig,
+    accountId: string,
+    hooks: SSHSessionHooks,
+    options: { hostId?: string; signal?: AbortSignal } = {},
+  ): Promise<SSHSession> {
+    const host = this.host;
+    const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet() };
+    const abort = (): void => {
+      pending.cancelled = true;
+      closePendingSocket(pending);
+    };
+    if (options.signal?.aborted) throw new Error('SSH connection attempt was cancelled');
+    options.signal?.addEventListener('abort', abort, { once: true });
+    const jumpSessions: SSHSession[] = [];
+    const closeJumps = (): void => {
+      for (let index = jumpSessions.length - 1; index >= 0; index--) {
+        try { jumpSessions[index].close(true); } catch { /* already closed */ }
+      }
+      jumpSessions.length = 0;
+    };
+    try {
+      if (config.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+      const jumpChain = this.jumpChain(config.jump);
+      if (jumpChain.length > MAX_JUMP_HOPS) throw new Error(`Too many jump hosts (max ${MAX_JUMP_HOPS})`);
+      const keychainTargets = [config, ...jumpChain];
+      if (keychainTargets.some((target) => target.keychainId)) {
+        await Promise.all(keychainTargets
+          .filter((target) => target.keychainId)
+          .map((target) => this.resolveKeychain(target, accountId)));
+        if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+      }
+      const jump = jumpChain[0];
+      if (jump) {
+        if (!isInternalTarget(config.host)) throw new Error('Jump host requires a private internal target');
+        for (let index = 0; index < jumpChain.length; index++) {
+          const hop = jumpChain[index];
+          if (hop.port === 25) throw new Error('Cloudflare Workers cannot connect to outbound TCP port 25');
+          if (index === 0) {
+            if (isInternalTarget(hop.host) || isMeshAddress(hop.host)) throw new Error('The first jump host must be a public address');
+          } else if (!isInternalTarget(hop.host) || isMeshAddress(hop.host)) {
+            throw new Error('Nested jump hosts must be private internal targets');
+          }
+        }
+      }
+      const viaMesh = Boolean(host.env.MESH) && isMeshAddress(config.host);
+      const [targetAddresses, jumpAddresses] = await Promise.all([
+        viaMesh ? Promise.resolve([config.host]) : jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
+        jump ? assertPublicTarget(jump.host) : Promise.resolve([] as string[]),
+      ]);
+      if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+      let socket: SSHByteStream;
+      if (jump) {
+        const jumpSocket = await this.openVerifiedAddress(jumpAddresses, jump.port, pending);
+        if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+        let stream: SSHByteStream = jumpSocket;
+        for (let index = 0; index < jumpChain.length; index++) {
+          const hop = jumpChain[index];
+          const jumpConfig: SSHConnectionConfig = {
+            type: 'connect', host: hop.host, port: hop.port,
+            username: hop.username, authMethod: hop.authMethod,
+            ...(hop.password !== undefined ? { password: hop.password } : {}),
+            ...(hop.privateKey !== undefined ? { privateKey: hop.privateKey } : {}),
+            ...(hop.certificate !== undefined ? { certificate: hop.certificate } : {}),
+            ...(hop.keyPassphrase !== undefined ? { keyPassphrase: hop.keyPassphrase } : {}),
+            expectedFingerprint: hop.expectedFingerprint,
+            ...(hop.hostCaKey !== undefined ? { hostCaKey: hop.hostCaKey } : {}),
+            cols: 120, rows: 40, term: 'xterm-256color', mode: 'forward',
+          };
+          const jumpHooks: SSHSessionHooks = {
+            label: 'jump',
+            hopIndex: index + 1,
+            confirmHostKey: async () => false,
+            promptKeyboardInteractive: async () => null,
+          };
+          const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks);
+          jumpSessions.push(jumpSession);
+          await jumpSession.start();
+          await jumpSession.ready;
+          if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+          const next = jumpChain[index + 1] ?? config;
+          const forward = await jumpSession.openForward(next.port, next.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+          if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+          stream = new ChannelByteStream(forward);
+        }
+        pending.socket = undefined;
+        socket = stream;
+      } else {
+        socket = await this.openVerifiedAddress(targetAddresses, config.port, pending, viaMesh);
+        if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+      }
+      const { jump: _jump, ...targetConfig } = config;
+      const targetHooks: SSHSessionHooks = {
+        ...hooks,
+        confirmHostKey: hooks.confirmHostKey ?? (async () => false),
+        promptKeyboardInteractive: hooks.promptKeyboardInteractive ?? (async () => null),
+        onClose: (info) => {
+          closeJumps();
+          hooks.onClose?.(info);
+        },
+      };
+      const ssh = new SSHSession(null, socket, targetConfig, targetHooks, options.hostId ? { hostId: options.hostId } : undefined);
+      pending.socket = undefined;
+      try {
+        await ssh.start();
+      } catch (error) {
+        ssh.close(false);
+        throw error;
+      }
+      return ssh;
+    } catch (error) {
+      closeJumps();
+      if (pending.socket) closePendingSocket(pending);
+      throw error;
+    } finally {
+      options.signal?.removeEventListener('abort', abort);
+    }
+  }
+
   private jumpChain(jump?: JumpConnectionConfig): JumpConnectionConfig[] {
     const chain: JumpConnectionConfig[] = [];
     for (let hop = jump; hop; hop = hop.jump) chain.push(hop);

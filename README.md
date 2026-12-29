@@ -65,6 +65,8 @@ edgessh hosts
 edgessh export ./hosts-backup.json
 edgessh exec "主机名" --json -- 'uname -a'
 edgessh exec "主机名" --json-stream -- '长任务命令'
+edgessh runbook --command 'systemctl is-active {{params.service}}' --hosts "主机名1,主机名2" --param service=nginx
+edgessh runbook deploy-check --hosts "主机名1,主机名2" --param release=2026.12
 edgessh exec "主机名" --agent -- 'uname -a'
 printf 'hello\n' | edgessh exec "主机名" --stdin -- 'cat'
 edgessh get "主机名" /var/log/app.log ./app.log
@@ -78,7 +80,7 @@ sftp -S edgessh-sftp 主机名
 EDGESSH_HOST=主机名 scp -S edgessh-sftp ./file.txt user@host.example.com:/tmp/file.txt
 ```
 
-支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、Git 智能传输（`git-ssh`）、原生 `sftp`/`scp -S` 适配（`edgessh-sftp`）、本地回环 TCP/SOCKS5 转发（`forward`）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管），`import` 支持 `--on-conflict create|skip|overwrite|rename` 合并策略与逐项结果/部分失败报告；`exec --json-stream` 以 NDJSON 流式输出开始/输出/结束事件（base64 载荷、背压与确认窗口），`edgessh completions <bash|zsh|fish>` 输出静态补全脚本，`forward save/list/run/check/remove` 管理本地命名转发配置并做主机解析与端口占用健康检查；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。Git 智能传输通过 `git-ssh` 适配器（`GIT_SSH_COMMAND`/`core.sshCommand`，配 simple 变体）复用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`：每次默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、时限 600 秒，不重试/不续传，Git URL 的 host/user/port 被忽略而使用所选 EdgeSSH 主机。CLI 0.26.0+ 的 `forward` 在单条 forward 模式 SSH 会话上复用最多 24 个 `direct-tcpip` 通道，提供仅回环监听的本地 TCP（`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT`）与 SOCKS5 CONNECT-only（`--socks LOCAL_PORT`）转发，每方向 256 KiB 流控、默认/最长 600 秒，不支持 UDP 或远程 `-R`，服务端不落盘、不写审计、无后台任务；详见 [CLI 文档](cli/README.md)。CLI 0.27.0+ 的 `edgessh-sftp` 作为 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 的适配器，复用现有 `sftp` 会话与 `/api/sftp` 附件受控透传原始 SFTP 子系统字节（64 KiB 分块、256 KiB 信用/确认窗口、600 秒硬时限），仅支持 SFTP 子系统，不重试/不续传/不写审计、无后台任务，`EDGESSH_HOST` 可指定已保存主机；详见 [CLI 文档](cli/README.md)。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
+支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、Git 智能传输（`git-ssh`）、原生 `sftp`/`scp -S` 适配（`edgessh-sftp`）、本地回环 TCP/SOCKS5 转发（`forward`）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管），`import` 支持 `--on-conflict create|skip|overwrite|rename` 合并策略与逐项结果/部分失败报告；`exec --json-stream` 以 NDJSON 流式输出开始/输出/结束事件（base64 载荷、背压与确认窗口），`edgessh completions <bash|zsh|fish>` 输出静态补全脚本，`forward save/list/run/check/remove` 管理本地命名转发配置并做主机解析与端口占用健康检查；`edgessh runbook` 在单个 Durable Object 内以有界并发（1..5，默认 4）向最多 20 台主机并行执行单条命令或参数化 YAML/JSON runbook（参数/变量/主机字段替换、顺序与并行步骤、按主机类型/标签条件跳过），按主机聚合 stdout/stderr/退出码/耗时并限制输出体积（默认 64 KiB、最高 256 KiB），危险命令默认拒绝（TOTP 账号走 step-up，否则需 `--confirm-dangerous`），批量与每主机结果、危险命令均写审计且 D1 只聚合写入审计；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。Git 智能传输通过 `git-ssh` 适配器（`GIT_SSH_COMMAND`/`core.sshCommand`，配 simple 变体）复用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`：每次默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、时限 600 秒，不重试/不续传，Git URL 的 host/user/port 被忽略而使用所选 EdgeSSH 主机。CLI 0.26.0+ 的 `forward` 在单条 forward 模式 SSH 会话上复用最多 24 个 `direct-tcpip` 通道，提供仅回环监听的本地 TCP（`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT`）与 SOCKS5 CONNECT-only（`--socks LOCAL_PORT`）转发，每方向 256 KiB 流控、默认/最长 600 秒，不支持 UDP 或远程 `-R`，服务端不落盘、不写审计、无后台任务；详见 [CLI 文档](cli/README.md)。CLI 0.27.0+ 的 `edgessh-sftp` 作为 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 的适配器，复用现有 `sftp` 会话与 `/api/sftp` 附件受控透传原始 SFTP 子系统字节（64 KiB 分块、256 KiB 信用/确认窗口、600 秒硬时限），仅支持 SFTP 子系统，不重试/不续传/不写审计、无后台任务，`EDGESSH_HOST` 可指定已保存主机；详见 [CLI 文档](cli/README.md)。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
 
 ### Remote MCP（AI Agent 集成）
 
@@ -340,7 +342,7 @@ journalctl -xe
 
 **搜索 → 填入 Terminal → 检查一遍 → 执行**
 
-代码片段通过 D1 同步,而不是只存在某一个浏览器里。
+代码片段通过 D1 同步,而不是只存在某一个浏览器里。片段可附加 YAML/JSON 格式的参数化 runbook（参数、变量、顺序/并行步骤与按主机类型/标签条件跳过），通过 `POST/PUT /api/runbooks` 保存并可由 CLI `edgessh runbook <name> --hosts ... --param KEY=VALUE` 跨多台主机并行执行。
 
 ---
 
@@ -625,6 +627,7 @@ Random Encryption Key
 | SFTP | SFTP v3 |
 | SFTP 权限 | ✅ 网页文件管理器 `chmod` 权限修改（3–4 位八进制权限，000–7777） |
 | 命令执行（CLI `exec`） | ✅ CLI 0.22.0+：不申请 PTY；命令为单个参数，UTF-8 ≤4096 字节且可多行；stdin 默认立即 EOF，`--stdin`/`--stdin-file` 默认 16 MiB、`--max-stdin` 最高 64 MiB；输出默认 1 MiB、`--max-output` 最高 64 MiB（服务端硬上限 64 MiB）；可重复 `--env`（最多 32 项、单值 4096 字节、合计 8192 字节）；原始二进制帧与 512 KiB 输出确认流控；不写审计 |
+| 批量多主机执行与 Runbook | ✅ `POST /api/batch/exec` 与 CLI `edgessh runbook`：单 DO 内有界并发（1..5，默认 4）向最多 20 台主机并行执行单条命令或参数化 YAML/JSON runbook（参数/变量/主机字段替换、顺序/并行步骤、按主机类型/标签条件跳过）；单命令超时默认 30 秒/最高 300 秒、总超时默认 120 秒/最高 600 秒；每主机输出默认 64 KiB/最高 256 KiB（超限截断）；危险命令默认拒绝（TOTP 走 step-up，否则需显式确认）；`exec` 令牌权限与主机范围；批量/每主机/危险命令审计聚合写入，D1 不存每主机输出 |
 | Password | ✅ |
 | keyboard-interactive | ✅ 单密码提示自动复用、多轮交互与 MFA（partial success） |
 | Ed25519 | ✅ |

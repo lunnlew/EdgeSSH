@@ -86,13 +86,25 @@ export interface SSHByteStream {
   close(): void;
 }
 
-/** 无头跳板机会话将状态、主机密钥确认与交互验证交还给浏览器。 */
+/** 无头跳板机/批量 exec 会话将状态、主机密钥确认与交互验证交还给调用方。 */
 export interface SSHSessionHooks {
   label?: 'jump' | 'target';
   hopIndex?: number;
   status?: (event: string, message: string) => void;
   confirmHostKey?: (fingerprint: string, keyType: string, expectedFingerprint?: string, publicKey?: string) => Promise<boolean>;
   promptKeyboardInteractive?: (challenge: KeyboardInteractiveChallenge) => Promise<string[] | null>;
+  /** 无头 exec 输出分片（原始字节，不编码 WebSocket 帧）。 */
+  execOutput?: (output: Uint8Array, stderr: boolean) => void;
+  /** 无头 exec 输出超过 maxOutputBytes，已截断并丢弃后续输出。 */
+  execOutputOverflow?: () => void;
+  /** 无头 exec 请求被服务器接受，通道开始输出。 */
+  execReady?: () => void;
+  /** 无头 exec 通道关闭前的退出状态（exit-status / exit-signal）。 */
+  execResult?: (result: { exitCode: number | null; signal: string | null }) => void;
+  /** 无头 exec 不依赖客户端 exec_output_ack，按本地窗口阈值自动补充窗口。 */
+  autoAckExecOutput?: boolean;
+  /** 会话关闭（正常或失败）时通知无头调用方。 */
+  onClose?: (info: { normal: boolean; reason?: string }) => void;
 }
 
 export interface TerminalSize {

@@ -43,6 +43,7 @@ export interface HostPayload {
   locationHost?: string;
   locationCheckedAt?: number;
   system?: HostSystemInfo | null;
+  tags?: string[];
   jump?: JumpPayload;
 }
 function safeJumpMetadata(jump: JumpPayload): CloudHostJump {
@@ -91,6 +92,7 @@ export function publicHostMetadata(payload: HostPayload): HostDisplayMetadata {
     sessionPlacement: payload.sessionPlacement ?? 'auto',
     ...(payload.locationHost ? { locationHost: payload.locationHost } : {}),
     system: payload.system ?? null,
+    ...(payload.tags?.length ? { tags: [...payload.tags] } : {}),
     ...(payload.jump ? { jump: safeJumpMetadata(payload.jump) } : {}),
     hasCredential: payload.password !== undefined || Boolean(payload.privateKey) || Boolean(payload.keychainId),
   };
@@ -255,6 +257,30 @@ function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
   }
 }
 
+export const MAX_HOST_TAGS = 20;
+export const MAX_HOST_TAG_LENGTH = 32;
+
+/** 规范化主机标签：数组或逗号分隔字符串；去重、去空白，空值表示清除。 */
+export function normalizeHostTags(value: unknown, fallback?: string[]): string[] | undefined {
+  if (value === undefined) return fallback;
+  if (value === null || value === '') return undefined;
+  const raw = typeof value === 'string' ? value.split(',') : value;
+  if (!Array.isArray(raw) || raw.length > MAX_HOST_TAGS) {
+    throw new APIError(`主机标签最多 ${MAX_HOST_TAGS} 个，每个不超过 ${MAX_HOST_TAG_LENGTH} 个字符。`);
+  }
+  const tags: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new APIError('主机标签格式无效。');
+    const tag = item.trim();
+    if (!tag) continue;
+    if (tag.length > MAX_HOST_TAG_LENGTH || /[\u0000-\u001f\u007f]/.test(tag)) {
+      throw new APIError(`主机标签最多 ${MAX_HOST_TAGS} 个，每个不超过 ${MAX_HOST_TAG_LENGTH} 个字符。`);
+    }
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+  return tags.length ? tags : undefined;
+}
+
 export function validate(body: Record<string, unknown>, previous?: HostPayload): HostPayload {
   const authMethod = body.authMethod;
   const credential = authMethod === 'publickey'
@@ -317,6 +343,7 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
     if (!isSessionPlacement(body.sessionPlacement)) throw new APIError('会话机房设置无效。');
     sessionPlacement = body.sessionPlacement;
   }
+  const tags = normalizeHostTags(body.tags, previous?.tags);
   return {
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
     group: text(body, 'group', 40, '个人').trim() || '个人',
@@ -334,6 +361,7 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
     ...(locationHost ? { locationHost } : {}),
     locationCheckedAt: previous?.locationCheckedAt,
     system: previous?.host === connection.host ? previous.system ?? null : null,
+    ...(tags ? { tags } : {}),
     ...(connection.jump ? { jump: toJumpPayload(connection.jump) } : {}),
   };
 }

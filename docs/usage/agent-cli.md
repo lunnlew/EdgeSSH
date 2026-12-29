@@ -112,6 +112,72 @@ CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`�
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出；`--json-stream` 以 NDJSON 逐行输出开始/数据/结束事件（失败时以 stdout 末行 `error` 事件代替 stderr 错误行）。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`exec --json-stream` 本地失败前可能已输出部分事件；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
 - 除 `login` 与交互式 `connect` 外，非交互命令不会提示读取终端输入；SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
+### 批量多主机执行与参数化 Runbook（runbook）
+
+`edgessh runbook` 在一次请求内把同一命令或已保存的 runbook 分发到多台主机并行执行，复用现有 SSH 会话与 `exec` 通道，结果按主机聚合 stdout、stderr、退出码与耗时：
+
+```sh
+# 跨多台主机执行单条命令（支持 {{params.x}} 占位符）
+edgessh runbook --command 'systemctl is-active {{params.service}}' \
+  --hosts HOST_ID_1,HOST_ID_2 --param service=nginx
+
+# 运行已保存的 runbook（名称或 UUID；runbook 名称不唯一时使用 UUID）
+edgessh runbook deploy-check --hosts HOST_ID_1,HOST_ID_2 --param release=2026.12 --json
+
+# 危险命令需要显式二次确认（未启用 TOTP 时）
+edgessh runbook cleanup --hosts HOST_ID_1 --confirm-dangerous
+
+# 控制并发、单命令超时、总超时与每主机输出上限
+edgessh runbook --command 'uptime' --hosts HOST_ID_1,HOST_ID_2,HOST_ID_3 \
+  --concurrency 2 --task-timeout 15 --timeout 60 --max-output 131072
+```
+
+- `runbook` 始终向 stdout 输出 JSON 结果对象；任一主机失败或总超时时退出码为 `4`，stderr 写 `edgessh: [remote] ...`。
+- `--hosts` 必填，逗号分隔且可重复，最多 **20** 台；支持主机 ID 或唯一名称（重名返回 409 并要求 ID）。CLI 令牌必须具有 `exec` 操作权限且目标主机在令牌的主机范围内；不在范围内的主机按不存在处理。
+- `--concurrency` 为 1..5（默认 4），是单个 Durable Object 内全局并发命令上限；`--task-timeout` 为单条命令超时 1..300 秒（默认 30）；`--timeout` 为整批总超时 1..600 秒（默认 120）；`--max-output` 为每台主机聚合输出上限，默认 64 KiB、最大 256 KiB（超出按 UTF-8 截断并标记 `truncated`，优先保留 stdout）。
+- 所有主机通过**一个**新 Durable Object 的内存执行，不按主机新建 DO；每台主机按计划建立独立 SSH 连接（不保留上次状态）。D1 只批量写入聚合审计（`batch.exec` 与每主机 `batch.exec.host_ok` / `batch.exec.host_failed`），不存储每主机输出。
+- 响应包含 `jobId`、`results`（每台主机 `hostId`/`name`/`ok`/`exitCode`/`stdout`/`stderr`/`durationMs`/`steps`/`skipped`/`timedOut`/`error`）、`timedOut`、`durationMs` 与 `summary`（`total`/`ok`/`failed`/`skipped`）。每个步骤结果含 `id`、`kind`、`command`、`dangerous`、`ok`、`exitCode`、`stdout`、`stderr`、`durationMs`、`truncated`，并行步骤在 `children` 中保留各子命令结果。
+- 除 `--command` 内联命令外，可从代码片段库的 runbook（通过 `POST/PUT /api/runbooks` 或兼容的片段 API 保存，需 `manage` 权限）按名称或 ID 运行；未定义 `runbook` 字段的旧片段按单条 `command` 运行。
+
+Runbook 使用 YAML（常用子集）或 JSON 定义，最大 32 KiB、最多 100 个步骤、嵌套深度 6、32 个参数、64 个变量：
+
+```yaml
+name: deploy-check
+description: 检查并重启服务
+params:
+  service:
+    required: true
+  restart:
+    default: "false"
+vars:
+  unit: "{{params.service}}.service"
+steps:
+  - id: inspect
+    name: 查看服务状态
+    command: "systemctl is-active {{vars.unit}} || true"
+    continueOnError: true
+  - id: diagnostics
+    parallel:
+      - id: status
+        command: "systemctl status {{vars.unit}} --no-pager"
+      - id: uptime
+        command: "uptime"
+        when:
+          tags: [prod]
+  - id: restart
+    command: "systemctl restart {{vars.unit}}"
+    when:
+      hostType: [linux]
+      tags: [prod]
+      distribution: [ubuntu, debian]
+```
+
+- 步骤类型：`command` 为单条命令；`steps` 为顺序子步骤（可嵌套）；`parallel` 下的子步骤并发执行（子步骤只能是命令）。`continueOnError: true` 允许该步骤失败后继续后续步骤；默认失败即停止该主机后续步骤。
+- `params` 定义参数（`required: true` 或字符串 `default`，二者不能同时设置）；`vars` 定义可被占位符引用的变量（支持引用其他变量，循环引用报错）。占位符使用双花括号包裹 `params.name`、`vars.name` 或 `host.name`（也可省略前缀直接写参数/变量名）。`host.*` 支持 `id`、`name`、`group`、`host`、`port`、`username`、`authMethod`、`family`、`distribution`、`systemName`、`tags`。未定义占位符、缺失必填参数或替换后命令超过 4096 字节都会在执行前返回 400。
+- `when` 条件字段：`tags`、`hostType`（匹配 `family`/`distribution`/`systemName` 任一）、`family`、`distribution`、`group`、`name`、`host`、`id`、`username`；不同字段之间为 AND，同一字段多个值为 OR，大小写不敏感，`tags` 为任一命中。条件不满足的步骤记入该主机的 `skipped`（`reason` 为 `condition` 或 `all_children_skipped`），不建立连接也不执行。主机标签可通过主机 API/前端在主机资料中设置（最多 20 个、每个最长 32 字符）。
+- 危险命令二次确认：替换后的任一计划命令命中 `rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、文件重定向 `>`/`>>`/`&>`（排除 `>&` 文件描述符复制与 `/dev/null`）时默认拒绝。启用 TOTP 的账号必须提供 step-up 令牌（CLI 在设置 `EDGESSH_STEP_UP_CODE` 时自动兑换并重试一次）；未启用 TOTP 时必须显式传入 `--confirm-dangerous`（API 为 `confirmDangerous: true`）。拒绝与确认都会写入 `dangerous_command` 审计。被条件跳过的危险步骤不触发确认。
+- 批量接口 `POST /api/batch/exec` 受每 IP + 账号 20 次/分钟的限流保护；请求体字段仅允许 `hosts`/`hostIds`、`command`、`runbook`、`runbookId`、`runbookName`、`params`、`concurrency`、`timeoutMs`、`taskTimeoutMs`、`maxOutputBytes`、`confirmDangerous`。
+
 ### Git 智能传输（git-ssh）
 
 CLI **0.24.0+** 提供 `git-ssh` 子命令，作为 Git 的 SSH transport adapter，把 `git-upload-pack` / `git-receive-pack` 的原始二进制标准输入、输出和错误经现有**有界流式 `exec`** 透传，不需要新增 Worker、Durable Object、端口或后台连接：
@@ -320,6 +386,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
+| 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
 | 本地转发（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local` 与 SOCKS5 CONNECT-only `--socks`，均可重复；最多 24 并发通道，每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `-R`、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 只查主机解析与本地端口占用、不建 SSH 会话 |

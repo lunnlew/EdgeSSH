@@ -103,14 +103,14 @@ export class Client {
     this.stepUpToken = null;
     this.channels = [];
   }
-  async send(path, body, stepUpToken = null) {
+  async send(path, body, stepUpToken = null, timeoutMs = 15_000) {
     const headers = { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
     if (stepUpToken) headers['X-Step-Up-Token'] = stepUpToken;
     try {
       return await fetch(`${this.origin}${path}`, {
         method: body === undefined ? 'GET' : 'POST', headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(15_000)]),
+        redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(timeoutMs)]),
       });
     } catch (error) {
       // 超时/中断由调用方的信号处理决定最终退出码；网络失败仍归为 remote。
@@ -145,10 +145,10 @@ export class Client {
     this.stepUpToken = result.token;
     return result.token;
   }
-  async request(path, body) {
+  async request(path, body, timeoutMs = 15_000) {
     const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
     const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
-    let response = await this.send(path, body, body === undefined ? null : this.stepUpToken);
+    let response = await this.send(path, body, body === undefined ? null : this.stepUpToken, timeoutMs);
     if (isAuthStatus(response) || isNonJSONAuth(response)) {
       await response.body?.cancel();
       this.stepUpToken = null;
@@ -157,7 +157,7 @@ export class Client {
     let result = await this.readJSON(response);
     if (response.status === 403 && (result.code === 'step_up_required' || result.stepUp === 'otp')) {
       const token = await this.verifyStepUp();
-      response = await this.send(path, body, token);
+      response = await this.send(path, body, token, timeoutMs);
       if (isAuthStatus(response) || isNonJSONAuth(response)) {
         await response.body?.cancel();
         this.stepUpToken = null;

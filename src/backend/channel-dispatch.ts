@@ -41,6 +41,7 @@ export interface ChannelDispatchHost {
   setPendingChannelRequest(request: PendingChannelRequest | null): void;
   armShellTimer(): void;
   markReady(): void;
+  markExecReady(): void;
   sendExecOutput(output: Uint8Array, stderr: boolean): void;
   sendRaw(output: Uint8Array): void;
   sendJson(value: unknown): void;
@@ -50,6 +51,8 @@ export interface ChannelDispatchHost {
   execSignal(): string | null;
   setExecExitCode(exitCode: number | null): void;
   setExecSignal(signal: string | null): void;
+  execResult(): void;
+  autoAckExecOutput(): boolean;
   adjustLocalWindow(channel: SSHChannel): Promise<void>;
 }
 
@@ -120,7 +123,7 @@ export class ChannelMessageDispatcher {
         if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error(`SSH server rejected the ${pending === 'pty' ? 'PTY' : pending} request`);
         if (pending === 'exec') {
           this.host.setState('ready');
-          this.host.sendJson({ type: 'ready' });
+          this.host.markExecReady();
           // Commands without stdin receive EOF immediately, like ssh -n.
           if (!this.host.config.stdin) await this.host.client.sendEncrypted(channel.buildEof());
         } else if (pending === 'pty') {
@@ -153,7 +156,10 @@ export class ChannelMessageDispatcher {
         // handled by process controller
       }
       // exec 与 raw SFTP 输出由客户端确认后再补充 SSH 本地窗口，避免 WebSocket/下游阻塞时无界缓存。
-      if (!isExecShell && !rawSftp) await this.host.adjustLocalWindow(channel);
+      // 无头 exec 没有客户端确认，按窗口阈值自动补充。
+      if (isExecShell) {
+        if (this.host.autoAckExecOutput()) await this.host.adjustLocalWindow(channel);
+      } else if (!rawSftp) await this.host.adjustLocalWindow(channel);
       return;
     }
     if (type === SSH_MSG_CHANNEL_EXTENDED_DATA) {
@@ -170,7 +176,9 @@ export class ChannelMessageDispatcher {
       } else if (this.host.process.handleExtendedData(channel, channelID, output)) {
         // handled by process controller
       }
-      if (!isExecShell && !rawSftp) await this.host.adjustLocalWindow(channel);
+      if (isExecShell) {
+        if (this.host.autoAckExecOutput()) await this.host.adjustLocalWindow(channel);
+      } else if (!rawSftp) await this.host.adjustLocalWindow(channel);
       return;
     }
     if (type === SSH_MSG_CHANNEL_REQUEST && isExecShell) {
@@ -206,6 +214,7 @@ export class ChannelMessageDispatcher {
       if (!channel.hasSentClose()) await this.host.client.sendEncrypted(channel.buildClose());
       if (isShell) {
         if (this.host.config.mode === 'exec') {
+          this.host.execResult();
           this.host.sendJson({ type: 'exec_result', exitCode: this.host.execExitCode(), signal: this.host.execSignal() });
         }
         this.host.status('session_ended', 'SSH session ended');

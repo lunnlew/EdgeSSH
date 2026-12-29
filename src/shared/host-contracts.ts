@@ -70,6 +70,8 @@ export interface CloudHost {
   location: HostLocation | null;
   sessionPlacement: SessionPlacement;
   system: HostSystemInfo | null;
+  /** 运维标签（runbook 条件匹配用，如 prod / web / db）。 */
+  tags?: string[];
   hasCredential: boolean;
   jump?: CloudHostJump;
   updatedAt: number;

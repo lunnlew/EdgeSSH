@@ -176,6 +176,7 @@ export class SSHSession {
       setPendingChannelRequest: (request) => { this.pendingChannelRequest = request; },
       armShellTimer: () => { this.shellTimer = setTimeout(() => this.markReady(), 3000); },
       markReady: () => this.markReady(),
+      markExecReady: () => this.markExecReady(),
       sendExecOutput: (output, stderr) => this.sendExecOutput(output, stderr),
       sendRaw: (output) => this.sendRaw(output),
       sendJson: (value) => this.sendJson(value),
@@ -185,6 +186,8 @@ export class SSHSession {
       execSignal: () => this.execSignal,
       setExecExitCode: (exitCode) => { this.execExitCode = exitCode; },
       setExecSignal: (signal) => { this.execSignal = signal; },
+      execResult: () => this.hooks?.execResult?.({ exitCode: this.execExitCode, signal: this.execSignal }),
+      autoAckExecOutput: () => this.hooks?.autoAckExecOutput === true,
       adjustLocalWindow: (channel) => this.adjustLocalWindow(channel),
     });
   }
@@ -411,6 +414,7 @@ export class SSHSession {
     this.config.env = undefined;
     try { this.socket.close(); } catch { /* already closed */ }
     try { this.ws?.close(normal ? 1000 : failureCode, normal ? 'Session closed' : 'SSH session failed'); } catch { /* already closed */ }
+    try { this.hooks?.onClose?.({ normal, ...(reason ? { reason } : {}) }); } catch { /* hook must not break cleanup */ }
   }
 
   private async readLoop(): Promise<void> {
@@ -517,10 +521,23 @@ export class SSHSession {
   private sendExecOutput(output: Uint8Array, stderr: boolean): void {
     const limit = this.config.maxOutputBytes ?? DEFAULT_EXEC_OUTPUT_BYTES;
     if (this.execOutputBytes + output.length > limit) {
+      if (this.hooks?.execOutput) {
+        // 无头批量执行：截断到上限并通知调用方，不因超限中断整条命令。
+        const remaining = Math.max(0, limit - this.execOutputBytes);
+        const slice = remaining > 0 ? output.subarray(0, remaining) : null;
+        this.execOutputBytes = limit;
+        if (slice && slice.length > 0) this.hooks.execOutput(slice, stderr);
+        this.hooks.execOutputOverflow?.();
+        return;
+      }
       throw new Error(`Exec output limit exceeded (${formatExecByteLimit(limit)})`);
     }
     this.execOutputBytes += output.length;
     if (output.length === 0) return;
+    if (this.hooks?.execOutput) {
+      this.hooks.execOutput(output, stderr);
+      return;
+    }
     if (this.ws?.readyState !== WebSocket.OPEN) return;
     // 首字节区分 stdout(1)/stderr(2)，后续为原始载荷，避免 base64 的 CPU 与内存开销。
     const frame = new Uint8Array(output.length + 1);
@@ -528,6 +545,13 @@ export class SSHSession {
     frame.set(output, 1);
     // 新建的 Uint8Array 由独立 ArrayBuffer 支撑，Workers WebSocket.send 无需额外复制。
     this.ws.send(frame as Uint8Array<ArrayBuffer>);
+  }
+
+  private markExecReady(): void {
+    if (this.state === 'closed') return;
+    this.markTransportReady();
+    this.hooks?.execReady?.();
+    this.sendJson({ type: 'ready' });
   }
 
   private markReady(): void {

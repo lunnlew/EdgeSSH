@@ -4,7 +4,7 @@ export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 
 export const CLI_COMMANDS = [
   'login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh',
-  'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
+  'runbook', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
   'completions', 'help',
 ];
 
@@ -13,7 +13,8 @@ export const CLI_OPTIONS = [
   '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
   '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
-  '--local', '--socks', '--help',
+  '--local', '--socks', '--hosts', '--param', '--command', '--concurrency',
+  '--task-timeout', '--confirm-dangerous', '--help',
 ];
 
 const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove'];
@@ -95,6 +96,12 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--agent-socket[SSH agent socket]:path:_files' \\
     '--agent-key[Agent key selector]:selector:' \\
     '--host[git-ssh: saved EdgeSSH host ID/name]:host:' \\
+    '*--hosts[runbook: host IDs or names (comma-separated, repeatable)]:hosts:' \\
+    '*--param[runbook: parameter KEY=VALUE]:param:' \\
+    '--command[runbook: inline command instead of saved runbook]:command:' \\
+    '--concurrency[runbook: max concurrent commands 1..5]:count:' \\
+    '--task-timeout[runbook: per-command timeout in seconds]:seconds:' \\
+    '--confirm-dangerous[runbook: explicitly confirm dangerous commands]' \\
     '--bind[forward: loopback listener address]:address:(127.0.0.1 ::1 localhost)' \\
     '*--local[forward: local TCP listener LOCAL_PORT:REMOTE_HOST:REMOTE_PORT]:mapping:' \\
     '*--socks[forward: loopback SOCKS5 listener]:port:' \\
@@ -139,6 +146,7 @@ function fishScript() {
     import: 'Restore hosts/keychain from encrypted backup',
     exec: 'Run once, preserve SSH exit code',
     'git-ssh': 'Git SSH transport adapter',
+    runbook: 'Run a parameterized runbook across multiple hosts',
     forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
     connect: 'Interactive terminal',
     ls: 'List remote directory',
@@ -176,6 +184,12 @@ function fishScript() {
     '--agent-socket': 'SSH agent socket path',
     '--agent-key': 'Agent key selector',
     '--host': 'git-ssh: saved host ID or name',
+    '--hosts': 'runbook: host IDs or names',
+    '--param': 'runbook: parameter KEY=VALUE',
+    '--command': 'runbook: inline command',
+    '--concurrency': 'runbook: max concurrent commands 1..5',
+    '--task-timeout': 'runbook: per-command timeout in seconds',
+    '--confirm-dangerous': 'runbook: confirm dangerous commands',
     '--bind': 'forward: loopback bind address',
     '--local': 'forward: LOCAL_PORT:REMOTE_HOST:REMOTE_PORT',
     '--socks': 'forward: loopback SOCKS5 port',
@@ -185,7 +199,8 @@ function fishScript() {
     const long = option.slice(2);
     const flags = option === '--help' ? '-s h -l help' : `-l ${long}`;
     const needsArg = ['url', 'stdin-file', 'env', 'timeout', 'max-output', 'max-stdin', 'fingerprint', 'jump-fingerprint',
-      'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks']
+      'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks',
+      'hosts', 'param', 'command', 'concurrency', 'task-timeout']
       .includes(long) ? ' -r' : '';
     const description = optionDescriptions[option] ?? 'Show help';
     const values = option === '--on-conflict' ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'` : '';

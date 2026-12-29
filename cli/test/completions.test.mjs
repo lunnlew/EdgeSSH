@@ -10,8 +10,8 @@ import { CLI_COMMANDS, CLI_OPTIONS, COMPLETION_SHELLS, completionsScript } from 
 const bin = fileURLToPath(new URL('../bin.mjs', import.meta.url));
 
 test('completionsScript renders non-empty scripts covering commands and options for all shells', () => {
-  const requiredCommands = ['login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'completions'];
-  const requiredOptions = ['--json', '--json-stream', '--local', '--socks', '--bind', '--on-conflict', '--passphrase-file', '--agent', '--timeout', '--stdin'];
+  const requiredCommands = ['login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh', 'runbook', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'completions'];
+  const requiredOptions = ['--json', '--json-stream', '--local', '--socks', '--bind', '--on-conflict', '--passphrase-file', '--agent', '--timeout', '--stdin', '--hosts', '--param', '--command', '--concurrency', '--task-timeout', '--confirm-dangerous'];
   for (const command of requiredCommands) assert.ok(CLI_COMMANDS.includes(command), `missing command ${command}`);
   for (const option of requiredOptions) assert.ok(CLI_OPTIONS.includes(option), `missing option ${option}`);
   for (const shell of COMPLETION_SHELLS) {
@@ -30,6 +30,9 @@ test('completionsScript renders non-empty scripts covering commands and options 
   assert.match(completionsScript('zsh'), /^#compdef edgessh/);
   assert.match(completionsScript('zsh'), /compdef _edgessh edgessh/);
   assert.match(completionsScript('fish'), /complete -c edgessh/);
+  assert.match(completionsScript('zsh'), /--hosts\[runbook:/);
+  assert.match(completionsScript('fish'), /-l hosts -r -d 'runbook: host IDs or names'/);
+  assert.match(completionsScript('fish'), /-l confirm-dangerous -d 'runbook: confirm dangerous commands'/);
   assert.throws(() => completionsScript('powershell'), error => error.kind === 'usage' && /Unsupported shell/.test(error.message));
 });
 
