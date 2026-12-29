@@ -111,6 +111,16 @@ async function loadHostRecords(
 }
 
 /**
+ * 供 Remote MCP 等内部调用复用的主机列表：只解密账户级元数据索引，按令牌允许的主机过滤。
+ */
+export async function listHostMetadata(env: Env, accountId: string, allowedHosts: readonly string[] | null) {
+  const rows = await selectHostListRows(env, accountId, allowedHosts);
+  const index = await ensureMetadataIndex(env, accountId);
+  const records = await loadHostRecords(env, accountId, rows, index);
+  return records.map(({ row, metadata }) => ({ ...metadata, id: row.id, updatedAt: row.updated_at }));
+}
+
+/**
  * 列表上的位置回填：不再阻塞列表响应，改为后台定位并回写。
  * 每次最多处理 LOCATION_REFRESH_BATCH 条 24h 未检查的旧记录，单条失败不影响其他主机；
  * 回写同步更新加密元数据索引（明文列已清空，不再回填）。

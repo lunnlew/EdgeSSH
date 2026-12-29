@@ -10,6 +10,7 @@ import { SSHAuthDefectError } from '../ssh/client';
 import { SSHAuth } from '../ssh/auth';
 import { JumpPromptController } from './jump-prompts';
 import { ConnectionPipeline, closePendingSocket, type PendingConnection } from './connection-pipeline';
+import { driveExec, driveSftp, VirtualWebSocket, type SftpOperation } from './mcp-driver';
 import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 import { logObservabilityEvent } from '../observability/log';
@@ -142,6 +143,11 @@ export class SSHSessionDO implements DurableObject {
       });
       secret.fill(0);
       return stored ? Response.json(created) : Response.json({ error: 'Ticket already created' }, { status: 409 });
+    }
+    // Remote MCP 一次性执行入口：Worker 已校验 CLI 令牌与主机范围并在服务端组装连接配置，
+    // 这里复用现有 ConnectionPipeline/SSHSession/SFTP 控制器，用虚拟 WebSocket 收集结果。
+    if (url.pathname === '/mcp-exec' || url.pathname === '/mcp-sftp') {
+      return await this.handleMcpSession(request, url.pathname === '/mcp-exec' ? 'exec' : 'sftp');
     }
     // 主通道和辅助通道均绑定签发票据的账户，持有别人的 URL 也不能附着会话。
     if (await this.state.storage.get('account-id') !== accountId) {
@@ -491,6 +497,85 @@ export class SSHSessionDO implements DurableObject {
       return (JSON.parse(message) as { type?: unknown } | null)?.type === 'connect';
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Remote MCP 的一次性 SSH 会话：不创建外部 WebSocket，复用现有连接流水线与会话状态机，
+   * 执行单个 exec 或 SFTP 操作后立即清理（与 CLI 单次调用模型一致）。
+   */
+  private async handleMcpSession(request: Request, mode: 'exec' | 'sftp'): Promise<Response> {
+    if (request.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405 });
+    const accountId = request.headers.get('x-account-id');
+    if (!accountId) return Response.json({ error: 'Authentication required' }, { status: 401 });
+    const storedAccount = await this.state.storage.get<string>('account-id');
+    if (storedAccount !== undefined && storedAccount !== accountId) {
+      return Response.json({ error: 'Session owner mismatch' }, { status: 403 });
+    }
+    let body: Record<string, unknown>;
+    try {
+      const parsed = await request.json<unknown>();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid body');
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    let config;
+    try {
+      config = parseConnectMessage(body.config);
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : 'Invalid connection configuration' }, { status: 400 });
+    }
+    if (config.mode !== mode) return Response.json({ error: 'Connection mode mismatch' }, { status: 400 });
+    let operation: SftpOperation | undefined;
+    if (mode === 'sftp') {
+      const raw = body.operation;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return Response.json({ error: 'Invalid SFTP operation' }, { status: 400 });
+      }
+      const record = raw as Record<string, unknown>;
+      const type = record.type;
+      const path = record.path;
+      if ((type !== 'ls' && type !== 'read' && type !== 'get' && type !== 'put')
+        || typeof path !== 'string' || path.length === 0 || path.length > 4096 || path.includes('\0')) {
+        return Response.json({ error: 'Invalid SFTP operation' }, { status: 400 });
+      }
+      if (type === 'put') {
+        if (typeof record.contentBase64 !== 'string' || typeof record.overwrite !== 'boolean') {
+          return Response.json({ error: 'Invalid SFTP operation' }, { status: 400 });
+        }
+        operation = { type, path, contentBase64: record.contentBase64, overwrite: record.overwrite };
+      } else {
+        operation = { type, path };
+      }
+    }
+    const stdin = typeof body.stdin === 'string' ? body.stdin : undefined;
+    if (storedAccount === undefined) await this.state.storage.put('account-id', accountId);
+    const ws = new VirtualWebSocket();
+    const socket = ws as unknown as WebSocket;
+    const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet() };
+    this.pendingConnections.set(socket, pending);
+    const hostId = request.headers.get('x-host-id') ?? undefined;
+    try {
+      await this.connectionPipeline.establish(socket, config, pending, hostId);
+      const session = this.sessions.get(socket);
+      if (!session) throw new Error('SSH session was not established');
+      if (mode === 'exec') {
+        const result = await driveExec(ws, session, {
+          timeoutMs: config.timeoutMs ?? 60_000,
+          ...(stdin !== undefined ? { stdin } : {}),
+        });
+        return Response.json(result);
+      }
+      const result = await driveSftp(ws, session, operation!, { timeoutMs: config.timeoutMs ?? 600_000 });
+      return Response.json(result);
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : 'SSH session failed' }, { status: 502 });
+    } finally {
+      this.cleanup(socket, true);
+      if (storedAccount === undefined) {
+        try { await this.state.storage.delete('account-id'); } catch { /* 闲置对象稍后回收 */ }
+      }
     }
   }
 

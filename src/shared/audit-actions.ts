@@ -17,5 +17,6 @@ export const AUDIT_ACTIONS = [
   'security.otp.disable',
   'cli_token.create',
   'cli_token.revoke',
+  'mcp.tool.call',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];

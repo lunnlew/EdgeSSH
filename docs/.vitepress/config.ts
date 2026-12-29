@@ -96,6 +96,7 @@ export default defineConfig({
           { text: '文件与进程', link: '/usage/files-and-processes' },
           { text: '安装为应用（PWA）', link: '/usage/pwa' },
           { text: 'Agent CLI', link: '/usage/agent-cli' },
+          { text: 'Remote MCP', link: '/usage/mcp' },
         ],
       },
       {

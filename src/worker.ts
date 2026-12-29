@@ -19,6 +19,7 @@ import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
 import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-limit';
 import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observability/log';
 import { classifyWorkerError } from './observability/classify';
+import { mcpRoute } from './mcp/server';
 
 export { SSHSessionDO };
 
@@ -136,6 +137,7 @@ export default {
     const url = new URL(request.url);
     const isApiRequest = url.pathname.startsWith('/api/');
     const isForwardRequest = url.pathname.startsWith('/_forward/');
+    const isMcpRequest = url.pathname === '/mcp';
     try {
       if (isProductionHttp(request)) {
         if (isApiRequest) return corsResponse(jsonError('HTTPS is required', 403));
@@ -155,6 +157,8 @@ export default {
       if (url.pathname === '/api/health' && request.method === 'GET') {
         return corsResponse(secureResponse(Response.json({ status: 'ok', runtime: 'cloudflare-workers', ssh: true, authProvider: authProvider(env) }, { headers: { 'Cache-Control': 'no-store' } })));
       }
+      // Remote MCP 独立命名空间：POST + JSON-RPC，使用 CLI 令牌 Bearer 鉴权，不经过 Cookie / CORS 流程。
+      if (isMcpRequest) return await mcpRoute(request, env);
       const clientIp = clientAddress(request);
       const protectedLimit = protectedRateLimit(request.method, url.pathname);
       // 限流发生在鉴权、解密与 Durable Object 调用之前，避免被刷请求消耗昂贵资源。
@@ -253,7 +257,7 @@ export default {
         errorCode: failure.errorCode,
         retryable: failure.retryable,
         statusCode: failure.statusCode,
-        route: isApiRequest ? 'api' : isForwardRequest ? 'forward' : 'asset',
+        route: isApiRequest ? 'api' : isForwardRequest ? 'forward' : isMcpRequest ? 'mcp' : 'asset',
         durationMs: Date.now() - startedAt,
       }, authFailure ? { sampleEvery: OBSERVABILITY_SAMPLE_EVERY.authFailure, sampleKey: 'auth.request_rejected' } : undefined);
       const response = apiFailure(error);

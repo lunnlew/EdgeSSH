@@ -318,7 +318,19 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 > 通过 `edgessh hosts` 获取主机 ID，使用 `edgessh exec <id> --json -- '<command>'` 执行命令，使用 `ls/get/put` 处理文件。只访问当前 CLI 令牌允许的主机和操作。先缩小输出范围，按需查询。认证失效或权限不足时提示用户手动执行 `edgessh login --url <site>` 或更新令牌。未知指纹（含跳板机指纹）交给用户确认，不自行使用 `--accept-new`。不要读取或展示本地 Access / CLI 令牌。修改和删除远端内容遵循用户当前授权范围。
 
-CLI 本身不带 MCP Server，也不内置 AI。Agent 使用它已有的本地命令执行工具调用即可。
+CLI 本身不带 stdio MCP Server，也不内置 AI。Agent 使用它已有的本地命令执行工具调用即可；若客户端支持 Remote MCP（Streamable HTTP），可直接用本 CLI 创建的 CLI 令牌连接服务端 `/mcp`，无需本地 CLI：
+
+- 在网页「安全与审计 → CLI 令牌」创建令牌（或使用 `edgessh login` 创建的令牌），按需选择 `read`/`connect`/`exec`/`sftp`/`manage` 操作与主机范围。`exec` 工具需 `exec`；`ls`/`read`/`get`/`put` 需 `sftp`；`forward`（保存转发规则）需 `connect`；`hosts` 需 `read`；`session` 需 `manage`（仅全部主机令牌）。
+- 客户端配置：URL `https://<站点>/mcp`，请求头 `Authorization: Bearer <CLI 令牌>`，`Content-Type: application/json`（或 `application/jsonrpc`），仅支持 `POST`。可先用 curl 验证：
+
+```sh
+curl -sS https://ssh.example.com/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $EDGESSH_TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+- 令牌校验失败返回 401，越权操作或主机范围外返回 403；工具调用写入 `mcp.tool.call` 审计，来源为 `cli:<令牌名称>`。Remote MCP 是无状态的：每次 `exec`/SFTP 调用按需创建一次性 DO 会话，不保持交互终端或活隧道；`forward` 只保存转发规则。完整工具、参数与限制见仓库 `docs/usage/mcp.md`。
 
 ## 开发与测试
 

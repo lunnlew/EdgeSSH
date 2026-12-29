@@ -4,7 +4,7 @@ description: 安装 EdgeSSH Agent CLI，通过 GitHub OAuth 或 Cloudflare Acces
 
 # Agent CLI
 
-EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、原生 `sftp`/`scp -S` 适配、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。
+EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、原生 `sftp`/`scp -S` 适配、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据。CLI 不内置 AI，也不是 stdio MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。服务端另提供无状态 Remote MCP（`POST /mcp`），支持 Streamable HTTP 的 AI 客户端可携带 CLI 令牌直接连接，详见 [Remote MCP](/usage/mcp)。
 
 ## 使用前准备
 
@@ -68,7 +68,7 @@ edgessh hosts
 不要自动重试远端命令、git-ssh 传输（包括推送）或 edgessh-sftp 会话；失败后先核对实际状态，避免重复写入或重复执行。
 ```
 
-CLI 在执行它的同一台机器上运行；远端或云端 Agent 不能直接使用你本机的 cloudflared 缓存或 CLI 令牌。需要在该执行环境单独配置并认证，不能把个人令牌提交到仓库。
+CLI 在执行它的同一台机器上运行；远端或云端 Agent 不能直接使用你本机的 cloudflared 缓存或 CLI 令牌。需要在该执行环境单独配置并认证，不能把个人令牌提交到仓库。支持 Remote MCP 的客户端可携带 CLI 令牌直接连接服务端 `/mcp`（见 [Remote MCP](/usage/mcp)），无需本地 CLI。
 
 ### 4. Mesh 与多跳 ProxyJump 主机
 

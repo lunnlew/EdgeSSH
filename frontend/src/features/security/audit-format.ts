@@ -17,6 +17,7 @@ export const AUDIT_ACTIONS = [
   'security.otp.disable',
   'cli_token.create',
   'cli_token.revoke',
+  'mcp.tool.call',
 ] as const;
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -37,6 +38,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'security.otp.disable': '关闭二次验证',
   'cli_token.create': '创建 CLI 令牌',
   'cli_token.revoke': '撤销 CLI 令牌',
+  'mcp.tool.call': 'MCP 工具调用',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -46,6 +48,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   session: '会话',
   security: '安全',
   cli_token: 'CLI 令牌',
+  mcp: 'MCP',
 };
 
 export function auditActionLabel(action: string): string {
