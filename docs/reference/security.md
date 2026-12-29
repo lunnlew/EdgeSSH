@@ -140,6 +140,16 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 - **内存有界**：每个 isolate 内存桶上限 `RATE_LIMIT_MAX_BUCKETS = 4096`，超过时先驱逐已过期窗口的桶，仍满则驱逐最旧，避免无界增长与内存泄漏；`expires_at` 由 SQL 与内存窗口共同推进。
 - **安全决策不依赖未完成写入**：可选 `ctx.waitUntil` 异步 flush 不改变判定——放行/拒绝只依据已确认的 `shared + local`，未完成的异步写不影响本次决策。
 
+## 主机健康历史
+
+主机健康历史默认关闭（`HOST_HEALTH_ENABLED`，默认 `false`）。启用后由 Cron 每 5 分钟轮转探测少量主机、`HostHealthDO` 聚合、批量写入 D1；它复用现有 TCP 端口探测能力（`src/backend/host-status.ts` 的 `hostProbeTarget`/`probeHostTarget`），不读取主机凭据、不建立 SSH 会话、不发送用户名或命令。
+
+- **数据最小化**：D1 `host_health_daily`/`host_health_events`/`host_health_state` 与 DO 存储只保存主机 ID、账号 ID、时间、状态、延迟累计/直方图、离线事件时间与时长、受控探测明细（`target`/`gateway`/`mesh` 或错误类别）以及连续离线/告警状态，不保存每次探测的原始记录、主机地址、用户名、密码、私钥或终端/SFTP 内容。日聚合按天保存，查询返回的也是聚合结果与离线事件，不返回原始采样。
+- **查询授权与隔离**：`GET /api/host-health/<hostId>?range=24h|7d|30d|90d` 与其它受保护 API 一样先验证登录身份；CLI 令牌需要 `read` 操作且主机范围允许，否则按 404 处理，避免泄露主机是否存在。查询始终带账号条件 `account_id = ?`，跨账号、未知主机返回 404；非法 `range` 返回 400，非 GET 返回 405。历史数据只通过该接口读取，响应设置 `Cache-Control: no-store`，只读不产生 D1 写入。
+- **提醒与 Webhook**：阈值告警（连续离线 N 次、滚动窗口在线率低于阈值、恢复、降级与降级恢复）在 DO 聚合后判定，经可选 Webhook 通知。Webhook 地址必须为 `https://`，拒绝非 HTTPS URL；环境变量优先 `HOST_HEALTH_WEBHOOK_*`，兼容回退 `CRON_WEBHOOK_*`（`URL`/`TYPE`/`TOKEN`/`CHAT_ID`/`RETRIES`/`RETRY_DELAY_MS`），`TOKEN` 等敏感值应通过 Wrangler Secret / 控制台 Secret 配置，不写入仓库。通知载荷只包含截断 `hostHash`（`SHA-256(accountId:hostId)` 的截断哈希）、告警类型、连续离线次数/在线率/阈值与汇总数量，以及中文摘要；**不包含**主机名、地址、端口、账号、主机 ID 原文、凭据或探测明细。Webhook 请求带 5 秒超时、最多重试 5 次（默认 2 次、退避 250ms），失败日志 `host_health.webhook_failed` 只记录事件、阶段、错误类别与重试次数，不记录 URL、令牌或响应体；未配置 Webhook 或 URL 非法时跳过发送并继续采样。告警去重状态保存在 DO/D1 状态行（连续离线告警每次离线周期只发一次，恢复后重置；降级告警有冷却时间），不新增 DO alarm 或独立队列。
+- **保留与清理**：保留期由 `HOST_HEALTH_RETENTION_DAYS` 配置并强制夹在 30–90 天（默认 90）。Cron 每 24 小时通过 `host_health_meta` 节流执行一次分批清理，删除过期日聚合、过期离线事件以及已不存在主机的状态行，每批最多 500 行；清理失败只记录 `host_health.cleanup_failed` 并保留数据，不阻塞探测与查询。
+- **日志边界**：结构化日志只记录事件名（如 `host_health.probe_failed`、`host_health.do_failed`、`host_health.store_failed`、`host_health.cron_failed`）、阶段、错误类别与哈希后的主机标识，不记录账号 ID、主机地址、Webhook 目标或探测结果原文。健康探测不写审计日志，也不记录每请求或每帧数据。
+
 ## 审计日志
 
 管理员安全面板（「安全与审计 → 敏感操作审计」）按需读取当前账号的审计记录；后端只在登录/退出、会话创建、主机与密钥链增删改、凭据/私钥读取、OAuth 令牌创建与撤销、二次验证启停、CLI 登录以及 Remote MCP 工具调用等敏感操作成功后写入一条 `audit_log`。

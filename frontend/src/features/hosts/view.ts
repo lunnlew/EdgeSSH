@@ -129,6 +129,22 @@ export function hostEditorTemplate(): string {
             </label>
           </div></details>
           <p class="host-form-disclosure">首次保存会将解析后的公网 IP 发给 IPWho 服务查询城市，不发送密码或私钥。</p>
+          <section class="host-health" id="host-health-section" hidden aria-labelledby="host-health-title">
+            <div class="host-health-head">
+              <div><p class="home-eyebrow">HEALTH HISTORY</p><h3 id="host-health-title">健康历史</h3></div>
+              <div class="host-health-ranges" role="group" aria-label="健康历史范围">
+                <button type="button" class="home-button" data-health-range="24h" aria-pressed="false">24 小时</button>
+                <button type="button" class="home-button" data-health-range="7d" aria-pressed="true">7 天</button>
+                <button type="button" class="home-button" data-health-range="30d" aria-pressed="false">30 天</button>
+                <button type="button" class="home-button" data-health-range="90d" aria-pressed="false">90 天</button>
+              </div>
+            </div>
+            <div id="host-health-summary" class="host-health-summary"></div>
+            <div id="host-health-chart" class="host-health-chart"></div>
+            <div class="host-health-legend" aria-hidden="true"><span class="legend-avg">平均延迟</span><span class="legend-p95">P95 延迟</span></div>
+            <div id="host-health-events" class="host-health-events"></div>
+            <p id="host-health-status" class="host-health-status" role="status" hidden></p>
+          </section>
           <p id="host-form-error" class="host-form-error" role="alert" hidden></p>
           <div class="dialog-actions"><button class="home-button close-dialog" type="button">取消</button><button class="home-button" id="test-cloud-host" type="button">测试连接</button><button class="home-button primary" id="save-cloud-host" type="submit">加密保存</button></div>
         </form>

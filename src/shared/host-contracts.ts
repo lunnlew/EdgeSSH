@@ -90,3 +90,61 @@ export interface HostStatusResult {
   latencyMs?: number;
   detail?: string;
 }
+
+export type HostHealthRange = '24h' | '7d' | '30d' | '90d';
+
+export interface HostHealthDailyPoint {
+  day: string;
+  samples: number;
+  onlineSamples: number;
+  offlineSamples: number;
+  unknownSamples: number;
+  onlineRate: number | null;
+  avgLatencyMs: number | null;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  offlineEvents: number;
+  offlineDurationMs: number;
+}
+
+export interface HostHealthWeeklyPoint extends Omit<HostHealthDailyPoint, 'day'> {
+  weekStart: string;
+  weekEnd: string;
+}
+
+export interface HostHealthEventPoint {
+  id: string;
+  startedAt: number;
+  endedAt: number | null;
+  durationMs: number;
+  ongoing: boolean;
+  samples: number;
+  detail?: string;
+  scope?: HostStatusScope;
+}
+
+export interface HostHealthSummary {
+  samples: number;
+  onlineSamples: number;
+  offlineSamples: number;
+  unknownSamples: number;
+  onlineRate: number | null;
+  avgLatencyMs: number | null;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  offlineEvents: number;
+  offlineDurationMs: number;
+  ongoingEvents: number;
+}
+
+export interface HostHealthHistory {
+  hostId: string;
+  range: HostHealthRange;
+  from: number;
+  to: number;
+  retentionDays: number;
+  summary: HostHealthSummary;
+  daily: HostHealthDailyPoint[];
+  weekly: HostHealthWeeklyPoint[];
+  events: HostHealthEventPoint[];
+}

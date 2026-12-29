@@ -36,16 +36,31 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = true
 
+# 主机健康历史（N-6）：每 5 分钟触发 scheduled handler，按时间槽轮转探测少量主机，
+# 采样在 HostHealthDO 聚合后批量落 D1；默认关闭（HOST_HEALTH_ENABLED="false"），
+# 开启前不探测主机、不写 D1。Webhook 等敏感值请用 wrangler secret / 控制台 Secret 配置。
+[triggers]
+crons = ["*/5 * * * *"]
+
 [vars]
 CONNECT_TIMEOUT_MS = "10000"
+HOST_HEALTH_ENABLED = "false"
 
 [[durable_objects.bindings]]
 name = "SSH_SESSIONS"
 class_name = "SSHSessionDO"
 
+[[durable_objects.bindings]]
+name = "HOST_HEALTH"
+class_name = "HostHealthDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SSHSessionDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["HostHealthDO"]
 
 [[d1_databases]]
 binding = "DB"

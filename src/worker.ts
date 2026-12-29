@@ -21,8 +21,11 @@ import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-li
 import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observability/log';
 import { classifyWorkerError } from './observability/classify';
 import { mcpRoute } from './mcp/server';
+import { HostHealthDO } from './health/host-health-do';
+import { hostHealthRoute } from './health/host-health-route';
+import { runHostHealthCron } from './health/host-health-cron';
 
-export { SSHSessionDO };
+export { SSHSessionDO, HostHealthDO };
 
 async function sshUpgrade(request: Request, env: Env, accountId: string): Promise<Response> {
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError('WebSocket upgrade required', 426);
@@ -197,6 +200,9 @@ export default {
         return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
       }
       if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
+      if (url.pathname.startsWith('/api/host-health/')) {
+        return await hostHealthRoute(request, env, account!.id, url.pathname, cliToken);
+      }
       if (url.pathname.startsWith('/api/snippets')) {
         assertCliTokenAction(cliToken, 'manage');
         return await snippetsRoute(request, env, account!.id, url.pathname);
@@ -271,6 +277,20 @@ export default {
       }, authFailure ? { sampleEvery: OBSERVABILITY_SAMPLE_EVERY.authFailure, sampleKey: 'auth.request_rejected' } : undefined);
       const response = apiFailure(error);
       return isApiRequest ? corsResponse(response) : response;
+    }
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    try {
+      await runHostHealthCron(env);
+    } catch {
+      logObservabilityEvent({
+        event: 'host_health.cron_failed',
+        level: 'error',
+        stage: 'host_health',
+        errorKind: 'cron',
+        retryable: true,
+      });
     }
   },
 };
