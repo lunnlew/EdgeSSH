@@ -132,6 +132,8 @@ https://ssh.example.com/api/auth/me
 
 - GitHub 模式在网页「安全与审计 → CLI 令牌」创建令牌：验证名称、主机范围、操作（`read`/`connect`/`exec`/`sftp`/`manage`）与 1–365 天有效期；`manage` 仅能选择全部主机；单账号最多 50 个有效令牌。用受限令牌验证允许的主机/操作成功，范围外主机、缺少操作或模式不匹配被拒；CLI bearer 访问 `/api/cli-tokens`、`/api/auth/logout` 与 `DELETE /api/auth/session` 返回 403；撤销后下一次请求立即被拒；网页退出登录后该账号全部 CLI 令牌失效；CLI 0.24.0 及更早的签名 JWT 被拒；`GET /api/cli-token` 不再签发令牌。
 - GitHub 模式在两个浏览器会话中登录，于其中一个「安全与审计 → 当前会话 → 退出此设备」（或带同源 `Origin` 的 `DELETE /api/auth/session`）：确认该会话 Cookie 被清除且后续请求返回 401（提示已吊销），另一浏览器会话与 CLI 令牌仍有效，`auth_revision` 未变化；跨站 `Origin` / 无 `Origin` 的 DELETE 被 403 拒绝，`GET /api/auth/session` 返回 405；退出登录仍清除全部浏览器会话并作废 CLI 令牌；旧版无 `jti` 会话可继续访问但单独吊销返回 409。
+- **已建立连接即时断连**：在同一浏览器会话保持一个已连上的 SSH 终端，于另一个已登录会话执行「退出此设备」吊销该会话；确认该终端在 30–60 秒内被服务端主动断开（关闭码 `4401` / `session_revoked`，不触发自动重连），重新发起连接被拒并提示重新登录；另一未吊销会话的连接不受影响。无活跃连接时不产生空转检查；D1 不可用时新连接与辅助通道附着被拒（fail-closed）。
+- **二次验证令牌绑定与单次使用**：启用 TOTP 后，在浏览器会话 A 获取 `X-Step-Up-Token` 并成功完成一次敏感操作（如读取主机凭据）；确认同一令牌第二次用于任一敏感操作返回 403 `step_up_reused`，在会话 B 使用会话 A 签发的令牌返回 403 `step_up_required`（sid 不匹配）；无 `jti` 的旧 Cookie / CLI 令牌路径仍可签发与使用一次。5 分钟过期后令牌失效，重新签发后可用。
 - 在测试主机安装 OpenSSH，验证 `sftp -S edgessh-sftp HOST_ID` 与 OpenSSH 9+ 的 `scp -S edgessh-sftp` 能经现有 `sftp` 会话读写测试文件；目标主机名不匹配时用 `EDGESSH_HOST=HOST_ID` 指定；OpenSSH 传入的 `user@host`、端口与 `-o` 不改变 EdgeSSH 主机选择。
 - 验证 `edgessh-sftp` 拒绝 `-i`、旧式 `scp -O`、exec/其它子系统与未知参数（`usage` 退出码 2）；超过 600 秒、断线或 Ctrl+C 时关闭通道与会话；不自动重试、不续传；受限令牌缺少 `sftp` 操作或主机范围不符时被拒。
 - 确认 CLI 与服务端版本不匹配或使用旧签名令牌时给出明确认证/协议错误，不静默降级。

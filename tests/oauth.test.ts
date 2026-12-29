@@ -280,7 +280,11 @@ test('only the numeric GitHub administrator receives a revision-bound session', 
   assert.equal(denied.headers.getSetCookie().some((value) => value.startsWith('__Host-edgessh-session=')), false);
   const { response, cookie } = await login();
   const account = await currentAccount(request('/api/auth/me', cookie), env);
-  assert.deepEqual(account, { id: shared.state.account_id, username: 'administrator' });
+  assert.equal(account.id, shared.state.account_id);
+  assert.equal(account.username, 'administrator');
+  // 会话字段（jti/expiresAt）用于票据与吊销绑定，不改变账号身份语义。
+  assert.equal(typeof account.session?.jti, 'string');
+  assert.equal(typeof account.session?.expiresAt, 'number');
   assert.equal(response.headers.get('Location'), '/');
   assert.equal(cookie.includes('private-github-token'), false);
   assert.deepEqual({ sub: decodeJwt(cookie.split('=')[1]).sub, revision: decodeJwt(cookie.split('=')[1]).revision }, { sub: '123', revision: 1 });

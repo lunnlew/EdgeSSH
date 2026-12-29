@@ -1,9 +1,12 @@
-import { jwtVerify, SignJWT } from 'jose';
+import { decodeJwt, jwtVerify, SignJWT } from 'jose';
 import type { Env } from '../types.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { decryptHost, deriveSigningKey, encryptHost, signingSecret } from './crypto.ts';
 import { recordAudit, requestAuditSource } from './audit.ts';
 import { base32Decode, generateTotpSecret, totpUri, verifyTotpCode } from './totp.ts';
+import { authProvider } from './auth-provider.ts';
+import { isSessionJti } from './sessions.ts';
+import { GITHUB_SESSION_COOKIE } from './github-auth.ts';
 
 const STEP_UP_SECONDS = 300;
 const MAX_OTP_FAILURES = 5;
@@ -29,28 +32,91 @@ function stepUpAudience(accountId: string): string {
   return `edgessh:step-up:${accountId}`;
 }
 
-async function signStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, epoch: string, now = Date.now()): Promise<string> {
+interface StepUpClaims {
+  jti: string;
+  exp: number;
+}
+
+function sessionCookieValue(request: Request): string | undefined {
+  return request.headers.get('Cookie')?.split(';').map((part) => part.trim())
+    .find((part) => part.startsWith(`${GITHUB_SESSION_COOKIE}=`))?.slice(GITHUB_SESSION_COOKIE.length + 1);
+}
+
+/**
+ * 当前请求的 step-up 绑定会话标识：GitHub 浏览器会话取 JWT 的 jti；
+ * 无 jti 的旧 Cookie、CLI 令牌或 Cloudflare Access 路径返回 null（按 claim 缺省匹配）。
+ * Cookie 已在请求鉴权阶段验签，这里只做 sid 提取与格式校验。
+ */
+export function requestStepUpSid(request: Request, env: Pick<Env, 'AUTH_PROVIDER'>): string | null {
+  if (authProvider(env) !== 'github') return null;
+  const token = sessionCookieValue(request);
+  if (!token) return null;
+  try {
+    const payload = decodeJwt(token);
+    return isSessionJti(payload.jti) ? payload.jti : null;
+  } catch {
+    return null;
+  }
+}
+
+async function signStepUpToken(
+  env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, epoch: string, now = Date.now(),
+  sid: string | null = null,
+): Promise<string> {
   const issuedAt = Math.floor(now / 1000);
-  return new SignJWT({ purpose: 'step-up', epoch })
+  return new SignJWT({ purpose: 'step-up', epoch, ...(sid ? { sid } : {}) })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuer('edgessh')
     .setAudience(stepUpAudience(accountId))
     .setSubject(accountId)
+    .setJti(crypto.randomUUID())
     .setIssuedAt(issuedAt)
     .setExpirationTime(issuedAt + STEP_UP_SECONDS)
     .sign(await signingKey(env));
 }
 
-async function verifyStepUpToken(env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, token: string, epoch: string | undefined): Promise<boolean> {
-  if (!epoch) return false;
+async function verifyStepUpToken(
+  env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, token: string, epoch: string | undefined,
+  expectedSid: string | null,
+): Promise<StepUpClaims | null> {
+  if (!epoch) return null;
   try {
     const { payload } = await jwtVerify(token, await signingKey(env), {
       issuer: 'edgessh', audience: stepUpAudience(accountId), algorithms: ['HS256'],
-      requiredClaims: ['exp', 'iat', 'sub'],
+      requiredClaims: ['exp', 'iat', 'sub', 'jti'],
     });
-    return payload.sub === accountId && payload.purpose === 'step-up' && payload.epoch === epoch;
+    if (payload.sub !== accountId || payload.purpose !== 'step-up' || payload.epoch !== epoch) return null;
+    // 绑定会话：令牌签发时的 sid 必须与本次请求的会话 sid 一致（无 jti 路径双方均为 null）。
+    const tokenSid = typeof payload.sid === 'string' ? payload.sid : null;
+    if (tokenSid !== expectedSid) return null;
+    if (typeof payload.jti !== 'string' || payload.jti.length === 0 || typeof payload.exp !== 'number') return null;
+    return { jti: payload.jti, exp: payload.exp };
   } catch {
-    return false;
+    return null;
+  }
+}
+
+/** 单次使用记录：同一 step-up 令牌第二次使用时拒绝；D1 不可用时安全优先，按拒绝处理。 */
+async function consumeStepUpJti(
+  env: Pick<Env, 'DB'>, accountId: string, claims: StepUpClaims,
+): Promise<void> {
+  let changes: number;
+  try {
+    const result = await env.DB.prepare(
+      'INSERT INTO step_up_uses (jti, account_id, expires_at) VALUES (?, ?, ?) ON CONFLICT(jti) DO NOTHING',
+    ).bind(claims.jti, accountId, claims.exp).run();
+    changes = result.meta.changes;
+  } catch {
+    throw new APIError('二次验证状态暂不可用，请稍后重试。', 503, 'step_up_store_unavailable');
+  }
+  if (changes !== 1) throw new APIError('此二次验证令牌已使用，请重新验证。', 403, 'step_up_reused');
+}
+
+async function pruneStepUpUses(env: Pick<Env, 'DB'>, now = Date.now()): Promise<void> {
+  try {
+    await env.DB.prepare('DELETE FROM step_up_uses WHERE expires_at <= ?').bind(Math.floor(now / 1000)).run();
+  } catch (error) {
+    console.error('[security] 清理过期 step-up 使用记录失败', error instanceof Error ? error.message : 'unknown');
   }
 }
 
@@ -158,6 +224,7 @@ export async function disableOtp(
 
 export async function issueStepUpToken(
   env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, code: string, now = Date.now(),
+  sid: string | null = null,
 ): Promise<{ token: string; expiresIn: number }> {
   const payload = await readSecurityPayload(env, accountId);
   if (!payload?.otpSecret || !payload.otpEpoch) throw new APIError('尚未启用二次验证。', 409);
@@ -166,17 +233,24 @@ export async function issueStepUpToken(
   payload.failedAttempts = 0;
   payload.lockedUntil = 0;
   await writeSecurityPayload(env, accountId, payload, now);
-  return { token: await signStepUpToken(env, accountId, payload.otpEpoch, now), expiresIn: STEP_UP_SECONDS };
+  await pruneStepUpUses(env, now);
+  return { token: await signStepUpToken(env, accountId, payload.otpEpoch, now, sid), expiresIn: STEP_UP_SECONDS };
 }
 
 /** 未启用 TOTP 时不拦截；启用后敏感操作必须携带有效的短期二次验证令牌。 */
-export async function requireStepUp(request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string): Promise<void> {
+export async function requireStepUp(
+  request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'AUTH_PROVIDER'>, accountId: string,
+): Promise<void> {
   const payload = await readSecurityPayload(env, accountId);
   if (!payload?.otpSecret) return;
+  const sid = requestStepUpSid(request, env);
   const token = request.headers.get('X-Step-Up-Token');
-  if (!token || !(await verifyStepUpToken(env, accountId, token, payload.otpEpoch))) {
+  const claims = token ? await verifyStepUpToken(env, accountId, token, payload.otpEpoch, sid) : null;
+  if (!claims) {
     throw new APIError('此操作需要二次验证码。', 403, 'step_up_required');
   }
+  // 记录单次使用：同一令牌第二次使用即拒绝。
+  await consumeStepUpJti(env, accountId, claims);
 }
 
 export async function securityRoute(
@@ -209,7 +283,7 @@ export async function securityRoute(
     if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
     const body = await readJSON(request, 1024);
     if (typeof body.code !== 'string') throw new APIError('请输入验证码。', 400);
-    return json(await issueStepUpToken(env, accountId, body.code.trim()));
+    return json(await issueStepUpToken(env, accountId, body.code.trim(), Date.now(), requestStepUpSid(request, env)));
   }
   throw new APIError('接口不存在。', 404);
 }

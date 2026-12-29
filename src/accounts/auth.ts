@@ -7,7 +7,7 @@ import { githubAccountForRequest } from './github-auth.ts';
 import { workspaceState, type WorkspaceState } from './workspace.ts';
 import type { CliTokenContext } from './cli-tokens.ts';
 
-export interface WorkspaceAccount { id: string; username: string; cliToken?: CliTokenContext }
+export interface WorkspaceAccount { id: string; username: string; cliToken?: CliTokenContext; session?: { jti: string | null; expiresAt: number } }
 const resolvers = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
 export async function currentAccount(request: Request, env: Env): Promise<WorkspaceAccount> {
@@ -18,6 +18,7 @@ export async function currentAccount(request: Request, env: Env): Promise<Worksp
     return {
       id: identity.accountId, username: identity.username,
       ...(identity.cliToken ? { cliToken: identity.cliToken } : {}),
+      ...(identity.session ? { session: identity.session } : {}),
     };
   }
   const workspace = await workspaceState(env);

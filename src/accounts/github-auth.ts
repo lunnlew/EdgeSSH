@@ -14,6 +14,8 @@ import {
 
 const sessionCookie = '__Host-edgessh-session';
 const flowCookie = '__Host-edgessh-oauth';
+
+export const GITHUB_SESSION_COOKIE = sessionCookie;
 // Cookie 与签名令牌共用 30 天期限，避免浏览器仍保留 Cookie 时服务端已判定过期。
 const sessionSeconds = 30 * 24 * 60 * 60;
 const flowSeconds = 10 * 60;

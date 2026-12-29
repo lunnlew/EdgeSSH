@@ -10,6 +10,7 @@ export interface MainAttachment {
   allowedMode?: SessionMode;
   binding?: SessionTargetBinding;
   hostId?: string;
+  jti?: string;
 }
 export interface SFTPAttachment { role: 'sftp'; phase: 'connected' }
 export interface ProcessAttachment { role: 'process'; phase: 'connected' }

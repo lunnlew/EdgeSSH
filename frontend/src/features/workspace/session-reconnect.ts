@@ -3,6 +3,8 @@ import { createSshReconnectFactory } from './session-connection.ts';
 import type { ReconnectParams } from './session-types';
 
 export const SERVER_CLOSE_AUTH_DEFECT = 4001;
+/** 服务端吊销会话后的主动关闭码；前端不再重连，提示用户重新登录。 */
+export const SERVER_CLOSE_SESSION_REVOKED = 4401;
 
 export interface SessionReconnectHost {
   issueTicket(signal: AbortSignal, hostId?: string): Promise<{ ticket: string; sessionId: string }>;
@@ -36,7 +38,7 @@ export class SessionReconnectController {
       id: 'SSH',
       onConnect: this.createFactory(),
       onLog: (entry) => this.handleLog(entry),
-      nonRetryableCloseCodes: [SERVER_CLOSE_AUTH_DEFECT],
+      nonRetryableCloseCodes: [SERVER_CLOSE_AUTH_DEFECT, SERVER_CLOSE_SESSION_REVOKED],
       // WebSocket 打开后还要完成 SSH 握手；服务端返回可重试的 connection_failed 时不能重置计数。
       confirmOnOpen: false,
     });
@@ -75,6 +77,9 @@ export class SessionReconnectController {
       // 控制帧丢失时以关闭码兜底；统一覆盖首次连接和重连工厂创建的 socket。
       this.reset();
       this.host.onAuthDefect();
+    } else if (entry.event === 'disconnect' && entry.code === SERVER_CLOSE_SESSION_REVOKED) {
+      // 会话已被吊销：不重连，交由 session.ts 的 close 处理器提示用户重新登录。
+      this.reset();
     } else if (entry.event === 'give_up') {
       this.host.onReconnectGiveUp();
     } else if (entry.event === 'reconnect_attempt') {

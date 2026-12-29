@@ -27,7 +27,7 @@ const {
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0012_audit_retention.sql', '0015_audit_source.sql']) {
+  for (const name of ['0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0012_audit_retention.sql', '0015_audit_source.sql', '0017_step_up_uses.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   const prepare = (sql: string) => {
@@ -189,8 +189,11 @@ test('敏感主机与密钥链路由需要二次验证令牌并记录不含凭�
   const now = Date.now();
   const secret = generateTotpSecret();
   await enableOtp(f.env, 'owner', secret, await totpCode(secret, now), now);
-  const tokenAt = now + 30_000;
-  const token = (await issueStepUpToken(f.env, 'owner', await totpCode(secret, tokenAt), tokenAt)).token;
+  // 每个敏感操作使用独立的 step-up 令牌（令牌单次使用）；各令牌按 30s 时间步签发。
+  const issueAt = (step: number) => now + step * 30_000;
+  const issue = async (step: number) =>
+    (await issueStepUpToken(f.env, 'owner', await totpCode(secret, issueAt(step)), issueAt(step))).token;
+  const firstToken = await issue(1);
 
   for (const [method, path] of [
     ['POST', `/api/hosts/${hostId}/credentials`],
@@ -201,16 +204,16 @@ test('敏感主机与密钥链路由需要二次验证令牌并记录不含凭�
     assert.equal(denied.status, 403);
     assert.deepEqual(await denied.json(), { error: '此操作需要二次验证码。', code: 'step_up_required', stepUp: 'otp' });
   }
-  const allowed = await call('POST', `/api/hosts/${hostId}/credentials`, { 'X-Step-Up-Token': token });
+  const allowed = await call('POST', `/api/hosts/${hostId}/credentials`, { 'X-Step-Up-Token': firstToken });
   assert.deepEqual(await allowed.json(), { password: 'host-password-secret' });
   const deniedDelete = await call('DELETE', `/api/hosts/${hostId}`);
   assert.equal(deniedDelete.status, 403);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM hosts').get().count, 1);
-  const deleted = await call('DELETE', `/api/hosts/${hostId}`, { 'X-Step-Up-Token': token });
+  const deleted = await call('DELETE', `/api/hosts/${hostId}`, { 'X-Step-Up-Token': await issue(2) });
   assert.equal(deleted.status, 200);
   const deniedKeyDelete = await call('DELETE', `/api/keychain/${keyId}`);
   assert.equal(deniedKeyDelete.status, 403);
-  const keyDeleted = await call('DELETE', `/api/keychain/${keyId}`, { 'X-Step-Up-Token': token });
+  const keyDeleted = await call('DELETE', `/api/keychain/${keyId}`, { 'X-Step-Up-Token': await issue(3) });
   assert.equal(keyDeleted.status, 200);
 
   const response = await auditRoute(new Request('https://example.com/api/audit'), f.env, 'owner', '/api/audit');
@@ -222,7 +225,7 @@ test('敏感主机与密钥链路由需要二次验证令牌并记录不含凭�
   ]);
   assert.equal(audit.entries.find((entry) => entry.action === 'host.delete')?.targetId, hostId);
   const serialized = JSON.stringify(audit);
-  for (const secretValue of ['host-password-secret', 'jump-password-secret', 'private-key-secret', secret, token]) {
+  for (const secretValue of ['host-password-secret', 'jump-password-secret', 'private-key-secret', secret, firstToken]) {
     assert.equal(serialized.includes(secretValue), false, `审计日志泄露 ${secretValue}`);
   }
   await assert.rejects(auditRoute(new Request('https://example.com/api/audit', { method: 'DELETE' }), f.env, 'owner', '/api/audit'), /不支持/);
