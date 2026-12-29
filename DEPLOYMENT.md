@@ -233,6 +233,51 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 
 `DB`、`AUDIT_CHAIN`、`SSH_SESSIONS`、`ASSETS`、`MESH`、`RECORDINGS` 是资源绑定，不是需要用户创建的变量；部署脚本自动查找/创建 D1 数据库与 R2 录制桶 `edgessh-recordings`。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
 
+## 定时任务与告警（可选，N-1）
+
+默认关闭；未配置时 Worker 的 `scheduled` handler 与 `/__cron` 都不会执行任务、不写 D1、不发通知。需要时按以下步骤开启（`wrangler.toml` 模板已包含 `[triggers] crons = ["0 * * * *"]` 与 `[vars] CRON_ENABLED = "false"`，部署脚本会保留 `[triggers]` 与 `[vars]`）：
+
+1. 在 Fork 的 `wrangler.toml` 的 `[vars]` 中把 `CRON_ENABLED` 改为 `"true"`（或 `"1"`/`"on"`），重新运行 **Deploy**。`[triggers] crons` 默认每小时整点（UTC）触发；Free 套餐支持 Cron Trigger，建议保持小时/天级，不要改为每分钟。多个计划可按 Cloudflare 语法增加，任务仍按各自间隔在 `cron_state` 中节流。
+2. 配置敏感值（推荐 Worker Secrets，不要写进 `wrangler.toml` 或 Actions Variable；部署脚本不会删除已有 Worker Secret）：
+   - `CRON_SECRET`：手动/内部调用 `POST /__cron?cron=<name>` 时 `x-cron-secret` 头的共享密钥；**未配置时该 HTTP 路由始终 403**。建议用 `openssl rand -base64 32` 生成，`npx wrangler secret put CRON_SECRET`（或在 Cloudflare 控制台 Workers → 设置 → 变量和机密 添加）。
+   - `CRON_WEBHOOK_URL`：通知 Webhook 地址，只接受 `https:`。
+   - `CRON_WEBHOOK_TOKEN`（可选）：`generic` 类型时作为 `Authorization: Bearer` 发送。
+3. 可选的非敏感配置写在 `wrangler.toml` 的 `[vars]`（或本地部署时通过环境变量，部署脚本按模板 vars 生成配置；直接在控制台改普通变量会在下次部署被覆盖）：
+
+| 名称 | 默认 | 说明 |
+| --- | --- | --- |
+| `CRON_ENABLED` | `false` | 总开关；`true`/`1`/`on`/`yes` 开启 |
+| `CRON_INTERVAL_MINUTES` | — | 统一任务间隔（分钟，1–10080）；未设置时按任务默认值 |
+| `CRON_OFFLINE_INTERVAL_MINUTES` | `60` | 主机离线探测间隔 |
+| `CRON_CERT_INTERVAL_MINUTES` | `1440` | 证书临期检查间隔 |
+| `CRON_ANOMALY_INTERVAL_MINUTES` | `60` | 登录/限流异常汇总间隔 |
+| `CRON_CLEANUP_INTERVAL_MINUTES` | `1440` | 过期数据清理间隔 |
+| `CRON_MAX_PROBES` | `8` | 每轮最多探测主机数（1–10，Free 下控制子请求/CPU） |
+| `CRON_OFFLINE_THRESHOLD` | `3` | 连续失败多少次标记离线（1–20） |
+| `CRON_PROBE_TIMEOUT_MS` | `4000` | 单次 TCP 探测超时（100–10000ms） |
+| `CRON_CERT_WARNING_DAYS` | `14` | 证书临期阈值（天） |
+| `CRON_ANOMALY_WINDOW_MINUTES` | `60` | 限流/登录异常统计窗口（分钟） |
+| `CRON_AUDIT_MAX_AGE_DAYS` | `90` | 清理超过该天数的审计记录 |
+| `CRON_WEBHOOK_TYPE` | 按 URL 推断 | `generic` / `feishu` / `slack` / `discord` / `telegram` |
+| `CRON_WEBHOOK_TEMPLATE` | — | 文本模板，支持 `{{title}}` / `{{body}}` / `{{time}}` / `{{counts}}` |
+| `CRON_WEBHOOK_CHAT_ID` | — | Telegram 目标 chat_id（必填） |
+| `CRON_WEBHOOK_RETRIES` | `2` | 失败后重试次数（0–5，总尝试 = 1 + 重试） |
+| `CRON_WEBHOOK_RETRY_DELAY_MS` | `250` | 重试退避基数（毫秒） |
+| `CRON_NOTIFY_EMPTY` | `false` | 设为 `true` 时即使无告警也发送巡检摘要 |
+| `CRON_EMAIL_TO` / `CRON_EMAIL_FROM` | — | 可选邮件补充；需配置 `EMAIL` `send_email` 绑定且发件地址已验证 |
+
+4. 手动触发验证（可选，需已配置 `CRON_SECRET`）：
+   ```bash
+   curl -X POST "https://你的入口/__cron?cron=manual" -H "x-cron-secret: $CRON_SECRET"
+   ```
+   返回 JSON 摘要（`enabled`、各任务状态、`offline`/`certificates`/`anomalies`/`cleanup` 计数、`notified`）；缺少 `cron` 参数返回 400，密钥错误或未配置 `CRON_SECRET` 返回 403，非 POST 返回 405。标准 Cron Trigger 由 `scheduled` handler 执行，不需要 HTTP 暴露。
+
+**任务与预算**：主机离线探测复用现有 `host-status` 与 S-1 加密元数据索引，只处理最久未探测的有限主机并批量写入 `cron_host_status`（连续失败达到阈值才标记离线）；证书临期复用 T-23 解析；异常汇总读取 `rate_limits`/`audit_log` 聚合计数；清理任务每类每次最多删除 500 行过期 `rate_limits`、`step_up_uses`、`revoked_sessions`、`cli_auth_codes`、`cli_tokens`、超龄 `audit_log` 与孤儿主机状态。迁移 `0018_cron.sql` 由部署脚本自动应用。每小时触发每天 24 次，默认每轮至多 8 次主机探测 + 少量批量 D1 写入；不增加普通请求的 D1 写入。通知载荷只含计数与主机 ID 的 16 位不可逆哈希，不含主机名、IP、凭据或限流键。
+
+**Webhook 类型**：`feishu`（飞书/Lark 自定义机器人 `msg_type=text`）、`slack`（`{ text }`）、`discord`（`{ content }`）、`telegram`（`{ chat_id, text }`，URL 使用 `https://api.telegram.org/bot<token>/sendMessage`）、`generic`（`{ source, event, title, text, counts, timestamp }`，可选 Bearer Token）。失败按配置有限重试后静默放弃，并输出 `cron.webhook_failed` 结构化日志（不含 URL/响应体）；未配置 Webhook 或邮件时跳过，不报错。
+
+**安全注意**：`CRON_SECRET`、`CRON_WEBHOOK_URL`（可能含 Telegram Bot Token/Slack 密钥）与 `CRON_WEBHOOK_TOKEN` 只放 Worker Secret，不要提交到仓库或写入普通变量；`/__cron` 不是普通 API 路由，不要在前面移除密钥校验或把 `CRON_SECRET` 写进前端。详见 `docs/reference/security.md`「定时任务入口与 Webhook 安全」与 `docs/reference/limits.md`「定时任务与告警」。
+
 ## Cloudflare Mesh 私有节点（可选）
 
 Mesh 让没有公网 IP 的 Linux 服务器通过 Cloudflare One 私有网络加入 EdgeSSH。Worker 与 Durable Object 使用 `wrangler.toml` 中的 Workers VPC 绑定直连 Mesh 地址：

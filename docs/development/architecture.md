@@ -33,6 +33,7 @@ Worker（src/worker.ts）
   ├─ accounts/runbook.ts + dangerous-command.ts：YAML/JSON runbook、参数替换、条件跳过与危险命令检测
   ├─ accounts/recording.ts：录制加密分片（R2/D1）、脱敏、配额/保留清理与回放路由
   ├─ accounts/audit-chain.ts + backend/audit-chain-do.ts：审计 HMAC 哈希链与单写者 AuditChainDO
+  ├─ observability/cron.ts：Cron Trigger scheduled handler、受密钥保护的 /__cron、周期任务与 Webhook 通知
   ▼ RPC
 Durable Object（src/backend/durable-object.ts）
   ├─ AuxiliaryAttachRegistry（src/backend/attach-registry.ts）：附着令牌与辅助 WebSocket 生命周期
@@ -99,6 +100,10 @@ SSHSession（src/backend/session.ts）
 ### `src/observability/`：可选可观测性与结构化日志
 
 `log.ts` 是零依赖外部上报的轻量结构化日志：向 `console` 输出单行 JSON，按白名单字段（`event`、`level`、`stage`/`phase`、`errorKind`/`errorCode`、`retryable`、`hostHash`、`durationMs`、`closeCode`/`closeReason`、`operation`、`mode`、协商算法等）输出，输入中的非白名单字段（密码、私钥、令牌、命令、路径、主机地址、Cookie 等）一律丢弃，允许字段的值也必须是受控令牌/数字；主机标识经 SHA-256 截断为 `hostHash` 后输出。`classify.ts` 只按错误类型/名称与内部固定文案映射为受控错误码，不输出原始错误消息。`OBSERVABILITY_STRUCTURED_LOGS` 是总开关常量，`OBSERVABILITY_SAMPLE_EVERY` 定义高频事件采样（目前只对 `auth.request_rejected` 1/5 与 `sftp.operation_completed` 1/20 采样，失败与连接生命周期事件全量记录），`logObservabilityEvent` 支持注入 sink 以便单测。接入点只保留少量关键位置：Worker 入口异常响应、`SSHSession`/`ConnectionPipeline`/DO 的连接失败与成功协商算法、会话关闭与 DO WebSocket 关闭码、`SftpController` 与转发通道失败及 SFTP 成功采样，以及审计/限流/CLI 令牌更新失败降级路径。持久化到 Workers Logs 默认关闭，通过部署脚本 `OBSERVABILITY_ENABLED` 开关临时开启（见 `DEPLOYMENT.md`）；不新增外部依赖、不上报第三方、不记录每帧终端/SFTP 数据。
+
+### `src/observability/cron.ts`：定时任务与告警（N-1）
+
+`runCron` 由 `src/worker.ts` 的 `scheduled` handler（Workers Cron Trigger，模板每小时）或 `cronRoute`（`POST /__cron?cron=<name>` + `x-cron-secret`，与 `CRON_SECRET` 常量时间比较；未配置密钥始终 403）触发。`CRON_ENABLED` 默认关闭，关闭时不访问 D1/网络。`cron_state`（迁移 `0018_cron.sql`）记录每个任务最近执行时间，按 `CRON_INTERVAL_MINUTES` 或 `CRON_<TASK>_INTERVAL_MINUTES` 跳过未到期任务；四个任务顺序执行、单任务失败不影响其他任务：`runOfflineTask` 复用 `hostProbeTarget`/`probeHostTarget` 与 S-1 加密元数据索引，每轮只探测最久未检查的 `CRON_MAX_PROBES` 台主机，连续失败达到 `CRON_OFFLINE_THRESHOLD` 才标记离线并批量 upsert `cron_host_status`；`runCertificateTask` 复用 `src/ssh/certificate-expiry.ts` 的 `inspectCertificate`（T-23，前端模块仅 re-export）汇总临期/过期证书；`runAnomalyTask` 按窗口聚合 `rate_limits` 超限窗口与 `audit_log` 登录事件计数；`runCleanupTask` 有界删除过期限流/step-up/吊销/CLI 授权码/CLI 令牌/超龄审计及孤儿主机状态。`buildCronNotification`/`sendWebhook` 只发送计数与 `hostHash` 脱敏主机标识，支持 generic/飞书/Slack/Discord/Telegram 载荷、可选模板与有限重试，失败只记结构化日志；可选 `EMAIL.send` 补充。单元测试见 `tests/cron.test.ts`，配置与 Free 预算见 `docs/reference/limits.md` 与 `DEPLOYMENT.md`。
 
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 

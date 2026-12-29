@@ -26,6 +26,7 @@ import { mcpRoute } from './mcp/server';
 import { HostHealthDO } from './health/host-health-do';
 import { hostHealthRoute } from './health/host-health-route';
 import { runHostHealthCron } from './health/host-health-cron';
+import { cronRoute, runCron } from './observability/cron';
 
 export { SSHSessionDO, HostHealthDO, AuditChainDO };
 
@@ -150,6 +151,9 @@ export default {
         if (request.method === 'GET' || request.method === 'HEAD') return httpsRedirect(request);
         return jsonError('HTTPS is required', 403);
       }
+      // 定时任务入口：仅接受 POST + cron 参数 + x-cron-secret（未配置 CRON_SECRET 时始终拒绝），
+      // 不经过 Cookie/CLI 鉴权，也不作为普通页面或 API 路由暴露。
+      if (url.pathname === '/__cron') return await cronRoute(request, env);
       // Cookie 认证只接受同源请求；写操作必须有 Origin，阻断跨站表单与 CSRF。
       // CLI 授权码兑换不依赖 Cookie，而是校验本地 PKCE verifier，允许无 Origin 的非浏览器客户端调用。
       const origin = request.headers.get('Origin');
@@ -285,16 +289,34 @@ export default {
     }
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: { cron?: string; scheduledTime?: number }, env: Env): Promise<void> {
+    if (!event?.cron) return;
+    // Workers 按 cron 表达式分别触发：5 分钟触发器执行主机健康采样，每小时触发器执行 N-1 定时任务。
+    if (event.cron === '*/5 * * * *') {
+      try {
+        await runHostHealthCron(env);
+      } catch {
+        logObservabilityEvent({
+          event: 'host_health.cron_failed',
+          level: 'error',
+          stage: 'host_health',
+          errorKind: 'cron',
+          retryable: true,
+        });
+      }
+      return;
+    }
     try {
-      await runHostHealthCron(env);
-    } catch {
+      await runCron(env, { cron: event.cron, now: event.scheduledTime ?? Date.now() });
+    } catch (error) {
+      const failure = classifyWorkerError(error);
       logObservabilityEvent({
-        event: 'host_health.cron_failed',
+        event: 'cron.run_failed',
         level: 'error',
-        stage: 'host_health',
-        errorKind: 'cron',
-        retryable: true,
+        stage: 'cron',
+        errorKind: failure.errorKind,
+        errorCode: failure.errorCode,
+        retryable: failure.retryable,
       });
     }
   },

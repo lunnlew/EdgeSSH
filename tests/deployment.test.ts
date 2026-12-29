@@ -30,7 +30,8 @@ test('public template contains no account, database ID, custom domain or runtime
   assert.deepEqual(template.d1_databases, [{
     binding: 'DB', database_name: 'edgessh-accounts', migrations_dir: 'migrations',
   }]);
-  assert.deepEqual(template.vars, { CONNECT_TIMEOUT_MS: '10000', HOST_HEALTH_ENABLED: 'false' });
+  assert.deepEqual(template.vars, { CONNECT_TIMEOUT_MS: '10000', HOST_HEALTH_ENABLED: 'false', CRON_ENABLED: 'false' });
+  assert.deepEqual(template.triggers, { crons: ['0 * * * *', '*/5 * * * *'] });
 });
 
 test('generated config preserves application bindings and paths without persisting secrets', () => {
