@@ -11,6 +11,7 @@ Cloudflare Access 或 GitHub OAuth（二选一）
 Worker
   ├─ 校验 Access JWT / GitHub 签名 Cookie / CLI 令牌摘要
   ├─ API：按固定管理员 ID 读取同一份资料
+  ├─ Remote MCP（/mcp）：CLI 令牌 + 主机范围授权，复用一次性 DO 会话
   ├─ D1：读取或写入 AES-256-GCM 密文
   └─ 一次性会话票据
         ▼
@@ -134,7 +135,7 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 
 ## 审计日志
 
-管理员安全面板（「安全与审计 → 敏感操作审计」）按需读取当前账号的审计记录；后端只在登录/退出、会话创建、主机与密钥链增删改、凭据/私钥读取、OAuth 令牌创建与撤销、二次验证启停以及 CLI 登录等敏感操作成功后写入一条 `audit_log`。
+管理员安全面板（「安全与审计 → 敏感操作审计」）按需读取当前账号的审计记录；后端只在登录/退出、会话创建、主机与密钥链增删改、凭据/私钥读取、OAuth 令牌创建与撤销、二次验证启停、CLI 登录以及 Remote MCP 工具调用等敏感操作成功后写入一条 `audit_log`。
 
 - **来源标识**：迁移 `0015_audit_source.sql` 为 `audit_log` 增加可空 `source` 列。GitHub 模式下浏览器 Cookie 会话记为 `web`，CLI bearer 令牌记为 `cli:<令牌名称>`；Cloudflare Access 模式记为 `access`（该模式下无法区分网页与经 Access 的 CLI）；CLI 授权码兑换登录记为 `cli`。旧记录或无法判定时为 `NULL`。来源只保存上述类别标签，不保存 Cookie、令牌明文/摘要或 IP；`recordAudit` 写入前会去除控制字符并截断至 128 字符。
 - **保留窗口可配置**：每账号默认保留最近 200 条，可通过部署环境变量 / GitHub Actions Variable `AUDIT_LIMIT` 配置为 50–1000 的整数（缺省或非法值回退 200）。为避免 T-13 的写放大回退，应用层写入仍只执行单条 `INSERT`：迁移 0015 新增 `audit_retention` 表并把 `audit_log_trim` 触发器阈值改为读取该表（未同步前以硬上限 1000 兜底）；仅在列出或导出审计（低频读路径）时同步一次保留上限并顺带裁剪当前超出部分，此后新插入由触发器在超过同步上限时条件裁剪。因此任何账号在数据库中最多保留 1000 条，首次读取后按 `AUDIT_LIMIT` 自动维持窗口，写入路径不附加 `DELETE` 子查询。
@@ -150,6 +151,16 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
   - 响应包含 `entries`（每条含 `id`/`action`/`targetType`/`targetId`/`createdAt`/`source`，旧记录 `source` 为 `null`）、`limit`（当前保留窗口上限）、`pageSize`、`offset`、`total`（窗口内匹配总数）、`hasMore` 与 `nextOffset`（无更多时为 `null`）。
 - **导出**（`GET /api/audit/export?format=json|csv`，缺省 `json`）：复用与列表相同的 `action`/`from`/`to` 过滤条件，导出保留窗口内全部匹配记录（不分页）。鉴权与列表一致（浏览器会话或 `manage` CLI 令牌），不新增敏感字段。响应带 `Content-Disposition: attachment`、`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`；`json` 返回 `{ exportedAt, retentionLimit, count, entries }`，`csv` 返回 `text/csv; charset=utf-8`，列为 `id,createdAt,action,targetType,targetId,source`。CSV 按 RFC 4180 用双引号包裹含逗号、引号或换行的单元格并转义引号；对以 `=`、`+`、`-`、`@`（以及制表符/换行）开头的单元格前置单引号，降低电子表格公式注入风险。
 - **隐私边界**：审计记录仍不包含凭据、私钥、命令内容、请求体、Cookie、令牌或 IP；导出内容等同于安全面板可读信息。审计写入失败只记录不含秘密的服务端错误，不阻断主操作，读取/导出也不新增后台任务。
+
+## Remote MCP
+
+Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable HTTP，JSON-RPC 2.0），不依赖浏览器 Cookie，也不改动现有 `/api/*` 路由。端点只接受 `POST`（否则 405），`Content-Type` 仅接受 `application/json` 或 `application/jsonrpc`（否则 415），请求体流式限制 8 MiB（413）。支持 `initialize`、`ping`、`tools/list`、`tools/call` 与 JSON-RPC 通知（返回 202 空响应）；不提供 SSE 流、资源订阅或持久化 MCP 会话。
+
+- **鉴权**：请求头 `Authorization: Bearer <CLI 令牌>`（兼容 `X-MCP-Authorization`），仅 GitHub 登录模式可用。缺少令牌、格式错误、过期、已撤销或 `authRevision` 不匹配均返回 401（带 `WWW-Authenticate: Bearer`）。校验复用现有 `cli_tokens` 摘要与 `workspace_state.authRevision`，每个 MCP 请求入口 2 次 D1 读（工作区状态 + 令牌行），`last_used_at` 沿用 60 秒节流写；不在工具执行或 DO 会话中逐帧查询 D1。
+- **授权**：`tools/call` 先校验 JSON 参数，再按令牌操作与主机范围授权；动作不足或主机不在令牌 `hostIds` 范围时返回 403（范围外主机统一 403，不泄露主机是否存在），全部主机令牌访问不存在的主机返回 404。动作映射：`exec` → `exec`；`ls`/`read`/`get`/`put` → `sftp`；`forward` → `connect`；`hosts` → `read`；`session` → `manage`（`manage` 仅允许全部主机令牌）。
+- **工具边界**：连接配置始终由服务端从加密主机资料组装，客户端只能传 `hostId`，不能指定目标地址、端口、凭据或跳板机。`exec` 复用一次性 DO `exec` 会话：命令、stdin、env 经参数校验，输出上限 2 MiB、stdin 上限 512 KiB、默认 60 秒/最长 600 秒；`ls`/`read`/`get`/`put` 复用一次性 DO `sftp` 会话：单文件上限 4 MiB（`read` 文本沿用 2 MiB），默认 120 秒/最长 600 秒；未受信任的主机密钥一律拒绝。`hosts` 只返回公开元数据并按令牌范围过滤，`probe=true` 最多探测前 10 台。`forward` 无状态地保存一条 `forward_rules` 规则（不保持活隧道，规则可在网页转发页使用）。`session` 只读当前令牌元数据、最近审计与 `session.create` 记录（最多 50 条）。
+- **会话与 Free 套餐**：Remote MCP 无状态，每次 `exec`/SFTP 调用按需创建一个一次性 Durable Object 会话并复用现有 `ConnectionPipeline`、`SSHSession` 与 SFTP 控制器，调用结束即清理；每次工具调用按需读取目标主机密文 1 次（`hosts` 只解密账户级加密元数据索引，`session` 单条 SELECT），不落盘、不新增后台任务、cron 或持久化 MCP 会话。
+- **审计**：每次通过参数校验的 `tools/call`（包括随后因动作或主机范围被拒绝的调用）写入一条 `mcp.tool.call` 审计，`target_type=mcp`、`target_id=<工具名>`，来源复用 `requestAuditSource` 记为 `cli:<令牌名称>`；不记录命令、stdin、文件路径/内容、凭据、令牌或请求体。审计写入失败不阻断工具调用结果。
 
 ## 实现边界
 

@@ -27,10 +27,12 @@ Worker（src/worker.ts）
   ├─ 身份校验、D1 密文主机库、一次性票据与附着令牌
   ├─ session-ticket.ts：票据签发与首次 DO locationHint
   ├─ accounts/session-placement.ts：主机定位 → Cloudflare 区域提示
+  ├─ mcp/server.ts：/mcp Remote MCP（CLI 令牌授权、工具编排与审计）
   ▼ RPC
 Durable Object（src/backend/durable-object.ts）
   ├─ AuxiliaryAttachRegistry（src/backend/attach-registry.ts）：附着令牌与辅助 WebSocket 生命周期
   ├─ attachment-routes.ts：附着入口、下载响应与附着 URL/角色校验
+  ├─ mcp-driver.ts：虚拟 WebSocket 驱动 /mcp-exec 与 /mcp-sftp 一次性会话
   ▼
 SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
@@ -90,6 +92,21 @@ SSHSession（src/backend/session.ts）
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 
 `POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端 `/connect/:hostId` 新标签页直达路由使用 `GET /api/hosts/:id`（`hostsRoute`，`no-store`）只解密目标主机元数据，不拉取整张列表、位置回填或状态探测，再进入连接准备流程，并在连接开始后把地址替换为 `/workspace`；CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。主机资料的字段校验、跳板机链解析、连接信任快照、系统信息与安全元数据组装拆在 `src/accounts/host-payload.ts`，`src/accounts/hosts.ts` 的 `hostsRoute` 只负责 D1 持久化、定位回填、密钥链校验与响应编排。
+
+### `src/mcp/` 与 Remote MCP
+
+Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable HTTP，JSON-RPC 2.0），不经过 Cookie / CORS / `/api/*` 路由；`src/worker.ts` 在健康检查后直接交给 `mcpRoute()`，请求体、方法、Content-Type 与协议错误均在 MCP 层处理，未知错误仍走现有 Worker 可观测性分类（`route: 'mcp'`）。
+
+- `src/mcp/protocol.ts`：声明 8 个工具（`exec`、`ls`、`read`、`get`、`put`、`forward`、`hosts`、`session`）的 JSON Schema `inputSchema`、协议版本（`2025-06-18`/`2025-03-26`/`2024-11-05`）与 JSON-RPC 结果/错误辅助函数。工具定义不包含任何凭据或主机信息。
+- `src/mcp/limits.ts` / `src/mcp/encoding.ts`：集中定义 MCP 输出（2 MiB）、stdin（512 KiB）、SFTP 单文件（4 MiB）、请求体（8 MiB）、超时（600 秒）、探测主机数（10）与审计条数（50）上限，以及分块 base64/UTF-8 编解码。
+- `src/mcp/server.ts`：`mcpRoute()` 只接受 POST 与 `application/json`/`application/jsonrpc`；用 `Authorization: Bearer <CLI 令牌>`（或 `X-MCP-Authorization`）经 `workspaceState` + `verifyCliToken` 鉴权（2 次 D1 读，复用 60 秒 `last_used_at` 节流）。`initialize`/`ping`/`tools/list` 直接返回协议结果，通知返回 202；`tools/call` 做参数校验、按 `TOOL_ACTIONS` 检查令牌操作与主机范围、写 `mcp.tool.call` 审计（`target_type=mcp`、`target_id=<工具名>`、来源 `requestAuditSource` 即 `cli:<名称>`），再执行工具。
+  - `exec`/`ls`/`read`/`get`/`put`：通过 `hostSessionContext()` 读取目标主机密文并在 Worker 内组装 `SSHConnectionConfig`（含跳板机链与信任元数据，不信任客户端目标），用 `newUniqueId()` + `locationHint` 调 DO 内部路由 `/mcp-exec` 或 `/mcp-sftp`（`x-account-id`/`x-host-id`）。
+  - `hosts`：复用 `listHostMetadata()`（只解密账户级元数据索引）并按令牌 `hostIds` 过滤，可选 `probeHostTarget()` 探测前 10 台。
+  - `forward`：复用 `forwardRulesRoute()` 保存一条规则（Remote MCP 无状态，不保持活隧道）。
+  - `session`：要求 `manage` 操作，单条 SELECT 读取 `audit_log` 最近记录并派生 `session.create` 会话列表。
+  - 工具执行错误以 MCP 结果 `isError: true` 返回（HTTP 200）；认证/越权/主机不存在分别映射 401/403/404 JSON-RPC 错误。
+- `src/backend/mcp-driver.ts`：`VirtualWebSocket` 实现 `send`/`close`/`serializeAttachment` 与带超时的异步帧队列；`driveExec()` 与 `driveSftp()` 实现 exec 的 stdin 分块/EOF/输出确认（每 256 KiB ack）与 SFTP `ls`/`read`/`get`/`put` 的请求/二进制分块/上传进度握手，并拒绝未受信任的 `host_key`、处理 `error`/`sftp_error`/`sftp_closed` 与超时/超限。
+- `src/backend/durable-object.ts` 的 `handleMcpSession()`：`/mcp-exec` 与 `/mcp-sftp` 校验方法、账号归属、连接模式与 SFTP 操作结构后，使用虚拟 WebSocket 调用现有 `ConnectionPipeline.establish()`（复用密钥链解析、跳板机链、SSRF 校验与 `SSHSession`/SFTP 控制器），驱动完成即 `cleanup()` 并清理临时 `account-id`。每次工具调用都是一次性会话，不保持交互终端或长连接，不新增持久化状态、D1 表或后台任务；测试见 `tests/mcp.test.ts`。
 
 ### `src/accounts/metadata-index.ts`：每账户加密元数据索引
 

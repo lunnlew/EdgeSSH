@@ -80,6 +80,17 @@ EDGESSH_HOST=主机名 scp -S edgessh-sftp ./file.txt user@host.example.com:/tmp
 
 支持交互终端、目录查看、一次性命令与标准输入管道、单文件上传下载（`get ... -` 可直接写标准输出）、Git 智能传输（`git-ssh`）、原生 `sftp`/`scp -S` 适配（`edgessh-sftp`）、本地回环 TCP/SOCKS5 转发（`forward`）、创建目录、重命名和删除。ProxyJump 主机由 CLI 自动读取各跳凭据、逐跳确认并分别固化跳板机与目标主机指纹（`--jump-fingerprint` 可显式固定第一跳指纹，后续跳使用已保存指纹、主机证书或 `--accept-new`）。命令执行与文件操作按需连接，完成即断开，设有超时和输出上限。启用 TOTP 二次验证后，CLI 执行敏感读取需通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位验证码（只在进程内换 5 分钟令牌，不写入配置）；CLI 可使用 `--agent` 复用本机 SSH agent 认证，私钥始终留在本机；ProxyJump 目标主机可用 agent，跳板机链仍使用已保存的跳板机凭据。`edgessh export/import` 可在本地用口令对被加密的主机库全量备份/恢复（备份文件含解密后的主机凭据与密钥链私钥，必须与口令分开保管），`import` 支持 `--on-conflict create|skip|overwrite|rename` 合并策略与逐项结果/部分失败报告；`exec --json-stream` 以 NDJSON 流式输出开始/输出/结束事件（base64 载荷、背压与确认窗口），`edgessh completions <bash|zsh|fish>` 输出静态补全脚本，`forward save/list/run/check/remove` 管理本地命名转发配置并做主机解析与端口占用健康检查；网页端「备份 / 恢复」也提供同格式的本地加密导出与恢复，并可在写入前仅校验。目录递归传输、权限修改与递归删除由网页文件管理器提供；`get/put` 只复制单个普通文件，新目标按源文件普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限，不保留 mtime/特殊位（详见 CLI 文档），需要目录或流式处理时可与本地 `tar`/`jq` 或远端现有工具通过管道配合。Git 智能传输通过 `git-ssh` 适配器（`GIT_SSH_COMMAND`/`core.sshCommand`，配 simple 变体）复用有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`：每次默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、时限 600 秒，不重试/不续传，Git URL 的 host/user/port 被忽略而使用所选 EdgeSSH 主机。CLI 0.26.0+ 的 `forward` 在单条 forward 模式 SSH 会话上复用最多 24 个 `direct-tcpip` 通道，提供仅回环监听的本地 TCP（`--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT`）与 SOCKS5 CONNECT-only（`--socks LOCAL_PORT`）转发，每方向 256 KiB 流控、默认/最长 600 秒，不支持 UDP 或远程 `-R`，服务端不落盘、不写审计、无后台任务；详见 [CLI 文档](cli/README.md)。CLI 0.27.0+ 的 `edgessh-sftp` 作为 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 的适配器，复用现有 `sftp` 会话与 `/api/sftp` 附件受控透传原始 SFTP 子系统字节（64 KiB 分块、256 KiB 信用/确认窗口、600 秒硬时限），仅支持 SFTP 子系统，不重试/不续传/不写审计、无后台任务，`EDGESSH_HOST` 可指定已保存主机；详见 [CLI 文档](cli/README.md)。CLI 自身失败按用法/认证/远端/传输分别返回 2/3/4/5，`--json` 错误在 stderr 带 `kind`，详见 [CLI 文档](cli/README.md)。安装、登录、指纹确认、Agent 用法和资源消耗说明也见该文档。
 
+### Remote MCP（AI Agent 集成）
+
+服务端还提供无状态 Remote MCP（`POST /mcp`，Streamable HTTP JSON-RPC 2.0）。支持 MCP 的 AI 客户端可用网页「安全与审计 → CLI 令牌」创建的令牌作为 `Authorization: Bearer <token>` 直接连接，按令牌操作与主机范围调用 `exec`、`ls`/`read`/`get`/`put`、`forward`（保存转发规则）、`hosts` 与 `session` 工具；每次调用写入 `mcp.tool.call` 审计，来源为 `cli:<令牌名称>`。`/mcp` 是独立命名空间，不影响现有 `/api/*`；`exec`/SFTP 在服务端复用 Durable Object 一次性会话，无需本地 CLI，但每次调用按需建立连接，不保持交互终端或活隧道。详见 [Remote MCP 文档](https://lunnlew.github.io/EdgeSSH/usage/mcp)。
+
+```sh
+curl -sS https://ssh.example.com/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $EDGESSH_TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
 ## 为什么是 EdgeSSH？
 
 SSH 客户端不少，WebSSH 也算不上新鲜。
@@ -759,6 +770,7 @@ EdgeSSH/
 │   ├── accounts/         Authentication & encrypted storage
 │   ├── backend/          Sessions, SFTP & system detection
 │   ├── forwarding/       HTTP port forwarding routes
+│   ├── mcp/              Remote MCP endpoint (/mcp) tools & JSON-RPC
 │   ├── ssh/              SSH protocol implementation
 │   └── worker.ts         Worker entry
 ├── migrations/           D1 migrations
