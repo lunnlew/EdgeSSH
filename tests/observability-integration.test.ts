@@ -61,6 +61,12 @@ function captureConsole() {
   };
 }
 
+/** DO 定时吊销检查需要的最小存储接口；测试中不触发真实 alarm 调度。 */
+const fakeDoStorage = {
+  get: async () => undefined, put: async () => undefined, delete: async () => undefined,
+  setAlarm: async () => undefined, deleteAlarm: async () => undefined,
+};
+
 function sessionFixture(configOverrides: Record<string, unknown> = {}, hostId?: string, withWebSocket = true) {
   const sent: any[] = [];
   const closes: Array<{ code?: number; reason?: string }> = [];
@@ -190,7 +196,7 @@ test('Durable Object 重启与 WebSocket 断开按关闭码分类', async () => 
       deserializeAttachment: () => ({ role: 'main', phase: 'connected' }),
       close: (code?: number, reason?: string) => { staleCloses.push({ code, reason }); },
     };
-    const state = { getWebSockets: () => [stale] };
+    const state = { getWebSockets: () => [stale], storage: fakeDoStorage };
     new SSHSessionDO(state, { SSH_SESSIONS: {} });
     const restart = capture.find('ws.closed');
     assert.ok(restart);
@@ -201,7 +207,7 @@ test('Durable Object 重启与 WebSocket 断开按关闭码分类', async () => 
     assert.equal(restart.role, 'main');
     assert.equal(staleCloses[0]?.code, 1012);
 
-    const object = new SSHSessionDO({ getWebSockets: () => [] }, { SSH_SESSIONS: {} });
+    const object = new SSHSessionDO({ getWebSockets: () => [], storage: fakeDoStorage }, { SSH_SESSIONS: {} });
     const cases: Array<[number | undefined, string]> = [
       [1000, 'normal'], [1012, 'service_restart'], [4001, 'auth_defect'], [undefined, 'unknown'],
     ];
@@ -232,7 +238,7 @@ test('连接建立失败记录主机哈希与受控错误码，不输出目标�
   };
   const capture = captureConsole();
   try {
-    const object = new SSHSessionDO({ getWebSockets: () => [] }, { SSH_SESSIONS: {} });
+    const object = new SSHSessionDO({ getWebSockets: () => [], storage: fakeDoStorage }, { SSH_SESSIONS: {} });
     const sent: any[] = [];
     const closes: Array<{ code?: number; reason?: string }> = [];
     const ws = {

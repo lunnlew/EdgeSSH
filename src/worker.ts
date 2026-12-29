@@ -214,7 +214,7 @@ export default {
       }
       if (url.pathname === '/api/session') {
         if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
-        return corsResponse(await issueSessionTicket(request, env, account!.id, cliToken));
+        return corsResponse(await issueSessionTicket(request, env, account!.id, cliToken, account?.session?.jti));
       }
       if (url.pathname === '/api/ssh') {
         if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));

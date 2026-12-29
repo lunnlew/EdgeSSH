@@ -148,6 +148,8 @@ const SERVER_MESSAGE_TRANSLATIONS: Record<string, string> = {
   'SSH keepalive timed out': 'SSH 保活响应超时',
   'Session closed': '会话已关闭',
   'SSH session failed': 'SSH 会话失败',
+  'session_revoked': '登录会话已被吊销，请重新登录。',
+  '登录会话已被吊销，请重新登录。': '登录会话已被吊销，请重新登录。',
 };
 
 export function bilingualServerMessage(message: string | undefined, eventName?: string, fallback?: string, summary = 'SSH 状态更新'): string {

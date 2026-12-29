@@ -4,6 +4,7 @@ import { jsonError, secureResponse } from '../http-security';
 import { hostSessionContext } from '../accounts/session-placement';
 import { cliTokenAllows, cliTokenAllowsHost, type CliTokenContext } from '../accounts/cli-tokens';
 import { recordAudit, requestAuditSource, shouldAuditSessionCreate } from '../accounts/audit';
+import { isSessionJti } from '../accounts/sessions';
 import {
   encodeSessionTargetBinding, isSessionMode, sessionTargetBinding,
   type SessionMode, type SessionTargetBinding,
@@ -17,7 +18,7 @@ export function clientAddress(request: Request): string {
 }
 
 export async function issueSessionTicket(
-  request: Request, env: Env, accountId: string, cliToken?: CliTokenContext,
+  request: Request, env: Env, accountId: string, cliToken?: CliTokenContext, sessionJti?: string | null,
 ): Promise<Response> {
   if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) return jsonError('Expected application/json', 415);
   const contentLength = Number(request.headers.get('Content-Length') ?? 0);
@@ -77,6 +78,8 @@ export async function issueSessionTicket(
     headers['x-session-mode'] = mode!;
     headers['x-session-binding'] = encodeSessionTargetBinding(binding!);
   }
+  // 浏览器会话 jti 贯穿到 DO，供连接建立与已建立连接的定时吊销检查。
+  if (sessionJti && isSessionJti(sessionJti)) headers['x-session-jti'] = sessionJti;
   const response = await stub.fetch(new Request('https://session.internal/ticket', {
     method: 'POST',
     headers,

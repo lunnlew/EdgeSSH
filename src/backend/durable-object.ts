@@ -14,6 +14,10 @@ import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, classifyWebSocketClose } from '../observability/classify';
+import { isSessionJti } from '../accounts/sessions';
+import {
+  SESSION_REVOKED_CLOSE_CODE, SESSION_REVOKE_CHECK_INTERVAL_MS, logRevocationCheckFailure, sessionRevokedInStore,
+} from './session-revocation';
 import {
   assertSessionAuthorized, decodeSessionTargetBinding, isSessionMode, isValidSessionTargetBinding,
   type SessionMode, type SessionTargetBinding,
@@ -26,8 +30,9 @@ interface StoredTicket {
   allowedMode?: SessionMode;
   binding?: SessionTargetBinding;
   hostId?: string;
+  jti?: string;
 }
-interface TicketAuthorization { allowedMode?: SessionMode; binding?: SessionTargetBinding; hostId?: string }
+interface TicketAuthorization { allowedMode?: SessionMode; binding?: SessionTargetBinding; hostId?: string; jti?: string }
 const TICKET_STORAGE_KEY = 'session-ticket';
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
@@ -45,6 +50,8 @@ export class SSHSessionDO implements DurableObject {
   private readonly processAttachments = new AuxiliaryAttachRegistry((session, ws) => session.detachProcessWebSocket(ws));
   private readonly retainedForwarding = new Map<WebSocket, RetainedForwarding>();
   private readonly connectionPipeline: ConnectionPipeline;
+  /** 本 DO 绑定的浏览器会话 jti（可空：CLI 令牌 / 旧 Cookie / Access 模式）。 */
+  private sessionJti: string | null = null;
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
@@ -103,7 +110,11 @@ export class SSHSessionDO implements DurableObject {
       const rawMode = request.headers.get('x-session-mode');
       const rawBinding = request.headers.get('x-session-binding');
       const rawHostId = request.headers.get('x-host-id');
+      const rawJti = request.headers.get('x-session-jti');
       if (rawHostId && !HOST_ID_PATTERN.test(rawHostId)) return Response.json({ error: 'Invalid host identifier' }, { status: 400 });
+      // 浏览器会话 jti 只作为会话绑定标识，不与主机目标本身的授权参与；
+      // 无 jti（CLI 令牌 / 旧 Cookie / Access 模式）时不校验，继续保留兼容行为。
+      const jti = rawJti && isSessionJti(rawJti) ? rawJti : undefined;
       let allowedMode: SessionMode | undefined;
       let binding: SessionTargetBinding | undefined;
       if (rawMode || rawBinding) {
@@ -117,12 +128,15 @@ export class SSHSessionDO implements DurableObject {
       const created = await createTicket(secret, ip);
       const stored = await this.state.storage.transaction(async (tx) => {
         if (await tx.get(TICKET_STORAGE_KEY)) return false;
-        await tx.put(TICKET_STORAGE_KEY, {
+        const ticketData: StoredTicket = {
           secret: Array.from(secret), expiresAt: created.expiresAt, ip,
           ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
           ...(rawHostId ? { hostId: rawHostId.toLowerCase() } : {}),
-        } satisfies StoredTicket);
+          ...(jti ? { jti } : {}),
+        };
+        await tx.put(TICKET_STORAGE_KEY, ticketData satisfies StoredTicket);
         await tx.put('account-id', accountId);
+        await tx.put('alarm-kind', 'ticket-expiry');
         await tx.setAlarm(created.expiresAt);
         return true;
       });
@@ -157,9 +171,21 @@ export class SSHSessionDO implements DurableObject {
       }
       catch { return previewError('远端端口不可达或 SSH 服务未允许 TCP 转发。', 502); }
     }
-    if (url.pathname === '/sftp') return attachSFTP(request, this.sftpAttachments, this.state);
-    if (url.pathname === '/sftp-download') return downloadSFTP(request, this.sftpAttachments);
-    if (url.pathname === '/processes') return attachProcesses(request, this.processAttachments, this.state);
+    if (url.pathname === '/sftp') {
+      const revoked = await this.checkSessionRevokedForRequest();
+      if (revoked) return Response.json({ error: '登录会话已被吊销，请重新登录。' }, { status: 401 });
+      return attachSFTP(request, this.sftpAttachments, this.state);
+    }
+    if (url.pathname === '/sftp-download') {
+      const revoked = await this.checkSessionRevokedForRequest();
+      if (revoked) return Response.json({ error: '登录会话已被吊销，请重新登录。' }, { status: 401 });
+      return downloadSFTP(request, this.sftpAttachments);
+    }
+    if (url.pathname === '/processes') {
+      const revoked = await this.checkSessionRevokedForRequest();
+      if (revoked) return Response.json({ error: '登录会话已被吊销，请重新登录。' }, { status: 401 });
+      return attachProcesses(request, this.processAttachments, this.state);
+    }
     if (url.pathname !== '/connect') return Response.json({ error: 'Not found' }, { status: 404 });
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return Response.json({ error: 'WebSocket upgrade required' }, { status: 426 });
     const sftpAttachToken = request.headers.get('x-sftp-attach-token');
@@ -178,6 +204,8 @@ export class SSHSessionDO implements DurableObject {
     if (!authorization) {
       return Response.json({ error: 'Invalid session ticket' }, { status: 401 });
     }
+    // 记录本 DO 绑定的浏览器会话 jti，供连接建立校验与后续定时吊销检查使用。
+    if (authorization.jti) this.sessionJti = authorization.jti;
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -187,6 +215,7 @@ export class SSHSessionDO implements DurableObject {
       ...(authorization.allowedMode ? { allowedMode: authorization.allowedMode } : {}),
       ...(authorization.binding ? { binding: authorization.binding } : {}),
       ...(authorization.hostId ? { hostId: authorization.hostId } : {}),
+      ...(authorization.jti ? { jti: authorization.jti } : {}),
     } satisfies MainAttachment);
     this.sftpAttachments.registerToken(sftpAttachToken, sftpAttachUrl, server);
     this.processAttachments.registerToken(processAttachToken, processAttachUrl, server);
@@ -256,11 +285,43 @@ export class SSHSessionDO implements DurableObject {
       if (attachment?.role === 'main' && attachment.phase === 'waiting') {
         assertSessionAuthorized(config, attachment.allowedMode, attachment.binding);
       }
+      // 绑定会话 jti（首次连接由 /connect 设置；重连与直连消息路径也在此确认）。
+      if (attachment?.role === 'main' && attachment.jti && isSessionJti(attachment.jti)) {
+        this.sessionJti = attachment.jti;
+      }
+      // 连接建立时重新校验会话是否已被吊销（对已吊销后新签发的票据直接拒绝）。
+      if (attachment?.role === 'main' && attachment.jti) {
+        const jti = attachment.jti;
+        const accountId = await this.state.storage.get('account-id');
+        if (typeof accountId === 'string') {
+          let revoked = false;
+          try {
+            revoked = await sessionRevokedInStore(this.env, jti, accountId, Math.floor(Date.now() / 1000));
+          } catch (error) {
+            // D1 故障时保守选择 fail-closed：拒绝建立新连接，避免向已吊销会话继续暴露凭据。
+            logRevocationCheckFailure(error);
+            this.reject(ws, '会话状态校验失败，请重新连接。', true);
+            return;
+          }
+          if (revoked) {
+            logObservabilityEvent({
+              event: 'session.revoked_connection_rejected',
+              level: 'info',
+              stage: 'session_revocation',
+              role: 'main',
+            });
+            this.reject(ws, '登录会话已被吊销，请重新登录。', false);
+            return;
+          }
+        }
+      }
       const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet() };
       this.pendingConnections.set(ws, pending);
-      ws.serializeAttachment({ role: 'main', phase: 'connecting' } satisfies MainAttachment);
+      ws.serializeAttachment({ role: 'main', phase: 'connecting', ...(attachment?.jti ? { jti: attachment.jti } : {}) } satisfies MainAttachment);
       this.clearDeadline(ws);
       await this.connectionPipeline.establish(ws, config, pending, connectHostId);
+      // 会话建立成功：若绑定浏览器会话 jti，安排定时吊销检查。
+      await this.scheduleRevokeCheck();
     } catch (error) {
       const session = this.sessions.get(ws);
       const failure = classifySshError(error, undefined);
@@ -288,6 +349,8 @@ export class SSHSessionDO implements DurableObject {
     if (role === 'process') this.processAttachments.cleanupWebSocket(ws);
     else if (role === 'sftp') this.sftpAttachments.cleanupWebSocket(ws);
     else this.cleanup(ws);
+    // 会话关闭后：若不再有活跃连接，切换回闲置清理；否则继续吊销检查。
+    await this.scheduleRevokeCheck();
     logObservabilityEvent({
       event: 'ws.closed',
       level: 'info',
@@ -305,6 +368,7 @@ export class SSHSessionDO implements DurableObject {
     if (role === 'process') this.processAttachments.cleanupWebSocket(ws);
     else if (role === 'sftp') this.sftpAttachments.cleanupWebSocket(ws);
     else this.cleanup(ws);
+    await this.scheduleRevokeCheck();
     logObservabilityEvent({
       event: 'ws.transport_error',
       level: 'warn',
@@ -317,8 +381,104 @@ export class SSHSessionDO implements DurableObject {
   }
 
   async alarm(): Promise<void> {
+    const kind = await this.state.storage.get<string>('alarm-kind');
+    if (kind === 'revoke-check') {
+      // 有活跃连接时定期检查会话是否已被吊销；无活跃连接时切换到空闲清理，避免空转。
+      if (this.sessionJti && this.hasActiveConnections()) {
+        const accountId = await this.state.storage.get<string>('account-id');
+        let revoked = false;
+        if (typeof accountId === 'string') {
+          try {
+            revoked = await sessionRevokedInStore(this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000));
+          } catch (error) {
+            // D1 故障时保守选择 fail-closed：立即断开连接，避免向已吊销会话继续暴露凭据。
+            logRevocationCheckFailure(error);
+            this.revokeActiveConnections();
+            return;
+          }
+        }
+        if (revoked) {
+          logObservabilityEvent({
+            event: 'session.revoked_connection_closed',
+            level: 'info',
+            stage: 'session_revocation',
+            role: 'main',
+          });
+          this.revokeActiveConnections();
+          return;
+        }
+        // 未吊销：继续以固定间隔检查（有界延迟，不做每消息查询）。
+        await this.state.storage.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
+        return;
+      }
+      await this.state.storage.put('alarm-kind', 'idle-cleanup');
+      await this.state.storage.setAlarm(Date.now() + 7 * 86400_000);
+      return;
+    }
+    // ticket-expiry 与 idle-cleanup：删除授权元数据，对象进入空闲状态。
     await this.state.storage.delete(TICKET_STORAGE_KEY);
     await this.state.storage.delete('account-id');
+    await this.state.storage.delete('alarm-kind');
+  }
+
+  /** 吊销后主动关闭全部相关 WebSocket 并终止上游 SSH 会话/通道，调用现有 cleanup。 */
+  private revokeActiveConnections(): void {
+    const mainSockets = [...this.sessions.keys()];
+    // 覆盖连接中尚未进入 sessions 的 WebSocket（pendingConnections）。
+    for (const ws of this.pendingConnections.keys()) {
+      if (!mainSockets.includes(ws)) mainSockets.push(ws);
+    }
+    for (const ws of mainSockets) {
+      try {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(SESSION_REVOKED_CLOSE_CODE, 'session_revoked');
+        }
+      } catch { /* already closed */ }
+      // 吊销属于强制终止，不应保留转发通道；force=true 直接走完整清理。
+      this.cleanup(ws, true);
+    }
+    // 吊销后不再检查；切换到闲置清理，待对象自然回收。
+    this.sessionJti = null;
+    void this.state.storage.put('alarm-kind', 'idle-cleanup').then(() =>
+      this.state.storage.setAlarm(Date.now() + 7 * 86400_000)).catch(() => undefined);
+  }
+
+  /** 是否存在活跃会话（主会话、跳板机或连接中），用于决定是否继续吊销检查。 */
+  private hasActiveConnections(): boolean {
+    return this.sessions.size > 0 || this.pendingConnections.size > 0 || this.jumpSessions.size > 0;
+  }
+
+  /**
+   * 辅助通道（SFTP/进程/下载）附着与请求入口的吊销检查：本 DO 绑定 jti 时点查 D1。
+   * D1 故障时 fail-closed（返回已吊销），避免向已吊销会话继续暴露凭据。
+   */
+  private async checkSessionRevokedForRequest(): Promise<boolean> {
+    if (!this.sessionJti || !this.hasActiveConnections()) return false;
+    const accountId = await this.state.storage.get<string>('account-id');
+    if (typeof accountId !== 'string') return false;
+    try {
+      return await sessionRevokedInStore(this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000));
+    } catch (error) {
+      logRevocationCheckFailure(error);
+      return true;
+    }
+  }
+
+  /**
+   * 按当前活动状态安排下一次 alarm：有会话绑定的活跃连接时做吊销检查，
+   * 否则回到闲置清理。调用点包括连接建立后、WebSocket 关闭后与首次票据消费。
+   */
+  private async scheduleRevokeCheck(): Promise<void> {
+    // 测试中的轻量 DO 替身可能未实现完整 storage；无 storage 时跳过调度，不阻塞会话。
+    const storage = this.state.storage as Partial<DurableObjectStorage> | undefined;
+    if (!storage || typeof storage.put !== 'function' || typeof storage.setAlarm !== 'function') return;
+    if (this.sessionJti && this.hasActiveConnections()) {
+      await this.state.storage.put('alarm-kind', 'revoke-check');
+      await this.state.storage.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
+    } else {
+      await this.state.storage.put('alarm-kind', 'idle-cleanup');
+      await this.state.storage.setAlarm(Date.now() + 7 * 86400_000);
+    }
   }
 
   /**
@@ -343,7 +503,15 @@ export class SSHSessionDO implements DurableObject {
       await tx.delete(TICKET_STORAGE_KEY);
       await tx.deleteAlarm();
       // 清理最终闲置对象的授权元数据；活跃连接不依赖此定时器继续传输。
-      await tx.setAlarm(Date.now() + 7 * 86400_000);
+      // 有会话绑定的浏览器会话时改由 revoke-check 定时检查吊销，否则仍用闲置清理。
+      const storedJti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
+      if (storedJti) {
+        await tx.put('alarm-kind', 'revoke-check');
+        await tx.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
+      } else {
+        await tx.put('alarm-kind', 'idle-cleanup');
+        await tx.setAlarm(Date.now() + 7 * 86400_000);
+      }
       // 不校验 stored.ip !== ip：反代/CDN（如腾讯云 EdgeOne）多节点回源会让
       // CF-Connecting-IP 在签发与使用两次请求间不一致，导致 ticket 误判失效
       // （概率性 "WebSocket 传输错误"）。详见 verifyTicket 注释。stored.ip 保留用于审计。
@@ -365,7 +533,11 @@ export class SSHSessionDO implements DurableObject {
       }
       const hostId = typeof stored.hostId === 'string' && HOST_ID_PATTERN.test(stored.hostId)
         ? stored.hostId.toLowerCase() : undefined;
-      return { ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}), ...(hostId ? { hostId } : {}) };
+      const jti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
+      return {
+        ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
+        ...(hostId ? { hostId } : {}), ...(jti ? { jti } : {}),
+      };
     });
   }
 
