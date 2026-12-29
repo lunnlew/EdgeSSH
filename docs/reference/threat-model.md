@@ -81,7 +81,7 @@ Durable Object（隔离每 SSH 会话）
 
 | 风险描述 | S 项 | 缓解/后续计划 |
 | --- | --- | --- |
-| 单管理员模型无 RBAC/多租户；无独立 WebAuthn/账号级登录锁定（依赖 GitHub/Access 上游） | — | 已接受；短期内无计划引入多租户 |
+| 单管理员模型无 RBAC/多租户；账号级登录失败锁定仅覆盖二次验证（Passkey/TOTP/恢复码），上游 GitHub/Access 登录失败锁定仍依赖其自身策略 | — | 已接受；短期内无计划引入多租户。WebAuthn/Passkey 已作为可选二次因子实现（自实现 CBOR/COSE 与 WebCrypto 验签，不验证 attestation 签名，注册采用 `none` 策略） |
 | Free plan 10ms CPU 限制下带口令私钥（bcrypt）不可用；文档建议无口令私钥或 Workers Paid；`ENCRYPTION_KEY` 自动生成/备份责任在运维 | S-1 | 文档已写「设计取舍与迁移方向」；合并后可微调部署指南 |
 | 已建立 SSH/SFTP/WS 连接不因单设备吊销立即断开（另一并行任务 S-3 正在处理，本任务只需在威胁模型中写明现状与待办） | S-3 | 记录于此；S-3 并行改进 |
 | 限流在 D1 故障时 fail-open、固定窗口约 2× 突发（并行任务 S-2 在优化写放大） | S-2 | 记录于此；S-2 并行优化中 |
@@ -91,7 +91,7 @@ Durable Object（隔离每 SSH 会话）
 | 基础设施元数据（主机地址/用户名/端口/证书/指纹/跳板链）明文列 | — | **已解决**（S-1 加密元数据索引）：迁移 `0016` 后元数据合并为每账户 AES-256-GCM 加密索引，旧明文列回填后置 NULL（保留列结构便于回滚），见「资产清单」主机元数据行 |
 | 无第三方渗透测试/正式审计；无自动依赖/代码安全扫描 | — | **本任务补齐一部分**：Dependabot/CodeQL 工作流将在 PR 中上线 |
 | CLI 令牌治理：每账号最多 50 个有效令牌，manage 只能配全部主机；`manage` 令牌创建时顺带清理过期与旧 revision 行 | — | 已接受；无短期扩大上限计划 |
-| TOTP 启用后修改主机连接目标、认证方式、凭据、证书、指纹、主机 CA 或跳板机链需 `X-Step-Up-Token`；`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT，网页只存页面内存、CLI 只存当前进程内存 | — | 已接受；机制已设计防重放（lastUsedStep） |
+| 启用 TOTP 或 Passkey 后修改主机连接目标、认证方式、凭据、证书、指纹、主机 CA 或跳板机链需 `X-Step-Up-Token`；`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT，网页只存页面内存、CLI 只存当前进程内存 | — | 已接受；机制已设计防重放（lastUsedStep、WebAuthn signCount 递增与 challenge 单次消费） |
 | Cloudflare Free plan 对 Durable Object 单次请求 10ms 配额；带口令私钥 bcrypt KDF 约 0.2–0.4 秒 CPU，超出 Free 限制；PKCS#8 PBKDF2 2048 次约 0.7–1.2ms，100000 次约 25ms | — | 建议 Workers Paid 或改用无口令私钥；实测优化文档见 `/development/crypto-cpu` |
 | ProxyJump 最多 4 跳：第一跳必须是公网主机，后续跳板机与最终目标必须是私网 IP 字面量或 `.internal`/`.local`/`.localhost` 后缀域名（不能是 Mesh 地址或公网地址）；链路中不得重复 `host:port`；任一跳故障或取消会清理整条链路 | — | 已接受；链路安全建议逐跳 `PermitOpen` 收敛 |
 
@@ -122,7 +122,7 @@ Durable Object（隔离每 SSH 会话）
   - 全量吊销：`/api/auth/logout` 提升 `authRevision`，作废该账号**全部**浏览器会话与 CLI 令牌（由 `auth.logout` 审计覆盖）。
   - CLI 令牌撤销：`DELETE /api/cli-tokens/:id` 直接删除 D1 行，立即生效；或通过网页「安全与审计 → CLI 令牌」撤销。
 - **Cloudflare Access 模式**：不支持单独退出此设备；退出登录 `/api/auth/logout` 仍提升 `authRevision` 作废全部浏览器会话与 CLI 令牌。
-- **TOTP 步骤**：启用后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，由 `ENCRYPTION_KEY` HKDF 派生签名密钥，issuer `edgessh`，audience `edgessh:step-up:<accountId>`）；网页只存页面内存、CLI 只存当前进程内存。
+- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，由 `ENCRYPTION_KEY` HKDF 派生签名密钥，issuer `edgessh`，audience `edgessh:step-up:<accountId>`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。
 
 ### 6.4 审计导出与保留
 

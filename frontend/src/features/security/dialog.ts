@@ -3,12 +3,16 @@ import {
 } from './audit-format';
 import { auditTimeRangeBounds, type AuditTimeRange } from '../../shared/audit-query';
 import {
-  AUDIT_PAGE_SIZE, createCliToken, disableSecurityOtp, enableSecurityOtp, fetchAuditExport, listAudit,
-  listCliTokens, revokeCliToken, revokeCurrentSession, securityOtpStatus, startSecurityOtpSetup,
-  type AuditEntry, type CliToken, type CliTokenAction, type SecurityOtpStatus,
+  AUDIT_PAGE_SIZE, createCliToken, disableSecurityOtp, enableSecurityOtp, fetchAuditExport,
+  generateSecurityRecoveryCodes, listAudit, listCliTokens, registerSecurityPasskey, removeSecurityPasskey,
+  revokeCliToken, revokeCurrentSession, securityOtpStatus, startSecurityOtpSetup,
+  startSecurityPasskeyRegistration,
+  type AuditEntry, type CliToken, type CliTokenAction, type SecurityOtpStatus, type SecurityPasskey,
+  type SecurityRecoveryCodeStatus,
 } from '../../shared/cloud-api';
 import { bilingual } from '../../shared/i18n';
 import { clearStepUpToken } from '../../shared/step-up';
+import { createPasskeyCredential, passkeyErrorMessage } from '../../shared/webauthn';
 import '../../shared/security.css';
 import { securityDialogTemplate } from './view';
 import { formatTokenLastUsed, formatTokenTime } from './token-format';
@@ -49,6 +53,8 @@ export class SecurityDialog {
   private actionBusy = false;
   private otpEnabled = false;
   private setupSecret = '';
+  private passkeys: SecurityPasskey[] = [];
+  private recoveryCodes: string[] = [];
   private createdToken = '';
   private auditEntries: AuditEntry[] = [];
   private auditNextOffset: number | null = null;
@@ -85,6 +91,8 @@ export class SecurityDialog {
     this.input('#security-otp-disable-code').value = '';
     this.resetCliTokenForm();
     this.resetTokenDisplay();
+    this.resetPasskeyView();
+    this.resetRecoveryView();
     this.get('#session-revoke-github').hidden = this.provider() !== 'github';
     this.get('#session-revoke-access').hidden = this.provider() === 'github';
     this.resetAuditView();
@@ -120,6 +128,8 @@ export class SecurityDialog {
       this.input('#security-otp-enable-code').value = '';
       this.input('#security-otp-disable-code').value = '';
       this.resetTokenDisplay();
+      this.resetPasskeyView();
+      this.resetRecoveryView();
       this.resetMessages();
       this.auditRequestId++;
       this.auditEntries = [];
@@ -129,6 +139,10 @@ export class SecurityDialog {
     root.querySelector('#security-otp-setup-cancel')!.addEventListener('click', () => this.cancelSetup());
     root.querySelector('#security-otp-enable-button')!.addEventListener('click', () => void this.enable());
     root.querySelector('#security-otp-disable-button')!.addEventListener('click', () => void this.disable());
+    root.querySelector('#security-passkey-register-button')!.addEventListener('click', () => void this.registerPasskey());
+    root.querySelector('#security-recovery-generate-button')!.addEventListener('click', () => void this.generateRecoveryCodes());
+    root.querySelector('#security-recovery-copy')!.addEventListener('click', () => void this.copyRecoveryCodes());
+    root.querySelector('#security-recovery-download')!.addEventListener('click', () => this.downloadRecoveryCodes());
     root.querySelector('#session-revoke-button')!.addEventListener('click', () => void this.revokeSession());
     root.querySelector('#audit-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadAudit(this.generation); });
     root.querySelector('#audit-filter-action')!.addEventListener('change', () => this.onAuditFilterChange());
@@ -167,6 +181,14 @@ export class SecurityDialog {
     this.setMessageNode('#session-revoke-message', message, tone);
   }
 
+  private setPasskeyMessage(message: string, tone?: 'success' | 'error'): void {
+    this.setMessageNode('#security-passkey-message', message, tone);
+  }
+
+  private setRecoveryMessage(message: string, tone?: 'success' | 'error'): void {
+    this.setMessageNode('#security-recovery-message', message, tone);
+  }
+
   private setMessageNode(selector: string, message: string, tone?: 'success' | 'error'): void {
     const node = this.get(selector);
     node.textContent = message;
@@ -179,8 +201,12 @@ export class SecurityDialog {
     this.setMessage('');
     this.setTokenMessage('');
     this.setSessionMessage('');
+    this.setPasskeyMessage('');
+    this.setRecoveryMessage('');
     const status = this.get('#security-otp-status');
     status.classList.remove('is-enabled');
+    this.get('#security-passkey-status').classList.remove('is-enabled');
+    this.get('#security-recovery-status').classList.remove('is-enabled');
     this.setStatus('#audit-status', '');
     const auditStatus = this.get('#audit-status');
     auditStatus.hidden = false;
@@ -190,10 +216,10 @@ export class SecurityDialog {
   private setActionBusy(disabled: boolean): void {
     this.actionBusy = disabled;
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(
-      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #session-revoke-button, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
+      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #security-passkey-register-button, #security-recovery-generate-button, #security-recovery-copy, #security-recovery-download, .security-passkey-remove, #session-revoke-button, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
     )) button.disabled = disabled;
     for (const input of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
-      '#security-otp-enable-code, #security-otp-disable-code, #audit-filter-action, #audit-filter-range, #audit-filter-from, #audit-filter-to, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
+      '#security-otp-enable-code, #security-otp-disable-code, #security-passkey-name, #audit-filter-action, #audit-filter-range, #audit-filter-from, #audit-filter-to, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
     )) input.disabled = disabled;
     if (!disabled) {
       this.actionCheckbox('read').disabled = true;
@@ -212,6 +238,199 @@ export class SecurityDialog {
     if (status.enabled) {
       this.hideSetup();
     }
+    this.renderPasskeys(Array.isArray(status.passkeys) ? status.passkeys : []);
+    this.renderRecoveryStatus(status.recoveryCodes ?? { enabled: false, total: 0, remaining: 0 });
+  }
+
+  private resetPasskeyView(): void {
+    this.passkeys = [];
+    this.input('#security-passkey-name').value = '';
+    this.renderPasskeys([]);
+    this.setStatus('#security-passkey-status', '正在读取 Passkey 状态…');
+    this.get('#security-passkey-status').classList.remove('is-enabled');
+  }
+
+  private resetRecoveryView(): void {
+    this.recoveryCodes = [];
+    this.renderRecoveryCodes();
+    this.setStatus('#security-recovery-status', '正在读取恢复码状态…');
+    this.get('#security-recovery-status').classList.remove('is-enabled');
+  }
+
+  private renderPasskeys(passkeys: SecurityPasskey[]): void {
+    this.passkeys = passkeys;
+    const status = this.get('#security-passkey-status');
+    status.classList.toggle('is-enabled', passkeys.length > 0);
+    status.textContent = passkeys.length
+      ? `已注册 ${passkeys.length} 个 Passkey · 登录与敏感操作可使用 Passkey 验证。`
+      : '未注册 Passkey · 注册后登录将要求 Passkey、TOTP 或恢复码二次验证。';
+    const list = this.get('#security-passkey-list');
+    list.replaceChildren();
+    if (!passkeys.length) {
+      const empty = document.createElement('p');
+      empty.className = 'audit-empty';
+      empty.textContent = '尚未注册 Passkey。';
+      list.append(empty);
+      return;
+    }
+    for (const passkey of passkeys) {
+      const row = document.createElement('div');
+      row.className = 'cli-token-entry security-passkey-entry';
+      row.setAttribute('role', 'listitem');
+      row.dataset.id = passkey.id;
+      const head = document.createElement('div');
+      head.className = 'cli-token-entry-head';
+      const name = document.createElement('strong');
+      name.textContent = passkey.name;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'home-text-button security-passkey-remove';
+      remove.textContent = '移除';
+      remove.title = `移除 Passkey「${passkey.name}」`;
+      remove.disabled = this.actionBusy;
+      remove.addEventListener('click', () => void this.removePasskey(passkey));
+      head.append(name, remove);
+      const created = document.createElement('div');
+      created.className = 'cli-token-entry-created';
+      created.textContent = `创建于 ${formatTokenTime(passkey.createdAt)}`;
+      const used = document.createElement('div');
+      used.className = 'cli-token-entry-used';
+      used.textContent = passkey.lastUsedAt ? `上次使用：${formatTokenTime(passkey.lastUsedAt)}` : '尚未使用';
+      row.append(head, created, used);
+      list.append(row);
+    }
+  }
+
+  private renderRecoveryStatus(status: SecurityRecoveryCodeStatus): void {
+    const node = this.get('#security-recovery-status');
+    const enabled = Boolean(status.enabled) && status.total > 0;
+    node.classList.toggle('is-enabled', enabled && status.remaining > 0);
+    node.textContent = enabled
+      ? `已生成 ${status.total} 个恢复码，剩余 ${status.remaining} 个可用。`
+      : '尚未生成恢复码。';
+  }
+
+  private renderRecoveryCodes(): void {
+    const wrap = this.get('#security-recovery-codes-wrap');
+    const container = this.get('#security-recovery-codes');
+    container.replaceChildren();
+    wrap.hidden = this.recoveryCodes.length === 0;
+    for (const code of this.recoveryCodes) {
+      const item = document.createElement('code');
+      item.className = 'security-recovery-code';
+      item.setAttribute('role', 'listitem');
+      item.textContent = code;
+      container.append(item);
+    }
+  }
+
+  private async registerPasskey(): Promise<void> {
+    if (this.actionBusy) return;
+    const nameInput = this.input('#security-passkey-name');
+    const name = nameInput.value.trim() || 'Passkey';
+    if (name.length > 80) {
+      this.setPasskeyMessage('Passkey 名称不能超过 80 个字符。', 'error');
+      nameInput.focus();
+      return;
+    }
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setPasskeyMessage('');
+    this.setStatus('#security-passkey-status', '正在创建 Passkey…');
+    try {
+      const options = await startSecurityPasskeyRegistration();
+      const credential = await createPasskeyCredential(options.publicKey);
+      await registerSecurityPasskey({ challengeId: options.challengeId, name, credential });
+      clearStepUpToken();
+      if (generation !== this.generation || !this.root.open) return;
+      nameInput.value = '';
+      this.setPasskeyMessage('Passkey 已注册。下次登录需使用 Passkey、TOTP 或恢复码完成二次验证。', 'success');
+      await this.loadOtpStatus(generation);
+      void this.loadAudit(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPasskeyMessage(passkeyErrorMessage(error, '注册 Passkey 失败，请重试。'), 'error');
+      await this.loadOtpStatus(generation);
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async removePasskey(passkey: SecurityPasskey): Promise<void> {
+    if (this.actionBusy) return;
+    if (!window.confirm(`移除 Passkey「${passkey.name}」？该设备将无法再用于登录或二次验证。`)) return;
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setPasskeyMessage('');
+    try {
+      const result = await removeSecurityPasskey(passkey.id);
+      clearStepUpToken();
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPasskeyMessage(
+        result.remaining > 0
+          ? `Passkey「${passkey.name}」已移除。`
+          : `Passkey「${passkey.name}」已移除，已无注册 Passkey，登录将回退为普通 GitHub 登录。`,
+        'success',
+      );
+      await this.loadOtpStatus(generation);
+      void this.loadAudit(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPasskeyMessage(error instanceof Error ? error.message : '移除 Passkey 失败，请重试。', 'error');
+      await this.loadOtpStatus(generation);
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async generateRecoveryCodes(): Promise<void> {
+    if (this.actionBusy) return;
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setRecoveryMessage('');
+    try {
+      const result = await generateSecurityRecoveryCodes();
+      clearStepUpToken();
+      if (generation !== this.generation || !this.root.open) return;
+      this.recoveryCodes = Array.isArray(result.codes) ? result.codes : [];
+      this.renderRecoveryCodes();
+      this.setRecoveryMessage('恢复码已生成，仅显示一次，请立即复制或下载保存。旧恢复码已作废。', 'success');
+      await this.loadOtpStatus(generation);
+      void this.loadAudit(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setRecoveryMessage(error instanceof Error ? error.message : '生成恢复码失败，请重试。', 'error');
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async copyRecoveryCodes(): Promise<void> {
+    if (!this.recoveryCodes.length) return;
+    try {
+      await navigator.clipboard.writeText(this.recoveryCodes.join('\n'));
+      if (!this.root.open) return;
+      this.setRecoveryMessage('恢复码已复制到剪贴板。', 'success');
+    } catch {
+      if (!this.root.open) return;
+      this.setRecoveryMessage('无法访问剪贴板，请手动选中并复制。', 'error');
+    }
+  }
+
+  private downloadRecoveryCodes(): void {
+    if (!this.recoveryCodes.length) return;
+    const content = `EdgeSSH 一次性恢复码\n每个恢复码只能使用一次，请妥善保存。\n\n${this.recoveryCodes.join('\n')}\n`;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'edgessh-recovery-codes.txt';
+    link.rel = 'noopener';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    this.setRecoveryMessage('恢复码文件已下载。', 'success');
   }
 
   private hideSetup(): void {

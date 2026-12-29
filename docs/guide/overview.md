@@ -27,7 +27,7 @@ EdgeSSH 是运行在 Cloudflare Workers 上的个人 SSH 工作台。部署完�
 | --- | --- |
 | 主机管理 | 保存地址、端口、用户名、分组和认证信息；支持搜索、编辑与删除；在新标签页打开独立会话；浏览器本地收藏、最近连接与 `Ctrl/Cmd+K` 命令面板；浏览器本地解析 `~/.ssh/config` 预填新增主机；网页端与 CLI 均支持本地加密备份/恢复 |
 | 备份恢复 | 网页端「备份 / 恢复」与 CLI `export/import` 格式互通，全量导出主机/凭据/跳板凭据/密钥链私钥并本地 scrypt+AES-256-GCM 加密；恢复时重映射密钥链引用，网页端「仅校验」与 CLI `--dry-run` 可先校验 |
-| 安全与审计 | 可选 TOTP 二次验证保护敏感操作（5 分钟内存令牌、5 次错误锁定 5 分钟）；GitHub 模式支持命名、按主机/操作限制、独立 1–365 天有效期、网页可撤销的 CLI 令牌（最多 50 个有效令牌，退出登录作废全部）；每账号最近 200 条审计日志仅记录操作/目标/时间，不含凭据或命令 |
+| 安全与审计 | 可选 TOTP、Passkey（WebAuthn）与 10 个一次性恢复码保护登录与敏感操作（5 分钟内存令牌、5 次错误锁定 5 分钟；无 Passkey 时回退普通登录）；GitHub 模式支持命名、按主机/操作限制、独立 1–365 天有效期、网页可撤销的 CLI 令牌（最多 50 个有效令牌，退出登录作废全部）；每账号最近 200 条审计日志仅记录操作/目标/时间，不含凭据或命令 |
 | SSH 认证 | 密码、keyboard-interactive MFA、OpenSSH/PEM/PKCS#8 私钥、用户证书与主机 CA 证书；CLI `--agent` 可使用本机 SSH agent 公钥认证 |
 | Agent CLI | 本地 Agent 复用现有主机与凭据：GitHub OAuth 回环登录或 Cloudflare Access；`exec` 支持标准输入、可配置输入/输出上限、`--env` 与多行命令；`git-ssh`（`GIT_SSH_COMMAND`/`core.sshCommand`）、`edgessh-sftp`（OpenSSH `sftp -S` / 9+ `scp -S`）、`forward` 本地回环 TCP/SOCKS5、加密备份恢复与 `--agent`；支持 Mesh 与多跳 ProxyJump |
 | 地球视图 | 根据公网 IP 显示主机位置；位置不代表在线状态，圆点颜色跟随端口探测状态 |

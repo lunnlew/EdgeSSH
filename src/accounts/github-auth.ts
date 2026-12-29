@@ -5,20 +5,24 @@ import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { workspaceState, workspaceStateForSession } from './workspace.ts';
 import { deriveSigningKey, signingSecret } from './crypto.ts';
-import { isSessionJti, pruneRevokedSessions } from './sessions.ts';
+import { GITHUB_LOGIN_MFA_COOKIE, GITHUB_SESSION_COOKIE, isSessionJti, pruneRevokedSessions } from './sessions.ts';
+import { passkeyLoginRequired } from './webauthn-store.ts';
+import { createLoginMfaChallenge, verifyLoginPasskey, verifyLoginRecoveryCode, verifyLoginTotp } from './security.ts';
 import { recordAudit } from './audit.ts';
 import {
   CLI_TOKEN_ACTIONS, CLI_TOKEN_DEFAULT_DAYS, createCliToken, normalizeCliTokenName, verifyCliToken,
   type CliTokenContext,
 } from './cli-tokens.ts';
 
-const sessionCookie = '__Host-edgessh-session';
+const sessionCookie = GITHUB_SESSION_COOKIE;
 const flowCookie = '__Host-edgessh-oauth';
+const loginCookie = GITHUB_LOGIN_MFA_COOKIE;
 
-export const GITHUB_SESSION_COOKIE = sessionCookie;
+ export { GITHUB_SESSION_COOKIE };
 // Cookie 与签名令牌共用 30 天期限，避免浏览器仍保留 Cookie 时服务端已判定过期。
 const sessionSeconds = 30 * 24 * 60 * 60;
 const flowSeconds = 10 * 60;
+const loginMfaSeconds = 5 * 60;
 // 回环回调只携带短时授权码，CLI 在本地用 verifier 兑换长效令牌，避免令牌进入浏览器历史与日志。
 const cliCodeSeconds = 60;
 const encoder = new TextEncoder();
@@ -130,16 +134,24 @@ export async function githubCallback(request: Request, env: Env, fetcher: typeof
     }
     const workspace = await workspaceState(env);
     if (workspace.authProvider !== 'github') throw new APIError('当前未启用 GitHub 登录。', 503);
-    const session = await sign(settings, 'session', {
-      sub: String(user.id), username: user.login, revision: workspace.authRevision, jti: crypto.randomUUID(),
-    }, sessionSeconds);
-    // 登录时顺带清理过期吊销记录；失败不影响登录，也不引入后台任务。
-    try { await pruneRevokedSessions(env); } catch (error) {
-      console.error('[session] 清理过期吊销记录失败', error instanceof Error ? error.message : 'unknown');
+    if (await passkeyLoginRequired(env, workspace.accountId)) {
+      // 已注册 Passkey：GitHub 身份验证通过后进入短时待验证状态，必须再通过 Passkey / TOTP / 恢复码。
+      const pending = await sign(settings, 'login-mfa', {
+        sub: String(user.id), username: user.login, revision: workspace.authRevision, sessionJti: crypto.randomUUID(),
+      }, loginMfaSeconds);
+      response = redirect('/?login=mfa', [setCookie(loginCookie, pending, loginMfaSeconds)]);
+    } else {
+      const session = await sign(settings, 'session', {
+        sub: String(user.id), username: user.login, revision: workspace.authRevision, jti: crypto.randomUUID(),
+      }, sessionSeconds);
+      // 登录时顺带清理过期吊销记录；失败不影响登录，也不引入后台任务。
+      try { await pruneRevokedSessions(env); } catch (error) {
+        console.error('[session] 清理过期吊销记录失败', error instanceof Error ? error.message : 'unknown');
+      }
+      // GitHub access_token 只在本次验证中使用，不写数据库、Cookie 或日志。
+      await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github', 'web');
+      response = redirect('/', [setCookie(sessionCookie, session, sessionSeconds)]);
     }
-    // GitHub access_token 只在本次验证中使用，不写数据库、Cookie 或日志。
-    await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github', 'web');
-    response = redirect('/', [setCookie(sessionCookie, session, sessionSeconds)]);
   } catch (error) {
     response = apiFailure(error);
   }
@@ -288,6 +300,79 @@ export async function cliTokenExchange(request: Request, env: Env): Promise<Resp
   // CLI 授权码登录创建的默认令牌由 auth.login 覆盖，不重复记录 cli_token.create。
   await recordAudit(env, workspace.accountId, 'auth.login', 'auth', 'github-cli', 'cli');
   return json({ token: created.token, username: payload.username, expiresIn: CLI_TOKEN_DEFAULT_DAYS * 24 * 60 * 60 });
+}
+
+interface PendingLogin {
+  settings: GitHubConfig;
+  accountId: string;
+  username: string;
+  revision: number;
+  sessionJti: string;
+}
+
+async function readPendingLogin(request: Request, env: Env): Promise<PendingLogin> {
+  const settings = config(env);
+  const url = new URL(request.url);
+  if (url.origin !== settings.APP_ORIGIN) throw new APIError('登录验证地址不匹配。', 400);
+  const token = cookie(request, loginCookie);
+  if (!token) throw new APIError('登录验证已过期，请重新登录。', 401);
+  let payload: JWTPayload;
+  try { payload = await verify(settings, 'login-mfa', token); }
+  catch { throw new APIError('登录验证已过期，请重新登录。', 401); }
+  if (payload.sub !== settings.GH_ADMIN_ID || typeof payload.username !== 'string'
+    || typeof payload.revision !== 'number' || !isSessionJti(payload.sessionJti)) {
+    throw new APIError('登录验证已失效，请重新登录。', 401);
+  }
+  const workspace = await workspaceState(env);
+  if (workspace.authProvider !== 'github') throw new APIError('当前未启用 GitHub 登录。', 503);
+  if (payload.revision !== workspace.authRevision) throw new APIError('登录已过期，请重新登录。', 401);
+  return {
+    settings, accountId: workspace.accountId, username: payload.username,
+    revision: workspace.authRevision, sessionJti: payload.sessionJti,
+  };
+}
+
+/** 登录二次验证：返回可用的因子与 Passkey challenge（若已注册 Passkey）。 */
+export async function githubLoginMfaOptions(request: Request, env: Env): Promise<Response> {
+  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
+  const pending = await readPendingLogin(request, env);
+  const origin = pending.settings.APP_ORIGIN;
+  const rpId = new URL(origin).hostname;
+  return json(await createLoginMfaChallenge(env, pending.accountId, rpId, Date.now()));
+}
+
+/** 登录二次验证：校验 Passkey 断言、TOTP 或恢复码，成功后签发正式会话 Cookie。 */
+export async function githubLoginMfaVerify(request: Request, env: Env): Promise<Response> {
+  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
+  const pending = await readPendingLogin(request, env);
+  const body = await readJSON(request, 32 * 1024);
+  const now = Date.now();
+  const origin = pending.settings.APP_ORIGIN;
+  const rpId = new URL(origin).hostname;
+  if (body.challengeId !== undefined || body.credential !== undefined) {
+    if (typeof body.challengeId !== 'string' || !body.credential || typeof body.credential !== 'object') {
+      throw new APIError('Passkey 验证请求无效。', 400);
+    }
+    await verifyLoginPasskey(env, pending.accountId, body.challengeId, body.credential, origin, rpId, now);
+  } else if (typeof body.recoveryCode === 'string') {
+    await verifyLoginRecoveryCode(env, pending.accountId, body.recoveryCode.trim(), now, 'web');
+  } else if (typeof body.code === 'string') {
+    await verifyLoginTotp(env, pending.accountId, body.code.trim(), now);
+  } else {
+    throw new APIError('请提供验证码、恢复码或 Passkey。', 400);
+  }
+  const session = await sign(pending.settings, 'session', {
+    sub: String(pending.settings.GH_ADMIN_ID), username: pending.username,
+    revision: pending.revision, jti: pending.sessionJti,
+  }, sessionSeconds);
+  try { await pruneRevokedSessions(env); } catch (error) {
+    console.error('[session] 清理过期吊销记录失败', error instanceof Error ? error.message : 'unknown');
+  }
+  await recordAudit(env, pending.accountId, 'auth.login', 'auth', 'github', 'web');
+  const response = json({ ok: true, redirect: '/' });
+  response.headers.append('Set-Cookie', setCookie(sessionCookie, session, sessionSeconds));
+  response.headers.append('Set-Cookie', setCookie(loginCookie, '', 0));
+  return response;
 }
 
 export function clearGithubCookies(response: Response): Response {

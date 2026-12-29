@@ -1,4 +1,4 @@
-#step-up-dialog, .security-dialog { width: min(540px, calc(100vw - 32px)); }
+#step-up-dialog, .security-dialog, .login-mfa-dialog { width: min(540px, calc(100vw - 32px)); }
 .security-dialog { width: min(680px, calc(100vw - 32px)); }
 .security-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--home-line); }
 .security-section h3 { margin: 0 0 10px; font-family: var(--home-display); font-size: 14px; line-height: 1.4; }
@@ -41,6 +41,13 @@
 .cli-token-entry-meta { color: var(--home-ink); line-height: 1.5; overflow-wrap: anywhere; }
 .cli-token-entry-created, .cli-token-entry-used { color: var(--home-muted); font-family: var(--home-mono); font-size: 10px; }
 @media (max-width: 640px) {
-  .security-dialog, #step-up-dialog { padding: 20px; }
-  .security-dialog .host-form-grid :is(input, select, textarea), #step-up-dialog .host-form-grid :is(input, select, textarea) { font-size: 16px; }
+  .security-dialog, #step-up-dialog, .login-mfa-dialog { padding: 20px; }
+  .security-dialog .host-form-grid :is(input, select, textarea), .login-mfa-dialog .host-form-grid :is(input, select, textarea), #step-up-dialog .host-form-grid :is(input, select, textarea) { font-size: 16px; }
 }
+.security-passkey-list { margin-top: 10px; }
+.security-recovery-codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0; padding: 10px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-bg); font-family: var(--home-mono); font-size: 12px; user-select: all; }
+.security-recovery-code { padding: 4px 6px; border-radius: 4px; background: var(--home-surface, transparent); }
+.step-up-actions { flex-wrap: wrap; align-items: center; }
+.step-up-actions .home-text-button { margin-right: auto; }
+.login-mfa-dialog .dialog-intro { margin-bottom: 12px; }
+.login-mfa-dialog .home-text-button.is-emphasis { color: var(--home-danger, #b91c1c); font-weight: 600; }

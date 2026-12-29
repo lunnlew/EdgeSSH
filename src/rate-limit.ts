@@ -276,6 +276,7 @@ export async function guardRateLimit(
 /** 未认证入口的 IP 限流：登录、GitHub 回调、CLI 授权与授权码兑换。 */
 export function authRateLimitRule(method: string, pathname: string): RateLimitRule | null {
   if (method === 'GET' && (pathname === '/auth/login' || pathname === '/auth/callback')) return RATE_LIMIT_RULES.auth;
+  if (method === 'POST' && (pathname === '/api/auth/login/options' || pathname === '/api/auth/login/verify')) return RATE_LIMIT_RULES.auth;
   if (method === 'GET' && pathname === '/cli-auth') return RATE_LIMIT_RULES.cliAuth;
   if (method === 'POST' && pathname === '/api/cli-token') return RATE_LIMIT_RULES.cliAuth;
   return null;
@@ -287,7 +288,10 @@ export interface ProtectedRateLimit {
 }
 
 const UPGRADE_PATHS = new Set(['/api/ssh', '/api/sftp', '/api/processes', '/api/sftp-download']);
-const SECURITY_VERIFY_PATHS = new Set(['/api/security/step-up', '/api/security/otp/enable', '/api/security/otp/disable']);
+const SECURITY_VERIFY_PATHS = new Set([
+  '/api/security/step-up', '/api/security/step-up/passkey/options', '/api/security/otp/enable', '/api/security/otp/disable',
+  '/api/security/passkeys', '/api/security/recovery-codes/generate',
+]);
 
 /** 需要账号建立后继续校验 account 维度的受保护入口。 */
 export function protectedRateLimit(method: string, pathname: string): ProtectedRateLimit | null {

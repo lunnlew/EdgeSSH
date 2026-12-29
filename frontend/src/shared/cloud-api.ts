@@ -1,4 +1,5 @@
 import { buildAuditQueryString, type AuditQueryFilters } from './audit-query';
+import type { PasskeyCreationOptionsJSON, PasskeyRequestOptionsJSON } from './webauthn';
 import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
@@ -135,12 +136,33 @@ export const createMeshNode = (name: string): Promise<MeshNodeCreated> => api('/
 export const getMeshNodeStatus = (id: string): Promise<MeshNodeStatus> => api(`/api/mesh/nodes/${id}`);
 export const deleteMeshNode = (id: string): Promise<{ ok: boolean }> => api(`/api/mesh/nodes/${id}`, 'DELETE');
 
-export interface SecurityOtpStatus { enabled: boolean; enabledAt?: number }
+export interface SecurityPasskey { id: string; name: string; createdAt: number; lastUsedAt: number | null }
+export interface SecurityRecoveryCodeStatus { enabled: boolean; total: number; remaining: number }
+export interface SecurityOtpStatus {
+  enabled: boolean;
+  enabledAt?: number;
+  passkeys?: SecurityPasskey[];
+  recoveryCodes?: SecurityRecoveryCodeStatus;
+}
 export interface SecurityOtpSetup { secret: string; uri: string }
-export const securityOtpStatus = (): Promise<SecurityOtpStatus> => api('/api/security/otp');
+export const securityOtpStatus = (): Promise<SecurityOtpStatus> => api('/api/security/otp?full=1');
 export const startSecurityOtpSetup = (): Promise<SecurityOtpSetup> => api('/api/security/otp/setup', 'POST', {});
 export const enableSecurityOtp = (secret: string, code: string): Promise<SecurityOtpStatus> => api('/api/security/otp/enable', 'POST', { secret, code });
 export const disableSecurityOtp = (code: string): Promise<SecurityOtpStatus> => api('/api/security/otp/disable', 'POST', { code });
+
+export const startSecurityPasskeyRegistration = (): Promise<{ challengeId: string; publicKey: PasskeyCreationOptionsJSON }> =>
+  api('/api/security/passkeys/options', 'POST', {});
+export const registerSecurityPasskey = (input: { challengeId: string; name: string; credential: unknown }): Promise<{ passkey: SecurityPasskey }> =>
+  api('/api/security/passkeys', 'POST', input);
+export const removeSecurityPasskey = (id: string): Promise<{ ok: true; remaining: number }> =>
+  api(`/api/security/passkeys/${encodeURIComponent(id)}`, 'DELETE');
+export const securityRecoveryCodeStatus = (): Promise<SecurityRecoveryCodeStatus> => api('/api/security/recovery-codes');
+export const generateSecurityRecoveryCodes = (): Promise<{ codes: string[]; remaining: number }> =>
+  api('/api/security/recovery-codes/generate', 'POST', {});
+export const requestSecurityStepUpPasskeyOptions = (): Promise<{ challengeId: string; publicKey: PasskeyRequestOptionsJSON }> =>
+  api('/api/security/step-up/passkey/options', 'POST', {});
+export const submitSecurityStepUp = (body: Record<string, unknown>): Promise<{ token: string; expiresIn: number }> =>
+  api('/api/security/step-up', 'POST', body);
 
 export interface AuditEntry {
   id: string;
