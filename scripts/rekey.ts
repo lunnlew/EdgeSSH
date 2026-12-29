@@ -1,6 +1,7 @@
 import {
   ciphertextHeader, decryptHost, encryptHost, resolveEncryptionKeys, type EncryptionKeyInput,
 } from '../src/accounts/crypto.ts';
+import { METADATA_INDEX_AAD_ID } from '../src/accounts/crypto.ts';
 
 /** 所有存密文的 D1 表与列；AAD 中的记录部分必须与运行时调用点完全一致。 */
 export interface RekeyTableSpec {
@@ -16,6 +17,8 @@ export const ENCRYPTED_TABLES: readonly RekeyTableSpec[] = [
   { table: 'snippets', idColumn: 'id', aadId: (row) => `snippet:${row.id}` },
   { table: 'forward_rules', idColumn: 'id', aadId: (row) => `forward-rule:${row.id}` },
   { table: 'workspace_security', idColumn: 'account_id', aadId: (row) => `security:${row.accountId}` },
+  // 每账户加密元数据索引（S-1）：AAD 记录部分为固定标识，不绑定行级 version（由 SQL 乐观并发保证）。
+  { table: 'account_metadata_index', idColumn: 'account_id', aadId: () => METADATA_INDEX_AAD_ID },
 ];
 
 export interface RekeyRow {

@@ -268,6 +268,14 @@ export async function deriveSigningKey(secret: string, info: string): Promise<Cr
 
 export type CiphertextHeader = { version: 'v1' } | { version: 'v2'; kid: string };
 
+/**
+ * 账户级加密元数据索引（S-1）在 AAD 中使用的固定记录标识：
+ * v2 AAD = `edgessh:v2:<kid>:<accountId>:metadata-index:v1`，绑定账户（防跨账户重放）、
+ * 固定用途（防与主机 UUID / `keychain:<id>` / `snippet:<id>` 等密文互换）与内容格式版本。
+ * 行级 version 不进入 AAD（由 SQL `WHERE version = ?` 乐观并发保证），rekey 脚本按此统一规则重加密。
+ */
+export const METADATA_INDEX_AAD_ID = 'metadata-index:v1';
+
 /** 只解析密文头用于分诊/跳过判断，不校验密文或密钥；格式不合法时返回 null。 */
 export function ciphertextHeader(value: string): CiphertextHeader | null {
   const parts = value.split('.');

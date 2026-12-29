@@ -91,6 +91,18 @@ SSHSession（src/backend/session.ts）
 
 `POST /api/session` 接受可选的 `hostId`，由 `session-placement.ts` 在账号隔离下读取加密主机资料中的 `location` 与 `sessionPlacement`（默认 `auto`），映射为 Cloudflare Durable Object 的粗粒度 `locationHint`。`session-ticket.ts` 只在该会话对象的首次 `get()` 传入提示；未知主机、缺少定位或旧记录回退到 Cloudflare 默认放置，不阻断连接。提示是 best effort，创建后的 DO 不会迁移，修改主机机房设置只影响后续新会话。前端 `/connect/:hostId` 新标签页直达路由使用 `GET /api/hosts/:id`（`hostsRoute`，`no-store`）只解密目标主机元数据，不拉取整张列表、位置回填或状态探测，再进入连接准备流程，并在连接开始后把地址替换为 `/workspace`；CLI 仅在连接已保存主机时携带 `hostId`，映射与约束见 `tests/session-placement.test.ts`。主机资料的字段校验、跳板机链解析、连接信任快照、系统信息与安全元数据组装拆在 `src/accounts/host-payload.ts`，`src/accounts/hosts.ts` 的 `hostsRoute` 只负责 D1 持久化、定位回填、密钥链校验与响应编排。
 
+### `src/accounts/metadata-index.ts`：每账户加密元数据索引
+
+主机/密钥链的**列表展示元数据**不写入 `hosts`/`keychain` 的明文列（迁移 `0010`），而是合并为每账户一行、AES-256-GCM 加密的 `account_metadata_index`（迁移 `0016`）。`metadata-index.ts` 负责该索引的加载、写入（乐观并发）与按需同步：
+
+- **结构**：`account_id` 主键、`encrypted_payload`（复用 `v2.<kid>.<iv>.<ct>` 密文格式）、`version`（乐观并发）、`updated_at`。明文 JSON 为 `{ v: 1, hosts: Record<hostId, { updatedAt, metadata, keychainRefs, locationCheckedAt }>, keychain: Record<keychainId, { updatedAt, metadata }> }`，只含公开元数据白名单（不含密码/私钥/口令/跳板机凭据）与删除引用扫描所需的 host→keychain 引用关系。
+- **AAD**：`edgessh:v2:<kid>:<accountId>:metadata-index:v1`（常量 `METADATA_INDEX_AAD_ID` 定义在 `src/accounts/crypto.ts`，避免 scripts 的 NodeNext 配置拉入 Bundler 风格 import 链）。绑定账户（防跨账户重放）、固定用途（防与主机 UUID / `keychain:<id>` / `snippet:<id>` 等密文互换）与内容格式版本（`v1`）；行级 `version` 不进入 AAD，由 SQL `WHERE version = ?` 保证不覆盖并发写入。
+- **读取路径**（`GET /api/hosts`、`GET /api/keychain`、CLI 令牌 hostIds 范围过滤、密钥链删除引用扫描）只解密这一份索引（一次 AES-GCM），不逐条解密凭据载荷、不读明文元数据列。条目 `updatedAt` 与行 `updated_at` 不一致时按需回退解密该行并同步索引（自愈），单行失败只跳过该行。
+- **写入路径**：主机/密钥链 CRUD 与 location/system/host-key 更新在凭据写回成功后调用 `syncHostIndexEntry` / `syncKeychainIndexEntry`（`updateMetadataIndex`：load → apply → store，最多 4 次重试；`INSERT OR IGNORE`（首写 version=1）或 `UPDATE ... WHERE version = ?` 且 `version = version + 1`）。写入失败返回 `persisted:false` 不抛错，不回滚已存凭据一致性，下次读取按行 `updated_at` 自愈。
+- **惰性回填**：`ensureMetadataIndex` 在索引缺失/损坏时用 `buildMetadataIndexFromRows` 构建（优先 0010 明文列，缺失行回退解密载荷一次，单行失败跳过），经 `updateMetadataIndex` 仅补缺失条目；持久化成功后 `clearPlaintextMetadataColumns` 把旧明文元数据列置 NULL（保留列结构以便回滚，不立即 `DROP COLUMN`）。
+
+密钥轮换 `scripts/rekey.ts` 的 `ENCRYPTED_TABLES` 已包含 `account_metadata_index`（`idColumn: 'account_id'`、AAD 固定为 `METADATA_INDEX_AAD_ID`），`npm run rotate:encryption` 会一并把索引重加密为新写密钥。设计、AAD 与回填/回滚说明见[安全文档](/reference/security)「加密元数据索引」。
+
 ### 前端路由与模块边界
 
 `frontend/src/app/routes.ts` 定义路径与参数（`/`、`/connect/:hostId`、`/workspace`、`/files`、`/snippets`、`/forward`、`/keychain`、`/agent-cli`），`router.ts` 处理 History API 前进/后退、内部链接拦截和异步守卫（文件传输确认、离开工作台断开）；`navigation.ts` 负责认证启动、登录失效、路由到 `AppShell` 页面切换的映射，以及直达连接的单主机读取与失败恢复。路由激活时由导航器写入 `body[data-route]`（`connect` 映射为工作台样式），页面 CSS 与快捷键只读取该路由状态，不再保留旧的 `data-view` 兼容壳。`features/hosts/store.ts` 集中管理主机列表、凭据保存后的刷新、主机密钥指纹以及 `GET /api/hosts/:id` 单主机查找，首页列表与直达路由共用同一份状态。

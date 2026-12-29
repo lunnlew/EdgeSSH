@@ -2,7 +2,9 @@ import type { Env } from '../types.ts';
 import { SSHAuth } from '../ssh/auth';
 import { decryptHost, encryptHost } from './crypto.ts';
 import { collectKeychainRefs, type HostPayload } from './host-payload';
-import { parseStoredKeychainRefs } from './host-metadata';
+import {
+  ensureMetadataIndex, removeKeychainIndexEntry, syncHostIndexEntry, syncKeychainIndexEntry,
+} from './metadata-index.ts';
 import { generatePrivateKey } from './key-generation.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { requireStepUp } from './security.ts';
@@ -10,35 +12,14 @@ import { recordAudit, requestAuditSource } from './audit.ts';
 
 interface KeyPayload { name: string; publicKey: string; privateKey: string; fingerprint: string; passphrase?: string; certificate?: string }
 interface KeyRow { id: string; encrypted_payload: string; updated_at: number }
-interface KeyMetadataRow {
-  id: string;
-  updated_at: number;
-  name: string | null;
-  key_type: string | null;
-  public_key: string | null;
-  fingerprint: string | null;
-  certificate: string | null;
-  has_certificate: number | null;
-}
 
-const KEY_METADATA_SELECT = 'id, updated_at, name, key_type, public_key, fingerprint, certificate, has_certificate';
-const KEY_METADATA_ASSIGNMENTS = 'name = ?, key_type = ?, public_key = ?, fingerprint = ?, certificate = ?, has_certificate = ?';
-
-/** 密钥链列表展示用的公开元数据：名称、算法类型、公钥、指纹与公开 SSH 用户证书（不含私钥或口令）。 */
-function keyMetadataValues(payload: KeyPayload): unknown[] {
-  const keyType = payload.publicKey.trim().split(/\s+/)[0] || '';
-  return [
-    payload.name,
-    keyType,
-    payload.publicKey,
-    payload.fingerprint,
-    payload.certificate ?? null,
-    payload.certificate ? 1 : 0,
-  ];
-}
-
-function hasKeyMetadata(row: KeyMetadataRow): boolean {
-  return row.name !== null && row.public_key !== null && row.fingerprint !== null;
+function keyMetadataValues(payload: KeyPayload): { name: string; publicKey: string; fingerprint: string; certificate?: string } {
+  return {
+    name: payload.name,
+    publicKey: payload.publicKey,
+    fingerprint: payload.fingerprint,
+    ...(payload.certificate ? { certificate: payload.certificate } : {}),
+  };
 }
 
 export async function readKeychainKey(env: Env, accountId: string, id: string): Promise<KeyPayload> {
@@ -55,38 +36,38 @@ function metadata(id: string, payload: KeyPayload, updatedAt: number) {
 }
 
 /**
- * 删除前引用扫描：优先读取 hosts 表的公开元数据列 keychain_refs（含跳板机链引用），
- * 不解密任何密钥链私钥/口令密文。只有迁移前缺少 keychain_refs 的旧主机行才回退解密主机载荷一次。
+ * 删除前引用扫描：读取加密元数据索引中的 host->keychainRefs（含跳板机链引用），
+ * 不解密任何密钥链私钥/口令密文，也不读取明文元数据列。
+ * 索引缺失或主机条目过期时回退解密主机载荷一次并同步索引（仅发生在旧行/异常时）。
  */
 async function keychainReferencedByHost(env: Env, accountId: string, keyId: string): Promise<boolean> {
-  const rows = (await env.DB.prepare('SELECT id, updated_at, keychain_refs FROM hosts WHERE account_id = ?')
-    .bind(accountId).all<{ id: string; updated_at: number; keychain_refs: string | null }>()).results;
-  const legacy: Array<{ id: string }> = [];
+  const rows = (await env.DB.prepare('SELECT id, updated_at FROM hosts WHERE account_id = ?')
+    .bind(accountId).all<{ id: string; updated_at: number }>()).results;
+  const index = await ensureMetadataIndex(env, accountId);
+  const missing: Array<{ id: string; updated_at: number }> = [];
   for (const row of rows) {
-    const refs = parseStoredKeychainRefs(row.keychain_refs);
-    if (refs === null) legacy.push(row);
-    else if (refs.includes(keyId)) return true;
+    const entry = index.hosts[row.id];
+    if (entry && entry.updatedAt === row.updated_at) {
+      if (entry.keychainRefs.includes(keyId)) return true;
+    } else {
+      missing.push(row);
+    }
   }
-  if (!legacy.length) return false;
+  if (!missing.length) return false;
   let referenced = false;
-  for (let offset = 0; offset < legacy.length; offset += 90) {
-    const chunk = legacy.slice(offset, offset + 90);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const payloadRows = (await env.DB.prepare(
-      `SELECT id, encrypted_payload, updated_at FROM hosts WHERE account_id = ? AND id IN (${placeholders})`,
-    ).bind(accountId, ...chunk.map((row) => row.id)).all<KeyRow>()).results;
-    await Promise.all(payloadRows.map(async (row) => {
-      const payload = await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, row.id);
+  await Promise.all(missing.map(async (row) => {
+    const payloadRow = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
+      .bind(row.id, accountId).first<{ encrypted_payload: string }>();
+    if (!payloadRow) return;
+    try {
+      const payload = await decryptHost<HostPayload>(payloadRow.encrypted_payload, env, accountId, row.id);
       const refs = collectKeychainRefs(payload);
-      try {
-        await env.DB.prepare('UPDATE hosts SET keychain_refs = ? WHERE id = ? AND account_id = ? AND updated_at = ?')
-          .bind(JSON.stringify(refs), row.id, accountId, row.updated_at).run();
-      } catch {
-        // 旧行引用列回填尽力而为，失败不影响本次引用判断。
-      }
+      await syncHostIndexEntry(env, accountId, row.id, payload, row.updated_at);
       if (refs.includes(keyId)) referenced = true;
-    }));
-  }
+    } catch {
+      // 单条主机解密失败不影响其他引用判断。
+    }
+  }));
   return referenced;
 }
 
@@ -106,46 +87,43 @@ export async function keychainRoute(
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
   if (!id && request.method === 'GET') {
-    const rows = (await env.DB.prepare(`SELECT ${KEY_METADATA_SELECT} FROM keychain WHERE account_id = ? ORDER BY updated_at DESC, id`)
-      .bind(accountId).all<KeyMetadataRow>()).results;
-    const legacyIds = rows.filter((row) => !hasKeyMetadata(row)).map((row) => row.id);
-    if (legacyIds.length) {
-      // 迁移前旧行缺少元数据列：回退解密一次并尽力回填；现有行不再解密私钥/口令密文。
-      const byId = new Map<string, KeyRow>();
-      for (let offset = 0; offset < legacyIds.length; offset += 90) {
-        const chunk = legacyIds.slice(offset, offset + 90);
-        const placeholders = chunk.map(() => '?').join(', ');
-        const page = await env.DB.prepare(
-          `SELECT id, encrypted_payload FROM keychain WHERE account_id = ? AND id IN (${placeholders})`,
-        ).bind(accountId, ...chunk).all<KeyRow>();
-        for (const row of page.results) byId.set(row.id, row);
-      }
-      await Promise.all(rows.filter((row) => !hasKeyMetadata(row) && byId.has(row.id)).map(async (row) => {
-        const payload = await decryptHost<KeyPayload>(
-          byId.get(row.id)!.encrypted_payload, env, accountId, `keychain:${row.id}`,
-        );
-        const values = keyMetadataValues(payload);
+    const rows = (await env.DB.prepare('SELECT id, updated_at FROM keychain WHERE account_id = ? ORDER BY updated_at DESC, id')
+      .bind(accountId).all<{ id: string; updated_at: number }>()).results;
+    // 只解密一份账户级加密元数据索引；不再读取或回填明文元数据列。
+    const index = await ensureMetadataIndex(env, accountId);
+    const stale = rows.filter((row) => {
+      const entry = index.keychain[row.id];
+      return !(entry && entry.updatedAt === row.updated_at);
+    });
+    // 回退解密成功的条目直接加入列表，避免依赖旧索引快照。
+    const resolved = new Map<string, { name: string; publicKey: string; fingerprint: string; certificate?: string }>();
+    if (stale.length) {
+      await Promise.all(stale.map(async (row) => {
         try {
-          await env.DB.prepare(`UPDATE keychain SET ${KEY_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ? AND updated_at = ?`)
-            .bind(...values, row.id, accountId, row.updated_at).run();
+          const payloadRow = await env.DB.prepare('SELECT encrypted_payload FROM keychain WHERE id = ? AND account_id = ?')
+            .bind(row.id, accountId).first<{ encrypted_payload: string }>();
+          if (!payloadRow) return;
+          const payload = await decryptHost<KeyPayload>(payloadRow.encrypted_payload, env, accountId, `keychain:${row.id}`);
+          await syncKeychainIndexEntry(env, accountId, row.id, keyMetadataValues(payload), row.updated_at);
+          resolved.set(row.id, keyMetadataValues(payload));
         } catch {
-          // 回填尽力而为：并发修改或写入失败不影响本次列表响应，下次读取会重试。
+          // 单条恢复失败（例如密文损坏）不影响其他密钥；该密钥本次不返回。
         }
-        row.name = values[0] as string;
-        row.key_type = values[1] as string;
-        row.public_key = values[2] as string;
-        row.fingerprint = values[3] as string;
-        row.certificate = values[4] as string | null;
-        row.has_certificate = values[5] as number;
       }));
     }
-    return json({
-      keys: rows.map((row) => ({
-        name: row.name!, publicKey: row.public_key!, fingerprint: row.fingerprint!,
-        ...(row.certificate ? { certificate: row.certificate } : {}),
+    const keys: unknown[] = [];
+    for (const row of rows) {
+      const fallback = resolved.get(row.id);
+      const entry = index.keychain[row.id];
+      const source = fallback ?? entry?.metadata;
+      if (!source) continue;
+      keys.push({
+        name: source.name, publicKey: source.publicKey, fingerprint: source.fingerprint,
+        ...(source.certificate ? { certificate: source.certificate } : {}),
         id: row.id, updatedAt: row.updated_at,
-      })),
-    });
+      });
+    }
+    return json({ keys });
   }
   const exportingPrivateKey = action === 'private-key' && request.method === 'POST';
   const deletingKey = Boolean(id && request.method === 'DELETE' && !action);
@@ -160,6 +138,7 @@ export async function keychainRoute(
       throw new APIError('此密钥仍被主机使用，请先修改或删除关联主机。', 409);
     }
     await env.DB.prepare('DELETE FROM keychain WHERE id = ? AND account_id = ?').bind(id, accountId).run();
+    await removeKeychainIndexEntry(env, accountId, id);
     await recordAudit(env, accountId, 'keychain.delete', 'keychain', id, auditSource);
     return json({ ok: true });
   }
@@ -219,15 +198,15 @@ export async function keychainRoute(
     ...(certificate ? { certificate } : {}) };
   const keyId = id ?? crypto.randomUUID();
   const encrypted = await encryptHost(payload, env, accountId, `keychain:${keyId}`);
-  const metadataValues = keyMetadataValues(payload);
   const now = Date.now();
   const result = id
-    ? await env.DB.prepare(`UPDATE keychain SET encrypted_payload = ?, updated_at = ?, ${KEY_METADATA_ASSIGNMENTS} WHERE id = ? AND account_id = ?`)
-      .bind(encrypted, now, ...metadataValues, id, accountId).run()
-    : await env.DB.prepare(`INSERT INTO keychain(id, account_id, encrypted_payload, updated_at, name, key_type, public_key, fingerprint, certificate, has_certificate)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM keychain WHERE account_id = ?) < 100`)
-      .bind(keyId, accountId, encrypted, now, ...metadataValues, accountId).run();
+    ? await env.DB.prepare('UPDATE keychain SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?')
+      .bind(encrypted, now, id, accountId).run()
+    : await env.DB.prepare(`INSERT INTO keychain(id, account_id, encrypted_payload, updated_at)
+      SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM keychain WHERE account_id = ?) < 100`)
+      .bind(keyId, accountId, encrypted, now, accountId).run();
   if (!result.meta.changes) throw new APIError(id ? '密钥不存在，请刷新列表。' : '最多保存 100 个密钥。', id ? 404 : 409);
+  await syncKeychainIndexEntry(env, accountId, keyId, keyMetadataValues(payload), now);
   await recordAudit(env, accountId, id ? 'keychain.update' : 'keychain.create', 'keychain', keyId, auditSource);
   return json({ key: metadata(keyId, payload, now) }, id ? 200 : 201);
 }
