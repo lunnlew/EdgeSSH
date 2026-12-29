@@ -8,6 +8,11 @@ import { openAgentIdentity } from './lib/agent.mjs';
 import { checkForwardPorts, forward, parseForwardConfig, parseSavedForwardProfile, validateForwardProfileName } from './lib/forward.mjs';
 import { createBackup, IMPORT_CONFLICT_STRATEGIES, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 import { completionsScript } from './lib/completions.mjs';
+import {
+  buildRunbookRequest, parseRunbookHosts, parseRunbookInteger, parseRunbookParams, runbookBatchFailed,
+  RUNBOOK_DEFAULT_CONCURRENCY, RUNBOOK_DEFAULT_OUTPUT_BYTES, RUNBOOK_DEFAULT_TASK_TIMEOUT_SECONDS,
+  RUNBOOK_DEFAULT_TIMEOUT_SECONDS, RUNBOOK_MAX_CONCURRENCY, RUNBOOK_MAX_OUTPUT_BYTES, RUNBOOK_MAX_TASK_TIMEOUT_SECONDS,
+} from './lib/runbook.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -20,6 +25,10 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh import <file> [--dry-run] [--on-conflict create|skip|overwrite|rename]
                                              Restore hosts/keychain from encrypted backup
   edgessh exec <host> -- '<command>'          Run once, preserve SSH exit code (stdin EOF by default)
+  edgessh runbook <name> --hosts h1,h2 --param KEY=VALUE [--param ...]
+                                             Run a parameterized runbook across hosts in parallel
+  edgessh runbook --command '<command>' --hosts h1,h2
+                                             Run one command across hosts in parallel
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080]  Local loopback TCP/SOCKS5 forwarding (Ctrl+C exits)
   edgessh forward save <name> <host> --local ... [--socks ...]  Save a named forwarding profile locally
@@ -63,6 +72,12 @@ Options:
   --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
   --url <origin>           Override saved site (credentials remain origin-bound)
   --host <host>            git-ssh: saved EdgeSSH host ID/name (default: Git remote hostname without user@)
+  --hosts <list>           runbook: comma-separated host IDs/names (repeatable, max 20)
+  --param <KEY=VALUE>      runbook: parameter value (repeatable)
+  --command <command>      runbook: inline command instead of a saved runbook
+  --concurrency <n>        runbook: max concurrent commands 1..5 (default 4)
+  --task-timeout <seconds> runbook: per-command timeout 1..300 (default 30)
+  --confirm-dangerous      runbook: explicitly confirm commands detected as dangerous (OTP disabled mode)
   --bind <address>         forward: loopback listener address 127.0.0.1|::1|localhost (default 127.0.0.1)
   --local <port:host:port> forward: local TCP listener to remote target (repeatable; IPv6 host in brackets; port 0 = ephemeral)
   --socks <port>           forward: loopback SOCKS5 listener (CONNECT only; repeatable; port 0 = ephemeral)
@@ -142,6 +157,9 @@ try {
       'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
       'on-conflict': { type: 'string' },
       retries: { type: 'string' },
+      hosts: { type: 'string', multiple: true }, param: { type: 'string', multiple: true },
+      command: { type: 'string' }, concurrency: { type: 'string' }, 'task-timeout': { type: 'string' },
+      'confirm-dangerous': { type: 'boolean' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
   const options = parsed.values;
@@ -155,6 +173,7 @@ try {
     const forwardSub = command === 'forward' && args.length > 0 && forwardSubcommands.has(args[0]) ? args[0] : null;
     const arity = {
       login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
+      runbook: [0, 1],
       connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], completions: [1, 1],
     }[command] ?? (command === 'forward'
       ? (forwardSub === 'save' ? [3, 3] : forwardSub === 'list' ? [1, 1] : forwardSub === null ? [1, 1] : [2, 2])
@@ -189,6 +208,12 @@ try {
       }
     }
     if (options.host !== undefined && !gitSsh) throw usageError('--host is only valid with git-ssh');
+    const runbookCommand = command === 'runbook';
+    const runbookOnlyOptions = ['hosts', 'param', 'command', 'concurrency', 'task-timeout', 'confirm-dangerous'];
+    if (!runbookCommand && runbookOnlyOptions.some(key => options[key] !== undefined)) {
+      throw usageError('--hosts, --param, --command, --concurrency, --task-timeout and --confirm-dangerous are only valid with runbook');
+    }
+    if (runbookCommand && options.agent) throw usageError('--agent is not supported with runbook');
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
     if (gitSsh && options.force) throw usageError('--force is not valid with git-ssh');
     if (options['dry-run'] && command !== 'import') throw usageError('--dry-run is only valid with import');
@@ -198,7 +223,7 @@ try {
     if ((options.stdin || options['stdin-file'] !== undefined) && command !== 'exec') throw usageError('--stdin and --stdin-file are only valid with exec');
     if (options.stdin && options['stdin-file'] !== undefined) throw usageError('Use either --stdin or --stdin-file, not both');
     const execLike = command === 'exec' || gitSsh;
-    if (options['max-output'] !== undefined && !execLike) throw usageError('--max-output is only valid with exec or git-ssh');
+    if (options['max-output'] !== undefined && !(execLike || runbookCommand)) throw usageError('--max-output is only valid with exec, git-ssh or runbook');
     if (options['max-stdin'] !== undefined && !(gitSsh || (command === 'exec' && (options.stdin || options['stdin-file'] !== undefined)))) throw usageError('--max-stdin requires --stdin, --stdin-file or git-ssh');
     if (options.env !== undefined && command !== 'exec') throw usageError('--env is only valid with exec');
     const fileTransfer = command === 'get' || command === 'put';
@@ -211,19 +236,40 @@ try {
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
-    options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : longLived ? 21_600 : 600));
-    options['max-output'] = Number(options['max-output'] ?? (gitSsh ? EXEC_MAX_OUTPUT_BYTES : EXEC_DEFAULT_OUTPUT_BYTES));
+    options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : runbookCommand ? RUNBOOK_DEFAULT_TIMEOUT_SECONDS : longLived ? 21_600 : 600));
+    options['max-output'] = Number(options['max-output'] ?? (runbookCommand ? RUNBOOK_DEFAULT_OUTPUT_BYTES : gitSsh ? EXEC_MAX_OUTPUT_BYTES : EXEC_DEFAULT_OUTPUT_BYTES));
     options['max-stdin'] = Number(options['max-stdin'] ?? (gitSsh ? EXEC_MAX_STDIN_BYTES : EXEC_DEFAULT_STDIN_BYTES));
     options.env = parseEnvOptions(options.env);
     options.retries = Number(options.retries ?? 3);
     if (!Number.isInteger(options.timeout) || options.timeout < 1 || options.timeout > maxTimeout) throw usageError(`--timeout must be 1..${maxTimeout} seconds`);
-    if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > EXEC_MAX_OUTPUT_BYTES) throw usageError(`--max-output must be 1..${EXEC_MAX_OUTPUT_BYTES} bytes`);
+    const maxOutputLimit = runbookCommand ? RUNBOOK_MAX_OUTPUT_BYTES : EXEC_MAX_OUTPUT_BYTES;
+    if (!Number.isInteger(options['max-output']) || options['max-output'] < 1 || options['max-output'] > maxOutputLimit) throw usageError(`--max-output must be 1..${maxOutputLimit} bytes`);
     if (!Number.isInteger(options['max-stdin']) || options['max-stdin'] < 1 || options['max-stdin'] > EXEC_MAX_STDIN_BYTES) throw usageError(`--max-stdin must be 1..${EXEC_MAX_STDIN_BYTES} bytes`);
     if (!Number.isInteger(options.retries) || options.retries < 0 || options.retries > 10) throw usageError('--retries must be 0..10');
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost;
+    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest;
+    if (runbookCommand) {
+      let selector;
+      if (args.length === 1) {
+        selector = args[0].trim();
+        if (!selector || selector.length > 255 || /[\u0000-\u001f\u007f]/.test(selector)) {
+          throw usageError('Runbook selector must be 1..255 characters without control characters');
+        }
+      }
+      runbookRequest = buildRunbookRequest({
+        selector,
+        command: options.command,
+        hosts: parseRunbookHosts(options.hosts),
+        params: parseRunbookParams(options.param),
+        concurrency: parseRunbookInteger(options.concurrency, '--concurrency', 1, RUNBOOK_MAX_CONCURRENCY, RUNBOOK_DEFAULT_CONCURRENCY),
+        timeoutSeconds: options.timeout,
+        taskTimeoutSeconds: parseRunbookInteger(options['task-timeout'], '--task-timeout', 1, RUNBOOK_MAX_TASK_TIMEOUT_SECONDS, RUNBOOK_DEFAULT_TASK_TIMEOUT_SECONDS),
+        maxOutputBytes: options['max-output'],
+        confirmDangerous: options['confirm-dangerous'] === true,
+      });
+    }
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -267,7 +313,7 @@ try {
         forwardConfig = { bind: forwardProfile.bind, listeners: forwardProfile.listeners };
       }
       const origin = siteOrigin(options.url || config.origin || (() => { throw cliError('auth', 'Run edgessh login --url https://ssh.example.com first'); })());
-      timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), options.timeout * 1000);
+      timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), (command === 'runbook' ? options.timeout + 5 : options.timeout) * 1000);
       const { authProvider } = await health(origin, controller.signal);
       if (command === 'login') {
         if (loginName !== undefined && authProvider !== 'github') throw usageError('--name is only valid with GitHub login');
@@ -288,7 +334,14 @@ try {
       } else {
         const auth = await authFor(origin, controller.signal);
         client = new Client(origin, auth.token, controller.signal, auth.mode);
-        if (command === 'status') {
+        if (command === 'runbook') {
+          const result = await client.request('/api/batch/exec', runbookRequest, (options.timeout + 5) * 1000);
+          process.stdout.write(`${JSON.stringify(result)}\n`);
+          if (runbookBatchFailed(result)) {
+            process.stderr.write('edgessh: [remote] Runbook finished with one or more failed commands\n');
+            process.exitCode ||= exitCodeForKind('remote');
+          }
+        } else if (command === 'status') {
           const identity = await client.request('/api/auth/me');
           process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
         } else if (command === 'hosts') {

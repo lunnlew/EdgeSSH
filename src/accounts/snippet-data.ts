@@ -1,6 +1,8 @@
 export interface SnippetInput {
   name: string;
   command: string;
+  /** 可选参数化 runbook 定义（YAML/JSON 文本）；存在时优先于 command 执行。 */
+  runbook?: string;
 }
 
 export interface Snippet extends SnippetInput {

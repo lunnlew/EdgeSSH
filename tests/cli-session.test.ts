@@ -7,7 +7,7 @@ import { parseConnectMessage } from '../src/types.ts';
 const bundle = await build({ stdin: { contents: "export * from './src/backend/session.ts';", resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts' }, bundle: true, format: 'esm', platform: 'neutral', write: false });
 const { SSHSession } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 const base = { type: 'connect', host: 'example.com', port: 22, username: 'root', authMethod: 'password', password: 'test' };
-function fixture(mode: string, extra = {}) {
+function fixture(mode: string, extra = {}, options: { hooks?: any; headless?: boolean } = {}) {
   const messages: any[] = [], binary: Uint8Array[] = [], sent: Uint8Array[] = [];
   let closed = false;
   const config = parseConnectMessage({ ...base, mode, ...extra });
@@ -20,7 +20,7 @@ function fixture(mode: string, extra = {}) {
     close() {},
   };
   const socket = { close() { closed = true; }, writable: new WritableStream(), readable: new ReadableStream() };
-  const session = new SSHSession(ws, socket, config);
+  const session = new SSHSession(options.headless ? null : ws, socket, config, options.hooks);
   session.client.sendEncrypted = async (payload: Uint8Array) => { sent.push(payload); };
   session.client.sendChannelData = async (channel: any, chunk: any) => {
     const payload = new Uint8Array(chunk.payloadLength);
@@ -266,4 +266,43 @@ test('server lifetime deadline closes an abandoned CLI connection and clears tim
   assert.equal(f.closed(), true);
   assert.equal(f.messages.at(-1).event, 'session_timeout');
   assert.equal(f.session.lifetimeTimer, null);
+});
+test('headless exec hooks collect raw output, auto-ack windows, exit status and close', async () => {
+  const outputs: Array<[boolean, string]> = [];
+  let overflow = 0;
+  let readyCount = 0;
+  let result: any = null;
+  let closeInfo: any = null;
+  let adjusted = 0;
+  const hooks = {
+    execOutput: (chunk: Uint8Array, stderr: boolean) => outputs.push([stderr, Buffer.from(chunk).toString()]),
+    execOutputOverflow: () => { overflow++; },
+    execReady: () => { readyCount++; },
+    execResult: (value: any) => { result = value; },
+    autoAckExecOutput: true,
+    onClose: (info: any) => { closeInfo = info; },
+  };
+  const f = fixture('exec', { command: 'echo hi', maxOutputBytes: 8 }, { headless: true, hooks });
+  f.session.adjustLocalWindow = async () => { adjusted++; };
+  await f.session.client.handleAuth(52, new Uint8Array([52]));
+  await f.session.handleChannel(91, frame(91, [0, 42, 2 * 1024 * 1024, 32768]));
+  await f.session.handleChannel(99, frame(99, [0]));
+  await f.session.ready;
+  assert.equal(readyCount, 1);
+  await f.session.handleChannel(94, data(94, 'abcd'));
+  await f.session.handleChannel(95, data(95, 'efgh'));
+  assert.equal(adjusted, 2);
+  await f.session.handleChannel(94, data(94, 'X'));
+  assert.equal(overflow, 1);
+  assert.deepEqual(outputs, [[false, 'abcd'], [true, 'efgh']]);
+  const name = new TextEncoder().encode('exit-status');
+  const request = new Uint8Array([...frame(98, [0, name.length]), ...name, 0, ...frame(0, [7]).subarray(1)]);
+  await f.session.handleChannel(98, request);
+  await f.session.handleChannel(97, frame(97, [0]));
+  assert.deepEqual(result, { exitCode: 7, signal: null });
+  assert.equal(closeInfo.normal, true);
+  assert.equal(f.closed(), true);
+  // 会话已关闭后 markExecReady 不应再次触发 ready。
+  (f.session as any).markExecReady();
+  assert.equal(readyCount, 1);
 });

@@ -11,6 +11,8 @@ import { SSHAuth } from '../ssh/auth';
 import { JumpPromptController } from './jump-prompts';
 import { ConnectionPipeline, closePendingSocket, type PendingConnection } from './connection-pipeline';
 import { driveExec, driveSftp, VirtualWebSocket, type SftpOperation } from './mcp-driver';
+import { runBatchExec, validateBatchExecRequest, type BatchRunner } from './batch-exec';
+import { HeadlessBatchRunner } from './headless-exec';
 import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 import { logObservabilityEvent } from '../observability/log';
@@ -51,12 +53,15 @@ export class SSHSessionDO implements DurableObject {
   private readonly processAttachments = new AuxiliaryAttachRegistry((session, ws) => session.detachProcessWebSocket(ws));
   private readonly retainedForwarding = new Map<WebSocket, RetainedForwarding>();
   private readonly connectionPipeline: ConnectionPipeline;
+  /** 测试可注入批量执行替身；生产使用无头 SSH 执行器。 */
+  private readonly batchRunner?: BatchRunner;
   /** 本 DO 绑定的浏览器会话 jti（可空：CLI 令牌 / 旧 Cookie / Access 模式）。 */
   private sessionJti: string | null = null;
 
-  constructor(state: DurableObjectState, env: Env) {
+  constructor(state: DurableObjectState, env: Env, options?: { batchRunner?: BatchRunner }) {
     this.state = state;
     this.env = env;
+    this.batchRunner = options?.batchRunner;
     this.connectionPipeline = new ConnectionPipeline({
       env,
       state,
@@ -104,6 +109,24 @@ export class SSHSessionDO implements DurableObject {
       } catch (error) {
         return Response.json({ error: error instanceof Error ? error.message : 'Invalid private key' }, { status: 400 });
       }
+    }
+    // 批量多主机 exec：Worker 规划后在单个 DO 内并发执行，不落盘、不创建 WebSocket。
+    if (url.pathname === '/batch-exec') {
+      if (request.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405 });
+      const storage = this.state.storage as Partial<DurableObjectStorage> | undefined;
+      const stored = storage && typeof storage.get === 'function' ? await storage.get('account-id') : undefined;
+      if (stored !== undefined && stored !== accountId) {
+        return Response.json({ error: 'Session owner mismatch' }, { status: 403 });
+      }
+      let parsed;
+      try {
+        parsed = validateBatchExecRequest(await request.json());
+      } catch (error) {
+        return Response.json({ error: error instanceof Error ? error.message : 'Invalid batch request' }, { status: 400 });
+      }
+      const runner = this.batchRunner ?? new HeadlessBatchRunner(this.connectionPipeline, accountId);
+      const response = await runBatchExec(parsed, runner);
+      return Response.json(response, { headers: { 'Cache-Control': 'no-store' } });
     }
     if (url.pathname === '/ticket' && request.method === 'POST') {
       const ip = request.headers.get('x-client-ip') ?? 'unknown';

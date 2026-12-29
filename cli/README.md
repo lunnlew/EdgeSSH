@@ -39,6 +39,8 @@ edgessh exec "日本服务器" -- 'systemctl status nginx'
 edgessh exec "日本服务器" --env LANG=C.UTF-8 -- 'printenv LANG'
 printf 'hello\n' | edgessh exec "日本服务器" --stdin -- 'cat > /tmp/input.txt'
 edgessh exec "日本服务器" --stdin-file ./input.bin -- 'sha256sum'
+edgessh runbook --command 'systemctl is-active {{params.service}}' --hosts "日本服务器,新加坡服务器" --param service=nginx
+edgessh runbook deploy-check --hosts "日本服务器,新加坡服务器" --param release=2026.12
 edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
@@ -96,6 +98,19 @@ CLI 进程退出码与错误输出约定：
 - `--json` 时 CLI 自身错误在 stderr 输出单行 `{"error":"...","kind":"usage|auth|remote|transfer"}`；不带 `--json` 时为 `edgessh: [kind] ...`。`get ... -` 的 stdout 只写文件字节，CLI 错误仍只写 stderr。
 - stdout 只承载命令结果或远程命令输出；进度、登录浏览器 URL、传输重试提示和错误只写 stderr（`--json` 时省略传输重试提示；`--json-stream` 时以 stdout 末行 `error` 事件代替）。`exec` 不用 `--json` 时远端 stdout/stderr 分别透传；`exec --json` 仅在远端命令结束并取得退出状态后一次性写结果对象，本地失败时不写结果对象；`exec --json-stream` 逐行输出开始/数据/结束事件，数据事件在到达时即时输出，本地失败时前序事件可能已输出，并以末行 `error` 事件与退出码判断。
 - 除 `login` 的浏览器流程与交互式 `connect` 外，非交互命令不会等待终端输入；SSH 认证提示会直接以 `auth` 错误失败并提示改用 `connect` 或网页终端。SIGINT/SIGTERM 返回 130/143，并关闭本地连接。主机列表、文件列表和文件操作成功结果始终是 JSON。
+
+## 批量多主机执行与 Runbook（runbook）
+
+```sh
+edgessh runbook <name|id> --hosts h1,h2 --param KEY=VALUE [--json]
+edgessh runbook --command '<command>' --hosts h1,h2 [--concurrency 4] [--task-timeout 30] [--timeout 120]
+```
+
+- `--hosts` 必填（逗号分隔、可重复，最多 20 台，ID 或唯一名称）；`--param` 可重复；`--command` 与已保存 runbook 互斥。
+- 并发 `--concurrency` 1..5（默认 4），单命令超时 `--task-timeout` 1..300 秒（默认 30），整批超时 `--timeout` 1..600 秒（默认 120），每主机输出上限 `--max-output` 默认 64 KiB、最高 256 KiB（超限截断并标记 `truncated`）。
+- stdout 始终输出 JSON 结果（`jobId`、`results[]`、`summary`、`timedOut`、`durationMs`）；任一主机失败或总超时时退出码 `4`，stderr 写 `edgessh: [remote] ...`。
+- 危险命令（`rm -rf`、`dd`、`shutdown`/`reboot`、`mkfs`、文件重定向等）默认拒绝：启用 TOTP 时通过 `EDGESSH_STEP_UP_CODE` 自动完成 step-up 并重试；未启用 TOTP 时必须加 `--confirm-dangerous`。拒绝与确认都会写 `dangerous_command` 审计。
+- Runbook 为 YAML/JSON（`params`、`vars`、`steps`；步骤支持 `command`、顺序 `steps`、并行 `parallel`、`when` 条件跳过与 `continueOnError`），占位符 `{{params.x}}`、`{{vars.x}}`、`{{host.name}}` 等；完整格式、条件字段与边界见 [Agent CLI 文档](../docs/usage/agent-cli.md#批量多主机执行与参数化-runbookrunbook)。
 
 ## 加密备份与恢复（export/import）
 

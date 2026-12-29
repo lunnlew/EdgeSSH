@@ -5,7 +5,8 @@ import { currentAccount } from './accounts/auth';
 import { authRoute } from './accounts/auth-routes';
 import { authProvider } from './accounts/auth-provider';
 import { hostsRoute } from './accounts/hosts';
-import { snippetsRoute } from './accounts/snippets';
+import { snippetsRoute, runbooksRoute } from './accounts/snippets';
+import { batchRoute } from './accounts/batch';
 import { keychainRoute } from './accounts/keychain';
 import { forwardRulesRoute } from './accounts/forward-rules';
 import { meshRoute } from './accounts/mesh';
@@ -199,6 +200,14 @@ export default {
       if (url.pathname.startsWith('/api/snippets')) {
         assertCliTokenAction(cliToken, 'manage');
         return await snippetsRoute(request, env, account!.id, url.pathname);
+      }
+      if (url.pathname === '/api/batch/exec') {
+        return await batchRoute(request, env, account!.id, url.pathname, cliToken);
+      }
+      if (url.pathname === '/api/runbooks' || url.pathname.startsWith('/api/runbooks/')) {
+        if (request.method === 'GET') assertCliTokenAction(cliToken, 'read');
+        else assertCliTokenAction(cliToken, 'manage');
+        return await runbooksRoute(request, env, account!.id, url.pathname);
       }
       if (url.pathname.startsWith('/api/keychain')) {
         assertCliTokenAction(cliToken, 'manage');

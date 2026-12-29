@@ -28,11 +28,14 @@ Worker（src/worker.ts）
   ├─ session-ticket.ts：票据签发与首次 DO locationHint
   ├─ accounts/session-placement.ts：主机定位 → Cloudflare 区域提示
   ├─ mcp/server.ts：/mcp Remote MCP（CLI 令牌授权、工具编排与审计）
+  ├─ accounts/batch.ts：批量执行授权、runbook 解析/规划、危险命令确认与聚合审计
+  ├─ accounts/runbook.ts + dangerous-command.ts：YAML/JSON runbook、参数替换、条件跳过与危险命令检测
   ▼ RPC
 Durable Object（src/backend/durable-object.ts）
   ├─ AuxiliaryAttachRegistry（src/backend/attach-registry.ts）：附着令牌与辅助 WebSocket 生命周期
   ├─ attachment-routes.ts：附着入口、下载响应与附着 URL/角色校验
   ├─ mcp-driver.ts：虚拟 WebSocket 驱动 /mcp-exec 与 /mcp-sftp 一次性会话
+  ├─ POST /batch-exec：单 DO 内批量无头 exec 编排（src/backend/batch-exec.ts + headless-exec.ts）
   ▼
 SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
@@ -48,7 +51,7 @@ SSHSession（src/backend/session.ts）
 公网 SSH 目标 / Mesh / ProxyJump 链
 ```
 
-`src/shared/` 只放编译后擦除的契约类型：`host-contracts.ts` 描述主机资料，`protocol.ts` 描述 SFTP 与进程面板的 WebSocket 控制报文。Worker 与前端都从同一份类型导入，运行时仍各自校验不可信输入。
+`src/shared/` 只放编译后擦除的契约类型：`host-contracts.ts` 描述主机资料，`protocol.ts` 描述 SFTP 与进程面板的 WebSocket 控制报文，`batch-contracts.ts` 描述 Worker→DO 的批量执行请求与结果。Worker 与前端都从同一份类型导入，运行时仍各自校验不可信输入。
 
 ## 各模块负责什么
 
@@ -76,6 +79,10 @@ SSHSession（src/backend/session.ts）
 ### `src/backend/durable-object.ts`：附着令牌与 WebSocket 生命周期
 
 `AuxiliaryAttachRegistry`（`src/backend/attach-registry.ts`）统一管理 SFTP 与进程面板的附着令牌、主 WebSocket 到会话的绑定、令牌过期、辅助 WebSocket 到主连接的归属关系，以及辅助连接关闭/主连接清理时的解绑回调。附着 HTTP/WebSocket 入口（`/sftp`、`/sftp-download`、`/processes`）、附着 URL 校验与附着类型判定拆在 `src/backend/attachment-routes.ts`，跳板机握手的主机密钥/键盘交互提示状态与超时拆在 `src/backend/jump-prompts.ts`；SSH 连接建立流水线（密钥链凭据解析、跳板机校验与多跳串接、逐地址 TCP 连接、取消检查与会话注册）拆在 `src/backend/connection-pipeline.ts`；Durable Object 只保留协议消息分发与路由。`/connect`、`/api/sftp-download` 与两类附着入口都通过注册表校验令牌，主 WebSocket 关闭时由 `cleanupMain()` 一次性作废令牌并关闭全部辅助连接。
+
+### 批量多主机执行（`src/accounts/batch.ts`、`src/backend/batch-exec.ts`）
+
+`POST /api/batch/exec` 的 Worker 侧逻辑在 `src/accounts/batch.ts`：`resolveRunbook` 从 `command`、内联 `runbook`、已保存片段的 `runbookId`/`runbookName` 中解析唯一定义（旧片段回退单条 `command`）；`src/accounts/runbook.ts` 以零依赖的 YAML 子集/JSON 解析器（`parseRunbook`）校验结构，`planRunbookForHost` 完成双花括号占位符（`params.*`/`vars.*`/`host.*`）替换、`when` 条件跳过与危险命令标记；`src/accounts/dangerous-command.ts` 提供纯函数检测。Worker 通过 `resolveHosts` 在令牌主机范围内解析 ID/唯一名称并解密主机载荷，危险命令按账号 TOTP 状态走 step-up 或 `confirmDangerous` 确认并写审计，随后只向一个新建 Durable Object 的 `/batch-exec` 内部入口发送 `BatchExecRequest`（`src/shared/batch-contracts.ts`）。DO 侧 `src/backend/batch-exec.ts` 是纯编排器：`runBatchExec` 用全局信号量限制并发、按主机顺序执行步骤、对 `parallel` 步骤用 `Promise.all` 并发子命令，并以单命令/总超时中止；`src/backend/headless-exec.ts` 的 `HeadlessBatchRunner` 复用 `ConnectionPipeline.establishHeadless` 建立无 WebSocket 的 SSH 会话，通过 `SSHSessionHooks`（`execOutput`/`execOutputOverflow`/`execReady`/`execResult`/`autoAckExecOutput`/`onClose`）自动确认输出窗口并截断超限输出。DO 只返回内存聚合结果，Worker 再以 `recordAuditBatch` 聚合写审计；不按主机创建 DO、不在 DO 内重加密、不为每主机写 D1。
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 
@@ -168,6 +175,7 @@ Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable
 - 主机信任失败、认证失败属于不可重试的认证缺陷，不再自动重试；临时传输失败沿用既有重试策略。
 - 认证成功后立即清除配置中的口令、私钥、证书与 Agent 公钥引用。
 - SFTP 上传排队字节、进程监控缓冲、系统探测、键盘交互轮次与响应长度、延迟出站均有明确上限。
+- 批量执行固定为单 DO 内全局并发 1..5（默认 4）、最多 20 台主机、单命令超时与整批总超时、每主机输出默认 64 KiB / 最高 256 KiB（超限截断并标记），runbook 限 32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；危险命令默认拒绝，需 step-up 或显式确认并写审计。
 - EdgeSSH 不重新实现 `cat`、`mkdir -p`、`cp`、`scp`、`rsync` 等通用工具；它提供的是让这些工具/现有 SSH 能力在浏览器工作区中可用所需的通道、文件操作与转发支持。
 
 ## 协议栈治理
