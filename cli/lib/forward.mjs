@@ -1,4 +1,4 @@
-import { createServer } from 'node:net';
+import { createServer, createConnection } from 'node:net';
 import { cliError, usageError, withErrorKind } from './errors.mjs';
 import { messageError } from './client.mjs';
 
@@ -7,9 +7,12 @@ const FORWARD_WINDOW_BYTES = 256 * 1024;
 const FORWARD_MAX_CREDIT_BYTES = 1024 * 1024;
 const FORWARD_DATA_CHUNK = 64 * 1024;
 const MAX_CHANNEL_ID = 0x7fffffff;
+/** 反向转发通道号从高段分配；CLI 本地转发 id 只使用 1..REVERSE_FORWARD_ID_BASE-1。 */
+export const REVERSE_FORWARD_ID_BASE = 0x40000000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const OPEN_TIMEOUT_MS = 20_000;
 const FORWARD_HOST_PATTERN = /^[^\s\u0000-\u001f\u007f]{1,255}$/;
+const REMOTE_BIND_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '0.0.0.0', '*']);
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 function validPort(value, allowZero = false) {
@@ -28,7 +31,56 @@ function validateForwardHost(host) {
   return host;
 }
 
-/** 解析 --local / --socks / --bind；只允许绑定回环地址，不开放远程 -R 或 UDP。 */
+/** 反向转发目标只允许本机回环与内网地址（RFC 1918 / ULA），避免隧道访问任意外网。 */
+export function isLoopbackOrIntranetHost(host) {
+  const normalized = String(host).toLowerCase();
+  if (normalized === 'localhost' || normalized === '::1') return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (ipv4) {
+    const octets = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
+    if (octets.some((value) => value > 255)) return false;
+    const [first, second] = octets;
+    if (first === 127 || first === 10) return true;
+    if (first === 192 && second === 168) return true;
+    if (first === 172 && second >= 16 && second <= 31) return true;
+    return false;
+  }
+  return /^f[cd][0-9a-f]{2}:/.test(normalized);
+}
+
+function validateRemoteBindHost(host) {
+  if (!REMOTE_BIND_HOSTS.has(host)) {
+    throw usageError('--remote bind address must be 127.0.0.1, localhost, ::1, 0.0.0.0 or * (in brackets)');
+  }
+  return host;
+}
+
+/** 解析 --remote [BIND_ADDR:]REMOTE_PORT:LOCAL_HOST:LOCAL_PORT；IPv6 需要方括号。 */
+function parseRemoteSpec(value) {
+  const bracketed = /^\[([^\]]+)\]:(\d{1,5}):(?:\[([^\]]+)\]|([^:[\]]+)):(\d{1,5})$/.exec(value);
+  if (bracketed) {
+    return {
+      remoteBind: validateRemoteBindHost(bracketed[1]),
+      remotePort: parsePort(bracketed[2], true),
+      host: validateForwardHost(bracketed[3] ?? bracketed[4]),
+      port: parsePort(bracketed[5]),
+    };
+  }
+  const plain = /^(\d{1,5}):(?:\[([^\]]+)\]|([^:[\]]+)):(\d{1,5})$/.exec(value);
+  if (!plain) {
+    throw usageError('--remote must use [BIND_ADDR:]REMOTE_PORT:LOCAL_HOST:LOCAL_PORT (bind address and IPv6 target in brackets)');
+  }
+  return { remoteBind: '127.0.0.1', remotePort: parsePort(plain[1], true), host: validateForwardHost(plain[2] ?? plain[3]), port: parsePort(plain[4]) };
+}
+
+function validateRemoteTarget(host) {
+  if (!isLoopbackOrIntranetHost(host)) {
+    throw usageError(`--remote target must be a loopback or intranet address: ${host}`);
+  }
+  return host;
+}
+
+/** 解析 --local / --socks / --remote / --bind；本地监听只允许绑定回环地址，--remote 目标仅允许回环/内网。 */
 export function parseForwardConfig(options) {
   const bind = options.bind ?? '127.0.0.1';
   if (!['127.0.0.1', '::1', 'localhost'].includes(bind)) {
@@ -36,14 +88,23 @@ export function parseForwardConfig(options) {
   }
   const localValues = options.local === undefined ? [] : Array.isArray(options.local) ? options.local : [options.local];
   const socksValues = options.socks === undefined ? [] : Array.isArray(options.socks) ? options.socks : [options.socks];
-  if (localValues.length + socksValues.length === 0) {
-    throw usageError('forward requires at least one --local or --socks listener');
+  const remoteValues = options.remote === undefined ? [] : Array.isArray(options.remote) ? options.remote : [options.remote];
+  if (localValues.length + socksValues.length + remoteValues.length === 0) {
+    throw usageError('forward requires at least one --local, --socks or --remote listener');
+  }
+  if (localValues.length + socksValues.length + remoteValues.length > FORWARD_MAX_LISTENERS) {
+    throw usageError(`forward supports at most ${FORWARD_MAX_LISTENERS} listeners`);
   }
   const listeners = [];
   const usedPorts = new Set();
+  const usedRemotePorts = new Set();
   const reserve = (port) => {
     if (port !== 0 && usedPorts.has(port)) throw usageError(`Duplicate local port: ${port}`);
     if (port !== 0) usedPorts.add(port);
+  };
+  const reserveRemote = (port) => {
+    if (port !== 0 && usedRemotePorts.has(port)) throw usageError(`Duplicate remote port: ${port}`);
+    if (port !== 0) usedRemotePorts.add(port);
   };
   for (const value of localValues) {
     const match = /^(\d{1,5}):(?:\[([^\]]+)\]|([^:[\]]+)):(\d{1,5})$/.exec(value);
@@ -60,6 +121,12 @@ export function parseForwardConfig(options) {
     const localPort = parsePort(value.trim(), true);
     reserve(localPort);
     listeners.push({ kind: 'socks', localPort });
+  }
+  for (const value of remoteValues) {
+    const spec = parseRemoteSpec(String(value).trim());
+    validateRemoteTarget(spec.host);
+    reserveRemote(spec.remotePort);
+    listeners.push({ kind: 'remote', remoteBind: spec.remoteBind, remotePort: spec.remotePort, host: spec.host, port: spec.port });
   }
   return { bind, listeners };
 }
@@ -87,28 +154,49 @@ export function normalizeForwardConfig(raw) {
     throw usageError('--bind must be 127.0.0.1, ::1 or localhost');
   }
   if (!Array.isArray(raw.listeners) || raw.listeners.length < 1 || raw.listeners.length > FORWARD_MAX_LISTENERS) {
-    throw usageError('forward requires at least one --local or --socks listener');
+    throw usageError('forward requires at least one --local, --socks or --remote listener');
   }
   const listeners = [];
   const usedPorts = new Set();
+  const usedRemotePorts = new Set();
   const reserve = (port) => {
     if (port !== 0 && usedPorts.has(port)) throw usageError(`Duplicate local port: ${port}`);
     if (port !== 0) usedPorts.add(port);
   };
+  const reserveRemote = (port) => {
+    if (port !== 0 && usedRemotePorts.has(port)) throw usageError(`Duplicate remote port: ${port}`);
+    if (port !== 0) usedRemotePorts.add(port);
+  };
   for (const item of raw.listeners) {
     if (!isRecord(item)) throw usageError('Invalid forward listener');
-    if (!validPort(item.localPort, true) || !Number.isInteger(item.localPort)) {
-      throw usageError(`Invalid local port: ${item.localPort}`);
-    }
-    reserve(item.localPort);
     if (item.kind === 'socks') {
+      if (!validPort(item.localPort, true) || !Number.isInteger(item.localPort)) {
+        throw usageError(`Invalid local port: ${item.localPort}`);
+      }
+      reserve(item.localPort);
       listeners.push({ kind: 'socks', localPort: item.localPort });
     } else if (item.kind === 'tcp') {
+      if (!validPort(item.localPort, true) || !Number.isInteger(item.localPort)) {
+        throw usageError(`Invalid local port: ${item.localPort}`);
+      }
+      reserve(item.localPort);
       const remoteHost = validateForwardHost(item.remoteHost);
       if (!Number.isInteger(item.remotePort) || !validPort(item.remotePort)) {
         throw usageError(`Invalid remote port: ${item.remotePort}`);
       }
       listeners.push({ kind: 'tcp', localPort: item.localPort, remoteHost, remotePort: item.remotePort });
+    } else if (item.kind === 'remote') {
+      const remoteBind = validateRemoteBindHost(item.remoteBind ?? '127.0.0.1');
+      if (!Number.isInteger(item.remotePort) || !validPort(item.remotePort, true)) {
+        throw usageError(`Invalid remote bind port: ${item.remotePort}`);
+      }
+      reserveRemote(item.remotePort);
+      const host = validateForwardHost(item.host);
+      validateRemoteTarget(host);
+      if (!Number.isInteger(item.port) || !validPort(item.port)) {
+        throw usageError(`Invalid remote forwarding target port: ${item.port}`);
+      }
+      listeners.push({ kind: 'remote', remoteBind, remotePort: item.remotePort, host, port: item.port });
     } else {
       throw usageError('Invalid forward listener kind');
     }
@@ -178,11 +266,19 @@ export function parseSavedForwardProfile(name, raw) {
 
 /**
  * 本地端口占用检查：逐个尝试绑定非 0 本地端口后立即释放；端口 0 由系统运行时分配，直接通过。
- * 不建立 SSH 会话、不发送任何网络请求。
+ * --remote 监听器只校验配置（目标回环/内网、端口范围），不建 SSH 会话、不发送任何网络请求。
  */
 export async function checkForwardPorts(config) {
   const checks = [];
   for (const listener of config.listeners) {
+    if (listener.kind === 'remote') {
+      const remoteAddress = hostForDisplay(listener.remoteBind, listener.remotePort);
+      checks.push({
+        name: 'remote', ok: true, kind: 'remote', remotePort: listener.remotePort, address: remoteAddress,
+        detail: `validated target ${listener.host}:${listener.port}; the SSH server assigns the port and enforces AllowTcpForwarding/PermitListen`,
+      });
+      continue;
+    }
     if (listener.localPort === 0) {
       checks.push({ name: 'port', ok: true, kind: listener.kind, localPort: 0, address: null, detail: 'ephemeral port assigned at run time' });
       continue;
@@ -255,8 +351,9 @@ function sendControl(main, message) {
 }
 
 /**
- * 在单条 forward 模式 SSH WebSocket 上运行本地回环 TCP 与 SOCKS5（仅 CONNECT）监听器。
- * 每个本地连接映射为一个 direct-tcpip 通道；同时最多 24 个，双向各 256 KiB 确认窗口。
+ * 在单条 forward 模式 SSH WebSocket 上运行本地回环 TCP 与 SOCKS5（仅 CONNECT）监听器，
+ * 并建立远程端口转发（-R）：远端 SSH 服务器监听 --remote 端口，连入流量经 DO 桥回本机回环/内网目标。
+ * 每个连接映射为一个通道；同时最多 24 个，双向各 256 KiB 确认窗口。
  */
 export async function forward(main, config, io = {}) {
   const signal = io.signal;
@@ -267,13 +364,15 @@ export async function forward(main, config, io = {}) {
   const servers = [];
   const connections = new Set();
   const channels = new Map();
+  const bindings = new Map();
   let nextChannelId = 1;
+  let nextBindId = 1;
   let readyCount = 0;
 
   function allocateChannelId() {
-    for (let attempt = 0; attempt < MAX_CHANNEL_ID; attempt++) {
+    for (let attempt = 0; attempt < REVERSE_FORWARD_ID_BASE - 1; attempt++) {
       const id = nextChannelId;
-      nextChannelId = nextChannelId >= MAX_CHANNEL_ID ? 1 : nextChannelId + 1;
+      nextChannelId = nextChannelId >= REVERSE_FORWARD_ID_BASE - 1 ? 1 : nextChannelId + 1;
       if (!channels.has(id)) return id;
     }
     throw cliError('remote', 'No free forwarding channel id');
@@ -423,6 +522,71 @@ export async function forward(main, config, io = {}) {
     });
   }
 
+  /** 反向转发连入：向 --remote 指定的本机回环/内网目标发起连接并接管双向桥接。 */
+  function startReverseChannel(message) {
+    if (stopping.value) return;
+    const id = message.id;
+    if (id < REVERSE_FORWARD_ID_BASE || id > MAX_CHANNEL_ID) {
+      throw cliError('remote', 'Invalid remote forwarding channel id');
+    }
+    if (channels.has(id)) throw cliError('remote', 'Duplicate remote forwarding channel id');
+    if (channels.size >= FORWARD_MAX_CHANNELS) {
+      stderr.write(`edgessh: Too many forwarding channels (max ${FORWARD_MAX_CHANNELS})\n`);
+      try { sendControl(main, { type: 'forward_close', id }); } catch { /* main connection is closing */ }
+      return;
+    }
+    const host = message.host;
+    const port = message.port;
+    if (typeof host !== 'string' || !FORWARD_HOST_PATTERN.test(host) || !validPort(port) || !isLoopbackOrIntranetHost(host)) {
+      throw cliError('remote', 'Invalid remote forwarding target from server');
+    }
+    const credit = message.creditBytes;
+    if (!Number.isInteger(credit) || credit < 1 || credit > FORWARD_MAX_CREDIT_BYTES) {
+      throw cliError('remote', 'Invalid remote forwarding window');
+    }
+    const socket = createConnection({ host, port });
+    const entry = {
+      id, socket, opened: false, closed: false, closeSent: false, reverse: true,
+      credit, initialCredit: credit, outgoing: [], localEnded: false, localEofSent: false,
+      leftover: Buffer.alloc(0), pending: [], pendingBytes: 0, flushedBytes: 0, ackedBytes: 0,
+      reject: null, openTimer: null, reported: false,
+    };
+    channels.set(id, entry);
+    entry.openTimer = setTimeout(() => {
+      if (entry.closed || entry.opened) return;
+      sendChannelClose(entry);
+      removeEntry(entry);
+      stderr.write(`edgessh: remote forward channel ${id}: unable to reach ${host}:${port} (timed out)\n`);
+    }, OPEN_TIMEOUT_MS);
+    entry.openTimer.unref();
+    localSocketSetup(socket);
+    connectionEntry.set(socket, entry);
+    socket.on('error', () => {
+      if (!entry.opened && !entry.reported) {
+        entry.reported = true;
+        stderr.write(`edgessh: remote forward channel ${id}: unable to reach ${host}:${port}\n`);
+      }
+    });
+    socket.on('connect', () => {
+      entry.opened = true;
+      clearTimeout(entry.openTimer);
+      const pending = entry.pending;
+      entry.pending = [];
+      entry.pendingBytes = 0;
+      for (const chunk of pending) writeServerData(entry, chunk);
+      if (entry.closed) return;
+      if (entry.localEnded) sendLocalEof(entry);
+      if (!entry.socket.destroyed && !entry.socket.readableEnded) entry.socket.resume();
+    });
+    socket.on('data', (chunk) => sendLocalData(entry, chunk));
+    socket.on('end', () => {
+      if (entry.closed) return;
+      entry.localEnded = true;
+      flushOutgoing(entry);
+    });
+    if (socket.readableEnded) entry.localEnded = true;
+  }
+
   function beginTcp(socket, listener) {
     openLocalChannel({
       socket,
@@ -526,27 +690,57 @@ export async function forward(main, config, io = {}) {
       const id = readFrameId(message);
       const data = message.subarray(4);
       const entry = channels.get(id);
-      if (!entry || !entry.opened || entry.closed || !data.length) return;
-      if (entry.socket.destroyed || entry.socket.writableEnded) return;
-      try {
-        entry.socket.write(data, (error) => {
-          if (error || entry.closed || entry.remoteClosed) return;
-          entry.flushedBytes += data.length;
-          if (entry.flushedBytes <= entry.ackedBytes) return;
-          entry.ackedBytes = entry.flushedBytes;
-          try { sendControl(main, { type: 'forward_ack', id: entry.id, bytes: entry.ackedBytes }); }
-          catch { /* main connection is closing */ }
-        });
-      } catch (error) {
-        failChannel(entry, error instanceof Error ? error.message : String(error));
+      if (!entry || entry.closed || !data.length) return;
+      if (!entry.opened) {
+        // 反向通道：本机目标尚未连上，先把远端数据缓存到确认窗口上限内。
+        if (entry.reverse) {
+          if (entry.pendingBytes + data.length > FORWARD_WINDOW_BYTES) {
+            failChannel(entry, 'Local target data overflow before connect');
+            return;
+          }
+          entry.pending.push(data);
+          entry.pendingBytes += data.length;
+        }
+        return;
       }
+      writeServerData(entry, data);
       return;
     }
     const type = message?.type;
     if (type === 'error' || type === 'sftp_error') throw messageError(message);
-    if (typeof type !== 'string' || !type.startsWith('forward_')) return;
+    if (typeof type !== 'string' || !(type.startsWith('forward_') || type.startsWith('remote_forward_'))) return;
     const id = message.id;
     if (!Number.isInteger(id) || id < 1 || id > MAX_CHANNEL_ID) throw cliError('remote', 'Invalid forwarding channel id');
+    if (type === 'remote_forward_bind_ok') {
+      const binding = bindings.get(id);
+      if (!binding || binding.settled) return;
+      const boundPort = message.bindPort;
+      if (!Number.isInteger(boundPort) || boundPort < 1 || boundPort > 65535) {
+        settleBind(binding, cliError('remote', 'Invalid remote forwarding bind port reply'));
+        return;
+      }
+      binding.boundPort = boundPort;
+      settleBind(binding, null);
+      stderr.write(`Remote forwarding ${hostForDisplay(message.bindHost ?? binding.listener.remoteBind, boundPort)} -> ${binding.listener.host}:${binding.listener.port}${labelSuffix}\n`);
+      return;
+    }
+    if (type === 'remote_forward_bind_error') {
+      const binding = bindings.get(id);
+      if (!binding) return;
+      const detail = typeof message.message === 'string' && message.message ? message.message : 'Remote forwarding request rejected';
+      settleBind(binding, cliError('remote', detail));
+      return;
+    }
+    if (type === 'remote_forward_bind') {
+      throw cliError('remote', 'Unexpected remote forwarding bind echo');
+    }
+    if (type === 'remote_forward_unbind_ok' || type === 'remote_forward_unbind_error') {
+      return;
+    }
+    if (type === 'remote_forward_open') {
+      startReverseChannel(message);
+      return;
+    }
     const entry = channels.get(id);
     if (type === 'forward_open_ok') {
       if (!entry || entry.closed || entry.opened) return;
@@ -609,8 +803,44 @@ export async function forward(main, config, io = {}) {
     }
   }
 
+  let bindFailure = null;
+  function settleBind(binding, error) {
+    if (binding.settled) return;
+    binding.settled = true;
+    clearTimeout(binding.timer);
+    // 保留条目供 closeAll 发送 cancel-tcpip-forward；失败仅记录首个错误并使运行失败。
+    if (error && !bindFailure) bindFailure = error;
+  }
+
+  function writeServerData(entry, data) {
+    if (entry.socket.destroyed || entry.socket.writableEnded) return;
+    try {
+      entry.socket.write(data, (error) => {
+        if (error || entry.closed || entry.remoteClosed) return;
+        entry.flushedBytes += data.length;
+        if (entry.flushedBytes <= entry.ackedBytes) return;
+        entry.ackedBytes = entry.flushedBytes;
+        try { sendControl(main, { type: 'forward_ack', id: entry.id, bytes: entry.ackedBytes }); }
+        catch { /* main connection is closing */ }
+      });
+    } catch (error) {
+      failChannel(entry, error instanceof Error ? error.message : String(error));
+    }
+  }
+
   async function closeAll() {
     stopping.value = true;
+    // 会话关闭时 sshd 会释放全部反向监听端口；这里尽力显式 cancel-tcpip-forward，不影响清理。
+    for (const binding of bindings.values()) {
+      try {
+        sendControl(main, {
+          type: 'remote_forward_unbind',
+          id: binding.id,
+          bindHost: binding.listener.remoteBind,
+          bindPort: binding.boundPort ?? binding.listener.remotePort,
+        });
+      } catch { /* main connection is closing */ }
+    }
     for (const server of servers) {
       try { server.close(); } catch { /* already closed */ }
       server.closeAllConnections?.();
@@ -630,6 +860,7 @@ export async function forward(main, config, io = {}) {
 
   try {
     for (const listener of config.listeners) {
+      if (listener.kind === 'remote') continue;
       const server = createServer({ allowHalfOpen: true }, (socket) => {
         if (stopping.value) { socket.destroy(); return; }
         localSocketSetup(socket);
@@ -663,6 +894,31 @@ export async function forward(main, config, io = {}) {
       if (signal.reason instanceof Error && signal.reason.message === 'Interrupted') return;
       throw signal.reason ?? new Error('CLI operation timed out');
     }
+    // 反向转发绑定：SSH 会话已就绪（connect 已等待 ready），逐条发送 tcpip-forward 绑定请求。
+    for (const listener of config.listeners) {
+      if (listener.kind !== 'remote') continue;
+      const id = nextBindId++;
+      const binding = { id, listener, settled: false, timer: null, boundPort: null };
+      bindings.set(id, binding);
+      binding.timer = setTimeout(() => {
+        settleBind(binding, cliError('remote', `Remote forwarding bind timed out for port ${listener.remotePort}`));
+        try { main.fail(cliError('remote', 'Remote forwarding bind timed out')); } catch { /* connection already failed */ }
+      }, OPEN_TIMEOUT_MS);
+      binding.timer.unref();
+      try {
+        sendControl(main, {
+          type: 'remote_forward_bind',
+          id,
+          bindHost: listener.remoteBind,
+          bindPort: listener.remotePort,
+          host: listener.host,
+          port: listener.port,
+        });
+      } catch (error) {
+        settleBind(binding, error instanceof Error ? error : new Error(String(error)));
+        throw error;
+      }
+    }
     signal?.addEventListener('abort', onAbort, { once: true });
     for (;;) {
       let message;
@@ -680,6 +936,7 @@ export async function forward(main, config, io = {}) {
         throw signal.reason ?? new Error('CLI operation timed out');
       }
       handleServerMessage(message);
+      if (bindFailure) throw bindFailure;
     }
   } catch (error) {
     if (signal?.aborted && signal.reason instanceof Error && signal.reason.message === 'Interrupted') return;

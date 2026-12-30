@@ -131,6 +131,9 @@ jobs:
       - name: CLI SSH integration tests
         run: npm run test:cli:ssh
 
+      - name: Remote port forwarding integration tests
+        run: npm run test:forward:remote
+
       - name: ProxyJump integration tests
         run: npm run test:proxy:jump
 

@@ -5,6 +5,7 @@ import {
   SSH_MSG_CHANNEL_EOF,
   SSH_MSG_CHANNEL_EXTENDED_DATA,
   SSH_MSG_CHANNEL_FAILURE,
+  SSH_MSG_CHANNEL_OPEN,
   SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
   SSH_MSG_CHANNEL_OPEN_FAILURE,
   SSH_MSG_CHANNEL_SUCCESS,
@@ -54,6 +55,8 @@ export interface ChannelDispatchHost {
   execResult(): void;
   autoAckExecOutput(): boolean;
   adjustLocalWindow(channel: SSHChannel): Promise<void>;
+  /** SSH 服务器主动打开的通道（反向转发 forwarded-tcpip）；未支持时由会话拒绝。 */
+  handleServerChannelOpen(payload: Uint8Array): Promise<void>;
 }
 
 /** 将已认证阶段的 SSH 通道消息分派给 shell/exec、转发、系统探测、进程与 SFTP 控制器。 */
@@ -67,6 +70,11 @@ export class ChannelMessageDispatcher {
   async handle(type: number, payload: Uint8Array): Promise<void> {
     if (payload.length < 5) throw new Error('Malformed SSH channel message');
     const channelID = readUint32(payload, 1);
+    if (type === SSH_MSG_CHANNEL_OPEN) {
+      // 服务器主动打开的通道不属于任何已注册的本地通道号，先于 recipient 查找分派。
+      await this.host.handleServerChannelOpen(payload);
+      return;
+    }
     const forward = this.host.forwards.get(channelID);
     if (forward) { await forward.handle(type, payload); return; }
     const channel = this.host.channels.get(channelID);

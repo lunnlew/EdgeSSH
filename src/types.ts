@@ -243,6 +243,12 @@ export const SSH_MSG_CHANNEL_REQUEST = 98;
 export const SSH_MSG_CHANNEL_SUCCESS = 99;
 export const SSH_MSG_CHANNEL_FAILURE = 100;
 
+/** RFC 4254 section 7.1 channel open failure reason codes. */
+export const SSH_OPEN_ADMINISTRATIVELY_PROHIBITED = 1;
+export const SSH_OPEN_CONNECT_FAILED = 2;
+export const SSH_OPEN_UNKNOWN_CHANNEL_TYPE = 3;
+export const SSH_OPEN_RESOURCE_SHORTAGE = 4;
+
 const HOST_RE = /^(?=.{1,253}$)(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)*[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const SUPPORTED_PRIVATE_KEY_PATTERN = /-----BEGIN (?:OPENSSH PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|ENCRYPTED PRIVATE KEY|PRIVATE KEY)-----/;

@@ -58,7 +58,7 @@ edgessh hosts
 通过 EdgeSSH CLI 访问 https://ssh.example.com 的工作区。
 先执行 edgessh hosts 获取主机 ID；使用 edgessh exec HOST_ID --json -- 'command' 执行远端命令。
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
-需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；它只监听回环地址、SOCKS5 仅 CONNECT、最多 24 个并发连接且最长 600 秒，不支持 UDP 或远程 -R，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
+需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；需要把内网端口暴露给远端时可用 --remote 远端端口:本机回环/内网目标:端口（反向隧道，受远端 sshd AllowTcpForwarding/GatewayPorts/PermitListen 约束）。forward 只监听回环地址、SOCKS5 仅 CONNECT、--remote 目标仅限回环/内网、最多 24 个并发连接且最长 600 秒，不支持 UDP，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
 已安装 OpenSSH 且必须使用原生客户端时，可用 sftp -S edgessh-sftp HOST_ID 或 OpenSSH 9+ 的 scp -S edgessh-sftp 传输（目标主机不是 EdgeSSH 主机名时用 EDGESSH_HOST=HOST_ID 指定）；仅支持 SFTP 子系统，单次最长 600 秒、不续传/不重试，不支持旧式 scp 协议或 -i。
 只访问当前 CLI 令牌允许的主机和操作。
 认证失效或权限不足时请用户手动运行 edgessh login --url https://ssh.example.com 或更新令牌，不自动重新登录。
@@ -200,9 +200,9 @@ git clone git@github.com:org/repo.git
 - 远端命令不申请 PTY；stdin/stdout/stderr 以原始字节双向流式传输，输出沿用服务端 512 KiB 流控确认，退出码跟随远端 pack 命令（缺失退出码或远端信号为 255）。默认输入最多 **64 MiB**、stdout+stderr 输出合计最多 **64 MiB**（服务端硬上限同为 64 MiB），可分别用 `--max-stdin`、`--max-output` 调低；默认时限与最长时限均为 **600 秒**（`--timeout 1..600`）。任一侧超限、超时或连接中断会中止本次 Git 传输，**不自动重试、不续传**；pack 超过 64 MiB 的仓库请改用远端已有工具或其它传输方式。CLI 自身错误只写 stderr，按 `usage` 2 / `auth` 3 / `remote` 4 退出，不会污染 Git 正在读取的 stdout 协议流。
 - 不兼容本地 OpenSSH 命令行参数（`-p`/`-l`/`-o`、完整的 `GIT_PROTOCOL` 环境协商、ProxyCommand 或任意扩展命令），不实现 Git LFS 的 SSH 鉴权通道；HTTPS 等其他 Git transport 交由 Git 自己处理。Git 子模块或多仓库使用时需各自传入相同适配器配置。
 
-### 本地 TCP / SOCKS5 转发（forward）
+### 本地 TCP / SOCKS5 转发与远程 -R 反向隧道（forward）
 
-CLI **0.26.0+** 的 `forward` 子命令在单条 forward 模式 SSH 会话上复用 `direct-tcpip` 通道，把本机回环端口转发到远端 SSH 服务器可访问的目标；不新增 Worker、D1 表或后台任务，也不写审计。需要配套更新服务端。
+CLI **0.26.0+** 的 `forward` 子命令在单条 forward 模式 SSH 会话上复用 `direct-tcpip` 通道，把本机回环端口转发到远端 SSH 服务器可访问的目标；CLI **0.28.0+** 新增 `--remote` 反向隧道（`ssh -R` 等价能力），远端 SSH 服务器监听指定端口，连入流量经 DO/CLI 桥回本机回环/内网目标。不新增 Worker、D1 表或后台任务，也不写审计。
 
 ```sh
 # 本地 8080 -> 远端 127.0.0.1:80；同时提供本机 SOCKS5（CONNECT only）
@@ -211,13 +211,18 @@ edgessh forward HOST_ID --local 8080:127.0.0.1:80 --socks 1080
 edgessh forward HOST_ID --local 0:db.internal:5432 --local 8443:[::1]:443 --socks 0
 # 仅本机 curl 使用 SOCKS5 时
 curl --socks5-hostname 127.0.0.1:1080 http://example.internal/
+# 反向隧道：远端 sshd 监听 8080，访问远端 127.0.0.1:8080 即到达本机 127.0.0.1:80
+edgessh forward HOST_ID --remote 8080:127.0.0.1:80
+# 反向隧道：显式远端绑定地址（需 sshd GatewayPorts 允许）、动态端口与内网目标
+edgessh forward HOST_ID --remote "[0.0.0.0]:8443:192.168.1.10:8443" --remote 0:127.0.0.1:3000
 ```
 
-- `--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 至少指定一个，均可重复；本地端口 `0` 由系统分配，非 0 本地端口不可重复，远端 IPv6 主机用 `[::1]` 形式，远端端口 1..65535。`--bind` 只允许 `127.0.0.1`（默认）、`::1` 或 `localhost`，不提供非回环监听。就绪后只在 stderr 打印带实际端口的 `Forwarding ...` / `SOCKS5 ...` 行；stdout 不输出内容。
-- 前台运行，Ctrl+C / SIGINT / SIGTERM 干净退出并关闭本地监听与连接；`--timeout` 默认 600、范围 1..600 秒，超时结束整个会话。`forward` 不接受 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与其他主机命令一致，非交互认证/MFA 失败直接报错。
-- 所有本地连接复用同一 SSH forward 会话，每个连接对应一个远端 `direct-tcpip` 通道；最多 24 个并发通道，超过后新连接被关闭。每方向 256 KiB 流控窗口、单帧最多 64 KiB，本地关闭写方向发送 `CHANNEL_EOF`。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝；无 UDP 转发、无远程 `-R`、无 SOCKS5 用户名密码认证。
-- 转发的目标主机和端口由远端 SSH 服务器解析/连接，Worker 不直接拨号这些目标；具体可达性与权限由远端 SSH 的 `AllowTcpForwarding`/`PermitOpen` 等策略决定。GitHub 模式受限 CLI 令牌需要 `connect` 操作并允许所选主机。会话、通道、本地端口均在退出/断线/超时后释放，不落盘、不留后台任务；活跃会话会计入 DO 存活时间，用完应立即退出。
-- **本地命名配置与健康检查**：`edgessh forward save <name> <host> --local ... [--socks ...] [--bind ...]` 把映射保存到本地 CLI 配置的 `forwards` 映射（仅主机选择器与回环监听/远端目标，不含凭据）；`forward list` 列出（离线）、`forward remove <name>` 删除（离线）；`forward run <name>` 按保存配置启动（`--timeout` 等仍可用，但不能用 `--local`/`--socks`/`--bind` 覆盖）。`forward check <name>` 做轻量健康检查：确认主机仍可经 `/api/hosts` 唯一解析，并逐个尝试绑定非 0 本地端口后立即释放，不建立 SSH/WebSocket 会话；stdout 输出 JSON 报告 `{ ok, name, host, bind, listeners, checks }`，全部通过退出 0，失败项（如端口被占用 `port already in use` 或主机不存在）列出在 `checks` 中并以 `[remote]` 退出 4（认证失败仍为 `[auth]` 3，配置不存在为 2）。`forward run` 遇到端口冲突时在会话建立后以 `[usage]` 2 退出并清理；令牌失效/主机被删/凭据或指纹错误在监听前以 `[auth]` 3 或 `[remote]` 4 失败，不留下本地监听。保存配置会随 `edgessh logout` 一并清除。
+- `--local LOCAL_PORT:REMOTE_HOST:REMOTE_PORT` 与 `--socks LOCAL_PORT` 至少与 `--remote` 三选一并可组合、均可重复；本地端口 `0` 由系统分配，非 0 本地端口不可重复，远端 IPv6 主机用 `[::1]` 形式，远端端口 1..65535。`--bind` 只允许 `127.0.0.1`（默认）、`::1` 或 `localhost`，不提供非回环监听。就绪后只在 stderr 打印带实际端口的 `Forwarding ...` / `SOCKS5 ...` 行；stdout 不输出内容。
+- **`--remote [BIND_ADDR:]REMOTE_PORT:LOCAL_HOST:LOCAL_PORT`**：远端 SSH 服务器通过 `tcpip-forward` 全局请求监听 `REMOTE_PORT`（默认绑定 `127.0.0.1`；可选 `[0.0.0.0]`/`[*]`/`[::1]`/`[localhost]` 前缀，是否放行由 sshd `GatewayPorts` 决定）；远端端口 `0` 由服务器分配并在 stderr 行中回显。连入的 `forwarded-tcpip` 通道由 DO 通知 CLI，CLI 连接 `LOCAL_HOST:LOCAL_PORT` 完成桥接——该目标**只允许回环或内网地址**（`localhost`、`127.0.0.0/8`、`::1`、`10/8`、`172.16/12`、`192.168/16`、`fc00::/7`），防止反向隧道被用于穿透访问任意外网。绑定被 sshd 拒绝（端口占用、`AllowTcpForwarding no`、`PermitListen`/`GatewayPorts` 策略）或 20 秒未确认时整个运行以 `[remote]` 4 失败，不静默降级；会话结束时 CLI 尽力发送 `cancel-tcpip-forward`，连接断开时 sshd 也会自动释放全部监听端口。
+- 前台运行，Ctrl+C / SIGINT / SIGTERM 干净退出并关闭本地监听、连接与反向绑定；`--timeout` 默认 600、范围 1..600 秒，超时结束整个会话。`forward` 不接受 `--json`、`--force`、`--stdin`/`--stdin-file`、`--env` 或 `--retries`；主机选择、指纹/主机 CA、ProxyJump/Mesh、`--agent` 与其他主机命令一致，非交互认证/MFA 失败直接报错。
+- 本地与反向连接复用同一 SSH forward 会话，合计最多 24 个并发通道，超过后新连接被关闭。每方向 256 KiB 流控窗口、单帧最多 64 KiB；本地/目标关闭写方向发送 `CHANNEL_EOF`，远端 EOF/close 半关闭并清理对应 socket。SOCKS5 仅支持无认证 CONNECT（IPv4/域名/IPv6），BIND/UDP ASSOCIATE 以 `0x07` 拒绝，不支持的方法以 `0xFF` 拒绝；无 UDP 转发、无 SOCKS5 用户名密码认证。
+- 本地转发的目标主机和端口由远端 SSH 服务器解析/连接；反向转发的监听端口由远端 sshd 分配并把连入流量送回 CLI 所在机器，两端均受远端 SSH 的 `AllowTcpForwarding`/`PermitOpen`/`PermitListen`/`GatewayPorts` 等策略约束，Worker 不直接拨号这些目标。GitHub 模式受限 CLI 令牌需要 `connect` 操作并允许所选主机。会话、通道、本地端口与反向绑定均在退出/断线/超时后释放，不落盘、不留后台任务；活跃会话会计入 DO 存活时间，用完应立即退出。
+- **本地命名配置与健康检查**：`edgessh forward save <name> <host> --local ... [--socks ...] [--remote ...] [--bind ...]` 把映射保存到本地 CLI 配置的 `forwards` 映射（仅主机选择器与监听/目标配置，不含凭据）；`forward list` 列出（离线）、`forward remove <name>` 删除（离线）；`forward run <name>` 按保存配置启动（`--timeout` 等仍可用，但不能用 `--local`/`--socks`/`--remote`/`--bind` 覆盖）。`forward check <name>` 做轻量健康检查：确认主机仍可经 `/api/hosts` 唯一解析，逐个尝试绑定非 0 本地端口后立即释放，并校验 `--remote` 条目（目标回环/内网、端口范围、绑定地址合法）——不建立 SSH/WebSocket 会话；stdout 输出 JSON 报告 `{ ok, name, host, bind, listeners, checks }`，其中 `--remote` 条目为 `name: "remote"` 检查项（只验证配置本身，远端端口可用性由会话建立时的 sshd 决定）；全部通过退出 0，失败项（如端口被占用 `port already in use` 或主机不存在）列出在 `checks` 中并以 `[remote]` 退出 4（认证失败仍为 `[auth]` 3，配置不存在为 2）。`forward run` 遇到端口冲突时在会话建立后以 `[usage]` 2 退出并清理；令牌失效/主机被删/凭据或指纹错误在监听前以 `[auth]` 3 或 `[remote]` 4 失败，不留下本地监听。保存配置会随 `edgessh logout` 一并清除。
 
 ### 原生 sftp / scp -S 适配器（edgessh-sftp）
 
@@ -324,7 +329,7 @@ edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
 | `sftp` / `scp -S` 原生客户端 | CLI 0.27.0+ 的 `edgessh-sftp` 作为 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 程序，透传 SFTP 子系统原始字节（可配合客户端自身的递归/权限行为）；仅 SFTP 子系统，不支持 `scp -O` 旧协议、`-i` 或 `rsync`，单次硬时限 600 秒、无重试/续传，Worker 不解析路径且仍受远端 SSH 权限约束。 |
 | `rsync` 同步 | 不实现增量同步、校验和、`--delete`、硬链接/符号链接或 ACL/xattr 镜像。网页递归上传/下载是一次性传输，不删除目标中多余文件；需要同步策略时在目标机器运行已有工具或自行组合脚本。 |
 | `git` SSH 传输 | CLI 0.24.0+ 的 `git-ssh` 适配器通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）透传 `git-upload-pack`/`git-receive-pack` 原始二进制流；Git URL 的 host/user/port 被忽略，实际连接使用所选 EdgeSSH 主机；每次传输默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、最长 600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权与任意远端命令。 |
-| `ssh -L` / `ssh -D` 本地转发 | CLI 0.26.0+ `forward` 只监听回环地址，支持 TCP `--local` 与 SOCKS5 无认证 CONNECT `--socks`；单条 forward SSH 会话复用最多 24 个 `direct-tcpip` 通道，每方向 256 KiB 窗口、单帧 64 KiB，默认/最长 600 秒，不支持 UDP、SOCKS5 用户名密码、非回环监听或远程 `-R`；目标由远端 SSH 服务器连接并经其转发策略控制。 |
+| `ssh -L` / `ssh -D` / `ssh -R` 转发 | CLI 0.26.0+ `forward` 只监听回环地址，支持 TCP `--local` 与 SOCKS5 无认证 CONNECT `--socks`；CLI 0.28.0+ 新增 `--remote` 反向隧道（远端 sshd 监听，流量桥回本机回环/内网目标，绑定地址默认 `127.0.0.1`、显式 `[0.0.0.0]` 需服务端 `GatewayPorts` 允许）。单条 forward SSH 会话复用最多 24 个通道（本地+反向合计），每方向 256 KiB 窗口、单帧 64 KiB，默认/最长 600 秒；不支持 UDP 与 SOCKS5 用户名密码；两端目标与绑定均受远端 SSH 服务器转发策略（`AllowTcpForwarding`/`PermitOpen`/`PermitListen`/`GatewayPorts`）控制。 |
 | `mkdir -p` / `chmod` / `touch` | CLI 只保留单路径 `ls`/`mkdir`/`mv`/`rm`/`rmdir` 的便捷 SFTP 控制；递归目录、权限位和时间戳由远端现有命令或网页文件管理器处理。网页新建文件夹支持多级路径，但不负责保留或批量设置元数据。 |
 
 ### 大文件上传
@@ -389,7 +394,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
-| 本地转发（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local` 与 SOCKS5 CONNECT-only `--socks`，均可重复；最多 24 并发通道，每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `-R`、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 只查主机解析与本地端口占用、不建 SSH 会话 |
+| 本地转发与反向隧道（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local`、SOCKS5 CONNECT-only `--socks` 与反向隧道 `--remote`（CLI 0.28.0+）均可重复；`--remote` 目标仅限回环/内网（localhost、127/8、::1、10/8、172.16/12、192.168/16、fc00::/7），远端绑定地址默认 `127.0.0.1`；最多 24 并发通道（本地+反向合计），每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接与反向绑定；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 查主机解析、本地端口占用并校验 `--remote` 配置、不建 SSH 会话 |
 | 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放；`edgessh-sftp` 每次 OpenSSH 调用复用一条 sftp 模式会话与附件，退出/超时/断线释放 |

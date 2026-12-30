@@ -2,6 +2,7 @@ import { SSH_MSG_CHANNEL_DATA } from '../types.ts';
 import {
   DEFAULT_MAX_PACKET_SIZE,
   DEFAULT_WINDOW_SIZE,
+  buildChannelOpenConfirmationPayload,
   buildClosePayload,
   buildDirectTCPIPPayload,
   buildEofPayload,
@@ -14,6 +15,8 @@ import {
   buildSubsystemRequestPayload,
   buildWindowAdjustPayload,
   buildWindowChangePayload,
+  parseForwardedTCPIPOpenPayload,
+  type ForwardedTCPIPOpenInfo,
 } from './channel-wire.ts';
 import { readUint32, writeUint32 } from './utils.ts';
 
@@ -72,6 +75,30 @@ export class SSHChannel {
   buildOpenDirectTCPIP(channelID: number, host: string, port: number): Uint8Array {
     this.localChannelID = channelID;
     return buildDirectTCPIPPayload(channelID, host, port);
+  }
+
+  /**
+   * 反向转发：直接采纳 SSH 服务器主动打开的 forwarded-tcpip 通道（本端不发送 OPEN 请求）。
+   * localChannelID 是本端分配的接收通道号；返回报文中的连接/发起方信息供事件使用。
+   */
+  acceptRemoteOpen(payload: Uint8Array, localChannelID: number): ForwardedTCPIPOpenInfo {
+    if (!Number.isInteger(localChannelID) || localChannelID < 1 || localChannelID > 0x7fffffff) {
+      throw new Error('Invalid local channel id for remote open');
+    }
+    if (this.openConfirmed || this.localChannelID !== 0) throw new Error('Duplicate channel open');
+    const info = parseForwardedTCPIPOpenPayload(payload);
+    this.localChannelID = localChannelID;
+    this.remoteChannelID = info.senderChannelID;
+    this.remoteWindowSize = info.initialWindow;
+    this.remoteMaxPacketSize = info.maxPacketSize;
+    this.openConfirmed = true;
+    return info;
+  }
+
+  /** 反向转发：确认服务端打开的通道（recipient = 服务端发送通道号，sender = 本端通道号）。 */
+  buildOpenConfirmation(): Uint8Array {
+    if (!this.openConfirmed) throw new Error('Channel is not open');
+    return buildChannelOpenConfirmationPayload(this.remoteChannelID, this.localChannelID, DEFAULT_WINDOW_SIZE, DEFAULT_MAX_PACKET_SIZE);
   }
 
   handleOpenConfirmation(payload: Uint8Array): void {

@@ -3,6 +3,7 @@ import {
   SSH_MSG_CHANNEL_OPEN_CONFIRMATION, SSH_MSG_CHANNEL_OPEN_FAILURE, SSH_MSG_CHANNEL_DATA,
   SSH_MSG_CHANNEL_WINDOW_ADJUST, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_CLOSE,
 } from '../types.ts';
+import type { ForwardedTCPIPOpenInfo } from '../ssh/channel-wire.ts';
 
 interface Transport {
   send(payload: Uint8Array): Promise<void>;
@@ -18,6 +19,11 @@ export interface ForwardChannelOptions {
   onRemoteEof?: () => void;
   /** 远端发送 SSH_MSG_CHANNEL_CLOSE 并完成通道关闭。 */
   onRemoteClose?: () => void;
+  /**
+   * 反向转发（-R）：SSH 服务器主动打开的 forwarded-tcpip 通道。
+   * 提供后本端不再发送 OPEN 请求/等待确认，而是解析该报文并直接回 OPEN_CONFIRMATION。
+   */
+  remoteOpen?: { payload: Uint8Array; localChannelID: number };
 }
 
 /** 每个转发目标连接单独使用 direct-tcpip，避免连接复用带来的响应串线。 */
@@ -25,6 +31,8 @@ export class ForwardChannel {
   readonly channel = new SSHChannel();
   readonly readable: ReadableStream<Uint8Array>;
   readonly opened: Promise<void>;
+  /** 反向转发时由服务器 OPEN 报文解析出的连接/发起方信息。 */
+  readonly remote?: ForwardedTCPIPOpenInfo;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private resolveOpen!: () => void;
   private rejectOpen!: (error: Error) => void;
@@ -50,7 +58,12 @@ export class ForwardChannel {
       pull: () => this.adjustWindow(),
       cancel: () => this.close(),
     }, { highWaterMark: 2 * 1024 * 1024, size: (chunk) => chunk.byteLength });
-    this.timer = setTimeout(() => this.abort(new Error('Forwarding channel timed out')), options.openTimeoutMs ?? 15_000);
+    if (options.remoteOpen) {
+      this.remote = this.channel.acceptRemoteOpen(options.remoteOpen.payload, options.remoteOpen.localChannelID);
+      this.resolveOpen();
+    } else {
+      this.timer = setTimeout(() => this.abort(new Error('Forwarding channel timed out')), options.openTimeoutMs ?? 15_000);
+    }
     void this.opened.catch(() => undefined);
   }
 

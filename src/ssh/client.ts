@@ -102,6 +102,12 @@ export interface NegotiatedAlgorithms {
   macS2C: string;
 }
 
+/** 全局请求（如 tcpip-forward）的按序回复；payload 含 REQUEST_SUCCESS 的附加数据（如动态绑定端口）。 */
+export interface GlobalRequestReply {
+  success: boolean;
+  payload: Uint8Array;
+}
+
 /**
  * Session-level callbacks. The SSH client owns transport, KEX and authentication;
  * it deliberately knows nothing about WebSockets, terminals, SFTP or process channels.
@@ -199,6 +205,8 @@ export class SSHClient {
   private deferredOutboundBytes = 0;
   private verifiedHostKeyFingerprint: string | null = null;
   private hostCaKey: HostCaKey | null = null;
+  // RFC 4254 保证全局请求回复按请求顺序到达；keepalive 与 tcpip-forward 共用这个 FIFO。
+  private readonly globalRequestReplies: Array<(reply: GlobalRequestReply) => void> = [];
 
   constructor(socket: SSHByteStream, config: SSHConnectionConfig, host: SSHClientHost) {
     this.socket = socket;
@@ -312,6 +320,12 @@ export class SSHClient {
       return;
     }
     if (type === SSH_MSG_REQUEST_SUCCESS || type === SSH_MSG_REQUEST_FAILURE) {
+      const reply = this.globalRequestReplies.shift();
+      if (reply) {
+        reply({ success: type === SSH_MSG_REQUEST_SUCCESS, payload: packet.payload });
+        this.host.keepaliveReply();
+        return;
+      }
       this.host.keepaliveReply();
       return;
     }
@@ -756,7 +770,32 @@ export class SSHClient {
     payload[0] = SSH_MSG_GLOBAL_REQUEST;
     payload.set(name, 1);
     payload[payload.length - 1] = 1;
-    await this.sendEncrypted(payload);
+    const reply = this.sendGlobalRequest(payload);
+    void reply.then((result) => { this.host.keepaliveReply(); }, () => undefined);
+    await reply.catch(() => undefined);
+  }
+
+  /**
+   * 发送一个完整的 want-reply 全局请求报文（如 channel-wire 的 tcpip-forward 构造产物）
+   * 并等待按序回复。回复由 REQUEST_SUCCESS/REQUEST_FAILURE 队列按发出顺序匹配；
+   * 会话关闭时以失败结算。
+   */
+  async sendGlobalRequest(payload: Uint8Array): Promise<GlobalRequestReply> {
+    if (this.phase === 'closed') return { success: false, payload: new Uint8Array(0) };
+    if (payload.length === 0 || payload[0] !== SSH_MSG_GLOBAL_REQUEST) throw new Error('Invalid SSH global request payload');
+    let settle!: (reply: GlobalRequestReply) => void;
+    const reply = new Promise<GlobalRequestReply>((resolve) => { settle = resolve; });
+    const entry = (value: GlobalRequestReply) => settle(value);
+    this.globalRequestReplies.push(entry);
+    try {
+      await this.sendEncrypted(payload);
+    } catch (error) {
+      const index = this.globalRequestReplies.indexOf(entry);
+      if (index >= 0) this.globalRequestReplies.splice(index, 1);
+      entry({ success: false, payload: new Uint8Array(0) });
+      throw error;
+    }
+    return await reply;
   }
 
   async sendEncrypted(payload: Uint8Array): Promise<void> {
@@ -904,6 +943,8 @@ export class SSHClient {
     this.initialKexComplete = false;
     this.verifiedHostKeyFingerprint = null;
     this.ignoreNextKexPacket = false;
+    // 会话结束时按失败结算所有在途全局请求回复，避免反向转发绑定请求悬挂。
+    for (const reply of this.globalRequestReplies.splice(0)) reply({ success: false, payload: new Uint8Array(0) });
     try { this.writer?.releaseLock(); } catch { /* already released */ }
     this.writer = null;
   }
