@@ -50,6 +50,7 @@ export class WorkspaceTerminal {
   private connected = false;
   private fontSize = loadTerminalFontSize();
   private resizeFrame = 0;
+  private lastViewportSize: { width: number; height: number; offsetTop: number } | null = null;
 
   constructor(private readonly options: WorkspaceTerminalOptions) {
     options.elements.clear.addEventListener('click', () => this.clear());
@@ -57,6 +58,7 @@ export class WorkspaceTerminal {
     options.elements.fontIncrease.addEventListener('click', () => this.setFontSize(this.fontSize + TERMINAL_FONT_SIZE_STEP));
     options.elements.fontReset.addEventListener('click', () => this.setFontSize(DEFAULT_TERMINAL_FONT_SIZE));
     this.updateFontControls();
+    this.attachVisualViewportSync();
   }
 
   ensureLoaded(): Promise<void> {
@@ -216,6 +218,26 @@ export class WorkspaceTerminal {
         // The terminal can be temporarily dimensionless during a panel drawer transition.
       }
     });
+  }
+
+  /** 软键盘弹出时 visualViewport 收缩而布局视口未必变化，需要同步工作台高度并重算 PTY 行列。 */
+  private attachVisualViewportSync(): void {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const sync = () => {
+      const width = viewport.width;
+      const height = viewport.height;
+      const offsetTop = viewport.offsetTop;
+      const last = this.lastViewportSize;
+      if (last && last.width === width && last.height === height && last.offsetTop === offsetTop) return;
+      this.lastViewportSize = { width, height, offsetTop };
+      // 只在粗指针设备上收缩应用高度，避免桌面缩放/窗口变化改变原有布局行为。
+      const keyboardOpen = window.matchMedia('(pointer: coarse)').matches && height < window.innerHeight - 1;
+      document.documentElement.style.setProperty('--visual-viewport-height', keyboardOpen ? `${Math.round(height)}px` : '');
+      this.fit(true);
+    };
+    viewport.addEventListener('resize', sync);
+    viewport.addEventListener('scroll', sync);
   }
 
   private setFontSize(value: number): void {
