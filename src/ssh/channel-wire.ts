@@ -1,12 +1,15 @@
 import {
   SSH_MSG_CHANNEL_OPEN,
+  SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
+  SSH_MSG_CHANNEL_OPEN_FAILURE,
   SSH_MSG_CHANNEL_WINDOW_ADJUST,
   SSH_MSG_CHANNEL_REQUEST,
   SSH_MSG_CHANNEL_EOF,
   SSH_MSG_CHANNEL_CLOSE,
   SSH_MSG_CHANNEL_FAILURE,
+  SSH_MSG_GLOBAL_REQUEST,
 } from '../types.ts';
-import { encodeString, writeUint32 } from './utils.ts';
+import { encodeString, readUint32, writeUint32 } from './utils.ts';
 import { isValidExecEnvName, MAX_EXEC_COMMAND_BYTES, MAX_EXEC_ENV_VALUE_BYTES } from '../exec-limits.ts';
 
 const SESSION_FIELD = encodeString('session');
@@ -18,8 +21,14 @@ const SUBSYSTEM_FIELD = encodeString('subsystem');
 const TEXT_ENCODER = new TextEncoder();
 const WINDOW_CHANGE_FIELD = encodeString('window-change');
 const EMPTY_TERMINAL_MODES_FIELD = encodeString(new Uint8Array([0]));
+const TCPIP_FORWARD_FIELD = encodeString('tcpip-forward');
+const CANCEL_TCPIP_FORWARD_FIELD = encodeString('cancel-tcpip-forward');
+const FORWARDED_TCPIP_FIELD = encodeString('forwarded-tcpip');
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 export const DEFAULT_WINDOW_SIZE = 2 * 1024 * 1024;
 export const DEFAULT_MAX_PACKET_SIZE = 32 * 1024;
+
+const ADDRESS_FIELD_PATTERN = /^[^\s\u0000-\u001f\u007f]{1,255}$/;
 
 function writeBytes(target: Uint8Array, offset: number, source: Uint8Array): number {
   target.set(source, offset);
@@ -184,5 +193,134 @@ export function buildWindowAdjustPayload(remoteChannelID: number, bytesToAdd: nu
   payload[0] = SSH_MSG_CHANNEL_WINDOW_ADJUST;
   writeUint32(payload, 1, remoteChannelID);
   writeUint32(payload, 5, bytesToAdd);
+  return payload;
+}
+
+/** RFC 4254 section 7.1：请求 SSH 服务器监听 bindAddress:port（总是 want-reply）。 */
+export function buildTCPIPForwardRequestPayload(bindAddress: string, port: number): Uint8Array {
+  if (!ADDRESS_FIELD_PATTERN.test(bindAddress)) throw new Error('Invalid SSH forwarding bind address');
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid SSH forwarding bind port');
+  const addressField = encodeString(bindAddress);
+  const payload = new Uint8Array(1 + TCPIP_FORWARD_FIELD.length + 1 + addressField.length + 4);
+  let offset = 0;
+  payload[offset++] = SSH_MSG_GLOBAL_REQUEST;
+  payload.set(TCPIP_FORWARD_FIELD, offset);
+  offset += TCPIP_FORWARD_FIELD.length;
+  payload[offset++] = 1;
+  payload.set(addressField, offset);
+  offset += addressField.length;
+  writeUint32(payload, offset, port);
+  return payload;
+}
+
+/** RFC 4254 section 7.1：取消此前 tcpip-forward 绑定的监听端口（总是 want-reply）。 */
+export function buildCancelTCPIPForwardRequestPayload(bindAddress: string, port: number): Uint8Array {
+  if (!ADDRESS_FIELD_PATTERN.test(bindAddress)) throw new Error('Invalid SSH forwarding bind address');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid SSH forwarding bind port');
+  const addressField = encodeString(bindAddress);
+  const payload = new Uint8Array(1 + CANCEL_TCPIP_FORWARD_FIELD.length + 1 + addressField.length + 4);
+  let offset = 0;
+  payload[offset++] = SSH_MSG_GLOBAL_REQUEST;
+  payload.set(CANCEL_TCPIP_FORWARD_FIELD, offset);
+  offset += CANCEL_TCPIP_FORWARD_FIELD.length;
+  payload[offset++] = 1;
+  payload.set(addressField, offset);
+  offset += addressField.length;
+  writeUint32(payload, offset, port);
+  return payload;
+}
+
+/** 解析 RFC 4254 通用 OPEN 报文头部（通道类型名 + 服务端发送通道号）。 */
+export function parseChannelOpenHeader(payload: Uint8Array): { name: string; senderChannelID: number } {
+  if (payload.length < 9) throw new Error('Malformed channel open message');
+  if (payload[0] !== SSH_MSG_CHANNEL_OPEN) throw new Error('Unexpected channel open message type');
+  const name = readChannelOpenTextField(payload, 1).value;
+  const senderChannelID = readUint32(payload, 5 + name.length);
+  if (senderChannelID < 1 || senderChannelID > 0x7fffffff) throw new Error('Invalid channel sender id');
+  return { name, senderChannelID };
+}
+
+export interface ForwardedTCPIPOpenInfo {
+  senderChannelID: number;
+  initialWindow: number;
+  maxPacketSize: number;
+  connectedAddress: string;
+  connectedPort: number;
+  originatorAddress: string;
+  originatorPort: number;
+}
+
+/** 解析 SSH 服务器为反向转发打开的 forwarded-tcpip 通道（RFC 4254 section 7.2）。 */
+export function parseForwardedTCPIPOpenPayload(payload: Uint8Array): ForwardedTCPIPOpenInfo {
+  const header = parseChannelOpenHeader(payload);
+  if (header.name !== 'forwarded-tcpip') throw new Error('Unsupported SSH channel open type');
+  let offset = 5 + header.name.length;
+  offset += 4;
+  const initialWindow = readUint32(payload, offset);
+  offset += 4;
+  const maxPacketSize = readUint32(payload, offset);
+  offset += 4;
+  if (initialWindow === 0) throw new Error('Channel initial window size must be positive');
+  if (maxPacketSize === 0) throw new Error('Channel maximum packet size must be positive');
+  const connected = readChannelOpenTextField(payload, offset);
+  offset = connected.next;
+  const connectedPort = readUint32(payload, offset);
+  offset += 4;
+  const originator = readChannelOpenTextField(payload, offset);
+  offset = originator.next;
+  const originatorPort = readUint32(payload, offset);
+  offset += 4;
+  if (offset !== payload.length) throw new Error('Malformed forwarded-tcpip channel open');
+  if (connectedPort < 1 || connectedPort > 65535) throw new Error('Invalid forwarded-tcpip connected port');
+  if (originatorPort > 65535) throw new Error('Invalid forwarded-tcpip originator port');
+  return {
+    senderChannelID: header.senderChannelID,
+    initialWindow,
+    maxPacketSize,
+    connectedAddress: connected.value,
+    connectedPort,
+    originatorAddress: originator.value,
+    originatorPort,
+  };
+}
+
+function readChannelOpenTextField(payload: Uint8Array, offset: number): { value: string; next: number } {
+  if (offset + 4 > payload.length) throw new Error('Malformed channel open message');
+  const length = readUint32(payload, offset);
+  if (length > payload.length - offset - 4) throw new Error('Malformed channel open message');
+  let value: string;
+  try { value = UTF8_DECODER.decode(payload.subarray(offset + 4, offset + 4 + length)); }
+  catch { throw new Error('Malformed channel open text field'); }
+  if (!ADDRESS_FIELD_PATTERN.test(value)) throw new Error('Invalid channel open text field');
+  return { value, next: offset + 4 + length };
+}
+
+/** 通道打开确认：recipient 是服务端发送通道号，sender 是本端新分配的通道号。 */
+export function buildChannelOpenConfirmationPayload(
+  recipientChannelID: number,
+  senderChannelID: number,
+  initialWindowSize: number,
+  maxPacketSize: number,
+): Uint8Array {
+  const payload = new Uint8Array(17);
+  payload[0] = SSH_MSG_CHANNEL_OPEN_CONFIRMATION;
+  writeUint32(payload, 1, recipientChannelID);
+  writeUint32(payload, 5, senderChannelID);
+  writeUint32(payload, 9, initialWindowSize);
+  writeUint32(payload, 13, maxPacketSize);
+  return payload;
+}
+
+/** 通道打开失败回复（RFC 4254 section 7.1 reason codes）。 */
+export function buildChannelOpenFailurePayload(recipientChannelID: number, reasonCode: number, description: string): Uint8Array {
+  if (!Number.isInteger(reasonCode) || reasonCode < 1 || reasonCode > 4) throw new Error('Invalid channel open failure reason');
+  const descriptionField = encodeString(description);
+  const languageField = encodeString('');
+  const payload = new Uint8Array(1 + 4 + 4 + descriptionField.length + languageField.length);
+  payload[0] = SSH_MSG_CHANNEL_OPEN_FAILURE;
+  writeUint32(payload, 1, recipientChannelID);
+  writeUint32(payload, 5, reasonCode);
+  payload.set(descriptionField, 9);
+  payload.set(languageField, 9 + descriptionField.length);
   return payload;
 }

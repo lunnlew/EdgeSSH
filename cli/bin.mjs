@@ -35,8 +35,9 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh runbook --command '<command>' --hosts h1,h2
                                              Run one command across hosts in parallel
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
-  edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080]  Local loopback TCP/SOCKS5 forwarding (Ctrl+C exits)
-  edgessh forward save <name> <host> --local ... [--socks ...]  Save a named forwarding profile locally
+  edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080] [--remote 8080:127.0.0.1:80]
+                                              Local TCP/SOCKS5 loopback forwarding and remote (-R) reverse tunnel (Ctrl+C exits)
+  edgessh forward save <name> <host> --local ... [--socks ...] [--remote ...]  Save a named forwarding profile locally
   edgessh forward list                       List saved forwarding profiles
   edgessh forward run <name>                 Run a saved forwarding profile
   edgessh forward check <name>               Check saved profile host resolution and local port availability
@@ -89,6 +90,10 @@ Options:
   --bind <address>         forward: loopback listener address 127.0.0.1|::1|localhost (default 127.0.0.1)
   --local <port:host:port> forward: local TCP listener to remote target (repeatable; IPv6 host in brackets; port 0 = ephemeral)
   --socks <port>           forward: loopback SOCKS5 listener (CONNECT only; repeatable; port 0 = ephemeral)
+  --remote <[bind:]port:host:port>
+                           forward: remote listener on the SSH server bridged to a loopback/intranet local
+                           target, like ssh -R (repeatable; target IPv6 in brackets; bind address in
+                           brackets, default 127.0.0.1; remote port 0 = server-assigned)
 
 No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 git-ssh is meant for GIT_SSH_COMMAND or core.sshCommand with GIT_SSH_VARIANT=simple (or git config ssh.variant simple):
@@ -96,12 +101,16 @@ git-ssh is meant for GIT_SSH_COMMAND or core.sshCommand with GIT_SSH_VARIANT=sim
 Git's remote host/user/port are ignored; only git-upload-pack and git-receive-pack run over raw binary exec.
 Its default exec limit is 64 MiB input and 64 MiB combined stdout+stderr output, with a 600 second timeout; no automatic retry or Git LFS authentication.
 forward listens only on loopback (never exposes a LAN port), reuses one SSH forward session for up to 24 concurrent
-local connections with 256 KiB per-direction flow-control windows, and exits with Ctrl+C or --timeout (max 600s).
-It supports TCP local forwards and SOCKS5 CONNECT only; UDP, binding remote ports (-R) and background operation are not supported.
+connections with 256 KiB per-direction flow-control windows, and exits with Ctrl+C or --timeout (max 600s).
+It supports TCP local forwards, SOCKS5 CONNECT, and remote (-R) reverse tunnels; UDP and background operation are
+not supported. --remote BIND:PORT:HOST:PORT asks the SSH server to listen (tcpip-forward, server-side
+AllowTcpForwarding/GatewayPorts/PermitListen apply) and bridges incoming forwarded-tcpip channels to the local
+loopback/intranet target; a rejected bind fails the run, and the target must be loopback or an intranet address.
 Named profiles are stored in the local CLI config (forwards map, no secrets); forward run reconnects using the saved
 host selector and fails with [auth]/[remote] if the session token or saved host is no longer valid, and with [usage]
 if a saved local port is already in use (listeners are bound only after the SSH session is ready).
-forward check verifies saved host resolution and whether each local port can be bound, prints a JSON report on stdout,
+forward check verifies saved host resolution, whether each local port can be bound, and validates --remote
+listeners (no SSH session is opened), prints a JSON report on stdout,
 and exits 0 when healthy or 4 when a check fails (auth errors still exit 3).
 forward export pulls the encrypted cloud rules into a versioned interchange file; forward import validates that file and
 creates the rules in the cloud (per-rule results on stdout, exit 4 when any rule fails). The interchange format is
@@ -174,6 +183,7 @@ try {
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
       bind: { type: 'string' }, local: { type: 'string', multiple: true }, socks: { type: 'string', multiple: true },
+      remote: { type: 'string', multiple: true },
       'passphrase-file': { type: 'string' }, host: { type: 'string' },
       'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
       'on-conflict': { type: 'string' },
@@ -217,11 +227,11 @@ try {
     const forwardImport = forwardCommand && forwardSub === 'import';
     if ((legacyForward || forwardRun) && options.json) throw usageError('--json is not valid with forward (it writes local addresses to stderr)');
     if (forwardCommand && options.force) throw usageError('--force is not valid with forward');
-    if (!forwardCommand && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined)) {
-      throw usageError('--bind, --local and --socks are only valid with forward');
+    if (!forwardCommand && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined || options.remote !== undefined)) {
+      throw usageError('--bind, --local, --socks and --remote are only valid with forward');
     }
-    if (forwardCommand && !(legacyForward || forwardSave) && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined)) {
-      throw usageError('--bind, --local and --socks are only valid with forward or forward save');
+    if (forwardCommand && !(legacyForward || forwardSave) && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined || options.remote !== undefined)) {
+      throw usageError('--bind, --local, --socks and --remote are only valid with forward or forward save');
     }
     if (options.name !== undefined && command !== 'login') throw usageError('--name is only valid with login');
     if (options.name !== undefined && options.token !== undefined) throw usageError('--name cannot be used with --token');

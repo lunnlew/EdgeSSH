@@ -74,6 +74,52 @@ test('forward profile helpers validate names, listeners and saved profiles', () 
   assert.throws(() => parseSavedForwardProfile('web', undefined), /Forward profile not found: web/);
   assert.throws(() => parseSavedForwardProfile('web', { host: '', listeners: [] }), /Invalid stored host/);
   assert.throws(() => parseSavedForwardProfile('web', { host: 'prod', listeners: [] }), /Invalid stored forward profile web/);
+
+  const reverse = normalizeForwardConfig({
+    bind: '127.0.0.1',
+    listeners: [
+      { kind: 'remote', remoteBind: '0.0.0.0', remotePort: 8080, host: '127.0.0.1', port: 80 },
+      { kind: 'remote', remotePort: 0, host: '10.0.0.5', port: 5432 },
+    ],
+  });
+  assert.deepEqual(reverse.listeners, [
+    { kind: 'remote', remoteBind: '0.0.0.0', remotePort: 8080, host: '127.0.0.1', port: 80 },
+    { kind: 'remote', remoteBind: '127.0.0.1', remotePort: 0, host: '10.0.0.5', port: 5432 },
+  ]);
+  const reverseProfile = parseSavedForwardProfile('reverse', {
+    host: 'prod', listeners: [{ kind: 'remote', remoteBind: '127.0.0.1', remotePort: 8080, host: '192.168.1.10', port: 8081 }],
+  });
+  assert.deepEqual(reverseProfile.listeners, [{ kind: 'remote', remoteBind: '127.0.0.1', remotePort: 8080, host: '192.168.1.10', port: 8081 }]);
+  assert.throws(() => parseSavedForwardProfile('reverse', {
+    host: 'prod', listeners: [{ kind: 'remote', remoteBind: '127.0.0.1', remotePort: 8080, host: 'example.com', port: 80 }],
+  }), /loopback or intranet/);
+  assert.throws(() => parseSavedForwardProfile('reverse', {
+    host: 'prod', listeners: [{ kind: 'remote', remoteBind: '10.0.0.1', remotePort: 8080, host: '127.0.0.1', port: 80 }],
+  }), /bind address/);
+  assert.throws(() => normalizeForwardConfig({
+    listeners: [
+      { kind: 'remote', remotePort: 8080, host: '127.0.0.1', port: 80 },
+      { kind: 'remote', remotePort: 8080, host: '127.0.0.1', port: 81 },
+    ],
+  }), /Duplicate remote port/);
+});
+
+test('checkForwardPorts validates remote listeners without binding local ports', async () => {
+  const checks = await checkForwardPorts({
+    bind: '127.0.0.1',
+    listeners: [
+      { kind: 'remote', remoteBind: '127.0.0.1', remotePort: 8080, host: '127.0.0.1', port: 80 },
+      { kind: 'tcp', localPort: 0, remoteHost: 'example.com', remotePort: 443 },
+    ],
+  });
+  assert.equal(checks.length, 2);
+  assert.equal(checks[0].name, 'remote');
+  assert.equal(checks[0].ok, true);
+  assert.equal(checks[0].remotePort, 8080);
+  assert.equal(checks[0].address, '127.0.0.1:8080');
+  assert.match(checks[0].detail, /validated target 127\.0\.0\.1:80/);
+  assert.equal(checks[1].name, 'port');
+  assert.equal(checks[1].ok, true);
 });
 
 test('checkForwardPorts detects occupied ports and accepts ephemeral ports', async (t) => {
@@ -134,7 +180,7 @@ test('forward save/list/remove manage local profiles without network or login', 
 
   for (const [args, pattern] of [
     [['forward', 'save', 'bad/name', 'prod', '--socks', '1080'], /Forward profile name/],
-    [['forward', 'save', 'web', 'prod'], /at least one --local or --socks/],
+    [['forward', 'save', 'web', 'prod'], /at least one --local, --socks or --remote/],
     [['forward', 'save', 'web', 'bad host', '--socks', '1080'], /Host must be a non-empty host ID or name/],
     [['forward', 'remove', 'missing'], /Forward profile not found: missing/],
     [['forward', 'run', 'missing'], /Forward profile not found: missing/],

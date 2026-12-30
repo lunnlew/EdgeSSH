@@ -22,6 +22,7 @@ import { SystemProbeController } from './system-probe-controller';
 import { TerminalInputQueue } from './input-queue';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
 import { ForwardBridge } from './forward-bridge';
+import { SSH_OPEN_UNKNOWN_CHANNEL_TYPE } from '../types';
 import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch';
 import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
 import { logObservabilityEvent } from '../observability/log';
@@ -168,6 +169,11 @@ export class SSHSession {
       sendBinary: (frame) => {
         if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(frame as Uint8Array<ArrayBuffer>);
       },
+      sendEncrypted: (payload) => this.client.sendEncrypted(payload),
+      sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
+      sendGlobalRequest: (payload) => this.client.sendGlobalRequest(payload),
+      registerForward: (id, channel) => { this.forwards.set(id, channel); },
+      unregisterForward: (id) => { this.forwards.delete(id); },
     });
     this.channelDispatcher = new ChannelMessageDispatcher({
       forwards: this.forwards,
@@ -198,6 +204,7 @@ export class SSHSession {
       execResult: () => this.hooks?.execResult?.({ exitCode: this.execExitCode, signal: this.execSignal }),
       autoAckExecOutput: () => this.hooks?.autoAckExecOutput === true,
       adjustLocalWindow: (channel) => this.adjustLocalWindow(channel),
+      handleServerChannelOpen: (payload) => this.handleServerChannelOpen(payload),
     });
   }
 
@@ -532,6 +539,20 @@ export class SSHSession {
 
   private async handleChannel(type: number, payload: Uint8Array): Promise<void> {
     await this.channelDispatcher.handle(type, payload);
+  }
+
+  /**
+   * SSH 服务器主动打开的通道。仅 forward 模式且已就绪时交给 ForwardBridge 处理
+   * forwarded-tcpip（反向转发连入）；其余会话一律按未知通道类型拒绝，报文格式错误则与
+   * 其他通道消息一致地使会话失败。
+   */
+  private async handleServerChannelOpen(payload: Uint8Array): Promise<void> {
+    if (this.config.mode === 'forward' && this.state === 'ready') {
+      await this.forwardBridge.handleForwardedOpen(payload);
+      return;
+    }
+    const { name, senderChannelID } = this.forwardBridge.parseServerChannelOpen(payload);
+    await this.forwardBridge.rejectServerOpen(senderChannelID, SSH_OPEN_UNKNOWN_CHANNEL_TYPE, `SSH channel type "${name}" is not supported by this session`);
   }
 
   private sendExecOutput(output: Uint8Array, stderr: boolean): void {
