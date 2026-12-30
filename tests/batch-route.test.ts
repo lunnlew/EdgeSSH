@@ -75,6 +75,7 @@ function fixture() {
     let params: any[] = [];
     const query = sqlite.prepare(sql);
     const statement: any = {
+      sql,
       bind(...values: any[]) { params = values; return statement; },
       async first() { return query.get(...params) ?? null; },
       async all() { return { results: query.all(...params) }; },
@@ -581,6 +582,236 @@ test('DO /batch-exec 入口：校验归属与请求体，用注入执行器并�
   const otherState = { getWebSockets: () => [], storage: { get: async () => 'someone-else' } };
   const otherObject = new SSHSessionDO(otherState, {}, { batchRunner: runner });
   assert.equal((await otherObject.fetch(doRequest(body, 'owner'))).status, 403);
+});
+
+test('批量执行历史（C2）：任务摘要与每主机行落库，分页列表与详情可回溯', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  await f.insertHost(hostB, hostPayloads[hostB]!);
+  const token = await f.createToken({ actions: ['exec', 'read'], name: 'History Bot' });
+  const first = await f.workerCall('POST', '/api/batch/exec', {
+    token,
+    body: { hosts: ['prod-web', 'prod-db'], command: 'echo {{params.msg}}', params: { msg: 'hi' }, maxOutputBytes: 4096 },
+  });
+  assert.equal(first.status, 200);
+  const firstBody = await first.json() as any;
+  const commandJobId = firstBody.jobId as string;
+
+  const runbookId = await f.insertSnippet('巡检', { command: 'uptime' });
+  const second = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: ['prod-web'], runbookId, params: {} },
+  });
+  assert.equal(second.status, 200);
+  const runbookJobId = ((await second.json()) as any).jobId as string;
+
+  // 任务摘要行：来源与命令/Runbook 名、汇总计数。
+  const jobs = f.sqlite.prepare(
+    'SELECT id, account_id, source, command_name, host_count, ok_count, failed_count, skipped_count, timed_out, created_at, expires_at FROM batch_jobs ORDER BY rowid',
+  ).all() as any[];
+  assert.equal(jobs.length, 2);
+  assert.deepEqual([jobs[0].id, jobs[0].account_id, jobs[0].source, jobs[0].command_name], [commandJobId, 'owner', 'command', 'echo {{params.msg}}']);
+  assert.deepEqual([jobs[0].host_count, jobs[0].ok_count, jobs[0].failed_count, jobs[0].skipped_count, jobs[0].timed_out], [2, 2, 0, 0, 0]);
+  assert.ok(jobs[0].expires_at > jobs[0].created_at);
+  assert.deepEqual([jobs[1].source, jobs[1].command_name, jobs[1].host_count], ['runbookId', '巡检', 1]);
+  // 保留期默认 30 天。
+  assert.equal(Math.round((jobs[0].expires_at - jobs[0].created_at) / 86_400_000), 30);
+
+  // 每主机行：状态、退出码、耗时、输出摘要与跳过/超时。
+  const hostRows = f.sqlite.prepare(
+    'SELECT job_id, host_id, host_name, ok, exit_code, duration_ms, stdout, stderr, truncated, skipped, timed_out FROM batch_job_hosts ORDER BY rowid',
+  ).all() as any[];
+  assert.equal(hostRows.length, 3);
+  assert.deepEqual(hostRows.map((row: any) => [row.job_id, row.host_id, row.host_name, row.ok, row.exit_code]), [
+    [commandJobId, hostA, 'prod-web', 1, 0],
+    [commandJobId, hostB, 'prod-db', 1, 0],
+    [runbookJobId, hostA, 'prod-web', 1, 0],
+  ]);
+  assert.equal(hostRows[0].stdout, 'prod-web:echo hi');
+  assert.equal(hostRows[0].stderr, '');
+  assert.equal(hostRows[0].truncated, 0);
+  assert.equal(hostRows[0].skipped, null);
+  assert.equal(hostRows[0].timed_out, 0);
+  // 历史与审计一样使用单次 D1 batch 聚合写入：1 条任务行 + 主机行数（每次执行一批）。
+  const historyBatches = (f.batchCalls as any[][])
+    .filter((batch) => typeof batch[0]?.sql === 'string' && batch[0].sql.includes('INSERT INTO batch_jobs'));
+  assert.equal(historyBatches.length, 2);
+  assert.deepEqual(historyBatches.map((batch) => batch.length), [3, 2]);
+  assert.ok(historyBatches[0].every((statement) => statement.sql.includes('INSERT INTO batch_job')));
+
+  // 分页列表：limit/offset/total/hasMore 与默认保留期。
+  const list = await f.workerCall('GET', '/api/batch/history?limit=1&offset=0', { token });
+  assert.equal(list.status, 200);
+  assert.equal(list.headers.get('Cache-Control'), 'no-store');
+  const listBody = await list.json() as any;
+  assert.equal(listBody.total, 2);
+  assert.equal(listBody.retentionDays, 30);
+  assert.equal(listBody.jobs.length, 1);
+  assert.equal(listBody.jobs[0].jobId, runbookJobId);
+  assert.equal(listBody.jobs[0].commandName, '巡检');
+  assert.equal(listBody.jobs[0].hostCount, 1);
+  assert.equal(listBody.hasMore, true);
+  assert.equal(listBody.nextOffset, 1);
+  const nextPage = await f.workerCall('GET', '/api/batch/history?limit=1&offset=1', { token });
+  const nextPageBody = await nextPage.json() as any;
+  assert.equal(nextPageBody.jobs.length, 1);
+  assert.equal(nextPageBody.jobs[0].jobId, commandJobId);
+  assert.equal(nextPageBody.hasMore, false);
+  assert.equal(nextPageBody.nextOffset, null);
+  const emptyPage = await f.workerCall('GET', '/api/batch/history?limit=1&offset=2', { token });
+  assert.deepEqual(await (emptyPage.json() as any), {
+    jobs: [], total: 2, limit: 1, offset: 2, hasMore: false, nextOffset: null, retentionDays: 30,
+  });
+
+  // 单任务详情：每主机输出摘要与时间可回溯。
+  const detail = await f.workerCall('GET', `/api/batch/history/${commandJobId}`, { token });
+  assert.equal(detail.status, 200);
+  assert.equal(detail.headers.get('Cache-Control'), 'no-store');
+  const detailBody = await detail.json() as any;
+  assert.equal(detailBody.job.jobId, commandJobId);
+  assert.equal(detailBody.job.source, 'command');
+  assert.equal(detailBody.hosts.length, 2);
+  assert.equal(detailBody.hosts[0].stdout, 'prod-web:echo hi');
+  assert.equal(detailBody.hosts[0].skipped.length, 0);
+  assert.equal(detailBody.hosts[0].truncated, false);
+  assert.equal(detailBody.hosts[0].timedOut, false);
+
+  // 未知 / 畸形任务 404；方法与未知路径分类正确。
+  const missing = await f.workerCall('GET', '/api/batch/history/99999999-9999-4999-8999-999999999999', { token });
+  assert.equal(missing.status, 404);
+  const malformed = await f.workerCall('GET', '/api/batch/history/not-a-uuid', { token });
+  assert.equal(malformed.status, 404);
+  assert.equal((await f.workerCall('POST', '/api/batch/history', { token, body: {} })).status, 405);
+  assert.equal((await f.workerCall('GET', '/api/batch/unknown', { token })).status, 404);
+  const badLimit = await f.workerCall('GET', '/api/batch/history?limit=0', { token });
+  assert.equal(badLimit.status, 400);
+  const badOffset = await f.workerCall('GET', '/api/batch/history?offset=-1', { token });
+  assert.equal(badOffset.status, 400);
+});
+
+test('批量执行历史权限：read 动作校验、主机范围过滤与 403、跨账号 404', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  await f.insertHost(hostB, hostPayloads[hostB]!);
+  const execOnly = await f.createToken({ actions: ['exec'], name: 'Exec Only' });
+  const exec1 = await f.workerCall('POST', '/api/batch/exec', {
+    token: execOnly, body: { hosts: [hostA], command: 'uptime' },
+  });
+  assert.equal(exec1.status, 200);
+  const scopedJobId = ((await exec1.json()) as any).jobId as string;
+  // 无 read 动作的令牌可执行，但不能读取历史。
+  const denied = await f.workerCall('GET', '/api/batch/history', { token: execOnly });
+  assert.equal(denied.status, 403);
+  assert.match((await denied.json() as any).error, /权限/);
+  assert.equal((await f.workerCall('GET', `/api/batch/history/${scopedJobId}`, { token: execOnly })).status, 403);
+
+  // 管理员会话（无 CLI 令牌）执行包含 hostA + hostB 的任务。
+  const adminRequest = (body: unknown) => new Request(`${origin}/api/batch/exec`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body),
+  });
+  const adminExec = await batchRoute(adminRequest({ hosts: [hostA, hostB], command: 'uname -a' }), f.env, 'owner', '/api/batch/exec');
+  assert.equal(adminExec.status, 200);
+  const mixedJobId = ((await adminExec.json()) as any).jobId as string;
+
+  // read 令牌范围 hostA：包含 hostB 的任务不出现在列表中，详情 403。
+  const reader = await f.createToken({ actions: ['read'], hostIds: [hostA], name: 'Scoped Reader' });
+  const list = await f.workerCall('GET', '/api/batch/history', { token: reader });
+  assert.equal(list.status, 200);
+  const listBody = await list.json() as any;
+  assert.equal(listBody.total, 1);
+  assert.deepEqual(listBody.jobs.map((job: any) => job.jobId), [scopedJobId]);
+  const forbidden = await f.workerCall('GET', `/api/batch/history/${mixedJobId}`, { token: reader });
+  assert.equal(forbidden.status, 403);
+  assert.match((await forbidden.json() as any).error, /无权/);
+
+  // 未限定范围（hostIds: null）的 read 令牌可见全部任务。
+  const globalReader = await f.createToken({ actions: ['read'], hostIds: null, name: 'Global Reader' });
+  assert.equal(((await (await f.workerCall('GET', '/api/batch/history', { token: globalReader })).json()) as any).total, 2);
+
+  // 跨账号：列表为空，详情 404。
+  const otherDetail = await batchRoute(
+    new Request(`${origin}/api/batch/history/${scopedJobId}`, { headers: { Origin: origin } }),
+    f.env, 'someone-else', `/api/batch/history/${scopedJobId}`,
+  ).catch((error: unknown) => apiFailure(error));
+  assert.equal(otherDetail.status, 404);
+  const otherList = await batchRoute(
+    new Request(`${origin}/api/batch/history`, { headers: { Origin: origin } }),
+    f.env, 'someone-else', '/api/batch/history',
+  ).catch((error: unknown) => apiFailure(error));
+  assert.equal(otherList.status, 200);
+  assert.equal(((await otherList.json()) as any).total, 0);
+});
+
+test('批量执行历史保留期：可配置天数（非法值回退 30），过期任务读取时有界清理', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const adminExec = (env: Env, body: unknown) => batchRoute(new Request(`${origin}/api/batch/exec`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body),
+  }), env, 'owner', '/api/batch/exec');
+
+  const week = await adminExec({ ...f.env, BATCH_HISTORY_RETENTION_DAYS: '7' } as Env, { hosts: [hostA], command: 'uptime' });
+  assert.equal(week.status, 200);
+  const weekJobId = ((await week.json()) as any).jobId as string;
+  const sevenDays = f.sqlite.prepare('SELECT expires_at - created_at AS ttl FROM batch_jobs ORDER BY rowid').get() as any;
+  assert.equal(Math.round(sevenDays.ttl / 86_400_000), 7);
+
+  // 非法配置回退默认 30 天。
+  const fallback = await adminExec({ ...f.env, BATCH_HISTORY_RETENTION_DAYS: '9999' } as Env, { hosts: [hostA], command: 'uptime' });
+  assert.equal(fallback.status, 200);
+  const fallbackDays = f.sqlite.prepare('SELECT expires_at - created_at AS ttl FROM batch_jobs ORDER BY rowid DESC').get() as any;
+  assert.equal(Math.round(fallbackDays.ttl / 86_400_000), 30);
+
+  // 过期任务：列表读取触发有界清理，任务与主机行一并删除，详情 404。
+  f.sqlite.prepare('UPDATE batch_jobs SET expires_at = ?').run(Date.now() - 1000);
+  const reader = await f.createToken({ actions: ['read'], name: 'Reader' });
+  const list = await f.workerCall('GET', '/api/batch/history', { token: reader });
+  const listBody = await list.json() as any;
+  assert.equal(listBody.total, 0);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS c FROM batch_jobs').get() as any).c, 0);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS c FROM batch_job_hosts').get() as any).c, 0);
+  const expiredDetail = await f.workerCall('GET', `/api/batch/history/${weekJobId}`, { token: reader });
+  assert.equal(expiredDetail.status, 404);
+});
+
+test('历史输出摘要：按存储上限截断并标记 truncated，DO 失败路径不落历史', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const stdout = 'x'.repeat(40 * 1024);
+  const stderr = 'e'.repeat(33 * 1024);
+  f.setDoHandler((body) => Response.json({
+    results: body.hosts.map((host: any) => ({
+      hostId: host.hostId, name: host.name, ok: true, exitCode: 0,
+      stdout, stderr, durationMs: 5, steps: [], skipped: host.skipped,
+    })),
+    timedOut: false, durationMs: 5,
+  }));
+  const token = await f.createToken({ actions: ['exec'], name: 'Truncate Bot' });
+  const response = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: [hostA], command: 'cat /var/log/big', maxOutputBytes: 262_144 },
+  });
+  assert.equal(response.status, 200);
+  const row = f.sqlite.prepare('SELECT stdout, stderr, truncated FROM batch_job_hosts').get() as any;
+  assert.equal(row.truncated, 1);
+  assert.ok(row.stdout.length < 40 * 1024);
+  assert.ok(row.stdout.endsWith('…[输出已截断]'));
+  assert.ok(row.stderr.endsWith('…[输出已截断]'));
+  // 详情返回截断后的摘要与标记。
+  const jobId = (f.sqlite.prepare('SELECT id FROM batch_jobs').get() as any).id;
+  const reader = await f.createToken({ actions: ['read'], name: 'Reader' });
+  const detail = await f.workerCall('GET', `/api/batch/history/${jobId}`, { token: reader });
+  const detailBody = await detail.json() as any;
+  assert.equal(detailBody.hosts[0].truncated, true);
+  assert.ok(detailBody.hosts[0].stdout.endsWith('…[输出已截断]'));
+  assert.equal(detailBody.hosts[0].stderr.endsWith('…[输出已截断]'), true);
+
+  // DO 失败：已有历史 1 条，失败路径不新增。
+  f.setDoHandler(() => Response.json({ error: 'do down' }, { status: 503 }));
+  const failed = await f.workerCall('POST', '/api/batch/exec', { token, body: { hosts: [hostA], command: 'uptime' } });
+  assert.equal(failed.status, 502);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS c FROM batch_jobs').get() as any).c, 1);
+  // 危险命令拒绝路径同样不落历史。
+  const blocked = await f.workerCall('POST', '/api/batch/exec', { token, body: { hosts: [hostA], command: 'rm -rf /tmp/x' } });
+  assert.equal(blocked.status, 403);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS c FROM batch_jobs').get() as any).c, 1);
 });
 
 test('主机连接配置与标签/runbook 校验辅助', () => {

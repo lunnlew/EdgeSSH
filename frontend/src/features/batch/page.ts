@@ -8,11 +8,12 @@ import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { Snippet } from '../../../../src/accounts/snippet-data';
 import { detectDangerousCommand } from '../../../../src/accounts/dangerous-command';
 import {
-  BATCH_LIMITS, batchAlerts, batchCsv, batchJson, buildBatchPayload,
+  BATCH_LIMITS, batchAlerts, batchCsv, batchJson, buildBatchHistoryQuery, buildBatchPayload,
   extractInlineParams, formatDuration, parseRunbookParams, summarize,
-  type BatchExecApiResponse, type BatchExecPayload, type BatchParamView,
+  type BatchExecApiResponse, type BatchExecPayload, type BatchHistoryDetailResponse,
+  type BatchHistoryListResponse, type BatchJobHistoryEntry, type BatchParamView,
 } from './model';
-import { batchPageTemplate, renderHostResult } from './view';
+import { batchPageTemplate, renderHistoryDetail, renderHistoryJobItem, renderHostResult } from './view';
 
 type StatusKind = 'info' | 'ok' | 'error';
 
@@ -30,6 +31,14 @@ export class BatchConsolePage {
   private pendingDangerousPayload: BatchExecPayload | null = null;
   private otpEnabled: boolean | null = null;
   private loadToken = 0;
+  // 批量执行历史（C2）：分页状态与展开中的任务。
+  private historyTotal = 0;
+  private historyNextOffset: number | null = null;
+  private historyLoading = false;
+  private historyLoaded = false;
+  private historyDirty = true;
+  private historyLoadToken = 0;
+  private readonly expandedJobs = new Set<string>();
 
   constructor() {
     this.root.id = 'batch-page';
@@ -82,6 +91,29 @@ export class BatchConsolePage {
       event.preventDefault();
       void this.confirmDangerous();
     });
+    this.get('#batch-tab-exec').addEventListener('click', () => this.showTab('exec'));
+    this.get('#batch-tab-history').addEventListener('click', () => this.showTab('history'));
+    this.get('#batch-history-refresh').addEventListener('click', () => { void this.loadHistory(true); });
+    this.get('#batch-history-more').addEventListener('click', () => { void this.loadHistory(false); });
+    this.get('#batch-history-list').addEventListener('click', (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-history-job]');
+      if (button) void this.toggleHistoryJob(button);
+    });
+  }
+
+  /** 执行 / 历史两个视图切换：历史仅在进入时按需加载（historyDirty 后强制刷新第一页）。 */
+  private showTab(tab: 'exec' | 'history'): void {
+    const isHistory = tab === 'history';
+    this.get('#batch-tab-exec').classList.toggle('is-active', !isHistory);
+    this.get('#batch-tab-history').classList.toggle('is-active', isHistory);
+    const execTab = this.get<HTMLButtonElement>('#batch-tab-exec');
+    const historyTab = this.get<HTMLButtonElement>('#batch-tab-history');
+    execTab.setAttribute('aria-selected', String(!isHistory));
+    historyTab.setAttribute('aria-selected', String(isHistory));
+    this.get('#batch-exec-view').hidden = isHistory;
+    this.get('#batch-history-view').hidden = !isHistory;
+    if (isHistory && (this.historyDirty || !this.historyLoaded)) void this.loadHistory(true);
+    this.get<HTMLElement>('h1').focus({ preventScroll: true });
   }
 
   show(): void {
@@ -106,6 +138,15 @@ export class BatchConsolePage {
     this.pendingDangerousPayload = null;
     this.otpEnabled = null;
     this.runbooks.clear();
+    this.historyTotal = 0;
+    this.historyNextOffset = null;
+    this.historyLoaded = false;
+    this.historyDirty = true;
+    this.historyLoadToken++;
+    this.expandedJobs.clear();
+    this.get('#batch-history-list').replaceChildren();
+    this.get<HTMLButtonElement>('#batch-history-more').hidden = true;
+    this.get('#batch-history-status').hidden = true;
     this.get('#batch-results').hidden = true;
     this.get('#batch-result-list').replaceChildren();
     this.closeDangerDialog();
@@ -435,6 +476,8 @@ export class BatchConsolePage {
       `批量执行完成：成功 ${summary.ok} / ${summary.total}${summary.failed ? `，失败 ${summary.failed}` : ''}${summary.timedOut ? '，批次已超时' : ''}。`,
       summary.failed > 0 || summary.timedOut ? 'error' : 'ok',
     );
+    // 本次执行已落历史库：切到历史标签时强制刷新第一页。
+    this.historyDirty = true;
     void this.loadAudit(response.jobId, response.results.map((result) => result.hostId));
   }
 
@@ -466,6 +509,96 @@ export class BatchConsolePage {
     } catch (error) {
       this.get('#batch-audit-summary').textContent = '审计记录（暂不可用）';
       list.append(document.createTextNode(error instanceof Error ? error.message : '无法读取审计记录。'));
+    }
+  }
+
+  private setHistoryStatus(message: string, kind: StatusKind = 'info'): void {
+    const node = this.get('#batch-history-status');
+    node.textContent = message;
+    node.dataset.kind = kind;
+    node.hidden = !message;
+  }
+
+  /** 拉取批量执行历史（C2）：reset=true 从第一页开始，否则追加下一页。 */
+  private async loadHistory(reset: boolean): Promise<void> {
+    if (this.historyLoading) return;
+    const offset = reset ? 0 : this.historyNextOffset ?? -1;
+    if (!reset && offset < 0) return;
+    const token = ++this.historyLoadToken;
+    this.historyLoading = true;
+    this.get<HTMLButtonElement>('#batch-history-more').disabled = true;
+    if (reset) this.setHistoryStatus('历史加载中…', 'info');
+    try {
+      const page = await api<BatchHistoryListResponse>(buildBatchHistoryQuery(offset));
+      if (token !== this.historyLoadToken || this.get('#batch-history-view').hidden) return;
+      const list = this.get('#batch-history-list');
+      if (reset) {
+        this.expandedJobs.clear();
+        list.replaceChildren();
+      }
+      for (const job of page.jobs) list.append(renderHistoryJobItem(job).item);
+      this.historyTotal = page.total;
+      this.historyNextOffset = page.nextOffset;
+      this.historyLoaded = true;
+      this.historyDirty = false;
+      const summary = this.get('#batch-history-summary');
+      summary.textContent = page.jobs.length === 0 && page.total === 0
+        ? '保留期内暂无批量执行历史。'
+        : `共 ${page.total} 条任务 · 保留期 ${page.retentionDays} 天 · 每页 ${page.limit} 条。`;
+      const more = this.get<HTMLButtonElement>('#batch-history-more');
+      more.hidden = page.nextOffset === null;
+      more.disabled = false;
+      this.setHistoryStatus(page.jobs.length === 0 && page.total > 0 ? '当前页没有任务。' : '', 'info');
+    } catch (error) {
+      if (token !== this.historyLoadToken) return;
+      this.setHistoryStatus(`历史加载失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+    } finally {
+      if (token === this.historyLoadToken) {
+        this.historyLoading = false;
+        const more = this.get<HTMLButtonElement>('#batch-history-more');
+        more.disabled = false;
+      }
+    }
+  }
+
+  /** 展开/收起单个历史任务：每次展开重新拉取详情，收起即清空。 */
+  private async toggleHistoryJob(button: HTMLButtonElement): Promise<void> {
+    const jobId = button.dataset.historyJob!;
+    const item = button.closest<HTMLElement>('.batch-history-item')!;
+    const container = item.querySelector<HTMLElement>('.batch-history-detail')!;
+    if (this.expandedJobs.has(jobId)) {
+      this.expandedJobs.delete(jobId);
+      container.hidden = true;
+      container.replaceChildren();
+      button.textContent = '查看';
+      button.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    // 收起其它已展开任务，保持列表可读。
+    for (const openJobId of [...this.expandedJobs]) {
+      const openItem = this.get('#batch-history-list').querySelector<HTMLElement>(`.batch-history-item[data-job-id="${CSS.escape(openJobId)}"]`);
+      if (!openItem) continue;
+      openItem.querySelector<HTMLElement>('.batch-history-detail')!.hidden = true;
+      openItem.querySelector<HTMLElement>('.batch-history-detail')!.replaceChildren();
+      const openButton = openItem.querySelector<HTMLButtonElement>('button[data-history-job]');
+      if (openButton) {
+        openButton.textContent = '查看';
+        openButton.setAttribute('aria-expanded', 'false');
+      }
+      this.expandedJobs.delete(openJobId);
+    }
+    button.textContent = '收起';
+    button.setAttribute('aria-expanded', 'true');
+    this.expandedJobs.add(jobId);
+    container.hidden = false;
+    container.replaceChildren(document.createTextNode('结果加载中…'));
+    try {
+      const detail = await api<BatchHistoryDetailResponse>(`/api/batch/history/${encodeURIComponent(jobId)}`);
+      if (!this.expandedJobs.has(jobId)) return;
+      container.replaceChildren(renderHistoryDetail(detail));
+    } catch (error) {
+      if (!this.expandedJobs.has(jobId)) return;
+      container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : '结果加载失败，请重试。'));
     }
   }
 

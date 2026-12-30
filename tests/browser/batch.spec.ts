@@ -33,9 +33,17 @@ interface AuditEntry {
   id: string; action: string; targetType: string; targetId: string | null; createdAt: number; source: string;
 }
 
+interface BatchHistoryJobFixture {
+  jobId: string; source: string; commandName: string;
+  hostCount: number; okCount: number; failedCount: number; skippedCount: number;
+  timedOut: boolean; durationMs: number; createdAt: number; expiresAt: number;
+  results: Array<Record<string, any>>;
+}
+
 interface BatchFixture {
   calls: Array<{ body: Record<string, any>; stepUp: string | null }>;
   audit: AuditEntry[];
+  history: BatchHistoryJobFixture[];
   setOtpEnabled: (enabled: boolean) => void;
 }
 
@@ -44,6 +52,7 @@ async function batchFixture(page: Page, options: { otpEnabled?: boolean; outcome
   const outcome = options.outcome ?? 'mixed';
   const calls: Array<{ body: Record<string, any>; stepUp: string | null }> = [];
   const audit: AuditEntry[] = [];
+  const history: BatchHistoryJobFixture[] = [];
   let seq = 0;
   const addAudit = (action: string, targetType: string, targetId: string | null) => {
     audit.push({ id: `a-${++seq}`, action, targetType, targetId, createdAt: Date.now(), source: 'web' });
@@ -94,6 +103,22 @@ async function batchFixture(page: Page, options: { otpEnabled?: boolean; outcome
     const failed = results.filter((result) => !result.ok).length;
     addAudit('batch.exec', 'batch', jobId);
     for (const result of results) addAudit(result.ok ? 'batch.exec.host_ok' : 'batch.exec.host_failed', 'host', result.hostId);
+    history.push({
+      jobId,
+      source: typeof body.command === 'string' ? 'command' : 'runbookId',
+      commandName: typeof body.command === 'string'
+        ? body.command
+        : (runbooks.find((item) => item.id === body.runbookId)?.name ?? 'Runbook'),
+      hostCount: results.length,
+      okCount: results.length - failed,
+      failedCount: failed,
+      skippedCount: outcome === 'mixed' ? 1 : 0,
+      timedOut: outcome === 'mixed' && failed > 0,
+      durationMs: 3528,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 30 * 86_400_000,
+      results,
+    });
     return route.fulfill({
       json: {
         jobId, results, timedOut: outcome === 'mixed' && failed > 0, durationMs: 3528,
@@ -125,10 +150,42 @@ async function batchFixture(page: Page, options: { otpEnabled?: boolean; outcome
       const entries = audit.filter((entry) => actions.includes(entry.action));
       return route.fulfill({ json: { entries, limit: 200, total: entries.length, hasMore: false } });
     }
+    if (path === '/api/batch/history' && method === 'GET') {
+      const url = new URL(request.url());
+      const limit = Number(url.searchParams.get('limit') ?? '20');
+      const offset = Number(url.searchParams.get('offset') ?? '0');
+      const page = history.slice(offset, offset + limit);
+      const hasMore = offset + page.length < history.length;
+      return route.fulfill({
+        json: {
+          jobs: page.map(({ results: _results, ...job }) => job),
+          total: history.length, limit, offset,
+          hasMore, nextOffset: hasMore ? offset + page.length : null,
+          retentionDays: 30,
+        },
+      });
+    }
+    if (path.startsWith('/api/batch/history/') && method === 'GET') {
+      const jobId = decodeURIComponent(path.slice('/api/batch/history/'.length));
+      const entry = history.find((item) => item.jobId === jobId);
+      if (!entry) return route.fulfill({ status: 404, json: { error: '批量任务不存在。' } });
+      const { results, ...job } = entry;
+      return route.fulfill({
+        json: {
+          job,
+          hosts: results.map((result: Record<string, any>) => ({
+            hostId: result.hostId, name: result.name, ok: result.ok, exitCode: result.exitCode,
+            durationMs: result.durationMs, error: result.error ?? null, stdout: result.stdout,
+            stderr: result.stderr, truncated: result.steps?.[0]?.truncated ?? false,
+            skipped: result.skipped ?? [], timedOut: result.timedOut ?? false,
+          })),
+        },
+      });
+    }
     return route.fulfill({ json: {} });
   });
   await page.goto('/');
-  return { calls, audit, setOtpEnabled: (enabled: boolean) => { otpEnabled = enabled; } };
+  return { calls, audit, history, setOtpEnabled: (enabled: boolean) => { otpEnabled = enabled; } };
 }
 
 test('批量控制台按需加载，按主机展示输出/退出码/耗时/状态与告警，导出 CSV/JSON 并关联审计', { tag: ['@batch', '@critical'] }, async ({ page }, testInfo) => {
@@ -290,4 +347,48 @@ test('表单边界校验阻止非法并发、空主机与缺参执行', { tag: [
   await expect(page.locator('#batch-host-list .batch-host-option')).toHaveCount(1);
   await page.locator('#batch-select-all').click();
   await expect(page.locator('#batch-host-count')).toHaveText('2 / 20');
+});
+
+test('批量历史标签：执行后落历史，列表展开单任务复用结果卡片并可收起', { tag: ['@batch'] }, async ({ page }) => {
+  const fixture = await batchFixture(page, { outcome: 'success' });
+  await page.locator('#rail-batch').click();
+  await expect(page.locator('#batch-history-view')).toBeHidden();
+  await page.locator('#batch-host-list input[value="alpha"]').check();
+  await page.locator('#batch-host-list input[value="beta"]').check();
+  await page.locator('#batch-command').fill('uname -a');
+  await page.locator('#batch-run').click();
+  await expect(page.locator('#batch-summary')).toContainText('共 2 台 · 成功 2 · 失败 0');
+
+  // 历史标签按需加载：执行视图隐藏，任务摘要行包含命令名、状态与计数。
+  await page.locator('#batch-tab-history').click();
+  await expect(page.locator('#batch-history-view')).toBeVisible();
+  await expect(page.locator('#batch-exec-view')).toBeHidden();
+  const item = page.locator('.batch-history-item');
+  await expect(item).toHaveCount(1);
+  await expect(item.locator('.batch-history-name')).toHaveText('uname -a');
+  await expect(item.locator('.batch-history-id')).toContainText('内联命令');
+  await expect(item.locator('.batch-status-badge')).toHaveText('成功');
+  await expect(item.locator('.batch-history-counts')).toContainText('共 2 台 · 成功 2 · 失败 0');
+  await expect(item.locator('.batch-history-detail')).toBeHidden();
+  await expect(page.locator('#batch-history-more')).toBeHidden();
+  await expect(page.locator('#batch-history-summary')).toContainText('共 1 条任务 · 保留期 30 天');
+
+  // 展开单任务：复用现有结果卡片渲染每主机输出、退出码与耗时。
+  await item.locator('button[data-history-job]').click();
+  const detail = item.locator('.batch-history-detail');
+  await expect(detail.locator('.batch-summary')).toContainText('任务 job-1-abcd');
+  const alpha = detail.locator('.batch-result-card[data-host-id="alpha"]');
+  await expect(alpha).toBeVisible();
+  await expect(alpha).toHaveAttribute('data-status', 'ok');
+  await expect(alpha.locator('.batch-stdout')).toContainText('Linux Tokyo production');
+  await expect(alpha.locator('.batch-duration')).toHaveText('耗时 128 ms');
+  await expect(detail.locator('.batch-result-card[data-host-id="beta"] .batch-stdout')).toContainText('Linux Singapore backup');
+
+  // 收起后再次展开重新拉取详情；历史数据来自刚完成的执行。
+  await item.locator('button[data-history-job]').click();
+  await expect(detail).toBeHidden();
+  await item.locator('button[data-history-job]').click();
+  await expect(detail.locator('.batch-result-card[data-host-id="alpha"]')).toBeVisible();
+  expect(fixture.history).toHaveLength(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

@@ -227,7 +227,8 @@ export default {
         assertCliTokenAction(cliToken, 'manage');
         return await snippetsRoute(request, env, account!.id, url.pathname);
       }
-      if (url.pathname === '/api/batch/exec') {
+      if (url.pathname === '/api/batch/exec' || url.pathname === '/api/batch/history'
+        || url.pathname.startsWith('/api/batch/history/')) {
         return await batchRoute(request, env, account!.id, url.pathname, cliToken);
       }
       if (url.pathname === '/api/runbooks' || url.pathname.startsWith('/api/runbooks/')) {

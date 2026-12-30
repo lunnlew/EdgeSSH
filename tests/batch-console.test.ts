@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  batchAlerts, batchCsv, batchJson, buildBatchPayload, csvCell, extractInlineParams,
-  formatDuration, hostStatus, isHostTruncated, parseRunbookParams, summarize,
-  type BatchExecApiResponse, type BatchFormOptions,
+  batchAlerts, batchCsv, batchHistorySourceLabel, batchJobStatus, batchJobStatusLabel,
+  batchJobSummaryLine, batchJson, buildBatchHistoryQuery, buildBatchPayload, csvCell,
+  extractInlineParams, formatDuration, formatHistoryTime, hostStatus, isHostTruncated,
+  mapHistoryHost, parseRunbookParams, summarize,
+  type BatchExecApiResponse, type BatchFormOptions, type BatchJobHistoryEntry,
 } from '../frontend/src/features/batch/model.ts';
 
 const response: BatchExecApiResponse = {
@@ -124,4 +126,59 @@ test('CSV/JSON 导出包含全部主机结果并正确转义多行与引号', ()
   assert.equal(json.request.concurrency, 4);
   assert.equal(json.results[1].steps[0].children[0].truncated, true);
   assert.ok(json.exportedAt);
+});
+
+const historyJob: BatchJobHistoryEntry = {
+  jobId: 'abcd1234-abcd-4abc-8abc-abcdefabcdef',
+  source: 'command',
+  commandName: 'uname -a',
+  hostCount: 3,
+  okCount: 2,
+  failedCount: 1,
+  skippedCount: 2,
+  timedOut: false,
+  durationMs: 1500,
+  createdAt: 1_790_100_000_000,
+  expiresAt: 1_792_692_000_000,
+};
+
+test('批量历史模型：任务状态徽标、摘要行与来源标签', () => {
+  assert.equal(batchJobStatus(historyJob), 'partial');
+  assert.equal(batchJobStatusLabel('partial'), '部分成功');
+  assert.equal(batchJobStatus({ ...historyJob, timedOut: true }), 'timeout');
+  assert.equal(batchJobStatusLabel('timeout'), '超时');
+  assert.equal(batchJobStatus({ ...historyJob, failedCount: 3, okCount: 0 }), 'failed');
+  assert.equal(batchJobStatus({ ...historyJob, failedCount: 0, skippedCount: 1 }), 'ok');
+  assert.match(batchJobSummaryLine(historyJob), /共 3 台 · 成功 2 · 失败 1 · 条件跳过 2 · 总耗时 1\.50 s/);
+  assert.equal(batchJobSummaryLine({ ...historyJob, skippedCount: 0, failedCount: 0, okCount: 3 }), '成功 · 共 3 台 · 成功 3 · 失败 0 · 总耗时 1.50 s');
+  assert.equal(batchHistorySourceLabel('command'), '内联命令');
+  assert.equal(batchHistorySourceLabel('runbook'), '内联 Runbook');
+  assert.equal(batchHistorySourceLabel('runbookId'), 'Runbook');
+  assert.equal(batchHistorySourceLabel('unknown'), '批量任务');
+});
+
+test('批量历史模型：分页查询参数、时间格式化与主机行映射为结果卡片视图', () => {
+  assert.equal(buildBatchHistoryQuery(0), '/api/batch/history?limit=20&offset=0');
+  assert.equal(buildBatchHistoryQuery(40), '/api/batch/history?limit=20&offset=40');
+  assert.equal(formatHistoryTime(0), '—');
+  assert.match(formatHistoryTime(1_790_100_000_000), /\d{4}/);
+
+  const mapped = mapHistoryHost({
+    hostId: 'h1', name: 'Web 服务器', ok: true, exitCode: 0, durationMs: 120, error: null,
+    stdout: 'Linux\n', stderr: '', truncated: true,
+    skipped: [{ id: 's1', reason: 'condition' }], timedOut: false,
+  });
+  assert.deepEqual(mapped, {
+    hostId: 'h1', name: 'Web 服务器', ok: true, exitCode: 0,
+    stdout: 'Linux\n', stderr: '', durationMs: 120,
+    steps: [], skipped: [{ id: 's1', reason: 'condition' }],
+  });
+  const failed = mapHistoryHost({
+    hostId: 'h2', name: 'Db', ok: false, exitCode: 1, durationMs: 300, error: 'Command timed out',
+    stdout: 'partial', stderr: 'boom', truncated: false, skipped: [], timedOut: true,
+  });
+  assert.equal(failed.timedOut, true);
+  assert.equal(failed.error, 'Command timed out');
+  assert.equal(hostStatus(failed), 'timeout');
+  assert.deepEqual(failed.steps, []);
 });
