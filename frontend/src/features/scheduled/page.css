@@ -1,0 +1,111 @@
+/* 定时任务页（C3）：复用批量执行页的分组表单样式，仅补充调度行、徽标与操作按钮样式。 */
+.sched-schedule-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.sched-schedule-row .batch-field {
+  min-width: 140px;
+}
+
+.sched-ack {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 8px 0 0;
+  color: var(--danger, #ff8a8a);
+  font-size: 13px;
+}
+
+.sched-enabled-label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.sched-jobs {
+  margin-top: 20px;
+}
+
+.sched-job-list {
+  display: grid;
+  gap: 12px;
+}
+
+.sched-job-item {
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+}
+
+.sched-job-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sched-job-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.sched-badges {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sched-badge {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.sched-badge[data-kind='ok'],
+.sched-badge[data-kind='enabled'] {
+  color: #4ade80;
+  border-color: color-mix(in srgb, #4ade80 40%, transparent);
+}
+
+.sched-badge[data-kind='failed'],
+.sched-badge[data-kind='refused'],
+.sched-badge[data-kind='danger'],
+.sched-danger-button {
+  color: #f87171;
+  border-color: color-mix(in srgb, #f87171 40%, transparent);
+}
+
+.sched-badge[data-kind='pending'],
+.sched-badge[data-kind='disabled'] {
+  color: color-mix(in srgb, currentColor 70%, transparent);
+}
+
+.sched-job-meta {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: color-mix(in srgb, currentColor 72%, transparent);
+}
+
+.sched-job-error {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: #f87171;
+  overflow-wrap: anywhere;
+}
+
+.sched-job-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.sched-danger-button {
+  border: 1px solid color-mix(in srgb, #f87171 40%, transparent);
+}

@@ -33,6 +33,7 @@ test('public template contains no account, database ID, custom domain or runtime
   assert.deepEqual(template.vars, {
     CONNECT_TIMEOUT_MS: '10000', HOST_HEALTH_ENABLED: 'false', CRON_ENABLED: 'false',
     CRON_BACKUP_ENABLED: 'false', CRON_BACKUP_INTERVAL_MINUTES: '1440', CRON_BACKUP_RETENTION: '7',
+    CRON_SCHEDULED_ENABLED: 'false',
   });
   assert.deepEqual(template.triggers, { crons: ['0 * * * *', '*/5 * * * *'] });
 });

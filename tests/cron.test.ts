@@ -11,6 +11,7 @@ const bundle = await build({
   stdin: {
     contents: `export { default as worker } from './src/worker.ts';
       export * from './src/observability/cron.ts';
+      export { runScheduledDispatch } from './src/schedule/scheduled-cron.ts';
       export { encryptHost } from './src/accounts/crypto.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
@@ -30,6 +31,7 @@ const {
   worker, runCron, cronEnabled, cronTaskIntervalMs, authorizeCronRequest,
   runCertificateTask, runAnomalyTask, runCleanupTask,
   resolveWebhookType, buildWebhookPayload, buildCronNotification, sendWebhook, encryptHost,
+  runScheduledDispatch,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -42,6 +44,7 @@ const MIGRATIONS = [
   '0009_cli_tokens.sql', '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql', '0022_backup_jobs.sql',
+  '0023_scheduled_jobs.sql',
 ];
 
 function fixture(overrides: Partial<Env> = {}) {
@@ -619,4 +622,99 @@ test('只开启备份时告警巡检保持跳过', async () => {
   assert.equal(summary.notified, false);
   const state = sqlite.prepare('SELECT task FROM cron_state ORDER BY task').all() as any[];
   assert.deepEqual(state.map((row) => row.task), ['backup']);
+});
+
+// ---------------------------------------------------------------- 定时批量执行（C3）派发
+
+test('C3 定时任务派发：开关默认关闭、到期读取与配额、轮次状态写入', async () => {
+  const { sqlite, env } = fixture({ CRON_SCHEDULED_ENABLED: 'true' });
+  sqlite.prepare(
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes,
+       enabled, host_ids, encrypted_payload, next_run_at, created_at, updated_at)
+     VALUES (?, 'owner', ?, 'echo hi', 'interval', ?, 1, '[]', 'v1.x.y', ?, ?, ?)`,
+  ).run('job-due', '到期任务', 15, base - 1000, base, base);
+  sqlite.prepare(
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes,
+       enabled, host_ids, encrypted_payload, next_run_at, created_at, updated_at)
+     VALUES (?, 'owner', ?, 'echo hi', 'interval', ?, 1, '[]', 'v1.x.y', ?, ?, ?)`,
+  ).run('job-future', '未来任务', 15, base + 3_600_000, base, base);
+  sqlite.prepare(
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes,
+       enabled, host_ids, encrypted_payload, next_run_at, created_at, updated_at)
+     VALUES (?, 'owner', ?, 'echo hi', 'interval', ?, 0, '[]', 'v1.x.y', ?, ?, ?)`,
+  ).run('job-off', '停用任务', 15, base - 1000, base, base);
+
+  // 关闭开关：不读 D1、不投递。
+  const off = await runScheduledDispatch({ ...env, CRON_SCHEDULED_ENABLED: 'false' } as Env, { now: base });
+  assert.equal(off.skipped, true);
+  assert.equal(off.due, 0);
+
+  // 未绑定调度 DO 时同样跳过。
+  const noNamespace = await runScheduledDispatch({ ...env, SCHEDULED_JOBS: undefined } as Env, { now: base });
+  assert.equal(noNamespace.skipped, true);
+
+  // 正常派发：只投递到期且启用的任务，写入 scheduled_exec 轮次状态。
+  const triggers: Array<{ jobId: string; accountId: string; scheduledFor: number }> = [];
+  const dispatchEnv = {
+    ...env,
+    SCHEDULED_JOBS: {
+      idFromName: (name: string) => name,
+      get(id: string) {
+        return {
+          async fetch(request: Request) {
+            const body = await request.json() as { jobId: string; accountId: string; scheduledFor: number };
+            triggers.push(body);
+            return Response.json({ queued: true });
+          },
+        };
+      },
+    },
+  } as unknown as Env;
+  const result = await runScheduledDispatch(dispatchEnv, { now: base });
+  assert.equal(result.enabled, true);
+  assert.equal(result.due, 1);
+  assert.equal(result.dispatched, 1);
+  assert.equal(result.accepted, 1);
+  assert.deepEqual(triggers, [{ jobId: 'job-due', accountId: 'owner', scheduledFor: base }]);
+  const state = sqlite.prepare("SELECT last_status, last_summary FROM cron_state WHERE task = 'scheduled_exec'").get() as any;
+  assert.equal(state.last_status, 'ok');
+  assert.equal(JSON.parse(state.last_summary).due, 1);
+
+  // 配额上限：到期任务多于配额时只投递配额内条数。
+  sqlite.prepare('DELETE FROM cron_state WHERE task = ?').run('scheduled_exec');
+  for (let index = 0; index < 3; index++) {
+    sqlite.prepare(
+      `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes,
+         enabled, host_ids, encrypted_payload, next_run_at, created_at, updated_at)
+       VALUES (?, 'owner', ?, 'echo hi', 'interval', ?, 1, '[]', 'v1.x.y', ?, ?, ?)`,
+    ).run(`job-quota-${index}`, `配额${index}`, 15, base - 2000 - index, base, base);
+  }
+  const limited = await runScheduledDispatch({ ...dispatchEnv, CRON_SCHEDULED_MAX_DISPATCH: '2' } as Env, { now: base });
+  assert.equal(limited.due, 2);
+  assert.equal(limited.dispatched, 2);
+  const quotaState = sqlite.prepare("SELECT last_summary FROM cron_state WHERE task = 'scheduled_exec'").get() as any;
+  assert.equal(JSON.parse(quotaState.last_summary).dispatched, 2);
+});
+
+test('C3 定时任务派发：投递失败计数并记录失败轮次', async () => {
+  const { sqlite, env } = fixture({ CRON_SCHEDULED_ENABLED: 'true' });
+  sqlite.prepare(
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes,
+       enabled, host_ids, encrypted_payload, next_run_at, created_at, updated_at)
+     VALUES (?, 'owner', ?, 'echo hi', 'interval', ?, 1, '[]', 'v1.x.y', ?, ?, ?)`,
+  ).run('job-fail', '失败任务', 15, base - 1000, base, base);
+  const failingEnv = {
+    ...env,
+    SCHEDULED_JOBS: {
+      idFromName: (name: string) => name,
+      get() { throw new Error('do unavailable'); },
+    },
+  } as unknown as Env;
+  const result = await runScheduledDispatch(failingEnv, { now: base });
+  assert.equal(result.due, 1);
+  assert.equal(result.dispatched, 0);
+  assert.equal(result.failed, 1);
+  assert.deepEqual(result.errors, ['job-fail']);
+  const state = sqlite.prepare("SELECT last_status FROM cron_state WHERE task = 'scheduled_exec'").get() as any;
+  assert.equal(state.last_status, 'failed');
 });

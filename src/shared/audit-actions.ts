@@ -30,5 +30,8 @@ export const AUDIT_ACTIONS = [
   'mcp.tool.call',
   'backup.create',
   'backup.download',
+  'scheduled_job.create',
+  'scheduled_job.update',
+  'scheduled_job.delete',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];

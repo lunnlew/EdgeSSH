@@ -159,6 +159,8 @@ export interface Env {
   RECORDINGS?: R2Bucket;
   /** 云端加密备份（C5）快照 R2 桶；未绑定时定时与手动备份均拒绝执行，不写 D1。 */
   BACKUPS?: R2Bucket;
+  /** 定时批量执行调度 Durable Object（C3，SQLite 后端）；未绑定时定时派发与手动执行均拒绝。 */
+  SCHEDULED_JOBS?: DurableObjectNamespace;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
   AUDIT_LIMIT?: string;
@@ -201,6 +203,12 @@ export interface Env {
   CRON_BACKUP_INTERVAL_MINUTES?: string;
   /** 每账户保留的成功快照份数，默认 7，超出部分连同 R2 对象一起清理。 */
   CRON_BACKUP_RETENTION?: string;
+  /** 定时批量执行（C3）派发开关；缺省或非真值时 Cron 只读状态、不投递调度 DO。 */
+  CRON_SCHEDULED_ENABLED?: string;
+  /** 每轮 Cron 最多投递的到期任务数（1..10，默认 3），约束 Cron Trigger 的 CPU 预算。 */
+  CRON_SCHEDULED_MAX_DISPATCH?: string;
+  /** 定时任务运行成功时也发送 Webhook 通知（默认仅失败/拒绝时发送）。 */
+  CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS?: string;
   /** 可选 Workers 邮件发送绑定（send_email）。 */
   EMAIL?: {
     send(message: {

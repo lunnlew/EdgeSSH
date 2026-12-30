@@ -133,6 +133,7 @@ export class HomePage {
     this.get('#rail-recordings').addEventListener('click', () => { void this.actions.navigate('recordings'); });
     this.get('#rail-agent-cli').addEventListener('click', () => { void this.actions.navigate('agent-cli'); });
     this.get('#rail-batch').addEventListener('click', () => { void this.actions.navigate('batch'); });
+    this.get('#rail-scheduled').addEventListener('click', () => { void this.actions.navigate('scheduled'); });
     this.get('#rail-ops').addEventListener('click', () => { void this.actions.navigate('ops'); });
     for (const id of ['#quick-connect', '#bottom-quick']) this.get(id).addEventListener('click', () => { void this.quickConnect(); });
     const rotationButton = this.get('#pause-globe');
@@ -290,7 +291,7 @@ export class HomePage {
     action.href = '/auth/login'; action.textContent = '登录'; action.title = '管理员登录';
     this.setHosts([]);
     this.get('#host-list').textContent = '请点击右上角「登录」验证管理员身份。';
-    this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-ops, #open-import-hosts').forEach((button) => { button.disabled = true; });
+    this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-scheduled, #rail-ops, #open-import-hosts').forEach((button) => { button.disabled = true; });
   }
 
   private updateHostStatusElement(hostId: string): void {

@@ -10,16 +10,20 @@ const assetsDir = join(distDir, 'assets');
 
 // 大小单位均为 KiB (1024 bytes)。
 const BUDGETS = {
-  totalJs: 1980,
+  // C3 定时任务页新增页面 chunk 与入口装配（路由/壳层/导航），总 JS 上调约 18 KiB。
+  totalJs: 1998,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
-  totalCss: 158,
+  // C3 定时任务页新增约 2.5 KiB 总 CSS，预算上调 3 KiB。
+  totalCss: 161,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
-  entryJs: 53,
+  // C3 定时任务路由/壳层接线再增加约 0.7 KiB。
+  entryJs: 54.5,
   entryCss: 65,
   // C9 入口 CSS +0.7 KiB 连带 precache 同步上调 4 KiB。
-  precacheTotal: 239,
+  // C3 入口 JS 上调 1.5 KiB 连带 precache 同步上调 2 KiB。
+  precacheTotal: 241,
   // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
   defaultJsChunk: 104,
   defaultCssChunk: 40,

@@ -9,6 +9,7 @@ export type RouteName =
   | 'recordings'
   | 'agent-cli'
   | 'batch'
+  | 'scheduled'
   | 'ops';
 
 export interface RouteParams {
@@ -37,6 +38,7 @@ const ROUTE_DEFINITIONS: readonly RouteDefinition[] = [
   { name: 'recordings', pattern: /^\/recordings\/?$/, keys: [] },
   { name: 'agent-cli', pattern: /^\/agent-cli\/?$/, keys: [] },
   { name: 'batch', pattern: /^\/batch\/?$/, keys: [] },
+  { name: 'scheduled', pattern: /^\/scheduled\/?$/, keys: [] },
   { name: 'ops', pattern: /^\/ops\/?$/, keys: [] },
 ];
 
@@ -82,6 +84,8 @@ export function routePath(name: RouteName, params: RouteParams = {}): string {
       return '/agent-cli';
     case 'batch':
       return '/batch';
+    case 'scheduled':
+      return '/scheduled';
     case 'ops':
       return '/ops';
   }
