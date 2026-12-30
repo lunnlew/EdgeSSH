@@ -219,6 +219,16 @@ body[data-route]:not([data-route='workspace']) .toast-region {
 .host-filters { display: flex; gap: 16px; flex-wrap: wrap; border-bottom: 1px solid var(--home-line); margin-bottom: 12px; }
 #dashboard .host-filters button { padding: 12px 2px; color: var(--home-muted); background: none; font-size: 12px; white-space: nowrap; border-bottom: 3px solid transparent; }
 #dashboard .host-filters button.active { color: var(--home-ink); border-color: var(--home-accent); }
+.host-tag-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
+.host-tag-filters[hidden] { display: none; }
+#dashboard .host-tag-filters .host-tag-chip { padding: 5px 10px; border: 1px solid var(--home-line); border-radius: 999px; background: var(--home-surface); color: var(--home-muted); font-size: 12px; white-space: nowrap; }
+#dashboard .host-tag-filters .host-tag-chip:hover { border-color: var(--home-accent); }
+#dashboard .host-tag-filters .host-tag-chip.active { color: var(--home-accent-hover); background: var(--home-accent-soft); border-color: var(--home-accent); }
+.host-tag-mode { display: inline-flex; border: 1px solid var(--home-line); border-radius: 7px; overflow: hidden; }
+#dashboard .host-tag-mode button { padding: 5px 10px; background: var(--home-surface); color: var(--home-muted); font-size: 12px; white-space: nowrap; }
+#dashboard .host-tag-mode button.active { background: var(--home-accent-soft); color: var(--home-accent-hover); }
+.host-tag-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.host-tag-badge { padding: 1px 6px; border-radius: 999px; background: var(--home-accent-soft); color: var(--home-accent-hover); font-size: 10px; line-height: 1.5; font-family: var(--home-mono); white-space: nowrap; }
 .host-list { min-height: 282px; max-height: 480px; overflow-y: auto; scrollbar-width: thin; }
 .host-group-heading { font-size: 12px; font-weight: 650; margin: 18px 0 9px; color: var(--home-muted); }
 .host-row { display: grid; grid-template-columns: 36px minmax(0, 1fr) 190px auto auto 24px; align-items: center; gap: 10px; border: 1px solid var(--home-line); border-radius: 8px; margin-bottom: 9px; padding: 14px 12px; background: var(--home-surface); }

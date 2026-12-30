@@ -24,9 +24,11 @@ export interface HostListDependencies {
   connect(host: CloudHost): void;
 }
 
-/** 首页主机列表：分组筛选、收藏、行操作与在线状态 DOM 展示。 */
+/** 首页主机列表：分组筛选、标签筛选（多标签 AND/OR）、收藏、行操作与在线状态 DOM 展示。 */
 export class HostListView {
   private group = '';
+  private readonly tags = new Set<string>();
+  private tagMode: 'or' | 'and' = 'or';
   private systemIconsLoading = false;
   private systemIconsUnavailable = false;
 
@@ -34,6 +36,9 @@ export class HostListView {
 
   render(): void {
     if (this.group && !this.deps.hosts().some((host) => host.group === this.group)) this.group = '';
+    for (const tag of [...this.tags]) {
+      if (!this.deps.hosts().some((host) => host.tags?.includes(tag))) this.tags.delete(tag);
+    }
     this.renderFilters();
     this.renderList();
   }
@@ -62,12 +67,66 @@ export class HostListView {
       button.addEventListener('click', () => { this.group = group; this.renderFilters(); this.renderList(); });
       root.append(button);
     }
+    this.renderTagFilters();
+  }
+
+  /** 标签筛选条：所有标签芯片 + 多标签匹配模式（任一 OR / 全部 AND）。 */
+  private renderTagFilters(): void {
+    const container = this.get('#host-tag-filters');
+    container.replaceChildren();
+    const allTags = [...new Set(this.deps.hosts().flatMap((host) => host.tags ?? []))].sort();
+    if (allTags.length === 0) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    const mode = document.createElement('div');
+    mode.className = 'host-tag-mode';
+    mode.setAttribute('role', 'group');
+    mode.setAttribute('aria-label', '标签匹配模式');
+    for (const [value, label, title] of [['or', '任一', '匹配任一选中标签'], ['and', '全部', '匹配全部选中标签']] as const) {
+      const button = document.createElement('button'); button.type = 'button';
+      button.className = this.tagMode === value ? 'active' : '';
+      button.setAttribute('aria-pressed', String(this.tagMode === value));
+      button.textContent = label;
+      button.title = title;
+      button.addEventListener('click', () => {
+        this.tagMode = value;
+        this.renderTagFilters();
+        this.renderList();
+      });
+      mode.append(button);
+    }
+    container.append(mode);
+    for (const tag of allTags) {
+      const button = document.createElement('button'); button.type = 'button';
+      button.className = `host-tag-chip ${this.tags.has(tag) ? 'active' : ''}`;
+      button.dataset.hostTag = tag;
+      button.setAttribute('aria-pressed', String(this.tags.has(tag)));
+      button.textContent = tag;
+      button.addEventListener('click', () => {
+        if (this.tags.has(tag)) this.tags.delete(tag);
+        else this.tags.add(tag);
+        this.renderTagFilters();
+        this.renderList();
+      });
+      container.append(button);
+    }
+  }
+
+  private matchesTags(host: CloudHost): boolean {
+    if (this.tags.size === 0) return true;
+    const hostTags = host.tags ?? [];
+    return this.tagMode === 'or'
+      ? [...this.tags].some((tag) => hostTags.includes(tag))
+      : [...this.tags].every((tag) => hostTags.includes(tag));
   }
 
   renderList(): void {
     const hosts = this.deps.hosts();
     const query = this.get<HTMLInputElement>('#host-search').value.trim().toLowerCase();
     const filtered = hosts.filter((host) => (!this.group || host.group === this.group)
+      && this.matchesTags(host)
       && [host.name, host.host, host.username, host.group, host.location?.city ?? '',
         ...jumpChainHops(host.jump).map((hop) => `${hop.username}@${hop.host}:${hop.port}`)].join(' ').toLowerCase().includes(query));
     const list = this.get('#host-list'); list.replaceChildren();
@@ -75,7 +134,7 @@ export class HostListView {
       const empty = document.createElement('div'); empty.className = 'home-empty';
       empty.innerHTML = `${icon('server')}<strong></strong><p></p>`;
       empty.querySelector('strong')!.textContent = hosts.length ? '没有匹配的主机' : '从你的第一台服务器开始';
-      empty.querySelector('p')!.textContent = hosts.length ? '试试其他名称、分组或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
+      empty.querySelector('p')!.textContent = hosts.length ? '试试其他名称、分组、标签或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
       list.append(empty); return;
     }
     const favoriteHosts = filtered.filter((host) => this.deps.preferences.isFavorite(host.id));
@@ -162,6 +221,15 @@ export class HostListView {
     }
     const address = document.createElement('span'); address.textContent = `${host.username}@${host.host}:${host.port}`; address.title = address.textContent;
     copy.append(nameLine, address);
+    if (host.tags?.length) {
+      const tagRow = document.createElement('div'); tagRow.className = 'host-tag-row';
+      for (const tag of host.tags) {
+        const badge = document.createElement('span'); badge.className = 'host-tag-badge';
+        badge.textContent = tag;
+        tagRow.append(badge);
+      }
+      copy.append(tagRow);
+    }
     const location = document.createElement('span'); location.className = 'host-location';
     const locationText = document.createElement('span'); locationText.className = 'host-location-text';
     if (host.location) {
