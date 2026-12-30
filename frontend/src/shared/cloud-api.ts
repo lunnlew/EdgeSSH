@@ -118,6 +118,62 @@ export async function probeHostStatus(id: string): Promise<HostStatusResult> {
 /** 读取主机健康历史（在线率、延迟分位、离线事件）；只读 D1 索引。 */
 export const getHostHealth = (id: string, range: HostHealthRange): Promise<HostHealthHistory> =>
   api<HostHealthHistory>(`/api/host-health/${encodeURIComponent(id)}?range=${encodeURIComponent(range)}`);
+
+/** 运维状态中心（C-4）只读汇总响应；账号隔离，不含 Webhook URL 等敏感配置。 */
+export interface OpsHostStatus {
+  id: string;
+  name: string;
+  group: string;
+  onlineRate: number | null;
+  samples: number;
+  offlineEvents: number;
+  offlineDurationMs: number;
+  status: 'online' | 'offline' | 'unknown';
+  lastCheckedAt: number;
+}
+export interface OpsOfflineEvent {
+  id: string;
+  hostId: string;
+  hostName: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  durationMs: number;
+  ongoing: boolean;
+  samples: number;
+  detail?: string;
+  scope?: 'target' | 'gateway' | 'mesh';
+}
+export interface OpsFlaggedHost { id: string; name: string; group: string }
+export interface OpsCertificateSummary {
+  checked: number;
+  expiring: number;
+  expired: number;
+  invalid: number;
+  flagged: OpsFlaggedHost[];
+}
+export interface OpsCronTaskCounts {
+  offline?: number;
+  offlineCheckedAt?: number;
+  certChecked?: number;
+  certExpiring?: number;
+  certExpired?: number;
+}
+export interface OpsCronTaskState {
+  task: 'offline' | 'cert' | 'anomaly' | 'cleanup';
+  lastRunAt: number | null;
+  lastStatus: 'ok' | 'failed' | null;
+  counts?: OpsCronTaskCounts;
+}
+export interface OpsStatusResponse {
+  hostHealthEnabled: boolean;
+  cronEnabled: boolean;
+  hosts: OpsHostStatus[];
+  offlineEvents: OpsOfflineEvent[];
+  certificates: OpsCertificateSummary;
+  cronTasks: OpsCronTaskState[];
+  generatedAt: number;
+}
+export const getOpsStatus = (): Promise<OpsStatusResponse> => api('/api/ops/status');
 export const updateHostSystem = async (id: string, system: HostSystemInfo): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${id}/system`, 'POST', system)).host;
 export const saveHost = async (input: HostInput, id?: string): Promise<CloudHost> =>

@@ -7,6 +7,7 @@ import type { ForwardPage } from '../features/forward/page';
 import type { AgentCliPage } from '../features/agent-cli/page';
 import type { RecordingsPage } from '../features/recordings/page';
 import type { BatchConsolePage } from '../features/batch/page';
+import type { OpsStatusPage } from '../features/ops/page';
 import type { RouteName, RouteParams } from './routes';
 
 export interface AppShellPages {
@@ -18,6 +19,7 @@ export interface AppShellPages {
   recordings: RecordingsPage;
   agentCli: AgentCliPage;
   batch: BatchConsolePage;
+  ops: OpsStatusPage;
 }
 
 export type AppShellPageName = keyof AppShellPages;
@@ -30,9 +32,9 @@ export interface AppShellActions {
   notify(message: string): void;
 }
 
-// 批量控制台仅按需动态 import，不加入首页空闲预加载列表，以控制首屏代码体积。
-const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'recordings', 'agentCli', 'batch'];
-const PREFETCH_PAGES = MANAGEMENT_PAGES.filter((name) => name !== 'batch');
+// 批量控制台与运维状态中心仅按需动态 import，不加入首页空闲预加载列表，以控制首屏代码体积。
+const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'recordings', 'agentCli', 'batch', 'ops'];
+const PREFETCH_PAGES = MANAGEMENT_PAGES.filter((name) => name !== 'batch' && name !== 'ops');
 const PREFETCH_TIMEOUT_MS = 1500;
 
 /** 路由视图外壳：按路由懒加载页面、空闲时后台预加载管理页、挂载总览内嵌页面并处理登录失效。 */
@@ -160,7 +162,8 @@ export class AppShell {
           : name === 'keychain' ? this.loaded.keychain?.root
             : name === 'recordings' ? this.loaded.recordings?.root
               : name === 'batch' ? this.loaded.batch?.root
-                : this.loaded.agentCli?.root;
+                : name === 'ops' ? this.loaded.ops?.root
+                  : this.loaded.agentCli?.root;
     if (!node) return;
     home.layout.append(node);
     this.mounted.add(name);
@@ -264,6 +267,14 @@ export class AppShell {
     batch.show();
   }
 
+  async showOps(): Promise<void> {
+    const token = ++this.viewToken;
+    const [home, ops] = await Promise.all([this.load('home'), this.load('ops')]);
+    if (token !== this.viewToken) return;
+    this.showManagement(home, 'rail-ops');
+    ops.show();
+  }
+
   async showAgentCli(): Promise<void> {
     const token = ++this.viewToken;
     const [home, agentCli] = await Promise.all([this.load('home'), this.load('agentCli')]);
@@ -324,5 +335,6 @@ export class AppShell {
     this.loaded.forwarding?.hide();
     this.loaded.files?.hide();
     this.loaded.snippets?.hide();
+    this.loaded.ops?.hide();
   }
 }

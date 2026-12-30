@@ -25,6 +25,7 @@ import { classifyWorkerError } from './observability/classify';
 import { mcpRoute } from './mcp/server';
 import { HostHealthDO } from './health/host-health-do';
 import { hostHealthRoute } from './health/host-health-route';
+import { opsStatusRoute } from './ops/ops-status';
 import { runHostHealthCron } from './health/host-health-cron';
 import { cronRoute, runCron } from './observability/cron';
 
@@ -217,6 +218,10 @@ export default {
       if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
       if (url.pathname.startsWith('/api/host-health/')) {
         return await hostHealthRoute(request, env, account!.id, url.pathname, cliToken);
+      }
+      if (url.pathname === '/api/ops/status') {
+        // 运维状态中心（C-4）：只读汇总，账号隔离，不暴露敏感配置。
+        return await opsStatusRoute(request, env, account!.id, cliToken);
       }
       if (url.pathname.startsWith('/api/snippets')) {
         assertCliTokenAction(cliToken, 'manage');

@@ -1,0 +1,303 @@
+import './page.css';
+import {
+  getOpsStatus, type OpsCertificateSummary, type OpsCronTaskState, type OpsHostStatus,
+  type OpsOfflineEvent, type OpsStatusResponse,
+} from '../../shared/cloud-api';
+import { formatHealthDuration, formatHealthRate, formatHealthTime } from '../hosts/health-chart';
+import { opsStatusPageTemplate } from './view';
+
+const CRON_TASK_META: Record<OpsCronTaskState['task'], { label: string; hint: string }> = {
+  offline: { label: '主机离线探测', hint: 'TCP 端口探测离线主机' },
+  cert: { label: '证书临期检查', hint: '主机与跳板机证书有效期' },
+  anomaly: { label: '登录异常汇总', hint: '限流窗口与登录事件聚合' },
+  cleanup: { label: '过期记录清理', hint: '清理过期限流 / 审计 / 状态记录' },
+};
+
+function rateTone(rate: number | null): string {
+  if (rate === null) return 'is-unknown';
+  if (rate >= 99) return 'is-good';
+  if (rate >= 90) return 'is-warn';
+  return 'is-bad';
+}
+
+function formatDate(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '—';
+  try { return new Date(timestamp).toLocaleString(); } catch { return String(timestamp); }
+}
+
+/** 运维状态中心（C-4）：只读汇总页，按需在进入 /ops 路由时加载。 */
+export class OpsStatusPage {
+  readonly root = document.createElement('section');
+  private readonly status: HTMLElement;
+  private readonly banner: HTMLElement;
+  private readonly healthStats: HTMLElement;
+  private readonly hostList: HTMLElement;
+  private readonly healthCount: HTMLElement;
+  private readonly eventList: HTMLElement;
+  private readonly eventsCount: HTMLElement;
+  private readonly certStats: HTMLElement;
+  private readonly certCount: HTMLElement;
+  private readonly certFlagged: HTMLElement;
+  private readonly cronGrid: HTMLElement;
+  private readonly cronCount: HTMLElement;
+  private loadToken = 0;
+
+  constructor() {
+    this.root.id = 'ops-page';
+    this.root.className = 'ops-page';
+    this.root.hidden = true;
+    this.root.setAttribute('aria-labelledby', 'ops-heading');
+    this.root.innerHTML = opsStatusPageTemplate();
+    this.status = this.get('#ops-status');
+    this.banner = this.get('#ops-disabled-banner');
+    this.healthStats = this.get('#ops-health-stats');
+    this.hostList = this.get('#ops-host-list');
+    this.healthCount = this.get('#ops-health-count');
+    this.eventList = this.get('#ops-event-list');
+    this.eventsCount = this.get('#ops-events-count');
+    this.certStats = this.get('#ops-cert-stats');
+    this.certCount = this.get('#ops-cert-count');
+    this.certFlagged = this.get('#ops-cert-flagged');
+    this.cronGrid = this.get('#ops-cron-tasks');
+    this.cronCount = this.get('#ops-cron-count');
+    this.get('#ops-refresh').addEventListener('click', () => { void this.load(); });
+    window.addEventListener('auth-required', () => this.clear());
+  }
+
+  private get<T extends HTMLElement = HTMLElement>(selector: string): T {
+    return this.root.querySelector<T>(selector)!;
+  }
+
+  show(): void {
+    this.root.hidden = false;
+    this.get<HTMLElement>('h1').focus({ preventScroll: true });
+    void this.load();
+  }
+
+  hide(): void {
+    this.root.hidden = true;
+  }
+
+  clear(): void {
+    this.loadToken += 1;
+    this.setStatus('登录状态已失效，请重新登录。');
+    this.banner.hidden = true;
+  }
+
+  private setStatus(message: string): void {
+    this.status.textContent = message;
+  }
+
+  private async load(): Promise<void> {
+    const token = ++this.loadToken;
+    this.setStatus('正在加载运维状态…');
+    try {
+      const status = await getOpsStatus();
+      if (token !== this.loadToken || this.root.hidden) return;
+      this.render(status);
+      this.setStatus('');
+    } catch (error) {
+      if (token !== this.loadToken) return;
+      this.banner.hidden = true;
+      this.setStatus(error instanceof Error && error.message ? error.message : '运维状态加载失败，请稍后重试。');
+    }
+  }
+
+  private render(status: OpsStatusResponse): void {
+    this.renderBanner(status);
+    this.renderHealthOverview(status);
+    this.renderEvents(status.offlineEvents);
+    this.renderCertificates(status.certificates);
+    this.renderCronTasks(status.cronTasks);
+  }
+
+  private renderBanner(status: OpsStatusResponse): void {
+    const parts: string[] = [];
+    if (!status.hostHealthEnabled) parts.push('主机健康巡检未开启（HOST_HEALTH_ENABLED），在线率与离线事件可能缺失。');
+    if (!status.cronEnabled) parts.push('定时巡检未开启（CRON_ENABLED），巡检任务状态与证书汇总可能不是最新。');
+    this.banner.hidden = parts.length === 0;
+    this.banner.textContent = parts.length ? `⚠ ${parts.join(' ')}` : '';
+  }
+
+  private statCell(label: string, value: string): HTMLElement {
+    const cell = document.createElement('div');
+    cell.className = 'ops-stat';
+    const valueNode = document.createElement('strong');
+    valueNode.textContent = value;
+    const labelNode = document.createElement('span');
+    labelNode.textContent = label;
+    cell.append(valueNode, labelNode);
+    return cell;
+  }
+
+  private renderHealthOverview(status: OpsStatusResponse): void {
+    const hosts = status.hosts;
+    this.healthCount.textContent = `${hosts.length} 台主机`;
+    const offlineNow = hosts.filter((host) => host.status === 'offline').length;
+    const rated = hosts.map((host) => host.onlineRate).filter((rate): rate is number => rate !== null);
+    const average = rated.length
+      ? Math.round(rated.reduce((sum, rate) => sum + rate, 0) / rated.length * 10) / 10
+      : null;
+    const events = hosts.reduce((sum, host) => sum + host.offlineEvents, 0);
+    const stats = [
+      ['主机总数', String(hosts.length)],
+      ['当前离线', String(offlineNow)],
+      ['7 天平均在线率', average === null ? '—' : formatHealthRate(average)],
+      ['7 天离线事件', String(events)],
+    ];
+    this.healthStats.replaceChildren(...stats.map(([label, value]) => this.statCell(label, value)));
+
+    const fragment = document.createDocumentFragment();
+    if (hosts.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'ops-empty';
+      empty.textContent = '暂无主机，请先在总览添加主机。';
+      fragment.append(empty);
+    }
+    for (const host of hosts) fragment.append(this.renderHostCard(host));
+    this.hostList.replaceChildren(fragment);
+  }
+
+  private renderHostCard(host: OpsHostStatus): HTMLElement {
+    const card = document.createElement('article');
+    card.className = 'ops-host-card';
+    card.dataset.hostId = host.id;
+
+    const head = document.createElement('div');
+    head.className = 'ops-host-head';
+    const identity = document.createElement('div');
+    identity.className = 'ops-host-identity';
+    const name = document.createElement('strong');
+    name.textContent = host.name;
+    identity.append(name);
+    if (host.group) {
+      const group = document.createElement('small');
+      group.textContent = host.group;
+      identity.append(group);
+    }
+    head.append(identity);
+    const status = document.createElement('span');
+    status.className = `ops-host-status ${host.status}`;
+    status.textContent = host.status === 'online' ? '在线'
+      : host.status === 'offline' ? '离线' : '未知';
+    status.setAttribute('aria-label', `健康状态：${status.textContent}`);
+    head.append(status);
+
+    const rate = document.createElement('div');
+    rate.className = 'ops-rate';
+    const track = document.createElement('div');
+    track.className = 'ops-rate-track';
+    const fill = document.createElement('span');
+    fill.className = `ops-rate-fill ${rateTone(host.onlineRate)}`;
+    if (host.onlineRate !== null) fill.style.width = `${Math.min(100, Math.max(0, host.onlineRate))}%`;
+    track.append(fill);
+    const rateLabel = document.createElement('span');
+    rateLabel.className = 'ops-rate-label';
+    rateLabel.textContent = host.onlineRate === null ? '在线率 —' : `在线率 ${formatHealthRate(host.onlineRate)}`;
+    rate.append(track, rateLabel);
+
+    const meta = document.createElement('p');
+    meta.className = 'ops-host-meta';
+    meta.textContent = `${host.samples} 次采样 · 离线事件 ${host.offlineEvents} 次 · 离线时长 ${formatHealthDuration(host.offlineDurationMs)} · 最近探测 ${formatHealthTime(host.lastCheckedAt)}`;
+
+    card.append(head, rate, meta);
+    return card;
+  }
+
+  private renderEvents(events: OpsOfflineEvent[]): void {
+    this.eventsCount.textContent = `最近 7 天 ${events.length} 起`;
+    const fragment = document.createDocumentFragment();
+    if (events.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'ops-empty';
+      empty.textContent = '最近 7 天没有离线事件。启用健康巡检后，离线事件会在这里汇总。';
+      fragment.append(empty);
+    }
+    for (const event of events) fragment.append(this.renderEventItem(event));
+    this.eventList.replaceChildren(fragment);
+  }
+
+  private renderEventItem(event: OpsOfflineEvent): HTMLElement {
+    const item = document.createElement('li');
+    item.className = event.ongoing ? 'is-ongoing' : '';
+    item.dataset.eventId = event.id;
+    const title = document.createElement('strong');
+    title.textContent = event.hostName ?? `${event.hostId.slice(0, 8)}…`;
+    item.append(title);
+    const time = document.createElement('span');
+    time.className = 'ops-event-time';
+    time.textContent = `${formatHealthTime(event.startedAt)}${event.ongoing ? ' 至今' : ` → ${formatHealthTime(event.endedAt ?? event.startedAt)}`}`;
+    item.append(time);
+    const duration = document.createElement('span');
+    duration.className = 'ops-event-duration';
+    duration.textContent = `${event.ongoing ? '进行中 · ' : ''}${formatHealthDuration(event.durationMs)} · ${event.samples} 次采样`;
+    item.append(duration);
+    if (event.detail) {
+      const detail = document.createElement('span');
+      detail.className = 'ops-event-detail';
+      detail.textContent = event.detail;
+      item.append(detail);
+    }
+    return item;
+  }
+
+  private renderCertificates(certificates: OpsCertificateSummary): void {
+    this.certCount.textContent = `${certificates.flagged.length} 台主机需关注`;
+    const stats: Array<[string, string]> = [
+      ['检查主机', String(certificates.checked)],
+      ['临期', String(certificates.expiring)],
+      ['过期', String(certificates.expired)],
+      ['无效', String(certificates.invalid)],
+    ];
+    this.certStats.replaceChildren(...stats.map(([label, value]) => this.statCell(label, value)));
+    this.certFlagged.textContent = certificates.flagged.length
+      ? `临期 / 过期证书主机：${certificates.flagged.map((host) => host.name).join('、')}`
+      : '没有临期或过期证书。';
+  }
+
+  private renderCronTasks(tasks: OpsCronTaskState[]): void {
+    this.cronCount.textContent = tasks.some((task) => task.lastStatus === 'failed') ? '存在失败任务' : '4 个巡检任务';
+    const fragment = document.createDocumentFragment();
+    for (const task of tasks) fragment.append(this.renderCronTask(task));
+    this.cronGrid.replaceChildren(fragment);
+  }
+
+  private renderCronTask(task: OpsCronTaskState): HTMLElement {
+    const meta = CRON_TASK_META[task.task];
+    const card = document.createElement('article');
+    card.className = 'ops-cron-card';
+    card.dataset.task = task.task;
+
+    const head = document.createElement('div');
+    head.className = 'ops-cron-head';
+    const title = document.createElement('div');
+    title.className = 'ops-cron-title';
+    const label = document.createElement('strong');
+    label.textContent = meta.label;
+    const hint = document.createElement('small');
+    hint.textContent = meta.hint;
+    title.append(label, hint);
+    head.append(title);
+    const status = document.createElement('span');
+    status.className = `ops-cron-status ${task.lastStatus === 'failed' ? 'is-failed' : task.lastStatus === 'ok' ? 'is-ok' : 'is-idle'}`;
+    status.textContent = task.lastStatus === 'failed' ? '失败'
+      : task.lastStatus === 'ok' ? '正常' : '未运行';
+    status.setAttribute('aria-label', `最近状态：${status.textContent}`);
+    head.append(status);
+
+    const body = document.createElement('p');
+    body.className = 'ops-cron-body';
+    const parts = [`最近运行 ${task.lastRunAt === null ? '从未运行' : formatDate(task.lastRunAt)}`];
+    const counts = task.counts;
+    if (counts?.offline !== undefined) {
+      parts.push(`当前离线 ${counts.offline} 台${counts.offlineCheckedAt !== undefined ? `（探测 ${formatHealthTime(counts.offlineCheckedAt)}）` : ''}`);
+    }
+    if (counts?.certChecked !== undefined) {
+      parts.push(`检查 ${counts.certChecked} · 临期 ${counts.certExpiring} · 过期 ${counts.certExpired}`);
+    }
+    body.textContent = parts.join(' · ');
+
+    card.append(head, body);
+    return card;
+  }
+}

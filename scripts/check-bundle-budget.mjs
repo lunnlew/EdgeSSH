@@ -11,9 +11,10 @@ const assetsDir = join(distDir, 'assets');
 // 大小单位均为 KiB (1024 bytes)。
 const BUDGETS = {
   totalJs: 1980,
-  // M-6 规则自检与活跃隧道状态样式新增约 0.4 KiB 总 CSS，预算同步上调 1 KiB。
-  totalCss: 149,
-  entryJs: 52,
+  // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
+  totalCss: 154,
+  // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
+  entryJs: 53,
   entryCss: 64,
   precacheTotal: 234,
   // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
