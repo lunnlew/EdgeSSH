@@ -10,6 +10,7 @@ export function forwardPageTemplate(): string {
       <section class="forward-library" aria-label="已保存的转发规则">
         <div class="forward-list-heading"><h2>转发规则</h2><span data-rule-count></span></div>
         <p class="forward-hint" data-rule-message role="status"></p>
+        <p class="forward-hint forward-active-tunnel" data-active-tunnel role="status" hidden></p>
         <div class="forward-rules" data-rules></div>
       </section>
       <div class="forward-setup" data-preview-setup hidden><strong>尚未启用隔离预览</strong>

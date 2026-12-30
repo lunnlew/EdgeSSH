@@ -11,7 +11,8 @@ const assetsDir = join(distDir, 'assets');
 // 大小单位均为 KiB (1024 bytes)。
 const BUDGETS = {
   totalJs: 1980,
-  totalCss: 148,
+  // M-6 规则自检与活跃隧道状态样式新增约 0.4 KiB 总 CSS，预算同步上调 1 KiB。
+  totalCss: 149,
   entryJs: 52,
   entryCss: 64,
   precacheTotal: 234,

@@ -23,7 +23,7 @@ test('completionsScript renders non-empty scripts covering commands and options 
       assert.ok(script.includes(option.slice(2)) || (shell === 'zsh' && option === '--json-stream'), `${shell} script missing option ${option}`);
     }
     for (const word of ['bash', 'zsh', 'fish']) assert.ok(script.includes(word), `${shell} script missing completions shell ${word}`);
-    for (const subcommand of ['save', 'list', 'run', 'check', 'remove']) assert.ok(script.includes(subcommand), `${shell} script missing forward subcommand ${subcommand}`);
+    for (const subcommand of ['save', 'list', 'run', 'check', 'remove', 'export', 'import']) assert.ok(script.includes(subcommand), `${shell} script missing forward subcommand ${subcommand}`);
     for (const strategy of ['create', 'skip', 'overwrite', 'rename']) assert.ok(script.includes(strategy), `${shell} script missing on-conflict strategy ${strategy}`);
   }
   assert.match(completionsScript('bash'), /complete -F _edgessh_completions edgessh/);

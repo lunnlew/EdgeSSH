@@ -5,6 +5,12 @@ import { FORWARD_RULE_SESSION_KEY, ForwardRulesState, type ForwardRule } from '.
 
 export type { ForwardRule } from './rules-state';
 
+export interface ActiveForwardTunnel {
+  port: number;
+  mode: 'trusted' | 'isolated';
+  expiresAt?: number;
+}
+
 export interface ForwardRulesHost {
   readonly root: HTMLElement;
   readonly select: HTMLSelectElement;
@@ -14,6 +20,8 @@ export interface ForwardRulesHost {
   readonly form: HTMLFormElement;
   hosts(): CloudHost[];
   activeMode(): 'trusted' | 'isolated';
+  activeTunnel(): ActiveForwardTunnel | undefined;
+  selfCheck(rule: ForwardRule): void;
   isLocked(): boolean;
   hasSession(): boolean;
   message(text: string): void;
@@ -68,6 +76,16 @@ export class ForwardRuleController {
     this.host.dialog.close();
   }
 
+  beginCheck(id: string): void {
+    this.state.beginCheck(id);
+    this.host.render();
+  }
+
+  finishCheck(id: string, ok: boolean, message: string): void {
+    this.state.finishCheck(id, ok, message);
+    this.host.render();
+  }
+
   async load(): Promise<void> {
     const generation = this.state.beginLoad();
     this.host.render();
@@ -95,6 +113,19 @@ export class ForwardRuleController {
     if (count) count.textContent = `${rules.length} 条规则 · 云端加密保存`;
     const status = root.querySelector<HTMLElement>('[data-rule-message]');
     if (status) status.textContent = this.state.loading ? '正在加载规则…' : this.state.error;
+    const tunnel = this.host.activeTunnel();
+    const tunnelStatus = root.querySelector<HTMLElement>('[data-active-tunnel]');
+    if (tunnelStatus) {
+      if (tunnel) {
+        const modeLabel = tunnel.mode === 'isolated' ? '隔离预览' : '标准转发';
+        const until = tunnel.expiresAt ? `至 ${new Date(tunnel.expiresAt).toLocaleTimeString()}` : '进行中';
+        tunnelStatus.textContent = `活跃隧道：127.0.0.1:${tunnel.port} · ${modeLabel} · ${until}`;
+        tunnelStatus.hidden = false;
+      } else {
+        tunnelStatus.hidden = true;
+        tunnelStatus.textContent = '';
+      }
+    }
     if (this.state.loading || this.state.error) return;
     if (!rules.length) {
       const empty = document.createElement('div'); empty.className = 'forward-empty';
@@ -104,7 +135,8 @@ export class ForwardRuleController {
     for (const rule of rules) {
       const host = hosts.find((item) => item.id === rule.hostId);
       const card = document.createElement('article');
-      card.className = `forward-rule${this.state.selectedId === rule.id ? ' selected' : ''}`;
+      const active = Boolean(tunnel && tunnel.port === rule.port && tunnel.mode === rule.mode);
+      card.className = `forward-rule${this.state.selectedId === rule.id ? ' selected' : ''}${active ? ' active' : ''}`;
       const choose = document.createElement('button'); choose.type = 'button'; choose.className = 'forward-rule-select';
       choose.setAttribute('aria-label', `选择规则 ${rule.name}`);
       choose.setAttribute('aria-pressed', String(this.state.selectedId === rule.id));
@@ -122,11 +154,29 @@ export class ForwardRuleController {
         this.host.revealConnection();
       });
       const actions = document.createElement('div'); actions.className = 'forward-rule-actions';
+      const check = this.state.checkFor(rule.id);
+      const checkButton = document.createElement('button'); checkButton.type = 'button'; checkButton.textContent = '自检';
+      checkButton.setAttribute('aria-label', `自检规则 ${rule.name}`);
+      checkButton.disabled = locked || !host || check?.status === 'checking';
+      checkButton.addEventListener('click', () => this.host.selfCheck(rule));
       const edit = document.createElement('button'); edit.type = 'button'; edit.textContent = '编辑'; edit.setAttribute('aria-label', `编辑规则 ${rule.name}`);
       edit.disabled = locked; edit.addEventListener('click', () => this.openEditor(rule));
       const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '删除'; remove.setAttribute('aria-label', `删除规则 ${rule.name}`);
       remove.disabled = locked; remove.addEventListener('click', () => void this.remove(rule));
-      actions.append(edit, remove); card.append(choose, actions); list.append(card);
+      actions.append(checkButton, edit, remove); card.append(choose, actions);
+      if (active) {
+        const badge = document.createElement('span'); badge.className = 'forward-badge forward-rule-badge'; badge.textContent = '活跃隧道';
+        card.append(badge);
+      }
+      if (check) {
+        const line = document.createElement('p');
+        line.className = `forward-rule-check ${check.status}`;
+        line.textContent = check.status === 'checking'
+          ? '正在自检端口…'
+          : check.status === 'ok' ? `自检通过：127.0.0.1:${rule.port} 可达` : `自检失败：${check.message}`;
+        card.append(line);
+      }
+      list.append(card);
     }
   }
 

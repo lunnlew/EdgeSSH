@@ -116,6 +116,51 @@ export function normalizeForwardConfig(raw) {
   return { bind, listeners };
 }
 
+const FORWARD_RULE_NAME_PATTERN = /[\x00-\x1f\x7f]/;
+const FORWARD_RULE_HOST_ID_PATTERN = /^[a-f0-9-]{36}$/;
+export const FORWARD_RULES_BUNDLE_FORMAT = 'edgessh-forward-rules';
+export const FORWARD_RULES_LIMIT = 200;
+
+/** 校验云端转发规则条目（与 Web 规则一致），保留可读的 host / updatedAt 元数据。 */
+export function validateForwardRuleEntry(raw) {
+  if (!isRecord(raw)) throw usageError('Invalid forward rule entry');
+  const name = raw.name;
+  if (typeof name !== 'string' || !name.trim() || name.length > 80 || FORWARD_RULE_NAME_PATTERN.test(name)) {
+    throw usageError('Forward rule name must be 1..80 characters without control characters');
+  }
+  if (typeof raw.hostId !== 'string' || !FORWARD_RULE_HOST_ID_PATTERN.test(raw.hostId)) {
+    throw usageError('Forward rule hostId must be a saved host id');
+  }
+  if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) {
+    throw usageError('Forward rule port must be 1..65535');
+  }
+  if (raw.mode !== 'trusted' && raw.mode !== 'isolated') throw usageError('Forward rule mode must be trusted or isolated');
+  const entry = { name: name.trim(), hostId: raw.hostId, port: raw.port, mode: raw.mode };
+  if (typeof raw.host === 'string' && raw.host.length > 0 && raw.host.length <= 255 && !FORWARD_RULE_NAME_PATTERN.test(raw.host)) {
+    entry.host = raw.host;
+  }
+  if (typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)) entry.updatedAt = raw.updatedAt;
+  return entry;
+}
+
+/** 解析并校验云端规则交换文件（format/version 固定，规则数 1..200）。 */
+export function parseForwardRulesBundle(text) {
+  let value;
+  try { value = JSON.parse(text); }
+  catch { throw usageError('Invalid forward rules bundle: not valid JSON'); }
+  if (!isRecord(value) || value.format !== FORWARD_RULES_BUNDLE_FORMAT || value.version !== 1) {
+    throw usageError('Unsupported forward rules bundle format (expected edgessh-forward-rules v1)');
+  }
+  if (!Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > FORWARD_RULES_LIMIT) {
+    throw usageError(`Forward rules bundle must contain 1..${FORWARD_RULES_LIMIT} rules`);
+  }
+  return { format: FORWARD_RULES_BUNDLE_FORMAT, version: 1, rules: value.rules.map(validateForwardRuleEntry) };
+}
+
+export function serializeForwardRulesBundle(rules) {
+  return `${JSON.stringify({ format: FORWARD_RULES_BUNDLE_FORMAT, version: 1, exportedAt: new Date().toISOString(), rules }, null, 2)}\n`;
+}
+
 /** 读取并校验配置文件中保存的命名转发配置。 */
 export function parseSavedForwardProfile(name, raw) {
   validateForwardProfileName(name);

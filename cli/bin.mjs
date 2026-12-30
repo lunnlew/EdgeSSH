@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
+import { readFile, writeFile } from 'node:fs/promises';
 import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
 import { connect, execute, gitHostSelector, hostByName, sftp, terminal, validateGitRemoteCommand, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
-import { checkForwardPorts, forward, parseForwardConfig, parseSavedForwardProfile, validateForwardProfileName } from './lib/forward.mjs';
+import {
+  checkForwardPorts, forward, parseForwardConfig, parseForwardRulesBundle, parseSavedForwardProfile,
+  serializeForwardRulesBundle, validateForwardProfileName, validateForwardRuleEntry,
+} from './lib/forward.mjs';
 import { createBackup, IMPORT_CONFLICT_STRATEGIES, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 import { completionsScript } from './lib/completions.mjs';
 import {
@@ -37,6 +41,8 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh forward run <name>                 Run a saved forwarding profile
   edgessh forward check <name>               Check saved profile host resolution and local port availability
   edgessh forward remove <name>              Delete a saved forwarding profile
+  edgessh forward export <file>              Export cloud forward rules to an interchange file ('-' = stdout)
+  edgessh forward import <file>              Import cloud forward rules from an interchange file ('-' = stdin)
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (2 GiB max; '-' writes raw bytes to stdout)
@@ -97,6 +103,9 @@ host selector and fails with [auth]/[remote] if the session token or saved host 
 if a saved local port is already in use (listeners are bound only after the SSH session is ready).
 forward check verifies saved host resolution and whether each local port can be bound, prints a JSON report on stdout,
 and exits 0 when healthy or 4 when a check fails (auth errors still exit 3).
+forward export pulls the encrypted cloud rules into a versioned interchange file; forward import validates that file and
+creates the rules in the cloud (per-rule results on stdout, exit 4 when any rule fails). The interchange format is
+edgessh-forward-rules v1; import never touches local profile storage.
 get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
 permissions, and timestamps are not preserved. Directories/special files and remote symlink overwrite targets are rejected.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
@@ -143,6 +152,16 @@ function configForwards(config) {
   return config.forwards && typeof config.forwards === 'object' && !Array.isArray(config.forwards) ? config.forwards : {};
 }
 
+async function readForwardRulesInput(file) {
+  if (file === '-') {
+    let text = '';
+    for await (const chunk of process.stdin) text += chunk;
+    return text;
+  }
+  try { return await readFile(file, 'utf8'); }
+  catch (error) { throw withErrorKind(error, 'usage'); }
+}
+
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { process.exitCode = signal === 'SIGINT' ? 130 : 143; controller.abort(new Error('Interrupted')); });
 let client, timer, agentIdentity = null, command, json = false, jsonStream = false;
@@ -171,7 +190,7 @@ try {
   command = parsedCommand;
   if (!command || options.help || command === 'help') { process.stdout.write(help); }
   else {
-    const forwardSubcommands = new Set(['save', 'list', 'run', 'check', 'remove']);
+    const forwardSubcommands = new Set(['save', 'list', 'run', 'check', 'remove', 'export', 'import']);
     const forwardSub = command === 'forward' && args.length > 0 && forwardSubcommands.has(args[0]) ? args[0] : null;
     const auditSub = command === 'audit' && args.length > 0 && args[0] === 'verify' ? 'verify' : null;
     const arity = {
@@ -194,6 +213,8 @@ try {
     const forwardRun = forwardCommand && forwardSub === 'run';
     const forwardCheck = forwardCommand && forwardSub === 'check';
     const forwardRemove = forwardCommand && forwardSub === 'remove';
+    const forwardExport = forwardCommand && forwardSub === 'export';
+    const forwardImport = forwardCommand && forwardSub === 'import';
     if ((legacyForward || forwardRun) && options.json) throw usageError('--json is not valid with forward (it writes local addresses to stderr)');
     if (forwardCommand && options.force) throw usageError('--force is not valid with forward');
     if (!forwardCommand && (options.bind !== undefined || options.local !== undefined || options.socks !== undefined)) {
@@ -373,6 +394,31 @@ try {
             const kind = failedResults.some(result => result.errorKind === 'auth') ? 'auth' : 'remote';
             process.stderr.write(`edgessh: [${kind}] Import finished with ${summary.failed} failed item(s); see results for details\n`);
             process.exitCode ||= exitCodeForKind(kind);
+          }
+        } else if (forwardExport) {
+          const { rules } = await client.request('/api/forward-rules');
+          const { hosts } = await client.request('/api/hosts');
+          const hostNames = new Map(hosts.map(host => [host.id, host.name]));
+          const entries = rules.map(rule => validateForwardRuleEntry({
+            ...rule,
+            ...(typeof rule.hostId === 'string' ? { host: hostNames.get(rule.hostId) ?? rule.hostId } : {}),
+          }));
+          const bundle = serializeForwardRulesBundle(entries);
+          if (args[1] === '-') process.stdout.write(bundle);
+          else {
+            await writeFile(args[1], bundle, { mode: 0o600 });
+            process.stdout.write(`${JSON.stringify({ ok: true, exported: entries.length, file: args[1] })}\n`);
+          }
+        } else if (forwardImport) {
+          const bundle = parseForwardRulesBundle(await readForwardRulesInput(args[1]));
+          const result = await client.request('/api/forward-rules/import', {
+            rules: bundle.rules.map(({ name, hostId, port, mode }) => ({ name, hostId, port, mode })),
+          });
+          process.stdout.write(`${JSON.stringify(result)}\n`);
+          const failed = result.results.filter(item => !item.ok).length;
+          if (failed > 0) {
+            process.stderr.write(`edgessh: [remote] Forward rule import finished with ${failed} failed item(s)\n`);
+            process.exitCode ||= exitCodeForKind('remote');
           }
         } else if (forwardCheck) {
           const checks = [];

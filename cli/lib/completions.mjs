@@ -17,7 +17,7 @@ export const CLI_OPTIONS = [
   '--task-timeout', '--confirm-dangerous', '--help',
 ];
 
-const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove'];
+const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove', 'export', 'import'];
 const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
 
 function bashScript() {
