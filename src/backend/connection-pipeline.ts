@@ -17,6 +17,7 @@ import { readKeychainKey } from '../accounts/keychain';
 import { APIError } from '../accounts/http';
 import { recordingEnabled, type RecordingContext } from '../accounts/recording';
 import type { ForwardChannel } from '../forwarding/channel';
+import { connectionStageForEvent } from '../shared/connection-diagnostics';
 
 export interface PendingConnection {
   cancelled: boolean;
@@ -117,6 +118,7 @@ export class ConnectionPipeline {
     if (jump) {
       const jumpSocket = await this.openVerifiedAddress(jumpAddresses, jump.port, pending);
       this.assertActive(ws, pending, jumpSocket);
+      this.sendStatus(ws, 'tcp_connected', `Jump TCP connected to ${toSocketHostname(jump.host)}:${jump.port}`, 'jump', 1);
       const jumpSessions: SSHSession[] = [];
       let stream: SSHByteStream = jumpSocket;
       for (let index = 0; index < jumpChain.length; index++) {
@@ -162,6 +164,7 @@ export class ConnectionPipeline {
     } else {
       socket = await this.openVerifiedAddress(targetAddresses, config.port, pending, viaMesh);
       this.assertActive(ws, pending, socket as Socket);
+      this.sendStatus(ws, 'tcp_connected', `TCP connected to ${toSocketHostname(config.host)}:${config.port}`);
     }
     const { jump: _jump, ...targetConfig } = config;
     let recording: RecordingContext | undefined;
@@ -343,7 +346,13 @@ export class ConnectionPipeline {
   }
 
   private sendStatus(ws: WebSocket, event: string, message: string, hop?: 'jump' | 'target', hopIndex?: number): void {
-    try { ws.send(JSON.stringify({ type: 'status', event, message, ...(hop ? { hop } : {}), ...(hopIndex ? { hopIndex } : {}) })); } catch { /* already closed */ }
+    const stage = connectionStageForEvent(event);
+    try {
+      ws.send(JSON.stringify({
+        type: 'status', event, message, ...(stage ? { stage } : {}),
+        ...(hop ? { hop } : {}), ...(hopIndex ? { hopIndex } : {}),
+      }));
+    } catch { /* already closed */ }
   }
 
   private connectTimeout(): number {

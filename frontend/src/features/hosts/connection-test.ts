@@ -1,5 +1,8 @@
 import { api, jumpAtHop, toWireJump, type JumpHostInput } from '../../shared/cloud-api';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
+import {
+  ConnectionDiagnosticsTracker, type ConnectionStageId, type ConnectionStageResult,
+} from '../../../../src/shared/connection-diagnostics';
 
 export interface TestConnectionInput {
   host: string;
@@ -21,18 +24,28 @@ export interface TestConnectionResult {
   message: string;
   fingerprint?: string;
   publicKey?: string;
+  /** TCP → KEX → 认证 → 主机密钥 的分阶段诊断结果。 */
+  stages: ConnectionStageResult[];
+  failedStage?: ConnectionStageId;
+  suggestion?: string;
 }
 
 interface ServerMessage {
   type?: string;
+  event?: string;
   message?: string;
   fingerprint?: string;
   publicKey?: string;
+  keyType?: string;
   trusted?: boolean;
   verifiedBy?: string;
   expectedFingerprint?: string;
   hop?: 'jump' | 'target';
   hopIndex?: number;
+  stage?: string;
+  errorKind?: string;
+  errorCode?: string;
+  retryable?: boolean;
   id?: string;
   name?: string;
   instruction?: string;
@@ -41,53 +54,8 @@ interface ServerMessage {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
-/**
- * Worker 侧下发的失败原因都是英文原始错误信息，这里给出可读的中文映射，
- * 无法识别时回落到原始报文，避免丢失排查线索。
- */
-function describeFailure(message: ServerMessage): string {
-  const raw = message.message ?? '';
-  const lower = raw.toLowerCase();
-  if (lower.includes('keyboard-interactive')) {
-    if (lower.includes('cancelled or timed out')) return '交互式验证已取消或超时。';
-    if (lower.includes('too many')) return 'SSH 交互验证轮次过多，已停止连接。';
-    if (lower.includes('requires the interactive terminal')) return '服务器要求交互式验证（如 MFA），当前连接方式无法完成。';
-    return `SSH 交互式验证失败：${raw}`;
-  }
-  if (lower.includes('authentication failed')) {
-    return '认证失败：请检查用户名、凭据，以及服务器是否启用了对应的认证方式。';
-  }
-  if (lower.includes('host certificate') || lower.includes('host ca key')) {
-    return `SSH 主机证书验证失败：${raw}`;
-  }
-  if (lower.includes('host key mismatch') || lower.includes('host key changed') || lower.includes('fingerprint')) {
-    return '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。';
-  }
-  if (lower.includes('enotfound') || lower.includes('dns') || lower.includes('getaddrinfo')) {
-    return '主机地址无法解析：请检查域名或 IP 是否正确。';
-  }
-  if (lower.includes('econnrefused') || lower.includes('connection refused')) {
-    return '连接被拒绝：目标端口未开放或服务未运行。';
-  }
-  if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('etimedout')) {
-    return '连接超时：目标主机不可达，请检查防火墙与安全组。';
-  }
-  if (lower.includes('incorrect private key passphrase') || lower.includes('bad password')) {
-    return '私钥口令不正确：请检查「私钥口令」是否填写无误。';
-  }
-  if (lower.includes('provide its passphrase')) {
-    return '私钥已加密：请填写「私钥口令」。';
-  }
-  if (lower.includes('certificate')) {
-    return `SSH 证书无效或与私钥不匹配：${raw}`;
-  }
-  if (lower.includes('private key') || lower.includes('unsupported')) {
-    return `凭据格式不正确：${raw}`;
-  }
-  if (lower.includes('keychain') || lower.includes('密钥')) {
-    return `密钥链读取失败：${raw}`;
-  }
-  return raw ? `连接失败：${raw}` : '连接失败，请检查主机信息与凭据后重试。';
+function failureMessage(stages: ConnectionStageResult[]): string {
+  return stages.find((stage) => stage.status === 'failed')?.detail ?? '连接失败，请检查主机信息与凭据后重试。';
 }
 
 /**
@@ -103,8 +71,18 @@ export async function testConnection(
   input: TestConnectionInput,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<TestConnectionResult> {
+  const diagnostics = new ConnectionDiagnosticsTracker();
   if (location.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
-    return { ok: false, message: '发送 SSH 凭据前必须使用 HTTPS。' };
+    diagnostics.onFailure({
+      message: '发送 SSH 凭据前必须使用 HTTPS。', stage: 'tcp', errorCode: 'https_required',
+    });
+    return {
+      ok: false,
+      message: '发送 SSH 凭据前必须使用 HTTPS。',
+      stages: diagnostics.results(),
+      failedStage: 'tcp',
+      ...(diagnostics.suggestion() ? { suggestion: diagnostics.suggestion() } : {}),
+    };
   }
 
   const ticket = await api<{ ticket: string; sessionId: string }>('/api/session', 'POST', {});
@@ -137,20 +115,28 @@ export async function testConnection(
     let serverPublicKey: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = (result: TestConnectionResult): void => {
+    const finish = (result: Omit<TestConnectionResult, 'stages' | 'failedStage' | 'suggestion'>): void => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       cancelAuthPrompt();
       try { socket.close(1000, 'Connection test finished'); } catch { /* already closed */ }
-      resolve(result);
+      const failedStage = diagnostics.failedStage();
+      const suggestion = diagnostics.suggestion();
+      resolve({
+        ...result,
+        stages: diagnostics.results(),
+        ...(failedStage ? { failedStage } : {}),
+        ...(suggestion ? { suggestion } : {}),
+      });
     };
     const armTimer = (): void => {
       if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(
-        () => finish({ ok: false, message: `连接测试超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络可达性与防火墙设置。` }),
-        timeoutMs,
-      );
+      timer = setTimeout(() => {
+        const message = `连接测试超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络可达性与防火墙设置。`;
+        diagnostics.onTimeout(message);
+        finish({ ok: false, message, fingerprint: serverFingerprint });
+      }, timeoutMs);
     };
     armTimer();
 
@@ -163,10 +149,18 @@ export async function testConnection(
       let message: ServerMessage;
       try { message = JSON.parse(event.data) as ServerMessage; } catch { return; }
 
+      if (message.type === 'status') {
+        if (message.event) diagnostics.onStatus(message.event, message.message);
+        return;
+      }
       if (message.type === 'auth_prompt') {
+        diagnostics.onInteractivePrompt();
         const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
         if (!challenge) {
-          finish({ ok: false, message: '收到无效的 SSH 验证请求。', fingerprint: serverFingerprint });
+          diagnostics.onFailure({
+            message: '收到无效的 SSH 验证请求。', stage: 'auth', errorKind: 'auth', errorCode: 'auth_prompt_invalid',
+          });
+          finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
           return;
         }
         if (timer !== undefined) clearTimeout(timer);
@@ -178,18 +172,28 @@ export async function testConnection(
         void promptAuth(challenge, targetLabel).then((responses) => {
           if (settled) return;
           if (socket.readyState !== WebSocket.OPEN) {
-            finish({ ok: false, message: 'SSH 连接在验证完成前已关闭。', fingerprint: serverFingerprint });
+            diagnostics.onFailure({
+              message: 'SSH 连接在验证完成前已关闭。', stage: 'auth', errorKind: 'auth', errorCode: 'connection_closed',
+            });
+            finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
             return;
           }
           if (responses === null) {
             socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
-            finish({ ok: false, message: '交互式验证已取消。', fingerprint: serverFingerprint });
+            diagnostics.onFailure({
+              message: '交互式验证已取消。', stage: 'auth', errorKind: 'auth', errorCode: 'auth_interactive_cancelled',
+            });
+            finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
             return;
           }
           socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, responses }));
           armTimer();
         }).catch(() => {
-          if (!settled) finish({ ok: false, message: '交互式验证失败，请重试。', fingerprint: serverFingerprint });
+          if (settled) return;
+          diagnostics.onFailure({
+            message: '交互式验证失败，请重试。', stage: 'auth', errorKind: 'auth', errorCode: 'auth_interactive_failed',
+          });
+          finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
         });
         return;
       }
@@ -205,8 +209,18 @@ export async function testConnection(
             serverPublicKey = message.publicKey;
           }
         }
+        diagnostics.onHostKey({
+          ...(message.fingerprint ? { fingerprint: message.fingerprint } : {}),
+          ...(message.keyType ? { keyType: message.keyType } : {}),
+          ...(message.trusted !== undefined ? { trusted: message.trusted } : {}),
+          ...(message.verifiedBy ? { verifiedBy: message.verifiedBy } : {}),
+        });
         if (pinned && message.fingerprint !== pinned) {
-          finish({ ok: false, message: isJump ? `跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}指纹不匹配：请核对跳板机指纹。` : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', fingerprint: serverFingerprint });
+          const text = isJump
+            ? `跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}指纹不匹配：请核对跳板机指纹。`
+            : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。';
+          diagnostics.onFailure({ message: text, stage: 'host_key', errorKind: 'host_key', errorCode: 'host_key_mismatch' });
+          finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
           return;
         }
         // 测试只是核对，不会真正落下 shell；这里接受指纹以便握手继续，
@@ -217,6 +231,7 @@ export async function testConnection(
         return;
       }
       if (message.type === 'ready') {
+        diagnostics.onReady();
         finish({
           ok: true,
           message: serverFingerprint && !input.fingerprint && !input.hostCaKey ? 'SSH 认证成功，请核对下方指纹后保存。' : 'SSH 认证成功，可以保存这台主机。',
@@ -226,16 +241,26 @@ export async function testConnection(
         return;
       }
       if (message.type === 'error') {
-        finish({ ok: false, message: describeFailure(message), fingerprint: serverFingerprint });
+        diagnostics.onFailure({
+          ...(message.message ? { message: message.message } : {}),
+          ...(message.event ? { event: message.event } : {}),
+          ...(message.stage ? { stage: message.stage } : {}),
+          ...(message.errorKind ? { errorKind: message.errorKind } : {}),
+          ...(message.errorCode ? { errorCode: message.errorCode } : {}),
+        });
+        finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
       }
     });
 
     socket.addEventListener('close', (event) => {
-      finish({ ok: false, message: `SSH 连接在认证完成前被关闭（代码 ${event.code}），请重试。` });
+      diagnostics.onClosed(event.code);
+      finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
     });
 
     socket.addEventListener('error', () => {
-      finish({ ok: false, message: 'WebSocket 连接失败，请检查 Worker 部署与登录状态。' });
+      const message = 'WebSocket 连接失败，请检查 Worker 部署与登录状态。';
+      diagnostics.onTransportError(message);
+      finish({ ok: false, message, fingerprint: serverFingerprint });
     });
   });
 }

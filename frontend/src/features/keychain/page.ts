@@ -1,5 +1,6 @@
 import { createElement, KeyRound, Plus, RefreshCw, Copy, Download, Pencil, Trash2, X, Terminal } from 'lucide';
-import { listKeychain, saveKeychainKey, removeKeychainKey, exportKeychainKey, generateKeychainKey, type KeychainKey } from '../../shared/cloud-api';
+import { listKeychain, saveKeychainKey, removeKeychainKey, exportKeychainKey, generateKeychainKey, diagnoseKeychain, type KeychainKey } from '../../shared/cloud-api';
+import type { KeychainDiagnosticsResult } from '../../../../src/shared/keychain-diagnostics';
 import './page.css';
 import { keychainTemplate } from './view';
 import { inspectCertificate } from '../hosts/certificate-expiry';
@@ -12,6 +13,8 @@ export class Keychain extends EventTarget {
   private editorGeneration = 0;
   private editing?: KeychainKey;
   private busy = false;
+  private diagnosing = false;
+  private diagnostics?: KeychainDiagnosticsResult;
   private returnFocus?: HTMLElement;
   private readonly dialog: HTMLDialogElement;
   private readonly form: HTMLFormElement;
@@ -31,6 +34,7 @@ export class Keychain extends EventTarget {
     this.root.querySelector('[aria-label="关闭"]')!.append(createElement(X));
     this.root.querySelector('[data-new]')!.addEventListener('click', () => this.open());
     this.root.querySelector('[data-refresh]')!.addEventListener('click', () => void this.load());
+    this.root.querySelector('[data-diagnose]')!.addEventListener('click', () => void this.diagnose());
     this.root.querySelector('input[type="search"]')!.addEventListener('input', () => this.render());
     this.root.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => { if (!this.busy) this.dialog.close(); }));
     this.dialog.addEventListener('cancel', (event) => { if (this.busy) event.preventDefault(); });
@@ -49,6 +53,7 @@ export class Keychain extends EventTarget {
     const generation = this.generation;
     const button = this.root.querySelector<HTMLButtonElement>('[data-refresh]')!;
     button.disabled = true; this.message('正在加载密钥…');
+    this.diagnostics = undefined; this.renderDiagnostics();
     try {
       const keys = await listKeychain();
       if (generation !== this.generation) return;
@@ -59,7 +64,85 @@ export class Keychain extends EventTarget {
 
   show(): void { this.root.hidden = false; void this.load(); this.root.querySelector('h1')!.focus(); }
   hide(): void { this.root.hidden = true; }
-  clear(): void { this.generation++; this.keys = []; this.dialog.close(); this.form.reset(); this.render(); this.dispatchEvent(new Event('change')); }
+  clear(): void {
+    this.generation++; this.keys = []; this.diagnostics = undefined;
+    this.dialog.close(); this.form.reset(); this.render(); this.renderDiagnostics();
+    this.dispatchEvent(new Event('change'));
+  }
+
+  private async diagnose(): Promise<void> {
+    if (this.diagnosing) return;
+    const button = this.root.querySelector<HTMLButtonElement>('[data-diagnose]')!;
+    const generation = this.generation;
+    this.diagnosing = true; button.disabled = true; this.message('正在体检密钥链…');
+    try {
+      const result = await diagnoseKeychain();
+      if (generation !== this.generation) return;
+      this.diagnostics = result;
+      this.renderDiagnostics();
+      const { summary } = result;
+      this.message(`体检完成：共 ${summary.total} 个密钥，${summary.ok} 个正常，${summary.warning} 个警告，${summary.error} 个异常。`);
+    } catch (error) {
+      if (generation === this.generation) this.message(error instanceof Error ? error.message : '密钥链体检失败。');
+    } finally {
+      this.diagnosing = false; button.disabled = false;
+    }
+  }
+
+  private renderDiagnostics(): void {
+    const container = this.root.querySelector<HTMLElement>('.keychain-diagnostics')!;
+    container.replaceChildren();
+    const result = this.diagnostics;
+    if (!result) { container.hidden = true; return; }
+    container.hidden = false;
+    if (!result.keys.length) {
+      const empty = document.createElement('p'); empty.className = 'home-empty'; empty.textContent = '暂无可体检的密钥';
+      container.append(empty); return;
+    }
+    const certStates: Record<string, string> = {
+      valid: '有效', expiring: '临期', expired: '已过期', 'not-yet-valid': '尚未生效', invalid: '无效',
+    };
+    for (const key of result.keys) {
+      const card = document.createElement('article');
+      card.className = `keychain-diagnostic keychain-diagnostic-${key.status}`;
+      const head = document.createElement('div'); head.className = 'keychain-diagnostic-head';
+      const name = document.createElement('strong'); name.textContent = key.name;
+      const badge = document.createElement('span'); badge.className = `keychain-badge keychain-badge-${key.status}`;
+      badge.textContent = key.status === 'ok' ? '正常' : key.status === 'warning' ? '警告' : '异常';
+      head.append(name, badge);
+      const meta = document.createElement('div'); meta.className = 'keychain-diagnostic-meta';
+      const type = document.createElement('span');
+      type.textContent = `类型：${key.bits !== undefined ? `${key.keyType} · ${key.bits} 位` : key.keyType}`;
+      const fingerprint = document.createElement('code');
+      fingerprint.textContent = `SHA256 指纹：${key.fingerprint || '不可用'}`;
+      meta.append(type, fingerprint);
+      card.append(head, meta);
+      if (key.certificate) {
+        const cert = document.createElement('div'); cert.className = 'keychain-diagnostic-cert';
+        const parts = [`证书：${certStates[key.certificate.state] ?? key.certificate.state}`];
+        if (key.certificate.validBeforeMs !== undefined) parts.push(`有效期至 ${new Date(key.certificate.validBeforeMs).toLocaleDateString()}`);
+        if (key.certificate.daysRemaining !== undefined) parts.push(`剩余 ${key.certificate.daysRemaining} 天`);
+        if (key.certificate.keyId) parts.push(`Key ID：${key.certificate.keyId}`);
+        parts.push(`Principal：${key.certificate.principals.length ? key.certificate.principals.join(', ') : '无'}`);
+        cert.textContent = parts.join(' · ');
+        card.append(cert);
+      }
+      const hosts = document.createElement('div'); hosts.className = 'keychain-diagnostic-hosts';
+      hosts.textContent = key.hosts.length
+        ? `引用主机：${key.hosts.map((host) => `${host.name}（${host.host}:${host.port}）`).join('、')}`
+        : '引用主机：未被任何主机引用';
+      card.append(hosts);
+      if (key.issues.length) {
+        const issues = document.createElement('ul'); issues.className = 'keychain-diagnostic-issues';
+        for (const issue of key.issues) {
+          const item = document.createElement('li'); item.className = `is-${issue.severity}`; item.textContent = issue.message;
+          issues.append(item);
+        }
+        card.append(issues);
+      }
+      container.append(card);
+    }
+  }
 
   private message(text: string, nodes: Node[] = []): void {
     const status = this.root.querySelector<HTMLElement>('.keychain-status')!;

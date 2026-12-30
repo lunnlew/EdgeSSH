@@ -1,14 +1,21 @@
 import type { Env } from '../types.ts';
 import { SSHAuth } from '../ssh/auth';
+import { inspectCertificate } from '../ssh/certificate-expiry';
+import { inspectPublicKey } from '../ssh/key-info';
 import { decryptHost, encryptHost } from './crypto.ts';
-import { collectKeychainRefs, type HostPayload } from './host-payload';
+import { collectKeychainRefs, publicHostMetadata, type HostPayload } from './host-payload';
 import {
   ensureMetadataIndex, removeKeychainIndexEntry, syncHostIndexEntry, syncKeychainIndexEntry,
+  type AccountMetadataIndex,
 } from './metadata-index.ts';
 import { generatePrivateKey } from './key-generation.ts';
 import { APIError, json, readJSON } from './http.ts';
 import { requireStepUp } from './security.ts';
 import { recordAudit, requestAuditSource } from './audit.ts';
+import type {
+  KeyCertificateDiagnostic, KeychainDiagnosticsResult, KeychainHostReference, KeychainKeyDiagnostic,
+  KeyDiagnosticIssue, KeyDiagnosticStatus, KeyParseState, KeyPassphraseState,
+} from '../shared/keychain-diagnostics';
 
 interface KeyPayload { name: string; publicKey: string; privateKey: string; fingerprint: string; passphrase?: string; certificate?: string }
 interface KeyRow { id: string; encrypted_payload: string; updated_at: number }
@@ -36,45 +43,249 @@ function metadata(id: string, payload: KeyPayload, updatedAt: number) {
 }
 
 /**
- * 删除前引用扫描：读取加密元数据索引中的 host->keychainRefs（含跳板机链引用），
- * 不解密任何密钥链私钥/口令密文，也不读取明文元数据列。
- * 索引缺失或主机条目过期时回退解密主机载荷一次并同步索引（仅发生在旧行/异常时）。
+ * 汇总每把密钥被哪些主机引用（含跳板机链引用）。只读取加密元数据索引中的引用关系，
+ * 索引缺失或主机条目过期时回退解密该主机载荷一次并同步索引。
  */
-async function keychainReferencedByHost(env: Env, accountId: string, keyId: string): Promise<boolean> {
+async function hostKeychainReferences(
+  env: Env, accountId: string, index?: AccountMetadataIndex,
+): Promise<Map<string, KeychainHostReference[]>> {
   const rows = (await env.DB.prepare('SELECT id, updated_at FROM hosts WHERE account_id = ?')
     .bind(accountId).all<{ id: string; updated_at: number }>()).results;
-  const index = await ensureMetadataIndex(env, accountId);
+  const metadataIndex = index ?? await ensureMetadataIndex(env, accountId);
+  const references = new Map<string, KeychainHostReference[]>();
+  const add = (keyId: string, reference: KeychainHostReference): void => {
+    const list = references.get(keyId);
+    if (!list) references.set(keyId, [reference]);
+    else if (!list.some((item) => item.id === reference.id)) list.push(reference);
+  };
   const missing: Array<{ id: string; updated_at: number }> = [];
   for (const row of rows) {
-    const entry = index.hosts[row.id];
+    const entry = metadataIndex.hosts[row.id];
     if (entry && entry.updatedAt === row.updated_at) {
-      if (entry.keychainRefs.includes(keyId)) return true;
+      const reference = { id: row.id, name: entry.metadata.name, host: entry.metadata.host, port: entry.metadata.port };
+      for (const keyId of entry.keychainRefs) add(keyId, reference);
     } else {
       missing.push(row);
     }
   }
-  if (!missing.length) return false;
-  let referenced = false;
-  await Promise.all(missing.map(async (row) => {
-    const payloadRow = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
-      .bind(row.id, accountId).first<{ encrypted_payload: string }>();
-    if (!payloadRow) return;
-    try {
-      const payload = await decryptHost<HostPayload>(payloadRow.encrypted_payload, env, accountId, row.id);
-      const refs = collectKeychainRefs(payload);
-      await syncHostIndexEntry(env, accountId, row.id, payload, row.updated_at);
-      if (refs.includes(keyId)) referenced = true;
-    } catch {
-      // 单条主机解密失败不影响其他引用判断。
+  if (missing.length) {
+    await Promise.all(missing.map(async (row) => {
+      const payloadRow = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
+        .bind(row.id, accountId).first<{ encrypted_payload: string }>();
+      if (!payloadRow) return;
+      try {
+        const payload = await decryptHost<HostPayload>(payloadRow.encrypted_payload, env, accountId, row.id);
+        const metadata = publicHostMetadata(payload);
+        const reference = { id: row.id, name: metadata.name, host: metadata.host, port: metadata.port };
+        for (const keyId of collectKeychainRefs(payload)) add(keyId, reference);
+        await syncHostIndexEntry(env, accountId, row.id, payload, row.updated_at);
+      } catch {
+        // 单条主机解密失败不影响其他引用判断。
+      }
+    }));
+  }
+  return references;
+}
+
+async function keychainReferencedByHost(env: Env, accountId: string, keyId: string): Promise<boolean> {
+  return (await hostKeychainReferences(env, accountId)).has(keyId);
+}
+
+type KeyParseFailureCategory = 'passphrase_missing' | 'passphrase_invalid' | 'certificate_mismatch' | 'certificate_invalid' | 'parse_failed';
+
+type KeyParseOutcome =
+  | { ok: true; publicKey: string; fingerprint: string }
+  | { ok: false; category: KeyParseFailureCategory; message: string };
+
+function classifyKeyParseError(raw: string): KeyParseOutcome {
+  if (/incorrect private key passphrase|bad password/i.test(raw)) {
+    return { ok: false, category: 'passphrase_invalid', message: '私钥口令错误，无法解密该密钥。' };
+  }
+  if (/provide its passphrase|passphrase is required/i.test(raw)) {
+    return { ok: false, category: 'passphrase_missing', message: '私钥已加密但未保存口令。' };
+  }
+  if (/certificate/i.test(raw)) {
+    return /does not match/i.test(raw)
+      ? { ok: false, category: 'certificate_mismatch', message: 'SSH 证书与私钥不匹配。' }
+      : { ok: false, category: 'certificate_invalid', message: 'SSH 证书无效或无法解析。' };
+  }
+  return { ok: false, category: 'parse_failed', message: '私钥解析失败，密钥可能已损坏或格式不受支持。' };
+}
+
+/**
+ * 体检时解析私钥以确认类型、位数、指纹、口令与证书状态。
+ * 带口令的私钥沿用保存校验路径交由 DO 解析（bcrypt 派生不在普通 Worker 执行）；
+ * 任何返回结果都不包含私钥或口令本身。
+ */
+async function parseKeyForDiagnostics(
+  env: Env, accountId: string, privateKey: string, passphrase: string | undefined, certificate: string | undefined,
+): Promise<KeyParseOutcome> {
+  try {
+    let info: { publicKey: string; fingerprint: string };
+    if (passphrase && env.SSH_SESSIONS) {
+      const object = env.SSH_SESSIONS.get(env.SSH_SESSIONS.idFromName(`keychain-validation:${accountId}`));
+      const response = await object.fetch(new Request('https://session.internal/keychain-key-info', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-account-id': accountId },
+        body: JSON.stringify({ privateKey, passphrase, ...(certificate ? { certificate } : {}) }),
+      }));
+      if (!response.ok) {
+        let message = '';
+        try { message = (await response.json<{ error?: string }>()).error ?? ''; } catch { message = ''; }
+        return classifyKeyParseError(message);
+      }
+      info = await response.json<{ publicKey: string; fingerprint: string }>();
+    } else {
+      info = await SSHAuth.publicKeyInfo(privateKey, passphrase, certificate);
     }
+    if (typeof info.publicKey !== 'string' || typeof info.fingerprint !== 'string') {
+      return { ok: false, category: 'parse_failed', message: '私钥解析结果无效。' };
+    }
+    return { ok: true, publicKey: info.publicKey, fingerprint: info.fingerprint };
+  } catch (error) {
+    return classifyKeyParseError(error instanceof Error ? error.message : '');
+  }
+}
+
+function certificateDiagnostic(certificate: string | undefined, now: number): KeyCertificateDiagnostic | undefined {
+  if (!certificate) return undefined;
+  const info = inspectCertificate(certificate, now);
+  if (!info) return undefined;
+  return {
+    state: info.state,
+    ...(info.validAfterMs !== undefined ? { validAfterMs: info.validAfterMs } : {}),
+    ...(info.validBeforeMs !== undefined ? { validBeforeMs: info.validBeforeMs } : {}),
+    ...(info.daysRemaining !== undefined ? { daysRemaining: info.daysRemaining } : {}),
+    ...(info.keyId !== undefined ? { keyId: info.keyId } : {}),
+    principals: info.validPrincipals ?? [],
+    ...(info.error ? { error: info.error } : {}),
+  };
+}
+
+function certificateIssues(certificate: KeyCertificateDiagnostic | undefined): KeyDiagnosticIssue[] {
+  if (!certificate) return [];
+  switch (certificate.state) {
+    case 'expired':
+      return [{
+        code: 'certificate_expired', severity: 'error',
+        message: certificate.validBeforeMs !== undefined
+          ? `SSH 证书已于 ${new Date(certificate.validBeforeMs).toISOString().slice(0, 10)} 过期。`
+          : 'SSH 证书已过期。',
+      }];
+    case 'expiring':
+      return [{
+        code: 'certificate_expiring', severity: 'warning',
+        message: certificate.daysRemaining !== undefined
+          ? `SSH 证书将在 ${certificate.daysRemaining} 天后过期。`
+          : 'SSH 证书即将过期。',
+      }];
+    case 'not-yet-valid':
+      return [{ code: 'certificate_not_yet_valid', severity: 'error', message: 'SSH 证书尚未生效。' }];
+    case 'invalid':
+      return [{ code: 'certificate_invalid', severity: 'error', message: 'SSH 证书无效或无法解析。' }];
+    default:
+      return [];
+  }
+}
+
+/** 一键体检：逐密钥汇总类型/位数/指纹、证书有效期与 principal、引用主机及异常标注。 */
+export async function diagnoseKeychain(
+  env: Env, accountId: string, now: number = Date.now(),
+): Promise<KeychainDiagnosticsResult> {
+  const rows = (await env.DB.prepare('SELECT id, updated_at FROM keychain WHERE account_id = ? ORDER BY updated_at DESC, id')
+    .bind(accountId).all<{ id: string; updated_at: number }>()).results;
+  const index = await ensureMetadataIndex(env, accountId);
+  const hostReferences = await hostKeychainReferences(env, accountId, index);
+  const keys = await Promise.all(rows.map(async (row): Promise<KeychainKeyDiagnostic> => {
+    const indexed = index.keychain[row.id]?.metadata;
+    const hosts = hostReferences.get(row.id) ?? [];
+    let payload: KeyPayload;
+    try {
+      payload = await readKeychainKey(env, accountId, row.id);
+    } catch {
+      return {
+        id: row.id,
+        name: indexed?.name ?? '未知密钥',
+        keyType: 'unknown',
+        fingerprint: indexed?.fingerprint ?? '',
+        updatedAt: row.updated_at,
+        status: 'error',
+        parse: 'failed',
+        passphrase: 'unknown',
+        issues: [{ code: 'unreadable', severity: 'error', message: '密钥密文无法解密，可能已损坏或与当前加密密钥不匹配。' }],
+        hosts,
+      };
+    }
+    const privateKey = typeof payload.privateKey === 'string' ? payload.privateKey : '';
+    const certificateText = typeof payload.certificate === 'string' && payload.certificate.trim() ? payload.certificate : undefined;
+    const passphrase = typeof payload.passphrase === 'string' && payload.passphrase.length > 0 ? payload.passphrase : undefined;
+    const storedPublicKey = typeof payload.publicKey === 'string' ? payload.publicKey : '';
+    const storedFingerprint = typeof payload.fingerprint === 'string' ? payload.fingerprint : indexed?.fingerprint ?? '';
+    const issues: KeyDiagnosticIssue[] = [];
+    const parsed = await parseKeyForDiagnostics(env, accountId, privateKey, passphrase, certificateText);
+    let keyType = 'unknown';
+    let bits: number | undefined;
+    let fingerprint = storedFingerprint;
+    let parseState: KeyParseState = 'unknown';
+    let passphraseState: KeyPassphraseState = 'unknown';
+    if (parsed.ok) {
+      parseState = 'ok';
+      passphraseState = passphrase ? 'valid' : 'not-set';
+      const summary = inspectPublicKey(parsed.publicKey);
+      keyType = summary.keyType;
+      bits = summary.bits;
+      fingerprint = parsed.fingerprint;
+      if (storedFingerprint && storedFingerprint !== parsed.fingerprint) {
+        issues.push({ code: 'fingerprint_mismatch', severity: 'warning', message: '私钥推导的指纹与已保存指纹不一致，已显示实时计算的指纹。' });
+      }
+    } else {
+      parseState = 'failed';
+      passphraseState = parsed.category === 'passphrase_missing'
+        ? 'missing' : parsed.category === 'passphrase_invalid' ? 'invalid' : 'unknown';
+      issues.push({ code: parsed.category, severity: 'error', message: parsed.message });
+      const summary = inspectPublicKey(storedPublicKey);
+      keyType = summary.keyType;
+      bits = summary.bits;
+    }
+    const certificate = certificateDiagnostic(certificateText, now);
+    issues.push(...certificateIssues(certificate));
+    const status: KeyDiagnosticStatus = issues.some((issue) => issue.severity === 'error')
+      ? 'error' : issues.length > 0 ? 'warning' : 'ok';
+    return {
+      id: row.id,
+      name: typeof payload.name === 'string' && payload.name ? payload.name : indexed?.name ?? '未知密钥',
+      keyType,
+      ...(bits !== undefined ? { bits } : {}),
+      fingerprint,
+      updatedAt: row.updated_at,
+      status,
+      parse: parseState,
+      passphrase: passphraseState,
+      issues,
+      ...(certificate ? { certificate } : {}),
+      hosts,
+    };
   }));
-  return referenced;
+  const summary = { total: keys.length, ok: 0, warning: 0, error: 0, issues: 0 };
+  for (const key of keys) {
+    summary[key.status] += 1;
+    summary.issues += key.issues.length;
+  }
+  return { checkedAt: now, summary, keys };
 }
 
 export async function keychainRoute(
   request: Request, env: Env, accountId: string, pathname: string, source?: string | null,
 ): Promise<Response> {
   const auditSource = source ?? requestAuditSource(env);
+  if (pathname === '/api/keychain/diagnostics') {
+    if (request.method !== 'GET') throw new APIError('不支持此请求方法。', 405);
+    // 体检会解密密钥载荷校验解析与口令，与读取凭据同属敏感操作：沿用现有 step-up 边界。
+    await requireStepUp(request, env, accountId);
+    const result = await diagnoseKeychain(env, accountId);
+    // 审计只记录动作、目标与来源，不写入任何密钥/口令/指纹元数据。
+    await recordAudit(env, accountId, 'keychain.diagnostics', 'keychain', undefined, auditSource);
+    return json(result);
+  }
   if (pathname === '/api/keychain/generate') {
     if (request.method !== 'POST') throw new APIError('不支持此请求方法。', 405);
     const body = await readJSON(request, 1024);

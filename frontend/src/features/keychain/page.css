@@ -11,6 +11,15 @@ body[data-route='keychain'] .home-account { margin-left: auto; }
 #dashboard .keychain-toolbar input, #dashboard .keychain-copy textarea { padding: 10px 12px; border: 1px solid var(--home-line); border-radius: 6px; color: var(--home-ink); background: var(--home-surface); box-shadow: none; }
 #dashboard .keychain-toolbar input { min-height: 44px; font: inherit; }
 .keychain-status { color: var(--home-muted); overflow-wrap: anywhere; }
+.keychain-diagnostics { display: grid; gap: 8px; margin-bottom: 16px; }
+.keychain-diagnostic { border: 1px solid var(--home-line); border-radius: 6px; padding: 12px; display: grid; gap: 6px; }
+.keychain-diagnostic-head { display: flex; justify-content: space-between; gap: 8px; }
+.keychain-diagnostic :is(div, code, ul) { font-size: 12px; color: var(--home-muted); overflow-wrap: anywhere; }
+.keychain-diagnostic-head strong { color: var(--home-ink); }
+.keychain-badge-ok { color: var(--home-success, #15803d); }
+.keychain-badge-warning, .keychain-diagnostic-issues .is-warning { color: #b45309; }
+.keychain-badge-error, .keychain-diagnostic-issues .is-error { color: var(--home-danger); }
+.keychain-diagnostic-issues { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
 .keychain-list { border-top: 1px solid var(--home-line); }
 .keychain-row { display: flex; gap: 18px; padding: 24px 0; border-bottom: 1px solid var(--home-line); align-items: flex-start; }
 .keychain-row > svg { margin-top: 4px; color: var(--home-success); }
