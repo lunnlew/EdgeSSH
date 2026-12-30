@@ -320,7 +320,7 @@ EdgeSSH 能借助已有的 SSH 会话,访问服务器本地的 HTTP 服务,并�
 
 如果要打开的是一个不太信任的网页,可以改用独立的 Preview Worker,把预览页面和 EdgeSSH 管理界面隔离开来。
 
-> Port Forwarding 不是一个通用反向代理。WebSocket、HTTPS 上游以及部分复杂 Web 应用,目前还有一些限制。
+> Port Forwarding 不是一个通用反向代理。支持 HTTP/SSE 与同源 WebSocket,但 HTTPS 上游以及部分复杂 Web 应用,目前还有一些限制。
 
 [查看端口转发与安全说明 →](#端口转发安全)
 
@@ -662,7 +662,7 @@ Random Encryption Key
 | 收藏与命令面板 | ✅ 浏览器本地收藏与最近连接；`Ctrl/Cmd+K` 搜索主机和快捷操作；不额外请求 Worker 或 D1 |
 | SSH 配置导入 | ✅ 新增主机时浏览器本地解析 `~/.ssh/config`（`Host`/`HostName`/`User`/`Port`/`ProxyJump`/`IdentityFile` 预览）；不上传配置、不读取私钥、不额外请求 Worker / D1 |
 | Code Snippets | ✅ |
-| HTTP Port Forward | ✅ Trusted（主 Worker 同源 `/_forward/<session>/`，界面显示风险确认，不是沙箱）与 Isolated（独立预览 Worker，需运行 Actions「部署预览 Worker」且主站与预览跨 site）；仅 HTTP/SSE（无 WebSocket/HTTPS 上游），上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、通道闲置 60 秒；授权仅存 DO 内存，最长 1 小时，管理页断开后保留 8 分钟；Isolated 同一预览 origin 内不同目标站点不互相隔离 |
+| HTTP Port Forward | ✅ Trusted（主 Worker 同源 `/_forward/<session>/`，界面显示风险确认，不是沙箱）与 Isolated（独立预览 Worker，需运行 Actions「部署预览 Worker」且主站与预览跨 site）；支持 HTTP/SSE 与同源 WebSocket（无 HTTPS 上游），上传 16 MiB、CSS 重写 2 MiB、最多 24 个并发通道、普通 HTTP 通道闲置 60 秒；授权仅存 DO 内存，最长 1 小时，管理页断开后保留 8 分钟；Isolated 同一预览 origin 内不同目标站点不互相隔离 |
 | Multiple Admins | ❌ |
 | SCP | ❌ 旧式 SCP 协议（`scp -O` / 通用 scp 协议）不支持；OpenSSH 9+ 的 SFTP 模式 `scp -S` 请使用 `edgessh-sftp` |
 | 原生 sftp / scp -S 适配 | ✅ CLI 0.27.0+ `edgessh-sftp` 供 OpenSSH `sftp -S` 与 9+ SFTP 模式 `scp -S` 使用，复用现有 `sftp` 会话与 `/api/sftp` 附件透传原始 SFTP 子系统（64 KiB 分块、256 KiB 窗口、600 秒硬时限）；拒绝 `-i`/`scp -O`/exec，不重试/不续传/无审计与后台任务 |
@@ -712,7 +712,7 @@ EdgeSSH 的 Port Forward 提供两种模式。
 
 Preview Worker 和 EdgeSSH 主界面运行在不同的 Origin 上,能减少被代理页面反过来调用管理 API 的风险。部署和跨 site 要求见 [DEPLOYMENT.md](DEPLOYMENT.md#独立预览-worker-与端口转发)；未部署预览 Worker 时 isolated 会明确拒绝连接，不会回退到 trusted。同一预览 origin 内同时打开不同目标站点不相互隔离，切换前先关闭旧预览窗口。
 
-两种模式都只在 Durable Object 内存中保存转发授权：最长 1 小时，管理页断开后保留 8 分钟；isolated 启动票据 60 秒内一次性兑换，兑换后的授权 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/。转发限制为 HTTP/SSE，不接受 WebSocket/CONNECT/Upgrade 或 HTTPS 上游；响应头会做同源改写与过滤，不承诺任意网站透明代理。
+两种模式都只在 Durable Object 内存中保存转发授权：最长 1 小时，管理页断开后保留 8 分钟；isolated 启动票据 60 秒内一次性兑换，兑换后的授权 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/。转发支持 HTTP/SSE 与同源 WebSocket，仍拒绝 CONNECT、Service Worker 与非 WebSocket 的 Upgrade，且无 HTTPS 上游；响应头会做同源改写与过滤，不承诺任意网站透明代理。
 
 完整的安全模型、生命周期、Cookie 处理和当前的代理兼容范围,请看:
 
