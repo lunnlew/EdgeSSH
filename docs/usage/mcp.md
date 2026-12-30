@@ -1,5 +1,5 @@
 ---
-description: 通过 EdgeSSH Worker 的 /mcp Remote MCP 端点，用 CLI 令牌让 AI Agent 调用 exec、SFTP、主机列表、转发规则与会话审计工具。
+description: 通过 EdgeSSH Worker 的 /mcp Remote MCP 端点，用 CLI 令牌让 AI Agent 批量执行命令（runbook）并查询主机健康、会话录制与审计日志。
 ---
 
 # Remote MCP（AI Agent 集成）
@@ -21,12 +21,16 @@ CLI 令牌操作与 MCP 工具的对应关系：
 | 工具 | 需要的令牌操作 | 说明 |
 | --- | --- | --- |
 | `exec` | `exec` | 在指定主机执行一次性命令 |
+| `runbook` | `exec` | 在多台主机上批量执行命令或 runbook（复用 `/api/batch/exec` 通道） |
 | `ls` / `read` / `get` / `put` | `sftp` | SFTP 列目录、读文本、下载、上传 |
 | `forward` | `connect` | 保存转发规则（不保持活隧道） |
 | `hosts` | `read` | 列出令牌范围内的主机及可选 TCP 探测 |
+| `health` | `read` | 只读查询一台主机的健康历史聚合 |
+| `recordings` | `read` | 只读列出会话/命令录制元数据 |
+| `audit` | `read` | 只读查询账户审计日志（与 `/api/audit` 同语义） |
 | `session` | `manage` | 查看令牌范围、最近审计与 `session.create` 记录 |
 
-非 `read` 操作会自动包含 `read`；`manage` 仅允许全部主机令牌。非 `manage` 令牌始终受 `hostIds` 主机范围限制，范围外主机按 403 拒绝。
+非 `read` 操作会自动包含 `read`；`manage` 仅允许全部主机令牌。非 `manage` 令牌始终受 `hostIds` 主机范围限制：MCP 工具对范围外主机 ID 返回 403（JSON-RPC `-32003`），名称选择器只在令牌范围内解析，未知或范围外名称与既有 API 一致返回 404，不泄露存在性。
 
 ## 客户端配置
 
@@ -71,15 +75,33 @@ CLI 令牌操作与 MCP 工具的对应关系：
 | 工具 | 主要参数 | 返回与限制 |
 | --- | --- | --- |
 | `exec` | `hostId`、`command`，可选 `stdin`、`env`、`timeoutMs` | 文本 JSON：`stdout`、`stderr`、`exitCode`、`signal`；默认 60 秒、最长 600 秒；输出上限 2 MiB，stdin 上限 512 KiB |
+| `runbook` | `hostIds`（1–20 台，ID 或唯一名称）、`command` 或 `runbookId` 二选一，可选 `params`、`concurrency`（1–5，默认 4）、`timeoutMs`（默认 120 秒）、`taskTimeoutMs`（默认 30 秒）、`maxOutputBytes`（默认 64 KiB）、`confirmDangerous` | 文本 JSON：`jobId`、按主机的 `stdout`/`stderr`/`exitCode`/`durationMs` 与 `summary`（total/ok/failed/skipped）；复用 `POST /api/batch/exec` 的授权、危险命令预检、step-up 与聚合审计路径，限流同样为 20 次/分钟（ip + account） |
 | `ls` | `hostId`，可选 `path`（默认 `.`）、`timeoutMs` | 文本 JSON：目录条目、`isTruncated`；默认 120 秒 |
 | `read` | `hostId`、`path`，可选 `timeoutMs` | 文本内容（UTF-8，单文件沿用 2 MiB 文本读取上限） |
 | `get` | `hostId`、`path`，可选 `timeoutMs` | MCP `resource` 内容：`uri`（`edgessh://host/<hostId>/file/...`）、`mimeType` 与 base64 `blob`；单文件上限 4 MiB |
 | `put` | `hostId`、`path`、`content`，可选 `encoding`（`utf8`/`base64`，默认 `utf8`）、`overwrite`（默认 `false`）、`timeoutMs` | 文本 JSON：写入路径与字节数；单文件上限 4 MiB；默认拒绝覆盖已有文件 |
 | `forward` | `hostId`、`port`，可选 `mode`（`trusted`/`isolated`，默认 `isolated`）、`name` | 文本 JSON：新建的转发规则；Remote MCP 无状态，只保存规则，不保持活隧道；规则可在网页「端口转发」使用 |
 | `hosts` | 可选 `hostId`、`probe` | 文本 JSON：令牌可见主机的公开元数据（不含密码/私钥/口令）；`probe=true` 时最多探测前 10 台；默认 `hostId` 不存在返回 404，范围外返回 403 |
+| `health` | `hostId`，可选 `range`（`24h`/`7d`/`30d`/`90d`，默认 `7d`） | 文本 JSON：可用性比例、延迟分位、离线事件的历史聚合（与 `GET /api/host-health/<hostId>` 相同数据）；只读，不写 D1、不调用 DO |
+| `recordings` | 可选 `hostId` | 文本 JSON：未过期录制的元数据列表（id、主机、模式、状态、大小、起止时间）与 `total`；只读，不含回放事件或正文 |
+| `audit` | 可选 `actions`（1–20 个动作名）、`from`/`to`（ISO 8601 或 Unix 秒，闭区间）、`limit`（1–200，默认 20）、`offset` | 文本 JSON：`entries`、`total`、`hasMore`、`nextOffset`；与 `GET /api/audit` 相同的过滤与分页语义 |
 | `session` | 可选 `limit`（1–50，默认 20） | 文本 JSON：当前令牌元数据、最近审计与 `session.create` 记录；仅 `manage` 令牌可用 |
 
-执行失败（SSH/SFTP 错误、主机密钥不受信任、超时、超限等）以 MCP 工具结果 `isError: true` 返回（HTTP 200）；参数校验错误返回 JSON-RPC `-32602`；认证失败返回 HTTP 401，越权返回 HTTP 403，主机不存在返回 HTTP 404。
+执行失败（SSH/SFTP 错误、主机密钥不受信任、超时、超限等）以 MCP 工具结果 `isError: true` 返回（HTTP 200）；参数校验错误返回 JSON-RPC `-32602`；认证失败返回 HTTP 401，越权返回 HTTP 403，主机不存在返回 HTTP 404，限流返回 HTTP 429（附 `Retry-After`）。
+
+## runbook 批量执行与危险命令确认
+
+`runbook` 是 CLI `edgessh runbook` 与 `POST /api/batch/exec` 的服务端等价通道，主机数上限 20、总超时上限 600 秒、单主机输出上限 256 KiB，并复用同一限流规则（20 次/分钟）。危险命令（`rm -rf`、`shutdown`、`mkfs`、fork 炸弹等，由既有 `dangerous-command` 检测器判定）采用「显式 `confirmDangerous` 参数 + 审计」策略：
+
+- 默认（不传或 `confirmDangerous: false`）：拒绝执行，返回 `isError: true` 的工具结果并在审计中写入 `dangerous_command` 记录，不会静默执行。
+- `confirmDangerous: true`：放行执行，同样写入 `dangerous_command` 审计。
+- 账户启用 TOTP 后，MCP 无法完成 step-up 二次验证，危险命令一律拒绝（`isError` + `dangerous_command` 审计）；需要执行时请在网页端完成 step-up 或改用 CLI。
+
+runbook 结果中的 `skipped` 表示因条件（`when.tags`/`hostType` 等）被跳过的步骤；所有主机的执行计划在服务端展开，客户端无法指定目标地址、端口或凭据。
+
+## 只读运维查询
+
+`health`、`recordings`、`audit` 仅做只读查询：`health` 复用主机健康历史查询（只走 D1 索引读，不写 D1、不调用聚合 DO），`recordings` 只返回录制元数据（不返回回放事件与正文），`audit` 复用 `/api/audit` 的动作白名单、时间窗与分页语义。三者都需要 `read` 令牌操作；`health`/`recordings` 对范围外主机返回 403，主机不存在或属于其他账号时返回 404，跨账号数据不会出现在列表结果中。
 
 ## curl 示例
 
@@ -111,6 +133,23 @@ curl -sS "$SITE/mcp" \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"hostId":"11111111-1111-4111-8111-111111111111","command":"uname -a"}}}'
 
+# 在两台主机上批量执行命令（危险命令需显式 confirmDangerous: true）
+curl -sS "$SITE/mcp" \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"runbook","arguments":{"hostIds":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"],"command":"uptime","concurrency":2,"timeoutMs":30000}}}'
+
+# 查询主机健康历史与审计日志（只读）
+curl -sS "$SITE/mcp" \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"health","arguments":{"hostId":"11111111-1111-4111-8111-111111111111","range":"7d"}}}'
+
+curl -sS "$SITE/mcp" \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"audit","arguments":{"actions":["mcp.tool.call"],"limit":20}}}'
+
 # 读取远程文本文件
 curl -sS "$SITE/mcp" \
   -H 'Content-Type: application/json' \
@@ -121,9 +160,10 @@ curl -sS "$SITE/mcp" \
 ## 会话模型与 Free 套餐
 
 - Remote MCP 是无状态的：每次 `exec` 或 SFTP 工具调用在服务端按需创建一个一次性 Durable Object 会话，复用现有 `ConnectionPipeline`、`SSHSession` 与 SFTP 控制器，调用结束即清理，不保持交互终端或长连接；每次调用都会新建一次 SSH 连接，不跨请求复用。需要持久终端、交互式会话或长期本地隧道时请使用网页工作台或 CLI。
+- `runbook` 工具把多台主机的执行计划交给单个 Durable Object 的 `/batch-exec` 入口并行执行（与网页批量控制台同一条路径），D1 只聚合写入 `batch.exec` / `batch.exec.host_ok` / `batch.exec.host_failed` / `dangerous_command` 审计。
 - `forward` 工具只保存转发规则，不建立活隧道。
-- 令牌校验复用现有 `workspace_state` 与 `cli_tokens`（2 次 D1 读，`last_used_at` 沿用 60 秒节流写）；`hosts` 只解密账户级加密元数据索引；`exec`/SFTP 每次按需读取目标主机密文 1 次，会话内不逐帧查 D1；`session` 单条 SELECT；不新增后台任务、cron 或持久化 MCP 会话。
-- 请求体上限 8 MiB；所有工具调用都会写入 `mcp.tool.call` 审计，来源为 `cli:<令牌名称>`，不记录命令、stdin、路径、文件内容、凭据或请求体。
+- 令牌校验复用现有 `workspace_state` 与 `cli_tokens`（2 次 D1 读，`last_used_at` 沿用 60 秒节流写）；`hosts` 只解密账户级加密元数据索引；`exec`/SFTP 每次按需读取目标主机密文 1 次，会话内不逐帧查 D1；`session`/`audit` 为单条 SELECT 族查询；`health` 只走 D1 索引读；不新增后台任务、cron、存储表或持久化 MCP 会话。
+- 请求体上限 8 MiB；所有工具调用都会写入 `mcp.tool.call` 审计，来源为 `cli:<令牌名称>`，不记录命令、stdin、路径、文件内容、凭据或请求体；`runbook` 在调用前复用 batch-exec 限流规则（20 次/分钟，ip + account 维度）。
 
 ## 安全建议
 

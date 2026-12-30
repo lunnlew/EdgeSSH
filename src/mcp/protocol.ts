@@ -1,6 +1,10 @@
 import {
+  MCP_AUDIT_DEFAULT_LIMIT, MCP_AUDIT_MAX_ACTIONS, MCP_AUDIT_MAX_LIMIT, MCP_AUDIT_MAX_OFFSET,
   MCP_DEFAULT_EXEC_TIMEOUT_MS, MCP_DEFAULT_SFTP_TIMEOUT_MS, MCP_EXEC_MAX_STDIN_BYTES, MCP_MAX_HOSTS_PROBE,
-  MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_SFTP_MAX_FILE_BYTES,
+  MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_CONCURRENCY,
+  MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS,
+  MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS, MCP_RUNBOOK_MAX_OUTPUT_BYTES,
+  MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS, MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS, MCP_SFTP_MAX_FILE_BYTES,
 } from './limits';
 
 export const MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
@@ -174,8 +178,84 @@ const sessionTool: McpToolDefinition = {
   },
 };
 
+const runbookTool: McpToolDefinition = {
+  name: 'runbook',
+  description: `Run one command or a saved runbook across 1-${MCP_RUNBOOK_MAX_HOSTS} hosts in one call (server-side equivalent of POST /api/batch/exec / CLI edgessh runbook). Hosts accept UUIDs or unique saved names; the token host scope always applies. Returns per-host stdout/stderr/exitCode plus a summary. Dangerous commands are rejected with isError unless confirmDangerous=true (or a step-up token path), and every rejection or run writes a dangerous_command audit entry.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      hostIds: {
+        type: 'array',
+        items: { type: 'string', description: 'Host UUID or unique saved host name.' },
+        minItems: 1,
+        maxItems: MCP_RUNBOOK_MAX_HOSTS,
+        description: `Target hosts (ID or unique name), 1-${MCP_RUNBOOK_MAX_HOSTS} entries. Out-of-scope host IDs are rejected with 403; unknown or out-of-scope names resolve to 404.`,
+      },
+      command: { type: 'string', minLength: 1, maxLength: 4096, description: 'Single shell command template executed on every host; provide exactly one of command / runbookId.' },
+      runbookId: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', description: 'Saved runbook (snippet) UUID to execute instead of an inline command; provide exactly one of command / runbookId.' },
+      params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional runbook template parameters (string values; substituted via {{params.name}}).' },
+      concurrency: { type: 'integer', minimum: 1, maximum: MCP_RUNBOOK_MAX_CONCURRENCY, description: `Hosts executed in parallel (1-${MCP_RUNBOOK_MAX_CONCURRENCY}, default ${MCP_RUNBOOK_DEFAULT_CONCURRENCY}).` },
+      timeoutMs: { type: 'integer', minimum: 1000, maximum: MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS, description: `Total batch timeout in milliseconds (default ${MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS}).` },
+      taskTimeoutMs: { type: 'integer', minimum: 1000, maximum: MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS, description: `Per-host task timeout in milliseconds (default ${MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS}).` },
+      maxOutputBytes: { type: 'integer', minimum: 1, maximum: MCP_RUNBOOK_MAX_OUTPUT_BYTES, description: `Per-host captured output cap in bytes (default ${MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES}).` },
+      confirmDangerous: { type: 'boolean', description: 'Explicit confirmation for dangerous commands (rm -rf, shutdown, fork bombs, ...). Default false: dangerous plans are refused with isError and audited.' },
+    },
+    required: ['hostIds'],
+    additionalProperties: false,
+  },
+};
+
+const healthTool: McpToolDefinition = {
+  name: 'health',
+  description: 'Read-only host health history for one saved host: availability ratios, latency aggregates and offline events (same data as GET /api/host-health/<hostId>). Supports 24h/7d/30d/90d ranges; token host scope applies.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      hostId,
+      range: { type: 'string', enum: ['24h', '7d', '30d', '90d'], description: 'History window (default "7d").' },
+    },
+    required: ['hostId'],
+    additionalProperties: false,
+  },
+};
+
+const recordingsTool: McpToolDefinition = {
+  name: 'recordings',
+  description: 'Read-only list of unexpired terminal/exec recording metadata (id, host, mode, status, size, timestamps). Never returns replay events or content; token host scope applies.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      hostId: { ...hostId, description: 'Optional host UUID to filter recordings by host; must be inside the token scope.' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const auditTool: McpToolDefinition = {
+  name: 'audit',
+  description: `Read-only account audit log query with the same semantics as GET /api/audit: filter by action types and a from/to time window (closed interval, ISO 8601 or Unix seconds), paginated. Entries contain action, target type/id, timestamp and source category only — never commands, paths or content.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      actions: {
+        type: 'array',
+        items: { type: 'string', description: 'Audit action name, e.g. "session.create" or "mcp.tool.call".' },
+        minItems: 1,
+        maxItems: MCP_AUDIT_MAX_ACTIONS,
+        description: 'Optional action filter; unknown action names are rejected.',
+      },
+      from: { type: 'string', maxLength: 40, description: 'Lower bound (inclusive), ISO 8601 timestamp or Unix seconds.' },
+      to: { type: 'string', maxLength: 40, description: 'Upper bound (inclusive), ISO 8601 timestamp or Unix seconds.' },
+      limit: { type: 'integer', minimum: 1, maximum: MCP_AUDIT_MAX_LIMIT, description: `Entries per page, 1-${MCP_AUDIT_MAX_LIMIT} (default ${MCP_AUDIT_DEFAULT_LIMIT}).` },
+      offset: { type: 'integer', minimum: 0, maximum: MCP_AUDIT_MAX_OFFSET, description: 'Pagination offset (default 0).' },
+    },
+    additionalProperties: false,
+  },
+};
+
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   execTool, lsTool, readTool, getTool, putTool, forwardTool, hostsTool, sessionTool,
+  runbookTool, healthTool, recordingsTool, auditTool,
 ];
 
 export const MCP_TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
@@ -187,6 +267,12 @@ export const MCP_TOOL_LIMITS = {
   sftpMaxFileBytes: MCP_SFTP_MAX_FILE_BYTES,
   maxHostsProbe: MCP_MAX_HOSTS_PROBE,
   maxSessionAuditLimit: MCP_MAX_SESSION_AUDIT_LIMIT,
+  runbookMaxHosts: MCP_RUNBOOK_MAX_HOSTS,
+  runbookMaxConcurrency: MCP_RUNBOOK_MAX_CONCURRENCY,
+  runbookMaxOutputBytes: MCP_RUNBOOK_MAX_OUTPUT_BYTES,
+  runbookMaxTotalTimeoutMs: MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS,
+  runbookMaxTaskTimeoutMs: MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS,
+  auditMaxLimit: MCP_AUDIT_MAX_LIMIT,
 } as const;
 
 export function rpcResult(id: JsonRpcId | null, result: unknown): Record<string, unknown> {

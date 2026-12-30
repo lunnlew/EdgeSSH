@@ -3,25 +3,35 @@ import { parseConnectMessage } from '../types';
 import { APIError } from '../accounts/http';
 import { authProvider } from '../accounts/auth-provider';
 import { workspaceState } from '../accounts/workspace';
-import { recordAudit, requestAuditSource } from '../accounts/audit';
+import { auditRoute, recordAudit, requestAuditSource, AUDIT_MAX_OFFSET } from '../accounts/audit';
 import {
   cliTokenAllows, cliTokenAllowsHost, verifyCliToken,
   type CliTokenAction, type CliTokenContext,
 } from '../accounts/cli-tokens';
 import { hostSessionContext } from '../accounts/session-placement';
 import { listHostMetadata } from '../accounts/hosts';
+import { batchRoute } from '../accounts/batch';
+import { recordingRoute } from '../accounts/recording';
 import { forwardRulesRoute } from '../accounts/forward-rules';
+import { hostHealthRoute } from '../health/host-health-route';
+import { clientAddress } from '../backend/session-ticket';
+import { guardRateLimit, RATE_LIMIT_RULES } from '../rate-limit';
 import { hostProbeTarget, probeHostTarget } from '../backend/host-status';
 import { secureResponse } from '../http-security';
-import type { SessionPlacementRegion } from '../shared/host-contracts';
+import type { SessionPlacementRegion, HostHealthRange } from '../shared/host-contracts';
 import {
   MAX_EXEC_COMMAND_BYTES, MAX_EXEC_ENV_BYTES, MAX_EXEC_ENV_ENTRIES, MAX_EXEC_ENV_VALUE_BYTES,
   isValidExecEnvName,
 } from '../exec-limits';
 import { decodeBase64, encodeBase64 } from './encoding';
 import {
+  MCP_AUDIT_DEFAULT_LIMIT, MCP_AUDIT_MAX_ACTIONS, MCP_AUDIT_MAX_LIMIT, MCP_AUDIT_MAX_OFFSET,
   MCP_DEFAULT_EXEC_TIMEOUT_MS, MCP_DEFAULT_SFTP_TIMEOUT_MS, MCP_EXEC_MAX_OUTPUT_BYTES, MCP_EXEC_MAX_STDIN_BYTES,
-  MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_SFTP_MAX_FILE_BYTES,
+  MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS,
+  MCP_RUNBOOK_DEFAULT_CONCURRENCY, MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS,
+  MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS, MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS,
+  MCP_RUNBOOK_MAX_OUTPUT_BYTES, MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS, MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS,
+  MCP_SFTP_MAX_FILE_BYTES,
 } from './limits';
 import {
   MCP_JSONRPC_ERRORS, MCP_PROTOCOL_VERSIONS, MCP_SERVER_INFO, MCP_TOOLS, MCP_TOOL_NAMES, rpcError, rpcResult,
@@ -35,14 +45,20 @@ const MCP_PATH = '/mcp';
 
 const TOOL_ACTIONS: Record<string, CliTokenAction> = {
   exec: 'exec',
+  runbook: 'exec',
   ls: 'sftp',
   read: 'sftp',
   get: 'sftp',
   put: 'sftp',
   forward: 'connect',
   hosts: 'read',
+  health: 'read',
+  recordings: 'read',
+  audit: 'read',
   session: 'manage',
 };
+
+const HEALTH_RANGES: readonly HostHealthRange[] = ['24h', '7d', '30d', '90d'];
 
 class McpInvalidParams extends Error {}
 
@@ -57,7 +73,14 @@ type ToolArguments =
   }
   | { tool: 'forward'; hostId: string; port: number; mode: 'trusted' | 'isolated'; name: string }
   | { tool: 'hosts'; hostId?: string; probe: boolean }
-  | { tool: 'session'; limit: number };
+  | { tool: 'session'; limit: number }
+  | {
+    tool: 'runbook'; hostIds: string[]; command?: string; runbookId?: string; params: Record<string, string>;
+    concurrency: number; timeoutMs: number; taskTimeoutMs: number; maxOutputBytes: number; confirmDangerous: boolean;
+  }
+  | { tool: 'health'; hostId: string; range: HostHealthRange }
+  | { tool: 'recordings'; hostId?: string }
+  | { tool: 'audit'; actions: string[]; from?: string; to?: string; limit: number; offset: number };
 
 interface AuditRow {
   id: string;
@@ -85,6 +108,9 @@ function mapApiError(id: JsonRpcId | null, error: APIError): Response {
   if (error.status === 401) return rpcHttp(401, rpcError(id, MCP_JSONRPC_ERRORS.unauthorized, error.message));
   if (error.status === 403) return rpcHttp(403, rpcError(id, MCP_JSONRPC_ERRORS.forbidden, error.message));
   if (error.status === 404) return rpcHttp(404, rpcError(id, MCP_JSONRPC_ERRORS.notFound, error.message));
+  if (error.status === 429) {
+    return rpcHttp(429, rpcError(id, -32000, error.message), { 'Retry-After': '60' });
+  }
   if (error.status === 400 || error.status === 413 || error.status === 415) {
     return rpcHttp(200, rpcError(id, MCP_JSONRPC_ERRORS.invalidParams, error.message));
   }
@@ -238,6 +264,39 @@ function readExecEnv(record: Record<string, unknown>): Record<string, string> | 
   return entries.length > 0 ? env : undefined;
 }
 
+/** runbook 主机选择器：与 /api/batch/exec 的 hosts 语义一致（ID 或唯一名称）。 */
+function readHostSelectors(record: Record<string, unknown>): string[] {
+  const raw = record.hostIds;
+  if (raw === undefined) throw new McpInvalidParams('hostIds 不能为空。');
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MCP_RUNBOOK_MAX_HOSTS) {
+    throw new McpInvalidParams(`hostIds 必须包含 1 到 ${MCP_RUNBOOK_MAX_HOSTS} 台主机。`);
+  }
+  const selectors: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new McpInvalidParams('hostIds 必须是主机 ID 或唯一名称的数组。');
+    const selector = item.trim();
+    if (!selector || selector.length > 255 || /[\u0000-\u001f\u007f]/.test(selector)) {
+      throw new McpInvalidParams('hostIds 必须是主机 ID 或唯一名称的数组。');
+    }
+    selectors.push(selector);
+  }
+  return selectors;
+}
+
+function readRunbookParams(record: Record<string, unknown>): Record<string, string> {
+  if (record.params === undefined) return {};
+  const raw = asRecord(record.params, 'params');
+  const entries = Object.entries(raw);
+  if (entries.length > 64) throw new McpInvalidParams('params 参数过多。');
+  const params: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    if (typeof value !== 'string') throw new McpInvalidParams(`参数 ${key} 的值必须是字符串。`);
+    if (value.includes('\0')) throw new McpInvalidParams(`参数 ${key} 的值无效。`);
+    params[key] = value;
+  }
+  return params;
+}
+
 function parseToolArguments(name: string, raw: Record<string, unknown>): ToolArguments {
   if (name === 'exec') {
     ensureAllowed(raw, ['hostId', 'command', 'stdin', 'timeoutMs', 'env']);
@@ -293,6 +352,70 @@ function parseToolArguments(name: string, raw: Record<string, unknown>): ToolArg
     ensureAllowed(raw, ['limit']);
     const limit = readInteger(raw, 'limit', 1, MCP_MAX_SESSION_AUDIT_LIMIT) ?? 20;
     return { tool: 'session', limit };
+  }
+  if (name === 'runbook') {
+    ensureAllowed(raw, [
+      'hostIds', 'command', 'runbookId', 'params', 'concurrency', 'timeoutMs', 'taskTimeoutMs',
+      'maxOutputBytes', 'confirmDangerous',
+    ]);
+    const hostIds = readHostSelectors(raw);
+    const command = readString(raw, 'command', { maxLength: 4096 });
+    const runbookId = readString(raw, 'runbookId', { maxLength: 64 });
+    if ((command === undefined) === (runbookId === undefined)) {
+      throw new McpInvalidParams('command 与 runbookId 必须二选一。');
+    }
+    if (runbookId !== undefined && !HOST_ID_PATTERN.test(runbookId)) {
+      throw new McpInvalidParams('runbookId 必须是已保存 runbook 的 UUID。');
+    }
+    const params = readRunbookParams(raw);
+    const concurrency = readInteger(raw, 'concurrency', 1, MCP_RUNBOOK_MAX_CONCURRENCY) ?? MCP_RUNBOOK_DEFAULT_CONCURRENCY;
+    const timeoutMs = readInteger(raw, 'timeoutMs', 1000, MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS) ?? MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS;
+    const taskTimeoutMs = readInteger(raw, 'taskTimeoutMs', 1000, MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS) ?? MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS;
+    const maxOutputBytes = readInteger(raw, 'maxOutputBytes', 1, MCP_RUNBOOK_MAX_OUTPUT_BYTES) ?? MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES;
+    const confirmDangerous = readBoolean(raw, 'confirmDangerous', false);
+    return {
+      tool: 'runbook', hostIds, params, concurrency, timeoutMs, taskTimeoutMs, maxOutputBytes, confirmDangerous,
+      ...(command !== undefined ? { command } : {}),
+      ...(runbookId !== undefined ? { runbookId } : {}),
+    };
+  }
+  if (name === 'health') {
+    ensureAllowed(raw, ['hostId', 'range']);
+    const hostId = readHostId(raw, true)!;
+    const rangeRaw = raw.range ?? '7d';
+    if (typeof rangeRaw !== 'string' || !(HEALTH_RANGES as readonly string[]).includes(rangeRaw)) {
+      throw new McpInvalidParams('range 仅支持 24h、7d、30d、90d。');
+    }
+    return { tool: 'health', hostId, range: rangeRaw as HostHealthRange };
+  }
+  if (name === 'recordings') {
+    ensureAllowed(raw, ['hostId']);
+    const hostId = readHostId(raw, false);
+    return { tool: 'recordings', ...(hostId !== undefined ? { hostId } : {}) };
+  }
+  if (name === 'audit') {
+    ensureAllowed(raw, ['actions', 'from', 'to', 'limit', 'offset']);
+    const actions: string[] = [];
+    if (raw.actions !== undefined) {
+      if (!Array.isArray(raw.actions) || raw.actions.length === 0 || raw.actions.length > MCP_AUDIT_MAX_ACTIONS) {
+        throw new McpInvalidParams(`actions 必须包含 1 到 ${MCP_AUDIT_MAX_ACTIONS} 个审计动作。`);
+      }
+      for (const item of raw.actions) {
+        if (typeof item !== 'string' || !item.trim() || item.length > 64) {
+          throw new McpInvalidParams('actions 包含无效的审计动作。');
+        }
+        actions.push(item.trim());
+      }
+    }
+    const from = readString(raw, 'from', { maxLength: 40 });
+    const to = readString(raw, 'to', { maxLength: 40 });
+    const limit = readInteger(raw, 'limit', 1, MCP_AUDIT_MAX_LIMIT) ?? MCP_AUDIT_DEFAULT_LIMIT;
+    const offset = readInteger(raw, 'offset', 0, MCP_AUDIT_MAX_OFFSET) ?? 0;
+    return {
+      tool: 'audit', actions, limit, offset,
+      ...(from !== undefined ? { from } : {}),
+      ...(to !== undefined ? { to } : {}),
+    };
   }
   throw new McpInvalidParams(`未知工具：${name}`);
 }
@@ -488,11 +611,107 @@ async function runSessionTool(
   });
 }
 
+/**
+ * runbook 工具：复用 /api/batch/exec 的授权、危险命令预检、step-up 与聚合审计路径。
+ * - 令牌范围外的主机 ID 显式 403（名称选择器仅在令牌范围内解析，未知名称保持 404，不泄露存在性）；
+ * - 危险命令在无 step-up 且未显式 confirmDangerous 时拒绝为 MCP isError 结果（不静默执行），
+ *   与 /api/batch/exec 一样写入 dangerous_command 审计；
+ * - 限流复用 batch-exec 规则（20 次/分钟，ip + account 维度），由 mcpRoute 在调用前检查。
+ */
+async function runRunbookTool(
+  env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'runbook' }>,
+): Promise<McpToolResult> {
+  for (const selector of args.hostIds) {
+    if (
+      HOST_ID_PATTERN.test(selector) && token.hostIds !== null
+      && !cliTokenAllowsHost(token, selector.toLowerCase())
+    ) {
+      throw new APIError('CLI 令牌无权访问此主机。', 403);
+    }
+  }
+  const body: Record<string, unknown> = {
+    hostIds: args.hostIds,
+    params: args.params,
+    concurrency: args.concurrency,
+    timeoutMs: args.timeoutMs,
+    taskTimeoutMs: args.taskTimeoutMs,
+    maxOutputBytes: args.maxOutputBytes,
+    confirmDangerous: args.confirmDangerous,
+  };
+  if (args.command !== undefined) body.command = args.command;
+  if (args.runbookId !== undefined) body.runbookId = args.runbookId;
+  let response: Response;
+  try {
+    response = await batchRoute(new Request('https://edgessh.internal/api/batch/exec', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }), env, accountId, '/api/batch/exec', token);
+  } catch (error) {
+    if (error instanceof APIError) {
+      // 危险命令拒绝（含 TOTP 已启用时的 step-up 缺失）以 isError 结果返回，而不是 JSON-RPC 错误。
+      if (error.status === 403 && (error.code === 'dangerous_command_confirmation_required' || error.code === 'step_up_required')) {
+        return { content: [{ type: 'text', text: error.message }], isError: true };
+      }
+      if (error.status === 400) throw new McpInvalidParams(error.message);
+    }
+    throw error;
+  }
+  return textResult(await response.json());
+}
+
+/** health 工具：只读复用 GET /api/host-health/<hostId> 的范围校验、range 解析与历史聚合查询。 */
+async function runHealthTool(
+  env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'health' }>,
+): Promise<McpToolResult> {
+  assertHostScope(token, args.hostId);
+  const pathname = `/api/host-health/${args.hostId}`;
+  const response = await hostHealthRoute(
+    new Request(`https://edgessh.internal${pathname}?range=${args.range}`),
+    env, accountId, pathname, token,
+  );
+  return textResult(await response.json());
+}
+
+/** recordings 工具：只读复用 /api/recordings 列表路由（令牌范围过滤在路由内完成），支持按主机过滤。 */
+async function runRecordingsTool(
+  env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'recordings' }>,
+): Promise<McpToolResult> {
+  if (args.hostId) assertHostScope(token, args.hostId);
+  const response = await recordingRoute(
+    new Request('https://edgessh.internal/api/recordings'), env, accountId, '/api/recordings', token,
+  );
+  const data = await response.json() as { recordings?: Array<{ hostId?: string | null }> };
+  const recordings = Array.isArray(data.recordings) ? data.recordings : [];
+  const filtered = args.hostId ? recordings.filter((item) => item.hostId === args.hostId) : recordings;
+  return textResult({ recordings: filtered, total: filtered.length });
+}
+
+/** audit 工具：只读复用 GET /api/audit 的过滤、时间窗与分页语义（动作/时间合法性由既有解析器校验）。 */
+async function runAuditTool(
+  env: Env, accountId: string, args: Extract<ToolArguments, { tool: 'audit' }>,
+): Promise<McpToolResult> {
+  const query = new URLSearchParams();
+  for (const action of args.actions) query.append('action', action);
+  if (args.from !== undefined) query.set('from', args.from);
+  if (args.to !== undefined) query.set('to', args.to);
+  query.set('limit', String(args.limit));
+  if (args.offset > 0) query.set('offset', String(args.offset));
+  const response = await auditRoute(
+    new Request(`https://edgessh.internal/api/audit?${query.toString()}`), env, accountId, '/api/audit',
+  );
+  return textResult(await response.json());
+}
+
 async function runTool(
   args: ToolArguments, env: Env, accountId: string, token: CliTokenContext,
 ): Promise<McpToolResult> {
   if (args.tool === 'hosts') return await runHostsTool(env, accountId, token, args);
   if (args.tool === 'session') return await runSessionTool(env, accountId, token, args);
+  if (args.tool === 'runbook') return await runRunbookTool(env, accountId, token, args);
+  if (args.tool === 'health') return await runHealthTool(env, accountId, token, args);
+  if (args.tool === 'recordings') return await runRecordingsTool(env, accountId, token, args);
+  if (args.tool === 'audit') return await runAuditTool(env, accountId, args);
 
   assertHostScope(token, args.hostId);
 
@@ -619,7 +838,7 @@ function initializeResult(params: unknown): Record<string, unknown> {
     protocolVersion: selectProtocolVersion(record.protocolVersion),
     capabilities: { tools: { listChanged: false } },
     serverInfo: MCP_SERVER_INFO,
-    instructions: 'EdgeSSH Remote MCP：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、ls、read、get、put、forward、hosts、session。每次 exec/SFTP 调用在服务端复用 DO 一次性会话。',
+    instructions: 'EdgeSSH Remote MCP：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、session。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认），health/recordings/audit 为只读运维查询；每次调用写入 mcp.tool.call 审计。',
   };
 }
 
@@ -708,6 +927,16 @@ export async function mcpRoute(request: Request, env: Env): Promise<Response> {
       if (!MCP_TOOL_NAMES.has(name)) throw new McpInvalidParams(`未知工具：${name}`);
       const rawArgs = params.arguments === undefined ? {} : asRecord(params.arguments, 'arguments');
       const args = parseToolArguments(name, rawArgs);
+      // runbook 复用 batch-exec 限流规则（20 次/分钟）：在写审计与调用 DO 之前完成检查。
+      if (name === 'runbook') {
+        const limited = await guardRateLimit(env, [
+          { rule: RATE_LIMIT_RULES.batchExec, dimension: 'ip', value: clientAddress(request) },
+          { rule: RATE_LIMIT_RULES.batchExec, dimension: 'account', value: workspace.accountId },
+        ]);
+        if (limited) {
+          throw new APIError('请求过于频繁，runbook 批量执行请稍后再试。', 429, 'rate_limited');
+        }
+      }
       await recordAudit(
         env, workspace.accountId, 'mcp.tool.call', 'mcp', name, requestAuditSource(env, verified.token),
       );
