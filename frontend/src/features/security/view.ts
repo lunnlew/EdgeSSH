@@ -102,6 +102,21 @@ export function securityDialogTemplate(): string {
           <p class="credential-help">每个账户最多保留 50 个有效令牌；每次 Worker 请求入口做一次 D1 校验，最后使用时间最多每 60 秒条件更新一次，不会在 WebSocket 每帧查库，也不增加后台任务；创建与撤销令牌会写入敏感操作审计（不记录明文令牌或摘要）。</p>
         </div>
       </section>
+      <section class="security-section" aria-labelledby="backup-jobs-title">
+        <div class="security-section-head"><h3 id="backup-jobs-title" data-i18n-zh="云端加密备份" data-i18n-en="Encrypted cloud backups">云端加密备份</h3><button type="button" class="home-text-button" id="backup-jobs-refresh" data-i18n-zh="刷新 ↻" data-i18n-en="Refresh ↻">刷新 ↻</button></div>
+        <p id="backup-jobs-status" class="security-status" role="status">正在读取备份配置…</p>
+        <p id="backup-jobs-message" class="backup-status" role="status" hidden></p>
+        <div id="backup-jobs-disabled" hidden>
+          <p class="credential-help">当前部署未启用云端备份。启用需同时满足：部署变量 CRON_BACKUP_ENABLED=true，且 Worker 绑定 BACKUPS R2 桶；未启用或未绑定时不会写入任何数据。</p>
+        </div>
+        <div id="backup-jobs-active" hidden>
+          <div class="security-actions">
+            <button type="button" class="home-button primary" id="backup-trigger-button" data-i18n-zh="立即备份" data-i18n-en="Back up now">立即备份</button>
+          </div>
+          <div id="backup-jobs-list" class="cli-token-list" role="list"></div>
+        </div>
+        <p class="credential-help">快照在服务端收集全部主机与密钥链凭据，用部署密钥（ENCRYPTION_KEY）派生的密钥加密后写入 R2 桶，用于防范 D1 丢失/损坏/误迁移；安全等价于数据库本身，不防部署密钥泄露。下载的数据文件包含明文凭据，可在「备份与恢复」对话框直接导入（无需口令）走既有校验与恢复流程；保留最近 N 份成功快照，旧份连同 R2 对象自动清理。</p>
+      </section>
       <section class="security-section" aria-labelledby="audit-log-title">
         <div class="security-section-head"><h3 id="audit-log-title" data-i18n-zh="敏感操作审计" data-i18n-en="Sensitive action audit">敏感操作审计</h3><button type="button" class="home-text-button" id="audit-refresh" data-i18n-zh="刷新 ↻" data-i18n-en="Refresh ↻">刷新 ↻</button></div>
         <div class="audit-toolbar" role="group" aria-label="审计筛选与导出" data-i18n-aria-label-zh="审计筛选与导出" data-i18n-aria-label-en="Audit filters and export">

@@ -288,6 +288,10 @@ export async function fetchAuditExport(
   };
 }
 
+/** 云端加密备份（C5）的 API 客户端在 features/security/backup-api.ts：只有懒加载的安全面板使用，
+ *  放在本模块会随入口 chunk 分发；这里导出底层请求工具供其复用。 */
+export { performRequest };
+
 export interface RecordingMetadata {
   id: string;
   hostId: string | null;

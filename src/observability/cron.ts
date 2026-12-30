@@ -7,16 +7,19 @@ import { HOST_METADATA_SELECT, parseHostMetadataRow, type StoredHostMetadata } f
 import { publicHostMetadata, type HostPayload } from '../accounts/host-payload.ts';
 import { inspectCertificate } from '../ssh/certificate-expiry.ts';
 import { RATE_LIMIT_RULES } from '../rate-limit.ts';
+import { backupEnabled, runBackupTask, type BackupSnapshotSummary } from '../backups/snapshot.ts';
 import { hostHash, logObservabilityEvent } from './log.ts';
 import { jsonError, secureResponse } from '../http-security.ts';
 
 /**
- * 定时任务与告警（N-1）：
+ * 定时任务与告警（N-1）+ 云端加密备份（C5）：
  * - 由 Workers Cron Trigger 的 scheduled handler 或带共享密钥的 POST /__cron?cron=... 触发；
  * - 默认关闭（CRON_ENABLED），关闭时不访问 D1 / 网络；
  * - 每个任务按配置间隔（默认小时/天）在 cron_state 中节流，避免每分钟触发造成 D1 写入放大；
  * - 主机探测每轮只处理最久未检查的有限数量主机，结果批量写入 cron_host_status；
- * - 通知只包含计数与主机哈希，不包含主机地址、IP、凭据或原始主机名。
+ * - 通知只包含计数与主机哈希，不包含主机地址、IP、凭据或原始主机名；
+ * - 备份任务（C5）独立开关 CRON_BACKUP_ENABLED 且必须绑定 BACKUPS 桶：未启用/未绑定时
+ *   不写 D1、不发存储请求；告警任务与备份任务互不依赖，可单独开启（备份不需要 CRON_ENABLED）。
  */
 
 export const CRON_DEFAULT_INTERVALS_MINUTES = {
@@ -24,6 +27,7 @@ export const CRON_DEFAULT_INTERVALS_MINUTES = {
   cert: 1440,
   anomaly: 60,
   cleanup: 1440,
+  backup: 1440,
 } as const;
 
 export type CronTaskName = keyof typeof CRON_DEFAULT_INTERVALS_MINUTES;
@@ -123,6 +127,8 @@ export interface CronSummary {
   certificates: CertificateSummary;
   anomalies: AnomalySummary;
   cleanup: CleanupSummary;
+  /** 云端加密备份（C5）：本轮快照汇总（未启用/跳过时全为 0）。 */
+  backup: BackupSnapshotSummary;
   hasAlerts: boolean;
   notified: boolean;
   notification: NotificationResult;
@@ -161,6 +167,7 @@ export function cronTaskIntervalMs(env: Env, task: CronTaskName): number {
     cert: env.CRON_CERT_INTERVAL_MINUTES,
     anomaly: env.CRON_ANOMALY_INTERVAL_MINUTES,
     cleanup: env.CRON_CLEANUP_INTERVAL_MINUTES,
+    backup: env.CRON_BACKUP_INTERVAL_MINUTES,
   };
   const raw = specific[task] ?? env.CRON_INTERVAL_MINUTES;
   return intEnv(raw, CRON_DEFAULT_INTERVALS_MINUTES[task], 1, 7 * 24 * 60) * 60_000;
@@ -268,6 +275,10 @@ function emptyAnomalies(windowMinutes = 60): AnomalySummary {
 
 function emptyCleanup(): CleanupSummary {
   return { rateLimits: 0, stepUpUses: 0, revokedSessions: 0, cliAuthCodes: 0, cliTokens: 0, auditLog: 0, orphanHostStatus: 0 };
+}
+
+function emptyBackup(): BackupSnapshotSummary {
+  return { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 };
 }
 
 /** 主机离线探测：每轮只检查最久未探测的有限数量主机（CRON_MAX_PROBES），批量写回状态。 */
@@ -682,24 +693,26 @@ function disabledSummary(cron: string, startedAt: number): CronSummary {
     startedAt,
     durationMs: 0,
     tasks: {},
-    skippedTasks: [...CRON_TASKS],
+    skippedTasks: [...CRON_TASKS, 'backup'],
     errors: [],
     offline: emptyOffline(),
     certificates: emptyCertificates(),
     anomalies: emptyAnomalies(),
     cleanup: emptyCleanup(),
+    backup: emptyBackup(),
     hasAlerts: false,
     notified: false,
     notification: { notified: false, skipped: 'disabled' },
   };
 }
 
-/** 执行一次定时巡检；CRON_ENABLED 缺省/非真值时直接返回且不访问 D1/网络。 */
+/** 执行一次定时巡检/备份；CRON_ENABLED 与 CRON_BACKUP_ENABLED 均缺省/非真值时直接返回且不访问 D1/网络。 */
 export async function runCron(env: Env, options: CronRunOptions = {}): Promise<CronSummary> {
   const wallStartedAt = Date.now();
   const now = options.now ?? wallStartedAt;
   const cron = options.cron?.trim() || 'manual';
-  if (!cronEnabled(env)) return disabledSummary(cron, now);
+  const backupOn = backupEnabled(env);
+  if (!cronEnabled(env) && !backupOn) return disabledSummary(cron, now);
 
   let lastRun = new Map<string, number>();
   try {
@@ -723,6 +736,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
   let certificates = emptyCertificates();
   let anomalies = emptyAnomalies(intEnv(env.CRON_ANOMALY_WINDOW_MINUTES, 60, 1, 7 * 24 * 60));
   let cleanup = emptyCleanup();
+  let backup = emptyBackup();
 
   const execute = async <T>(task: CronTaskName, run: () => Promise<T>): Promise<T | undefined> => {
     if (!isDue(task)) {
@@ -757,14 +771,27 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
     return result;
   };
 
-  const offlineResult = await execute('offline', () => runOfflineTask(env, now, options));
-  if (offlineResult) offline = offlineResult;
-  const certificateResult = await execute('cert', () => runCertificateTask(env, now));
-  if (certificateResult) certificates = certificateResult;
-  const anomalyResult = await execute('anomaly', () => runAnomalyTask(env, now));
-  if (anomalyResult) anomalies = anomalyResult;
-  const cleanupResult = await execute('cleanup', () => runCleanupTask(env, now));
-  if (cleanupResult) cleanup = cleanupResult;
+  // 告警巡检任务跟随 CRON_ENABLED；只开备份时跳过巡检，避免为备份启用探测/通知链路。
+  if (cronEnabled(env)) {
+    const offlineResult = await execute('offline', () => runOfflineTask(env, now, options));
+    if (offlineResult) offline = offlineResult;
+    const certificateResult = await execute('cert', () => runCertificateTask(env, now));
+    if (certificateResult) certificates = certificateResult;
+    const anomalyResult = await execute('anomaly', () => runAnomalyTask(env, now));
+    if (anomalyResult) anomalies = anomalyResult;
+    const cleanupResult = await execute('cleanup', () => runCleanupTask(env, now));
+    if (cleanupResult) cleanup = cleanupResult;
+  } else {
+    skippedTasks.push(...CRON_TASKS);
+  }
+
+  // 云端加密备份（C5）：独立开关 + BACKUPS 绑定；关闭时只记录 skipped，不访问 D1/存储。
+  if (backupOn) {
+    const backupResult = await execute('backup', () => runBackupTask(env, now));
+    if (backupResult) backup = backupResult;
+  } else {
+    skippedTasks.push('backup');
+  }
 
   if (stateStatements.length) {
     try {
@@ -780,7 +807,8 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
   const hasAlerts = offline.offline > 0 || certificates.expiring > 0 || certificates.expired > 0
     || anomalies.exceededWindows > 0 || anomalies.loginFailures > 0;
   const summary: CronSummary = {
-    enabled: true,
+    // enabled 仍表示告警巡检（CRON_ENABLED）是否开启；只开备份时巡检任务全部跳过。
+    enabled: cronEnabled(env),
     cron,
     startedAt: now,
     durationMs: Math.max(0, Date.now() - wallStartedAt),
@@ -791,6 +819,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
     certificates,
     anomalies,
     cleanup,
+    backup,
     hasAlerts,
     notified: false,
     notification: { notified: false, skipped: 'no_alerts' },

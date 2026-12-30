@@ -27,6 +27,8 @@ export const AUDIT_ACTIONS = [
   'cli_token.create',
   'cli_token.revoke',
   'mcp.tool.call',
+  'backup.create',
+  'backup.download',
 ] as const;
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -57,6 +59,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'cli_token.create': '创建 CLI 令牌',
   'cli_token.revoke': '撤销 CLI 令牌',
   'mcp.tool.call': 'MCP 工具调用',
+  'backup.create': '创建云端备份',
+  'backup.download': '下载云端备份',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -68,6 +72,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   security: '安全',
   cli_token: 'CLI 令牌',
   mcp: 'MCP',
+  backup: '云端备份',
 };
 
 export function auditActionLabel(action: string): string {

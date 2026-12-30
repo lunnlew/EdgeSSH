@@ -22,7 +22,7 @@ export function backupDialogTemplate(): string {
           <div class="dialog-actions"><button type="button" class="home-button" id="backup-import-button">校验 / 恢复</button></div>
           <p id="backup-import-status" class="backup-status" role="status" hidden></p>
         </section>
-        <p class="credential-help backup-disclosure">导出会顺序调用现有 API 读取每台主机和密钥链凭据；恢复会创建新的密钥链密钥与主机（不覆盖已有记录），不是事务，中途失败可能留下已创建的部分数据。所有加解密均在浏览器内完成，不增加后台任务或新数据表。</p>
+        <p class="credential-help backup-disclosure">导出会顺序调用现有 API 读取每台主机和密钥链凭据；恢复会创建新的密钥链密钥与主机（不覆盖已有记录），不是事务，中途失败可能留下已创建的部分数据。所有加解密均在浏览器内完成，不增加后台任务或新数据表。安全中心「云端加密备份」下载的快照数据文件（edgessh-backup-data）可直接在此导入校验或恢复，此类文件无需口令。</p>
       </dialog>
       `;
 }

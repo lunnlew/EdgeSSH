@@ -9,6 +9,7 @@ import { hostsRoute } from './accounts/hosts';
 import { snippetsRoute, runbooksRoute } from './accounts/snippets';
 import { batchRoute } from './accounts/batch';
 import { keychainRoute } from './accounts/keychain';
+import { backupsRoute } from './backups/route';
 import { forwardRulesRoute } from './accounts/forward-rules';
 import { meshRoute } from './accounts/mesh';
 import { securityRoute } from './accounts/security';
@@ -239,6 +240,9 @@ export default {
       if (url.pathname.startsWith('/api/keychain')) {
         assertCliTokenAction(cliToken, 'manage');
         return await keychainRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken));
+      }
+      if (url.pathname === '/api/backups' || url.pathname.startsWith('/api/backups/')) {
+        return await backupsRoute(request, env, account!.id, url.pathname, cliToken);
       }
       if (url.pathname.startsWith('/api/forward-rules')) {
         assertCliTokenAction(cliToken, 'manage');
