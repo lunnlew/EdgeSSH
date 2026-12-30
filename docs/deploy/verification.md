@@ -89,7 +89,8 @@ https://ssh.example.com/api/auth/me
 
 - 网页端口转发在已授权主机上访问测试回环 HTTP 服务：Trusted 首次显示同源风险警告并要求确认，连接期间禁用模式切换；离开管理页或刷新后 8 分钟内重新进入可恢复预览或停止，超过最长 1 小时授权失效。确认支持 HTTP/SSE 与同源 WebSocket（页面内 `ws://` 连接至同一回环服务）：Trusted 与 Isolated 模式均可完成文本与二进制消息双向收发、子协议协商（只选择浏览器请求的协议）、关闭帧与断开清理；跨站 Origin、缺失 Origin 的 WebSocket 握手返回 403，`CONNECT`、Service Worker 与非 WebSocket 的 Upgrade 仍被拒绝；单条消息超过 4 MiB 或待写队列超过 8 MiB 连接以 1009 关闭，停止转发、SSH 断线或授权过期时活动连接以 1001 关闭，普通 HTTP 上传超过 16 MiB、CSS 重写超过 2 MiB 等超限行为明确失败。确认 HTTPS/TLS 上游不支持（界面与文档明确提示仅 HTTP 上游；远端仅监听 HTTPS 时改为转发其 HTTP 端口或使用 CLI `forward` 本地隧道）。
 - 验证 Isolated：未运行「部署预览 Worker」时明确拒绝且不回退 Trusted；部署后确认主站与预览跨 site，启动票据 60 秒内只能兑换一次，转发 Cookie 为 HttpOnly、Secure、SameSite=Strict、Path=/；核对同一预览 origin 内不同目标站点不相互隔离的使用限制。
-- CLI 0.26.0+ `edgessh forward HOST_ID --local 8080:127.0.0.1:<port> --socks 1080`：确认只监听回环地址、TCP 与 SOCKS5 CONNECT-only 可用，本地端口 `0` 可临时分配；BIND/UDP ASSOCIATE 返回 `0x07`，无支持方法返回 `0xFF`；非回环 `--bind`、UDP、远程 `-R`、`--json`/`--force`/`--env` 等被拒绝；`--timeout`（默认及最长 600 秒）或 Ctrl+C 后本地监听与连接均释放。远端 sshd 禁止转发或 `PermitOpen` 未放行时应明确失败，而不是绕过远端策略。受限 CLI 令牌需要 `connect` 操作并允许所选主机。
+- CLI 0.26.0+ `edgessh forward HOST_ID --local 8080:127.0.0.1:<port> --socks 1080`：确认只监听回环地址、TCP 与 SOCKS5 CONNECT-only 可用，本地端口 `0` 可临时分配；BIND/UDP ASSOCIATE 返回 `0x07`，无支持方法返回 `0xFF`；非回环 `--bind`、UDP、`--json`/`--force`/`--env` 等被拒绝；`--timeout`（默认及最长 600 秒）或 Ctrl+C 后本地监听与连接均释放。远端 sshd 禁止转发或 `PermitOpen` 未放行时应明确失败，而不是绕过远端策略。受限 CLI 令牌需要 `connect` 操作并允许所选主机。
+- CLI 0.28.0+ `edgessh forward HOST_ID --remote 8080:127.0.0.1:<port>`（反向隧道，`ssh -R` 等价）：确认远端 sshd 监听 8080，访问远端 `127.0.0.1:8080` 即到达本机回环目标；可与 `--local`/`--socks` 组合，本地与反向合计受 24 通道上限约束；远端端口 `0` 由服务器分配并在 stderr 就绪行回显；`--remote` 目标仅限回环/内网地址，公网目标被 CLI 与 DO 双侧拒绝；绑定被 sshd 拒绝（`AllowTcpForwarding no`、`PermitListen` 不放行、`GatewayPorts no` 拒绝非回环绑定）或 20 秒未确认时整个运行以 `[remote]` 4 明确失败；退出、断线或超时后 sshd 释放全部监听端口。集成验证运行 `npm run test:forward:remote`（真实 OpenSSH sshd：绑定→连入→桥回目标→EOF/关闭→绑定释放，及 `AllowTcpForwarding no` 拒绝路径）。
 
 ## 8. 进程与系统信息
 
