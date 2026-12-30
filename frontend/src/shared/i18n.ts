@@ -102,6 +102,7 @@ const SERVER_EVENT_MESSAGES: Record<string, Translation> = {
   version_exchange: ['正在交换 SSH 协议版本', 'Exchanging SSH protocol versions'],
   version_ready: ['版本交换完成，正在协商密钥', 'Version exchange complete; negotiating keys'],
   tcp_connecting: ['正在连接 SSH 服务器', 'Connecting to the SSH server'],
+  tcp_connected: ['TCP 连接已建立', 'TCP connection established'],
   authenticating: ['加密传输已建立，正在认证', 'Encrypted transport established; authenticating'],
   host_key_confirmation: ['发送凭据前请确认此主机密钥', 'Confirm this host key before credentials are sent'],
   auth_success: ['SSH 认证成功，正在打开终端', 'SSH authentication succeeded; opening terminal'],

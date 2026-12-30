@@ -4,6 +4,7 @@ import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
 
 import type { CloudHost, CloudHostJump, HostHealthHistory, HostHealthRange, HostStatusResult, HostSystemInfo } from '../../../src/shared/host-contracts';
+import type { KeychainDiagnosticsResult } from '../../../src/shared/keychain-diagnostics';
 import type { JumpHostInput } from './jump';
 
 export { jumpAtHop, jumpHopCount, toWireJump } from './jump';
@@ -136,6 +137,8 @@ export const removeKeychainKey = (id: string): Promise<{ ok: boolean }> => api(`
 /** 导出私钥：加密私钥会附带口令，否则下载的文件无法使用。 */
 export const exportKeychainKey = (id: string): Promise<{ privateKey: string; passphrase?: string; certificate?: string }> => api(`/api/keychain/${id}/private-key`, 'POST');
 export const generateKeychainKey = (): Promise<{ privateKey: string; publicKey: string }> => api('/api/keychain/generate', 'POST', {});
+/** 密钥链一键体检：返回类型/位数/指纹、证书状态与引用主机，不含私钥或口令。 */
+export const diagnoseKeychain = (): Promise<KeychainDiagnosticsResult> => api('/api/keychain/diagnostics');
 
 export interface MeshNodeCreated { id: string; token: string; command: string }
 export interface MeshNodeStatus { status: string; meshIp: string | null; originIp: string | null; coloName: string | null }

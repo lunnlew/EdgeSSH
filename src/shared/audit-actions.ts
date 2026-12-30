@@ -12,6 +12,7 @@ export const AUDIT_ACTIONS = [
   'keychain.update',
   'keychain.delete',
   'keychain.private_key.export',
+  'keychain.diagnostics',
   'session.create',
   'batch.exec',
   'batch.exec.host_ok',

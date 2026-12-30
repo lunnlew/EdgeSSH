@@ -18,6 +18,7 @@ import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, classifyWebSocketClose } from '../observability/classify';
 import { isSessionJti } from '../accounts/sessions';
+import { connectionStageForError } from '../shared/connection-diagnostics';
 import {
   SESSION_REVOKED_CLOSE_CODE, SESSION_REVOKE_CHECK_INTERVAL_MS, logRevocationCheckFailure, sessionRevokedInStore,
 } from './session-revocation';
@@ -367,7 +368,10 @@ export class SSHSessionDO implements DurableObject {
         ...(connectConfig ? { mode: connectConfig.mode ?? 'connect', authMethod: connectConfig.authMethod } : {}),
         durationMs: Date.now() - startedAt,
       });
-      this.reject(ws, error instanceof Error ? error.message : String(error), !(error instanceof SSHAuthDefectError));
+      const stage = connectionStageForError(failure.errorKind, undefined, undefined, error instanceof Error ? error.message : String(error));
+      this.reject(ws, error instanceof Error ? error.message : String(error), !(error instanceof SSHAuthDefectError), {
+        stage, errorKind: failure.errorKind, errorCode: failure.errorCode,
+      });
     }
   }
 
@@ -649,8 +653,18 @@ export class SSHSessionDO implements DurableObject {
     });
   }
 
-  private reject(ws: WebSocket, message: string, retryable = true): void {
-    try { ws.send(JSON.stringify({ type: 'error', event: 'connection_failed', message, ...(retryable ? {} : { retryable: false }) })); } catch { /* already closed */ }
+  private reject(
+    ws: WebSocket, message: string, retryable = true,
+    extras?: { stage?: string; errorKind?: string; errorCode?: string },
+  ): void {
+    try {
+      ws.send(JSON.stringify({
+        type: 'error', event: 'connection_failed', message, ...(retryable ? {} : { retryable: false }),
+        ...(extras?.stage ? { stage: extras.stage } : {}),
+        ...(extras?.errorKind ? { errorKind: extras.errorKind } : {}),
+        ...(extras?.errorCode ? { errorCode: extras.errorCode } : {}),
+      }));
+    } catch { /* already closed */ }
     this.cleanup(ws);
     try { ws.close(retryable ? 1011 : 4001, 'SSH connection failed'); } catch { /* already closed */ }
   }

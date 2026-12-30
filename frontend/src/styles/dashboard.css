@@ -412,6 +412,14 @@ body[data-route]:not([data-route='workspace']) .toast-region {
 #mesh-command { font-family: var(--home-mono); font-size: 11px; min-height: 190px; resize: vertical; }
 .host-form-error { color: var(--home-danger); font-size: 12px; }
 .host-form-error.is-success { color: var(--home-success, #15803d); }
+.connection-stages { margin-top: 10px; display: grid; gap: 6px; font-size: 12px; }
+.connection-stage-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.connection-stage-item { display: flex; gap: 8px; }
+.connection-stage-status { color: var(--home-muted); white-space: nowrap; }
+.connection-stage-item.is-ok .connection-stage-status { color: var(--home-success, #15803d); }
+.connection-stage-item.is-failed .connection-stage-status { color: var(--home-danger); }
+.connection-stage-body { display: grid; min-width: 0; }
+.connection-stage-body span { color: var(--home-muted); overflow-wrap: anywhere; }
 .host-health { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--home-line); }
 .host-health-head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
 .host-health-head .home-eyebrow { margin: 0 0 2px; }

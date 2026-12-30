@@ -146,6 +146,7 @@ export function hostEditorTemplate(): string {
             <p id="host-health-status" class="host-health-status" role="status" hidden></p>
           </section>
           <p id="host-form-error" class="host-form-error" role="alert" hidden></p>
+          <div id="host-connection-stages" class="connection-stages" aria-label="连接诊断结果" hidden></div>
           <div class="dialog-actions"><button class="home-button close-dialog" type="button">取消</button><button class="home-button" id="test-cloud-host" type="button">测试连接</button><button class="home-button primary" id="save-cloud-host" type="submit">加密保存</button></div>
         </form>
       </dialog>

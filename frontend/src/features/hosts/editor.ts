@@ -239,7 +239,10 @@ export class HostEditor {
       });
       const detail = result.ok && result.fingerprint ? `（服务器指纹 ${result.fingerprint}）` : '';
       if (result.ok && result.publicKey) dom.field('hostPublicKey').value = result.publicKey;
-      dom.showResult(`${result.message}${detail}`, result.ok);
+      dom.showResult(`${result.message}${detail}`, result.ok, {
+        stages: result.stages,
+        ...(result.suggestion ? { suggestion: result.suggestion } : {}),
+      });
     } catch (error) {
       dom.showResult(error instanceof Error ? error.message : '测试失败。', false);
     } finally {

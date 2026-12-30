@@ -3,8 +3,11 @@ export function keychainTemplate(): string {
       <div class="keychain-heading-actions"><button type="button" class="home-button" data-terminal aria-label="返回终端" title="返回终端"></button>
       <button type="button" class="home-button primary" data-new>新建密钥</button></div></header>
       <div class="keychain-toolbar"><input type="search" aria-label="搜索密钥" placeholder="搜索名称或指纹">
+      <button type="button" class="home-button" data-diagnose aria-label="一键体检密钥链" title="一键体检密钥链">一键体检</button>
       <button type="button" class="home-button" data-refresh aria-label="刷新密钥" title="刷新密钥"></button></div>
-      <p class="keychain-status" role="status" hidden></p><div class="keychain-list"></div>
+      <p class="keychain-status" role="status" hidden></p>
+      <section class="keychain-diagnostics" aria-label="密钥链体检结果" hidden></section>
+      <div class="keychain-list"></div>
       <dialog class="host-dialog keychain-dialog" aria-labelledby="keychain-dialog-title"><form autocomplete="off">
         <div class="dialog-heading"><h2 id="keychain-dialog-title">新建密钥</h2><button type="button" class="home-button" data-close aria-label="关闭" title="关闭"></button></div>
         <div class="host-form-grid">

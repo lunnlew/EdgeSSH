@@ -26,6 +26,7 @@ import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch'
 import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, sshFailureStage, type ErrorClassification } from '../observability/classify';
+import { connectionStageForError, connectionStageForEvent } from '../shared/connection-diagnostics';
 import { SessionRecorder, type RecordingContext } from '../accounts/recording';
 
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
@@ -668,7 +669,10 @@ export class SSHSession {
 
   private status(event: string, message: string): void {
     if (this.hooks?.status) this.hooks.status(event, message);
-    else this.sendJson({ type: 'status', event, message });
+    else {
+      const stage = connectionStageForEvent(event);
+      this.sendJson({ type: 'status', event, message, ...(stage ? { stage } : {}) });
+    }
   }
   private sendRaw(output: Uint8Array): void {
     if (output.length > 0) this.recorder?.record('terminal', output);
@@ -726,7 +730,11 @@ export class SSHSession {
       closeCode: retryable ? 1011 : 4001,
       durationMs: Date.now() - this.startedAt,
     });
-    this.sendJson({ type: 'error', event, message, ...(retryable ? {} : { retryable: false }) });
+    const stage = connectionStageForError(classification.errorKind, this.client.phase, event, message);
+    this.sendJson({
+      type: 'error', event, message, stage, errorKind: classification.errorKind, errorCode: classification.errorCode,
+      ...(retryable ? {} : { retryable: false }),
+    });
     // 跳板机会话由调用方 await ready；必须先以原始错误拒绝，否则只能看到通用关闭消息。
     this.failReady(failure);
     this.close(false, retryable ? 1011 : 4001, classification.errorCode);
