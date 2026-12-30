@@ -24,3 +24,13 @@ export class SFTPConflictError extends Error {
     this.name = 'SFTPConflictError';
   }
 }
+
+/** 浏览器 Range 续传的起始偏移越界（超出文件末尾或 2 GiB 上限）；HTTP 层映射为 416。 */
+export class SFTPRangeNotSatisfiableError extends Error {
+  readonly size: number | null;
+  constructor(size: number | null = null) {
+    super('The requested download range is not satisfiable');
+    this.name = 'SFTPRangeNotSatisfiableError';
+    this.size = size;
+  }
+}

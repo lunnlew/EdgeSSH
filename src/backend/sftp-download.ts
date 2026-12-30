@@ -1,5 +1,5 @@
 import { SFTP_OPEN_FLAGS, getSFTPFileKind, type SFTPAttrs, type SFTPClient } from '../ssh/sftp';
-import { DOWNLOAD_TIMEOUT_MESSAGE, SFTPConflictError } from './sftp-errors';
+import { DOWNLOAD_TIMEOUT_MESSAGE, SFTPConflictError, SFTPRangeNotSatisfiableError } from './sftp-errors';
 import { MAX_DOWNLOAD_DURATION_MS, MAX_DOWNLOAD_SIZE, MAX_QUEUED_DOWNLOADS } from './sftp-limits';
 import { createDownloadStream, readFileChunks, readRemoteFile, scanFolderZip } from './sftp-download-read';
 import { assertTextFileSize, TextFileDecoder } from './text-file';
@@ -11,6 +11,8 @@ export interface DownloadStreamResult {
   filename: string;
   size: number | null;
   mtime: number | null;
+  /** 本次响应从该绝对字节偏移开始输出（浏览器 Range 续传）。 */
+  offset: number;
 }
 
 interface QueuedDownload {
@@ -130,7 +132,13 @@ export class SftpDownloadManager {
   }
 
   /** 为浏览器原生 HTTP 下载打开单文件字节流；进度与取消仍通过现有 SFTP WebSocket 通道同步。 */
-  async openDownloadStream(requestId: string, path: string): Promise<DownloadStreamResult> {
+  async openDownloadStream(
+    requestId: string,
+    path: string,
+    startOffset = 0,
+    expectedSize?: number | null,
+    expectedMtime?: number | null,
+  ): Promise<DownloadStreamResult> {
     const client = this.host.client();
     let download: DownloadState | null = null;
     let handle: Uint8Array | null = null;
@@ -138,6 +146,7 @@ export class SftpDownloadManager {
     try {
       this.host.assertReady();
       this.host.validatePath(path);
+      if (!Number.isSafeInteger(startOffset) || startOffset < 0) throw new Error('Invalid download offset');
       download = await this.beginDownload(requestId);
       const attrs = await client.stat(path);
       this.assertDownloadActive(download);
@@ -145,20 +154,29 @@ export class SftpDownloadManager {
       if (kind !== 'file' && kind !== 'unknown') throw new Error('Remote download path is not a regular file');
       const size = this.host.safeSize(attrs);
       if (size !== null && size > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 2 GiB download limit');
+      if (expectedSize !== undefined && expectedSize !== null && (size === null || size !== expectedSize)) {
+        throw new SFTPConflictError('The remote file size changed since the download started');
+      }
+      if (expectedMtime !== undefined && expectedMtime !== null
+        && (typeof attrs.mtime !== 'number' || attrs.mtime !== expectedMtime)) {
+        throw new SFTPConflictError('The remote file was modified since the download started');
+      }
+      if (size !== null && startOffset > size) throw new SFTPRangeNotSatisfiableError(size);
+      if (startOffset > MAX_DOWNLOAD_SIZE) throw new SFTPRangeNotSatisfiableError(size);
       handle = await client.openFile(path, SFTP_OPEN_FLAGS.READ);
       this.assertDownloadActive(download);
       const filename = path.split('/').filter(Boolean).pop() || 'download';
       const mtime = typeof attrs.mtime === 'number' ? attrs.mtime : null;
       this.host.sendJSON({
-        type: 'sftp_download_start', requestId, filename, offset: 0,
+        type: 'sftp_download_start', requestId, filename, offset: startOffset,
         ...(size === null ? {} : { size }),
         ...(mtime === null ? {} : { mtime }),
       });
       started = true;
       const active = download;
       return {
-        filename, size, mtime,
-        stream: this.createStream(active, filename, size === null ? null : size, readFileChunks(client, handle, 0, size, () => this.assertDownloadActive(active)), {
+        filename, size, mtime, offset: startOffset,
+        stream: this.createStream(active, filename, size === null ? null : size, readFileChunks(client, handle, startOffset, size, () => this.assertDownloadActive(active)), {
           close: async () => {
             if (handle) {
               const current = handle;
@@ -167,12 +185,12 @@ export class SftpDownloadManager {
             }
             this.releaseDownload(active);
           },
-        }),
+        }, startOffset),
       };
     } catch (error) {
       if (handle) await client.closeHandle(handle).catch(() => undefined);
       if (download) this.releaseDownload(download);
-      if (!started && !(error instanceof DownloadQueueCancelledError)) {
+      if (!started && !(error instanceof DownloadQueueCancelledError) && !(error instanceof SFTPRangeNotSatisfiableError)) {
         if (download?.timedOut) this.host.reportError('download', new Error(DOWNLOAD_TIMEOUT_MESSAGE), requestId);
         else if (download?.cancelled) this.host.sendJSON({ type: 'sftp_download_cancelled', requestId });
         else this.host.reportError('download', error, requestId);
@@ -222,7 +240,7 @@ export class SftpDownloadManager {
       started = true;
       const chunks = zipArchiveChunks(entries, { assertActive: () => this.assertDownloadActive(active) });
       return {
-        filename, size: zipSize, mtime: null,
+        filename, size: zipSize, mtime: null, offset: 0,
         stream: this.createStream(active, filename, zipSize, chunks, {
           close: async () => {
             this.releaseDownload(active);
@@ -385,6 +403,7 @@ export class SftpDownloadManager {
     size: number | null,
     chunks: AsyncGenerator<Uint8Array, void, void>,
     cleanup: { close: () => Promise<void> },
+    offset = 0,
   ): ReadableStream<Uint8Array> {
     return createDownloadStream({
       download,
@@ -394,6 +413,7 @@ export class SftpDownloadManager {
       cleanup,
       sendJSON: (message) => this.host.sendJSON(message),
       reportError: (operation, error, requestId) => this.host.reportError(operation, error, requestId),
+      offset,
     });
   }
 

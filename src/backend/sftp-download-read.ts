@@ -200,11 +200,14 @@ export interface DownloadStreamOptions {
   cleanup: { close: () => Promise<void> };
   sendJSON: SendJSON;
   reportError: (operation: string, error: unknown, requestId?: string) => void;
+  /** 续传起始偏移：进度与完成事件按绝对字节位置上报，完成校验与总量对齐。 */
+  offset?: number;
 }
 
 /** 把已校验的读块序列接到 HTTP Response 流上，并负责完成/取消/错误通知与句柄释放。 */
 export function createDownloadStream(options: DownloadStreamOptions): ReadableStream<Uint8Array> {
   const { download, filename, size, chunks, cleanup, sendJSON, reportError } = options;
+  const baseOffset = options.offset ?? 0;
   let closed = false;
   let finished = false;
   let emitted = 0;
@@ -246,18 +249,18 @@ export function createDownloadStream(options: DownloadStreamOptions): ReadableSt
         const { value, done } = await chunks.next();
         if (finished) return;
         if (done) {
-          if (size !== null && emitted !== size) throw new Error('File changed or was truncated while reading');
+          if (size !== null && baseOffset + emitted !== size) throw new Error('File changed or was truncated while reading');
           finished = true;
           await close();
-          sendJSON({ type: 'sftp_download_done', requestId: download.requestId, filename, size: emitted });
+          sendJSON({ type: 'sftp_download_done', requestId: download.requestId, filename, size: baseOffset + emitted });
           controller.close();
           return;
         }
         emitted += value.length;
-        if (size === null && emitted > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 2 GiB download limit');
+        if (size === null && baseOffset + emitted > MAX_DOWNLOAD_SIZE) throw new Error('File exceeds the 2 GiB download limit');
         sendJSON(size === null
-          ? { type: 'sftp_download_progress', requestId: download.requestId, loaded: emitted }
-          : { type: 'sftp_download_progress', requestId: download.requestId, loaded: emitted, total: size });
+          ? { type: 'sftp_download_progress', requestId: download.requestId, loaded: baseOffset + emitted }
+          : { type: 'sftp_download_progress', requestId: download.requestId, loaded: baseOffset + emitted, total: size });
         controller.enqueue(value);
       } catch (error) {
         if (finished) return;

@@ -1,6 +1,7 @@
 import { ATTACH_TOKEN_PATTERN, type AuxiliaryAttachRegistry } from './attach-registry';
 import { DOWNLOAD_REQUEST_ID_PATTERN, downloadContentDisposition } from './download-response';
 import type { SessionMode, SessionTargetBinding } from './session-target';
+import { SFTPConflictError, SFTPRangeNotSatisfiableError } from './sftp-errors';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySftpError } from '../observability/classify';
 
@@ -42,6 +43,26 @@ export function isValidAttachUrl(
   }
 }
 
+/** 解析 HTTP Range 头（`bytes=start-` / `bytes=start-end`）的起始偏移；语法不支持时返回 null。 */
+function parseRangeStart(value: string | null): number | null {
+  if (!value) return null;
+  const match = /^bytes=(\d+)(?:-(\d*))?$/i.exec(value.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  if (!Number.isSafeInteger(start) || start < 0) return null;
+  return start;
+}
+
+/** 解析可选的整型查询参数；缺省返回 undefined，非法返回 null（表示 400）。 */
+function parseOptionalIntQuery(url: URL, name: string): number | null | undefined {
+  const value = url.searchParams.get(name);
+  if (value === null) return undefined;
+  if (!/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) return null;
+  return parsed;
+}
+
 /** 浏览器原生下载：校验附着令牌后，把 SFTP 读取流直接作为 HTTP 响应返回。 */
 export async function downloadSFTP(
   request: Request,
@@ -62,17 +83,64 @@ export async function downloadSFTP(
   if (!path || !DOWNLOAD_REQUEST_ID_PATTERN.test(requestId) || (kind !== 'file' && kind !== 'folder')) {
     return Response.json({ error: 'Invalid download request' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
   }
+  // 续传：优先 HTTP Range 头，其次显式 offset 查询参数；仅单文件下载支持断点续传。
+  const rangeStart = kind === 'file' ? parseRangeStart(request.headers.get('Range')) : null;
+  let startOffset = 0;
+  let rangeRequested = rangeStart !== null;
+  const offsetQuery = kind === 'file' ? url.searchParams.get('offset') : null;
+  if (rangeStart !== null) {
+    startOffset = rangeStart;
+  } else if (offsetQuery !== null) {
+    if (!/^\d+$/.test(offsetQuery)) {
+      return Response.json({ error: 'Invalid download offset' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    startOffset = Number(offsetQuery);
+    if (!Number.isSafeInteger(startOffset)) {
+      return Response.json({ error: 'Invalid download offset' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    rangeRequested = true;
+  }
+  const expectedSize = parseOptionalIntQuery(url, 'expectedSize');
+  if (expectedSize === null) {
+    return Response.json({ error: 'Invalid expected download size' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const expectedMtime = parseOptionalIntQuery(url, 'expectedMtime');
+  if (expectedMtime === null) {
+    return Response.json({ error: 'Invalid expected modification time' }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
   try {
-    const download = await attach.session.openDownloadStream(requestId, kind, path);
+    const download = await attach.session.openDownloadStream(
+      requestId, kind, path, rangeRequested ? startOffset : 0, expectedSize, expectedMtime,
+    );
     const headers = new Headers({
       'Content-Type': kind === 'folder' ? 'application/zip' : 'application/octet-stream',
       'Content-Disposition': downloadContentDisposition(download.filename),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      'Accept-Ranges': 'bytes',
     });
-    if (download.size !== null) headers.set('Content-Length', String(download.size));
-    return new Response(download.stream, { status: 200, headers });
+    let status = 200;
+    if (rangeRequested && kind === 'file' && download.size !== null) {
+      status = 206;
+      const end = download.size - 1;
+      headers.set('Content-Range', `bytes ${startOffset}-${end}/${download.size}`);
+      headers.set('Content-Length', String(Math.max(0, download.size - startOffset)));
+    } else if (rangeRequested && kind === 'file') {
+      status = 206;
+      headers.set('Content-Range', `bytes ${startOffset}-*/*`);
+    } else if (download.size !== null) {
+      headers.set('Content-Length', String(download.size));
+    }
+    return new Response(download.stream, { status, headers });
   } catch (error) {
+    if (rangeRequested && kind === 'file' && error instanceof SFTPRangeNotSatisfiableError) {
+      const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
+      if (error.size !== null) headers['Content-Range'] = `bytes */${error.size}`;
+      return Response.json({ error: 'The requested download range is not satisfiable' }, { status: 416, headers });
+    }
+    if (error instanceof SFTPConflictError) {
+      return Response.json({ error: error.message }, { status: 409, headers: { 'Cache-Control': 'no-store' } });
+    }
     const classification = classifySftpError(error);
     logObservabilityEvent({
       event: 'sftp.download_failed',

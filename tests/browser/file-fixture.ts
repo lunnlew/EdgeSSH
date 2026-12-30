@@ -15,7 +15,7 @@ const entry = (name: string, type = 'file', size = 12) => ({
 });
 
 // 只在测试浏览器内模拟 API/协议，不访问真实主机、不增加生产认证绕过。
-export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; queueDownloads?: boolean; processAttach?: boolean } = {}) {
+export async function fileFixture(page: Page, options: { firstSeen?: boolean; credentialError?: boolean; noHosts?: boolean; holdUpload?: boolean; omitUploadMtime?: boolean; saveError?: boolean; readError?: boolean; uploadWindow?: number; holdUploadAcks?: boolean; discardUploadBody?: boolean; holdDownload?: boolean; queueDownloads?: boolean; processAttach?: boolean; fsAccess?: boolean; resumeDownload?: boolean } = {}) {
   const hosts = options.noHosts ? [] : [host('alpha', 'Tokyo production', '192.0.2.10'), host('beta', 'Singapore backup', '192.0.2.20')];
   const directories = new Map([
     ['/', [entry('root', 'directory')]],
@@ -28,8 +28,41 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
   const sshSockets: WebSocketRoute[] = [];
   const sftpSockets: WebSocketRoute[] = [];
   const processSockets: WebSocketRoute[] = [];
-  const nativeDownloads: Array<{ kind: string; path: string; requestId: string }> = [];
+  const nativeDownloads: Array<{ kind: string; path: string; requestId: string; range: string | null; offset: string | null; expectedSize: string | null; expectedMtime: string | null }> = [];
   const pendingDownloads = new Map<string, { cancel: () => void; release: () => void }>();
+  const downloadAttempts = new Map<string, number>();
+  const streamingRequests = new Set<string>();
+  // 默认屏蔽 File System Access API，保证既有原生下载用例走 iframe 回退路径；
+  // 需要断点续传的用例显式开启 fsAccess，用可检查的假句柄捕获写入字节。
+  await page.addInitScript(({ fsAccess }) => {
+    const windowAny = window as unknown as Record<string, unknown>;
+    if (!fsAccess) {
+      windowAny.showSaveFilePicker = undefined;
+      return;
+    }
+    const records: Array<Record<string, unknown>> = [];
+    (windowAny as unknown as { __downloadMock: { records: Array<Record<string, unknown>> } }).__downloadMock = { records };
+    windowAny.showSaveFilePicker = async (options: { suggestedName?: string } = {}) => {
+      const record: Record<string, unknown> = { suggestedName: options.suggestedName, writes: [], aborted: false, closed: false, removed: false };
+      const writes = record.writes as Uint8Array[];
+      const writable = {
+        writes,
+        async write(data: Uint8Array) { writes.push(new Uint8Array(data)); },
+        async close() { record.closed = true; },
+        async abort() { record.aborted = true; },
+        async truncate() { writes.length = 0; },
+      };
+      const handle = {
+        writable,
+        async createWritable() { return writable; },
+        async remove() { record.removed = true; },
+      };
+      record.writable = writable;
+      record.handle = handle;
+      records.push(record);
+      return handle;
+    };
+  }, { fsAccess: options.fsAccess === true });
   type QueuedDownloadEntry = {
     route: Route; requestId: string; kind: string; filename: string; size: number; mtime: number | null; data: Buffer;
   };
@@ -113,7 +146,14 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
     const kind = url.searchParams.get('kind') ?? '';
     const path = url.searchParams.get('path') ?? '';
     const requestId = url.searchParams.get('requestId') ?? '';
-    nativeDownloads.push({ kind, path, requestId });
+    const requestHeaders = route.request().headers();
+    nativeDownloads.push({
+      kind, path, requestId,
+      range: requestHeaders.range ?? requestHeaders.Range ?? null,
+      offset: url.searchParams.get('offset'),
+      expectedSize: url.searchParams.get('expectedSize'),
+      expectedMtime: url.searchParams.get('expectedMtime'),
+    });
     const slash = path.lastIndexOf('/');
     const parent = slash >= 0 ? path.slice(0, slash) || '/' : '/';
     const name = path.slice(slash + 1);
@@ -171,6 +211,58 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
       filename = name;
       size = data.length;
       mtime = downloadMtimes.get(path) ?? 1_790_100_000;
+    }
+    if (options.fsAccess && options.resumeDownload && kind === 'file') {
+      const attempts = downloadAttempts.get(path) ?? 0;
+      downloadAttempts.set(path, attempts + 1);
+      if (attempts === 0) {
+        // 首次请求只交付前半段：浏览器写入后流提前结束，进入「已中断，等待续传」。
+        const partial = Math.max(1, Math.floor(size / 2));
+        streamingRequests.add(requestId);
+        sendDownloadMessage({ type: 'sftp_download_start', requestId, filename, offset: 0, size, ...(mtime === null ? {} : { mtime }) });
+        await route.fulfill({
+          status: 200,
+          headers: { ...downloadHeaders(filename, false), 'Content-Length': String(partial) },
+          body: data.subarray(0, partial),
+        });
+        sendDownloadMessage({ type: 'sftp_download_progress', requestId, loaded: partial, total: size });
+        return;
+      }
+      // 续传请求：按 Range 头 / offset 查询参数交付剩余字节，并校验 expected 参数。
+      const requestHeaders = route.request().headers();
+      const rangeHeader = requestHeaders.range ?? requestHeaders.Range ?? null;
+      const offsetQuery = url.searchParams.get('offset');
+      let start = 0;
+      if (rangeHeader) {
+        const match = /^bytes=(\d+)-/i.exec(rangeHeader);
+        if (match) start = Number(match[1]);
+      } else if (offsetQuery !== null) {
+        start = Number(offsetQuery);
+      }
+      const expectedSize = url.searchParams.get('expectedSize');
+      const expectedMtime = url.searchParams.get('expectedMtime');
+      if ((expectedSize !== null && Number(expectedSize) !== size)
+        || (expectedMtime !== null && Number(expectedMtime) !== mtime)) {
+        sendDownloadMessage({
+          type: 'sftp_error', requestId, operation: 'download', conflict: true,
+          message: 'The remote file size changed since the download started',
+        });
+        return route.fulfill({ status: 409, json: { error: 'The remote file changed since the download started' } });
+      }
+      const remaining = data.subarray(start);
+      sendDownloadMessage({ type: 'sftp_download_start', requestId, filename, offset: start, size, ...(mtime === null ? {} : { mtime }) });
+      await route.fulfill({
+        status: 206,
+        headers: {
+          ...downloadHeaders(filename, false),
+          'Content-Range': `bytes ${start}-${size - 1}/${size}`,
+          'Content-Length': String(remaining.length),
+        },
+        body: remaining,
+      });
+      sendDownloadMessage({ type: 'sftp_download_progress', requestId, loaded: size, total: size });
+      sendDownloadMessage({ type: 'sftp_download_done', requestId, filename, size });
+      return;
     }
     if (options.queueDownloads) {
       const entry: QueuedDownloadEntry = {
@@ -412,6 +504,10 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
         });
       }
       if (type === 'sftp_download_cancel') {
+        if (streamingRequests.delete(requestId)) {
+          sendDownloadMessage({ type: 'sftp_download_cancelled', requestId });
+          return;
+        }
         const activeCancel = pendingDownloads.get(requestId);
         if (activeCancel) activeCancel.cancel();
         else {

@@ -182,8 +182,14 @@ export class SFTPHandler {
     return this.downloads.download(requestId, path, startOffset, expectedSize, expectedMtime);
   }
 
-  openDownloadStream(requestId: string, path: string): Promise<DownloadStreamResult> {
-    return this.downloads.openDownloadStream(requestId, path);
+  openDownloadStream(
+    requestId: string,
+    path: string,
+    startOffset = 0,
+    expectedSize?: number | null,
+    expectedMtime?: number | null,
+  ): Promise<DownloadStreamResult> {
+    return this.downloads.openDownloadStream(requestId, path, startOffset, expectedSize, expectedMtime);
   }
 
   openFolderDownloadStream(requestId: string, path: string): Promise<DownloadStreamResult> {

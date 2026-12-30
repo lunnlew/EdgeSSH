@@ -191,7 +191,14 @@ export class SftpController {
   }
 
   /** 浏览器原生下载：直接向 Durable Object 的 HTTP 处理器返回字节流。 */
-  async openDownloadStream(requestId: string, kind: 'file' | 'folder', path: string): Promise<DownloadStreamResult> {
+  async openDownloadStream(
+    requestId: string,
+    kind: 'file' | 'folder',
+    path: string,
+    startOffset = 0,
+    expectedSize?: number | null,
+    expectedMtime?: number | null,
+  ): Promise<DownloadStreamResult> {
     const handler = this.handler;
     if (!handler || !handler.isReady()) {
       const message = 'SFTP is not ready';
@@ -200,7 +207,7 @@ export class SftpController {
     }
     return kind === 'folder'
       ? handler.openFolderDownloadStream(requestId, path)
-      : handler.openDownloadStream(requestId, path);
+      : handler.openDownloadStream(requestId, path, startOffset, expectedSize, expectedMtime);
   }
 
   async handleControl(value: Record<string, unknown>): Promise<void> {
