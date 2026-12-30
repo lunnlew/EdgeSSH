@@ -104,10 +104,16 @@ async function sftpDownload(request: Request, env: Env, accountId: string): Prom
   const headers = new Headers();
   headers.set('x-account-id', accountId);
   headers.set('x-sftp-attach-token', token);
+  const range = request.headers.get('Range');
+  if (range) headers.set('Range', range);
   const internal = new URL('https://session.internal/sftp-download');
   internal.searchParams.set('path', path);
   internal.searchParams.set('requestId', requestId);
   internal.searchParams.set('kind', kind);
+  for (const key of ['offset', 'expectedSize', 'expectedMtime']) {
+    const value = url.searchParams.get(key);
+    if (value !== null) internal.searchParams.set(key, value);
+  }
   const response = await env.SSH_SESSIONS.get(id).fetch(new Request(internal, { method: 'GET', headers }));
   if (response.status === 401) return jsonError('Invalid SFTP attachment token', 401);
   return response;

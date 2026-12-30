@@ -622,8 +622,15 @@ export class SSHSession {
     await this.sftp.handleClientMessage(message);
   }
 
-  openDownloadStream(requestId: string, kind: 'file' | 'folder', path: string): Promise<DownloadStreamResult> {
-    return this.sftp.openDownloadStream(requestId, kind, path);
+  openDownloadStream(
+    requestId: string,
+    kind: 'file' | 'folder',
+    path: string,
+    startOffset = 0,
+    expectedSize?: number | null,
+    expectedMtime?: number | null,
+  ): Promise<DownloadStreamResult> {
+    return this.sftp.openDownloadStream(requestId, kind, path, startOffset, expectedSize, expectedMtime);
   }
 
   private async resize(cols: unknown, rows: unknown): Promise<void> {

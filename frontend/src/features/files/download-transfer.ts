@@ -6,6 +6,7 @@ import {
   type JsonRecord, type SFTPEntry,
 } from './model';
 import type { FileTransferDeps, TransferHost } from './transfer-types';
+import type { DownloadStreamEngine, FileSystemFileHandleLike, ShowSaveFilePicker } from './download-stream';
 
 type DownloadQueueModule = typeof import('./download-queue');
 
@@ -18,6 +19,9 @@ export class DownloadTransfer {
   private queue: DownloadQueueState | null = null;
   private queueLoading: Promise<DownloadQueueState> | null = null;
   private loadingSelected = false;
+  /** File System Access API 流式下载引擎：仅在需要时懒加载，避免增大主 chunk。 */
+  private engine: DownloadStreamEngine | null = null;
+  private engineLoading: Promise<DownloadStreamEngine> | null = null;
 
   constructor(deps: FileTransferDeps, host: TransferHost) {
     this.deps = deps;
@@ -26,6 +30,11 @@ export class DownloadTransfer {
 
   hasWork(): boolean {
     return this.queue?.hasLive() === true;
+  }
+
+  /** 是否有可断线续传的流式下载（连接断开后等待重连续传）。 */
+  hasResumable(): boolean {
+    return this.queue?.all().some((task) => task.streaming && this.module?.isLiveTask(task) === true) === true;
   }
 
   stateCancelling(): boolean | null {
@@ -60,13 +69,28 @@ export class DownloadTransfer {
       return;
     }
     this.loadingSelected = true;
+    const job = planned.jobs[0];
+    // 单个文件 + File System Access API：流式写入并支持断点续传；其余回退原生下载。
+    if (this.canStreamResume() && planned.jobs.length === 1 && job.kind === 'file') {
+      const picker = this.openSavePicker(job.name);
+      void this.startStreaming(job, picker)
+        .catch(() => this.deps.showError(this.deps.localize({ zh: '下载失败。', en: 'Download failed.' })))
+        .finally(() => { this.loadingSelected = false; });
+      return;
+    }
+    this.deps.setStatus({
+      zh: '此浏览器不支持断点续传，已用原生下载。',
+      en: 'Resumable downloads unsupported; using the native download.',
+    });
     void this.startSelected(planned.jobs)
       .catch(() => this.deps.showError(this.deps.localize({ zh: '下载失败。', en: 'Download failed.' })))
       .finally(() => { this.loadingSelected = false; });
   }
 
   abort(): void {
+    this.engine?.abortAll();
     this.queue?.clear();
+    this.deps.closeDownloads();
     this.deps.renderDownloadProgress(null);
   }
 
@@ -84,14 +108,14 @@ export class DownloadTransfer {
     if (!result) return false;
     const { task, immediate } = result;
     if (immediate) {
-      this.deps.deletePending(requestId);
-      this.pump();
-      this.settle();
+      this.cancelStreaming(task);
       return true;
     }
     if (this.queue.activeTask()?.requestId === requestId) {
       this.deps.setStatus({ zh: '正在取消传输…', en: 'Cancelling transfer…' });
     }
+    // 流式下载立即停止接收字节（保留待清理的句柄），服务端确认后再清理。
+    this.engine?.cancel(requestId);
     this.sendCancel(task);
     this.syncProgress();
     return true;
@@ -123,7 +147,8 @@ export class DownloadTransfer {
     const task = this.match(message);
     if (!task || !this.queue) return;
     const size = numberValue(message.size);
-    this.queue.markedStarted(task.requestId, size);
+    const mtime = numberValue(message.mtime);
+    this.queue.markedStarted(task.requestId, size, mtime);
     if (task.cancelling) this.sendCancel(task);
     this.syncProgress();
   }
@@ -156,6 +181,7 @@ export class DownloadTransfer {
   handleServerError(_message: JsonRecord, requestId: string, serverMessage: string): boolean {
     const task = this.match(requestId);
     if (!task || !this.queue || !this.isLive(task)) return false;
+    this.engine?.cleanup(requestId);
     this.deps.deletePending(requestId);
     this.queue.markedFailed(requestId, serverMessage);
     this.deps.closeDownload(requestId);
@@ -168,9 +194,45 @@ export class DownloadTransfer {
     const requestId = typeof message.requestId === 'string' ? message.requestId : '';
     const task = this.match(requestId);
     if (!task || !this.queue || !this.isLive(task)) return;
+    this.engine?.cleanup(requestId);
     this.deps.deletePending(requestId);
     this.queue.markedCancelled(requestId);
     this.deps.closeDownload(requestId);
+    this.pump();
+    this.settle();
+  }
+
+  /**
+   * SFTP 断线：中止活动流式下载并保留已写入字节（等待重连续传），
+   * 无 File System Access API 的原生下载无法续传，直接收尾。
+   * 返回是否还有可续传任务。
+   */
+  handleConnectionLost(): boolean {
+    if (!this.queue) return false;
+    let kept = false;
+    for (const task of this.queue.all()) {
+      if (task.streaming) continue;
+      if (this.isLive(task)) {
+        this.deps.deletePending(task.requestId);
+        this.queue.markedCancelled(task.requestId);
+      }
+    }
+    this.deps.closeDownloads();
+    if (this.engine) kept = this.engine.handleConnectionLost();
+    this.settle();
+    return kept;
+  }
+
+  /** 断线重连后从已接收偏移续传所有中断的流式下载。 */
+  resume(): void {
+    this.engine?.resume();
+  }
+
+  /** 取消尚未派发的流式任务（用户取消保存对话框等）：本地清理并标记取消。 */
+  private cancelStreaming(task: DownloadTask): void {
+    this.engine?.cleanup(task.requestId);
+    this.deps.deletePending(task.requestId);
+    this.queue?.markedCancelled(task.requestId);
     this.pump();
     this.settle();
   }
@@ -193,6 +255,31 @@ export class DownloadTransfer {
     this.settle();
   }
 
+  private async startStreaming(job: Omit<DownloadTaskInput, 'requestId'>, picker: Promise<FileSystemFileHandleLike>): Promise<void> {
+    try {
+      await this.ensureQueue();
+      if (!this.engine && !this.engineLoading) {
+        this.engineLoading = import('./download-stream').then((module) => {
+          this.engine = new module.DownloadStreamEngine({
+            deps: this.deps,
+            queue: () => this.queue,
+            isLive: (task) => this.module?.isLiveTask(task) === true,
+            syncProgress: () => this.syncProgress(),
+            settle: () => this.settle(),
+          });
+          return this.engine;
+        }).catch((error: unknown) => {
+          this.engineLoading = null;
+          throw error;
+        });
+      }
+      const engine = this.engine ?? await this.engineLoading!;
+      await engine.start(job, picker);
+    } catch {
+      this.deps.showError(this.deps.localize({ zh: '无法加载下载队列。', en: 'Could not load the download queue.' }));
+    }
+  }
+
   private ensureQueue(): Promise<DownloadQueueState> {
     if (this.queue) return Promise.resolve(this.queue);
     if (!this.queueLoading) {
@@ -210,6 +297,16 @@ export class DownloadTransfer {
 
   private isLive(task: DownloadTask): boolean {
     return this.module?.isLiveTask(task) === true;
+  }
+
+  private canStreamResume(): boolean {
+    return typeof window !== 'undefined' && typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+  }
+
+  private openSavePicker(name: string): Promise<FileSystemFileHandleLike> {
+    const picker = (window as unknown as { showSaveFilePicker?: ShowSaveFilePicker }).showSaveFilePicker;
+    if (!picker) return Promise.reject(new Error('File System Access API is not available'));
+    return picker({ suggestedName: name });
   }
 
   private planJobs(entries: readonly SFTPEntry[]): {

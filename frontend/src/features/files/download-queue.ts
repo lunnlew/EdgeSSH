@@ -30,6 +30,16 @@ export interface DownloadTask extends DownloadTaskInput {
   cancelling: boolean;
   cancelSent: boolean;
   error: string | null;
+  /** 使用 File System Access API 流式写入；支持断点续传。 */
+  streaming: boolean;
+  /** 服务端 sftp_download_start 报告的总大小（续传校验用）。 */
+  remoteSize: number | null;
+  /** 服务端 sftp_download_start 报告的 mtime（续传校验用）。 */
+  remoteMtime: number | null;
+  /** 已安全写入磁盘的绝对字节偏移（断线后从此偏移续传）。 */
+  resumeOffset: number;
+  /** 传输已中断并保留已接收字节，等待续传。 */
+  interrupted: boolean;
 }
 
 export interface DownloadQueueSummary {
@@ -146,6 +156,11 @@ export class DownloadQueueState {
       cancelling: false,
       cancelSent: false,
       error: null,
+      streaming: false,
+      remoteSize: null,
+      remoteMtime: null,
+      resumeOffset: 0,
+      interrupted: false,
     };
     this.tasks.push(task);
     return task;
@@ -183,14 +198,18 @@ export class DownloadQueueState {
     return task;
   }
 
-  markedStarted(requestId: string, size: number | null): DownloadTask | undefined {
+  markedStarted(requestId: string, size: number | null, mtime?: number | null): DownloadTask | undefined {
     const task = this.find(requestId);
     if (!task || !isLiveTask(task)) return task;
     task.dispatched = true;
     task.phase = 'downloading';
     task.position = null;
     task.queueLength = null;
-    if (size !== null) task.total = size;
+    if (size !== null) {
+      task.total = size;
+      task.remoteSize = size;
+    }
+    if (mtime !== undefined && mtime !== null) task.remoteMtime = mtime;
     return task;
   }
 
@@ -202,6 +221,30 @@ export class DownloadQueueState {
     task.queueLength = null;
     task.loaded = loaded;
     if (total !== null) task.total = total;
+    return task;
+  }
+
+  /** 标记流式下载中断并保留已写入磁盘的绝对偏移；任务仍存活，等待断线重连后续传。 */
+  markedResumePending(requestId: string, offset: number): DownloadTask | undefined {
+    const task = this.find(requestId);
+    if (!task || !isLiveTask(task)) return task;
+    task.phase = 'downloading';
+    task.position = null;
+    task.queueLength = null;
+    task.interrupted = true;
+    task.resumeOffset = Math.max(0, offset);
+    task.loaded = task.resumeOffset;
+    return task;
+  }
+
+  /** 标记中断的流式任务开始续传（保持已接收偏移，进度从该偏移继续）。 */
+  markedResumed(requestId: string): DownloadTask | undefined {
+    const task = this.find(requestId);
+    if (!task || !isLiveTask(task)) return task;
+    task.phase = 'downloading';
+    task.position = null;
+    task.queueLength = null;
+    task.interrupted = false;
     return task;
   }
 
@@ -285,6 +328,7 @@ function percentText(task: DownloadTask): string {
 
 function statusLabel(task: DownloadTask, waiting: Map<string, number>): LocalizedText {
   if (task.cancelling) return { zh: '正在取消…', en: 'Cancelling…' };
+  if (task.interrupted) return { zh: '已中断，等待续传', en: 'Interrupted, waiting to resume' };
   const percent = percentText(task);
   switch (task.phase) {
     case 'pending': {
@@ -329,6 +373,8 @@ export function buildDownloadProgressView(tasks: readonly DownloadTask[]): Downl
   let base: LocalizedText;
   if (primary.cancelling) {
     base = { zh: `正在取消 ${primary.name}…`, en: `Cancelling ${primary.name}…` };
+  } else if (primary.interrupted) {
+    base = { zh: `下载已中断：${primary.name}，等待续传`, en: `Download interrupted: ${primary.name}; waiting to resume` };
   } else {
     const percent = percentText(primary);
     switch (primary.phase) {

@@ -46,9 +46,9 @@ export class FileTransferController {
     return this.hasUploadWork() || this.downloader.hasWork();
   }
 
-  /** SFTP 断线自动重连时只保留可续传的上传任务；浏览器原生下载无法续传。 */
+  /** SFTP 断线自动重连时保留可续传的上传任务与支持断点续传的流式下载。 */
   hasResumableTransfers(): boolean {
-    return this.hasUploadWork();
+    return this.hasUploadWork() || this.downloader.hasResumable();
   }
 
   isUploadConfirmationPending(): boolean {
@@ -113,7 +113,7 @@ export class FileTransferController {
     this.single.beginEditorUpload(request);
   }
 
-  /** 连接重置：上传保留续传状态；浏览器原生下载在连接失效后无法续传，直接收尾提示重新发起。 */
+  /** 连接重置：上传保留续传状态；可续传的流式下载保留字节，其余浏览器原生下载收尾。 */
   onConnectionReset(preserveTransfer: boolean): void {
     this.single.handleConnectionReset(preserveTransfer);
     if (!preserveTransfer) {
@@ -121,12 +121,13 @@ export class FileTransferController {
       return;
     }
     this.folder.onConnectionReset();
-    this.abortDownload();
+    this.downloader.handleConnectionLost();
   }
 
-  /** 连接失效时中止浏览器原生下载状态并提示重新发起。 */
+  /** 连接失效：中止不可续传的浏览器原生下载并提示重新发起；可续传的流式下载保留等待重连。 */
   abortDownload(): void {
     if (!this.downloader.hasWork()) return;
+    if (this.downloader.handleConnectionLost()) return;
     this.downloader.abort();
     this.deps.closeDownloads();
     this.deps.hideProgress();
@@ -148,10 +149,10 @@ export class FileTransferController {
     if (updateControls) this.deps.updateControls();
   }
 
-  /** SFTP 重连成功后仅续传仍在进行的上传任务。 */
+  /** SFTP 重连成功后仅续传仍在进行的上传任务与已中断的流式下载。 */
   resume(): void {
-    if (this.single.resume()) return;
-    this.folder.resume();
+    if (!this.single.resume()) this.folder.resume();
+    this.downloader.resume();
   }
 
   async uploadFolder(files: File[]): Promise<void> {
