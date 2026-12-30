@@ -29,8 +29,11 @@ import { hostHealthRoute } from './health/host-health-route';
 import { opsStatusRoute } from './ops/ops-status';
 import { runHostHealthCron } from './health/host-health-cron';
 import { cronRoute, runCron } from './observability/cron';
+import { ScheduledJobsDO } from './schedule/scheduled-jobs-do';
+import { runScheduledDispatch } from './schedule/scheduled-cron';
+import { scheduledRoute } from './schedule/scheduled-routes';
 
-export { SSHSessionDO, HostHealthDO, AuditChainDO };
+export { SSHSessionDO, HostHealthDO, AuditChainDO, ScheduledJobsDO };
 
 async function sshUpgrade(request: Request, env: Env, accountId: string): Promise<Response> {
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError('WebSocket upgrade required', 426);
@@ -232,6 +235,11 @@ export default {
         || url.pathname.startsWith('/api/batch/history/')) {
         return await batchRoute(request, env, account!.id, url.pathname, cliToken);
       }
+      if (url.pathname === '/api/scheduled/jobs' || url.pathname.startsWith('/api/scheduled/jobs/')) {
+        // 定时批量任务（C3）：创建/编辑涉及自动化凭据使用，统一要求 manage 令牌。
+        assertCliTokenAction(cliToken, 'manage');
+        return await scheduledRoute(request, env, account!.id, url.pathname, cliToken);
+      }
       if (url.pathname === '/api/runbooks' || url.pathname.startsWith('/api/runbooks/')) {
         if (request.method === 'GET') assertCliTokenAction(cliToken, 'read');
         else assertCliTokenAction(cliToken, 'manage');
@@ -307,7 +315,8 @@ export default {
 
   async scheduled(event: { cron?: string; scheduledTime?: number }, env: Env): Promise<void> {
     if (!event?.cron) return;
-    // Workers 按 cron 表达式分别触发：5 分钟触发器执行主机健康采样，每小时触发器执行 N-1 定时任务。
+    // Workers 按 cron 表达式分别触发：5 分钟触发器执行主机健康采样（N-6）与定时批量任务派发（C3，
+    // 只读 due 任务并投递到调度 DO，批量执行在 DO alarm 内完成）；每小时触发器执行 N-1 定时任务。
     if (event.cron === '*/5 * * * *') {
       try {
         await runHostHealthCron(env);
@@ -318,6 +327,19 @@ export default {
           stage: 'host_health',
           errorKind: 'cron',
           retryable: true,
+        });
+      }
+      try {
+        await runScheduledDispatch(env, { now: event.scheduledTime ?? Date.now() });
+      } catch (error) {
+        const failure = classifyWorkerError(error);
+        logObservabilityEvent({
+          event: 'scheduled.dispatch_failed',
+          level: 'error',
+          stage: 'scheduled',
+          errorKind: failure.errorKind,
+          errorCode: failure.errorCode,
+          retryable: failure.retryable,
         });
       }
       return;

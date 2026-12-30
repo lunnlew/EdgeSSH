@@ -1,0 +1,257 @@
+/** 与 src/schedule/scheduled-routes.ts 对齐的前端只读视图与表单载荷构造。 */
+
+export interface ScheduledJobSchedule {
+  type: 'interval' | 'cron';
+  minutes?: number;
+  expr?: string;
+}
+
+export interface ScheduledJobView {
+  id: string;
+  name: string;
+  commandName: string;
+  schedule: ScheduledJobSchedule;
+  scheduleLabel: string;
+  enabled: boolean;
+  hostCount: number;
+  dangerousConfirmed: boolean;
+  lastRunAt: number | null;
+  lastJobId: string | null;
+  lastStatus: 'ok' | 'failed' | 'refused' | null;
+  lastError: string | null;
+  nextRunAt: number | null;
+  concurrency: number;
+  timeoutMs: number;
+  taskTimeoutMs: number;
+  maxOutputBytes: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ScheduledJobsResponse {
+  jobs: ScheduledJobView[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+export interface ScheduledJobDetail extends ScheduledJobView {
+  hostIds: string[];
+  command?: string;
+  runbookId?: string;
+  params: Record<string, string>;
+}
+
+export interface ScheduledRunSummary {
+  status: 'ok' | 'failed' | 'refused' | 'skipped' | 'missing';
+  runJobId?: string;
+  total?: number;
+  ok?: number;
+  failed?: number;
+  skipped?: number;
+  durationMs?: number;
+  error?: string;
+}
+
+export const SCHEDULED_LIMITS = {
+  maxHosts: 20,
+  maxNameChars: 80,
+  minIntervalMinutes: 1,
+  maxIntervalMinutes: 7 * 24 * 60,
+  maxCommandBytes: 4096,
+  minConcurrency: 1,
+  maxConcurrency: 5,
+  maxTimeoutSeconds: 600,
+  maxTaskTimeoutSeconds: 300,
+  maxOutputKiB: 256,
+  maxJobs: 200,
+} as const;
+
+export type ScheduleMode = 'interval' | 'daily' | 'weekly' | 'custom';
+
+export interface ScheduleFormOptions {
+  mode: ScheduleMode;
+  intervalMinutes: number;
+  dailyTime: string; // HH:MM
+  weeklyDay: number; // 0-6（周日=0）
+  weeklyTime: string; // HH:MM
+  customCron: string;
+}
+
+export interface ScheduledFormOptions {
+  name: string;
+  hosts: string[];
+  source: 'command' | 'runbook';
+  command: string;
+  runbookId: string;
+  params: Record<string, string>;
+  schedule: ScheduleFormOptions;
+  enabled: boolean;
+  concurrency: number;
+  timeoutSeconds: number;
+  taskTimeoutSeconds: number;
+  maxOutputKiB: number;
+  confirmDangerous: boolean;
+}
+
+const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g;
+
+/** 内联命令中的 {{param}} 占位符，去重后按出现顺序返回。 */
+export function extractInlineParams(command: string): string[] {
+  const names: string[] = [];
+  for (const match of command.matchAll(PLACEHOLDER)) {
+    if (!names.includes(match[1])) names.push(match[1]);
+  }
+  return names;
+}
+
+function integerInRange(value: number, min: number, max: number, label: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} 必须为 ${min}..${max} 的整数。`);
+  }
+  return value;
+}
+
+function parseClock(value: string): { minute: number; hour: number } {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) throw new Error('时间必须为 HH:MM 格式。');
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) throw new Error('时间必须为 00:00–23:59。');
+  return { minute, hour };
+}
+
+/** 把调度表单转换为 API 载荷（interval 或 5 字段 cron 表达式，UTC）。 */
+export function buildSchedulePayload(schedule: ScheduleFormOptions): { scheduleType: 'interval' | 'cron'; intervalMinutes?: number; cron?: string } {
+  if (schedule.mode === 'interval') {
+    const minutes = integerInRange(schedule.intervalMinutes, SCHEDULED_LIMITS.minIntervalMinutes, SCHEDULED_LIMITS.maxIntervalMinutes, '执行间隔');
+    return { scheduleType: 'interval', intervalMinutes: minutes };
+  }
+  if (schedule.mode === 'daily') {
+    const { minute, hour } = parseClock(schedule.dailyTime);
+    return { scheduleType: 'cron', cron: `${minute} ${hour} * * *` };
+  }
+  if (schedule.mode === 'weekly') {
+    const { minute, hour } = parseClock(schedule.weeklyTime);
+    if (!Number.isInteger(schedule.weeklyDay) || schedule.weeklyDay < 0 || schedule.weeklyDay > 6) {
+      throw new Error('星期无效。');
+    }
+    return { scheduleType: 'cron', cron: `${minute} ${hour} * * ${schedule.weeklyDay}` };
+  }
+  const cron = schedule.customCron.trim();
+  if (!cron || cron.length > 64 || /\s{2,}/.test(cron) || cron.split(/\s+/).length !== 5) {
+    throw new Error('自定义 cron 必须为 5 字段 UTC 表达式（分 时 日 月 周）。');
+  }
+  return { scheduleType: 'cron', cron };
+}
+
+/** 把存储的调度描述还原为表单模式（编辑回填）。 */
+export function scheduleToForm(schedule: ScheduledJobSchedule): ScheduleFormOptions {
+  if (schedule.type === 'interval') {
+    return {
+      mode: 'interval', intervalMinutes: schedule.minutes ?? 15,
+      dailyTime: '09:00', weeklyDay: 1, weeklyTime: '09:00', customCron: '',
+    };
+  }
+  const expr = (schedule.expr ?? '').trim();
+  const daily = /^(\d{1,2}) (\d{1,2}) \* \* \*$/.exec(expr);
+  if (daily) {
+    return {
+      mode: 'daily', intervalMinutes: 15,
+      dailyTime: `${String(Number(daily[2])).padStart(2, '0')}:${String(Number(daily[1])).padStart(2, '0')}`,
+      weeklyDay: 1, weeklyTime: '09:00', customCron: '',
+    };
+  }
+  const weekly = /^(\d{1,2}) (\d{1,2}) \* \* (\d)$/.exec(expr);
+  if (weekly) {
+    const time = `${String(Number(weekly[2])).padStart(2, '0')}:${String(Number(weekly[1])).padStart(2, '0')}`;
+    return {
+      mode: 'weekly', intervalMinutes: 15, dailyTime: '09:00',
+      weeklyDay: Number(weekly[3]) % 7, weeklyTime: time, customCron: '',
+    };
+  }
+  return { mode: 'custom', intervalMinutes: 15, dailyTime: '09:00', weeklyDay: 1, weeklyTime: '09:00', customCron: expr };
+}
+
+/** 把表单值校验并转换为创建/编辑请求体。 */
+export function buildScheduledPayload(form: ScheduledFormOptions): Record<string, unknown> {
+  const name = form.name.trim();
+  if (!name || name.length > SCHEDULED_LIMITS.maxNameChars) {
+    throw new Error(`任务名称必须为 1..${SCHEDULED_LIMITS.maxNameChars} 个字符。`);
+  }
+  if (form.hosts.length < 1 || form.hosts.length > SCHEDULED_LIMITS.maxHosts) {
+    throw new Error(`请选择 1..${SCHEDULED_LIMITS.maxHosts} 台主机。`);
+  }
+  const concurrency = integerInRange(form.concurrency, SCHEDULED_LIMITS.minConcurrency, SCHEDULED_LIMITS.maxConcurrency, '并发数');
+  const timeoutSeconds = integerInRange(form.timeoutSeconds, 1, SCHEDULED_LIMITS.maxTimeoutSeconds, '总超时');
+  const taskTimeoutSeconds = integerInRange(form.taskTimeoutSeconds, 1, SCHEDULED_LIMITS.maxTaskTimeoutSeconds, '单命令超时');
+  const maxOutputKiB = integerInRange(form.maxOutputKiB, 1, SCHEDULED_LIMITS.maxOutputKiB, '输出上限');
+  const params: Record<string, string> = {};
+  for (const [key, value] of Object.entries(form.params)) {
+    if (typeof value === 'string' && value.length > 0) params[key] = value;
+  }
+  const payload: Record<string, unknown> = {
+    name,
+    hosts: [...form.hosts],
+    params,
+    ...buildSchedulePayload(form.schedule),
+    enabled: form.enabled,
+    concurrency,
+    timeoutMs: timeoutSeconds * 1000,
+    taskTimeoutMs: taskTimeoutSeconds * 1000,
+    maxOutputBytes: maxOutputKiB * 1024,
+  };
+  if (form.source === 'command') {
+    const command = form.command.trim();
+    if (!command) throw new Error('请输入要定时执行的命令。');
+    if (new TextEncoder().encode(command).length > SCHEDULED_LIMITS.maxCommandBytes) {
+      throw new Error(`命令超过 ${SCHEDULED_LIMITS.maxCommandBytes} 字节上限。`);
+    }
+    payload.command = command;
+    if (form.confirmDangerous) payload.confirmDangerous = true;
+  } else {
+    if (!form.runbookId) throw new Error('请选择一个已保存的 Runbook。');
+    payload.runbookId = form.runbookId;
+  }
+  return payload;
+}
+
+export type ScheduledJobStatus = 'ok' | 'failed' | 'refused' | 'pending';
+
+export function jobStatus(job: ScheduledJobView): ScheduledJobStatus {
+  if (!job.lastRunAt) return 'pending';
+  return job.lastStatus === 'ok' ? 'ok' : job.lastStatus === 'refused' ? 'refused' : 'failed';
+}
+
+export function jobStatusLabel(status: ScheduledJobStatus): string {
+  if (status === 'ok') return '上次成功';
+  if (status === 'refused') return '已拒绝';
+  if (status === 'failed') return '上次失败';
+  return '未运行';
+}
+
+export const SCHEDULED_JOB_PAGE_SIZE = 20;
+
+export function buildScheduledJobsQuery(offset: number): string {
+  return `/api/scheduled/jobs?limit=${SCHEDULED_JOB_PAGE_SIZE}&offset=${Math.max(0, offset)}`;
+}
+
+export function formatTime(ms: number | null): string {
+  if (!Number.isFinite(ms) || !ms) return '—';
+  return new Date(ms).toLocaleString();
+}
+
+export function formatRunDuration(ms: number | undefined): string {
+  if (!Number.isFinite(ms) || !ms) return '';
+  return ` · 耗时 ${(ms / 1000).toFixed(1)}s`;
+}
+
+export function runSummaryText(summary: ScheduledRunSummary): string {
+  if (summary.status === 'ok') {
+    return `手动执行完成：成功 ${summary.ok ?? 0} / ${summary.total ?? 0}${formatRunDuration(summary.durationMs)}。`;
+  }
+  if (summary.status === 'refused') return `手动执行被拒绝：${summary.error ?? '危险命令未确认'}。`;
+  return `手动执行失败：${summary.error ?? '请稍后重试。'}`;
+}

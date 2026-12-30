@@ -123,6 +123,9 @@ export class AppNavigator {
       case 'batch':
         await this.deps.shell.showBatch();
         return;
+      case 'scheduled':
+        await this.deps.shell.showScheduled();
+        return;
       case 'ops':
         await this.deps.shell.showOps();
         return;

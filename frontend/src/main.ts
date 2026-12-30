@@ -174,6 +174,10 @@ async function initialize(): Promise<void> {
     const { BatchConsolePage } = await import('./features/batch/page');
     return new BatchConsolePage();
   };
+  const loadScheduled = async () => {
+    const { ScheduledJobsPage } = await import('./features/scheduled/page');
+    return new ScheduledJobsPage({ navigate });
+  };
   const loadOps = async () => {
     const { OpsStatusPage } = await import('./features/ops/page');
     return new OpsStatusPage();
@@ -209,6 +213,7 @@ async function initialize(): Promise<void> {
     recordings: loadRecordings,
     agentCli: loadAgentCli,
     batch: loadBatch,
+    scheduled: loadScheduled,
     ops: loadOps,
   }, {
     navigate,

@@ -30,6 +30,7 @@
 | 离线提醒 | 浏览器 `Notification` opt-in；连续 2 次探测离线提醒一次、恢复提醒一次；仅当前页面可见且现有按需探测运行时生效；无 Cron、DO alarm、Web Push 或额外 D1 写入 |
 | 主机健康历史 | 可选（`HOST_HEALTH_ENABLED`，默认 `false`）：Cron 每 5 分钟按时间槽轮转探测最多 `HOST_HEALTH_MAX_PROBES`（默认 8，1–20）台主机，复用现有 `hostProbeTarget`/`probeHostTarget` TCP 探测（不建立 SSH 会话、不读取凭据）；采样由 `HostHealthDO` 聚合（离线事件合并、在线率、延迟直方图），默认每 60 分钟批量落 D1，不逐请求写库；按天/周聚合在线率、平均/P95 延迟、离线次数与时长；`GET /api/host-health/<hostId>?range=24h\|7d\|30d\|90d` 查询；连续离线 N 次、滚动窗口在线率低于 X% 与恢复经 Webhook 提醒（仅主机哈希与计数）；保留期 30–90 天（默认 90），每 24 小时顺带清理过期行 |
 | 定时任务与告警（可选，N-1） | Workers Cron Trigger 每小时触发（`wrangler.toml` 的 `[triggers] crons`），默认关闭（`CRON_ENABLED="false"`）；主机离线探测、证书临期、限流/登录异常汇总、过期数据清理；通用 Webhook（飞书/Slack/Discord/Telegram/generic）与可选 `send_email` 补充；通知只含计数与主机哈希，详见「行为边界 → 定时任务与告警」 |
+| 定时批量执行（可选，C3） | 网页 `/scheduled` 创建「每 N 分钟 / 每天 / 每周 / 自定义 cron（UTC）」定时任务，绑定内联命令或已保存 Runbook 与 1..20 台主机，默认关闭（`CRON_SCHEDULED_ENABLED="false"`）；Cron Trigger（`*/5`）只读到期任务并投递到 SQLite 调度 DO `ScheduledJobsDO`（每轮 `CRON_SCHEDULED_MAX_DISPATCH` 条，默认 3），实际批量 SSH 在 DO alarm 内经 `SSH_SESSIONS` 执行，结果复用 C2 `batch_jobs`/`batch_job_hosts` 并写 `cron_state`（`scheduled:<jobId>` 与 `scheduled_exec`）；危险命令须创建时显式确认（step-up 或 `confirmDangerous`），未确认的到点直接拒绝并写审计；失败按 120 秒间隔最多重试 2 次后等待下一次计划触发；可选 Webhook 通知（失败必发、成功需 `CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS`）；详见 `docs/features/c3-scheduled-runbook.md` |
 | PWA / 离线外壳 | 生产构建注册 ES Module Service Worker；预缓存同源 HTML 外壳、入口 JS/CSS、manifest 与图标，运行时静态资源缓存上限 120 个；仅缓存同源 GET 静态资源，离线打开只显示已缓存界面与提示，不提供离线 SSH / 文件管理 / Web Push，新版本需用户点击更新后重载 |
 | 终端编码 | UTF-8、GB18030、Big5，取决于浏览器支持 |
 | 网络目标 | 公网地址、Mesh 地址 `100.96.0.0/12`、经 ProxyJump 链转发的私网目标；Cloudflare Workers 不允许出站 TCP 25；CLI `forward` 的目标由远端 SSH 服务器通过 `direct-tcpip` 连接，受该服务器转发策略约束 |
@@ -105,5 +106,14 @@
 - **通知与模板**：配置 `CRON_WEBHOOK_URL`（推荐 Worker Secret）后，仅在存在告警（离线主机、证书临期/过期、限流异常）或 `CRON_NOTIFY_EMPTY=true` 时 POST JSON；无告警、未配置 Webhook 或仅有清理结果时静默跳过，不报错。`CRON_WEBHOOK_TYPE` 支持 `generic`/`feishu`/`slack`/`discord`/`telegram`（缺省按 URL 推断）；可选 `CRON_WEBHOOK_TEMPLATE` 文本模板支持 `{{title}}`/`{{body}}`/`{{time}}`/`{{counts}}` 占位符；`CRON_WEBHOOK_TOKEN` 用于 generic 的 `Authorization: Bearer`；Telegram 需 `CRON_WEBHOOK_CHAT_ID`（URL 为 `https://api.telegram.org/bot<token>/sendMessage`）。失败最多重试 `CRON_WEBHOOK_RETRIES`（默认 2，总尝试 3 次）后静默放弃并记录 `cron.webhook_failed` 结构化日志（不含 URL/响应体）。可选 Workers `send_email` 绑定（`EMAIL`）配合 `CRON_EMAIL_TO`/`CRON_EMAIL_FROM` 作为补充；未配置绑定或地址时跳过。
 - **隐私**：通知载荷与 `cron_state` 摘要只包含计数与主机 ID 的 16 位 SHA-256 不可逆哈希（`hostHash`），不包含主机名、IP、端口、凭据、Cookie、令牌或原始限流键；Webhook URL 只允许 `https:`。
 - **Free 预算**：模板每小时触发（每天 24 次），每轮至多 4 次任务状态 upsert（仅到期任务）+ 至多 `CRON_MAX_PROBES` 行主机状态批量写入 + 清理任务每类最多 500 行删除；主机探测每轮有上限并受 `CRON_PROBE_TIMEOUT_MS`（默认 4000ms，范围 100–10000）约束，200 台主机默认约 2 天轮转一遍。任务不挂在普通请求路径上，不引入每请求 D1 写入；探测与 Webhook 是 I/O 等待，CPU 主要消耗在证书解析与小批量 JSON 处理。`CRON_ENABLED` 关闭时不产生任何 D1 写入或外部请求。
+
+## 定时批量执行（可选，C3）
+
+- **默认关闭**：`wrangler.toml` 默认 `[vars] CRON_SCHEDULED_ENABLED = "false"`；关闭时 `*/5` Cron 只执行 N-6 主机健康采样，不读 `scheduled_jobs`、不投递调度 DO；`/api/scheduled/*` 管理接口仍可用（任务不会被自动执行）。`SCHEDULED_JOBS` DO 绑定缺失时派发与手动执行均拒绝。
+- **Free 套餐约束**：Workers Cron Trigger CPU 上限 10ms，不能内联执行批量 SSH。因此 Cron 只做「读到期任务 + 投递」的轻量工作（每轮 `CRON_SCHEDULED_MAX_DISPATCH` 条，默认 3、范围 1–10），实际批量执行在 `ScheduledJobsDO`（SQLite 后端，Free 可用）的 alarm 内完成：alarm 每轮最多执行 1 个运行请求（批量总超时 ≤600s < alarm 墙钟 15min），执行经 `SSH_SESSIONS` DO 的 `/batch-exec` 内部入口。触发粒度受 Cron 频率约束（模板 `*/5 * * * *`，即约 5 分钟），interval 可配 1–10080 分钟，不回填补跑。
+- **认领与幂等**：DO alarm 执行前用条件 UPDATE 推进 `next_run_at` 认领任务，Cron 重复投递不会重复执行；待运行请求在 DO 存储按 jobId 去重，派发失败最多尝试 3 次后丢弃等待下一轮 Cron。
+- **危险命令**：定时场景没有在线用户，创建/编辑时检测到危险命令特征必须显式确认（TOTP 启用走 step-up，否则 `confirmDangerous: true`），确认持久化为 `dangerous_confirmed`，拒绝与确认均写 `dangerous_command` 审计（target_type `scheduled`）；到点运行重新检测，未确认的任务直接拒绝（`last_status = 'refused'`，写审计与 `cron_state`，不产生批量执行记录、不重试）。
+- **失败重试与隔离**：执行失败按 120 秒间隔最多重试 2 次（`retry_count`），耗尽后等待下一次计划触发（预算重置）；调度表达式损坏的任务自动停用；主机集内已删除主机逐台跳过，全部失效按失败处理；单任务失败不影响其他任务。每次运行状态写入 `cron_state`（`scheduled:<jobId>`：last_status/last_summary；派发轮次 `scheduled_exec`），命令/Runbook 引用与参数经 AES-256-GCM 加密存放（AAD 绑定账户与 `scheduled:<jobId>`），明文列只保存单行命令摘要。
+- **结果与通知**：结果复用 C2 `batch_jobs`/`batch_job_hosts`（受 `BATCH_HISTORY_RETENTION_DAYS` 保留期与 32 KiB 输出截断约束），审计走与手动批量执行相同的聚合路径（来源 `scheduled`）；Webhook 复用 N-1 `CRON_WEBHOOK_*` 配置，失败/拒绝必发，成功仅在 `CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS` 开启时发送，通知只含任务名、计数与耗时。
 
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

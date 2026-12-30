@@ -6,7 +6,10 @@
  * - 通过单个 Durable Object 的 /batch-exec 内部入口并行执行，D1 只聚合写入审计；
  * - 返回按主机聚合的 stdout/stderr/exitCode/durationMs；
  * - 结果校验后把任务摘要与每主机结果落库（C2 批量执行历史），
- *   并提供 GET /api/batch/history 分页查询与单任务详情。
+ *   并提供 GET /api/batch/history 分页查询与单任务详情；
+ * - 来源解析、主机解析、DO 响应校验与危险命令摘要以导出函数形式供 C3
+ *   定时调度 DO（src/schedule/scheduled-jobs-do.ts）复用：定时场景没有在线用户，
+ *   危险命令仅在创建任务时显式确认后才可执行，无确认时默认拒绝并标记失败。
  */
 import type { Env, SSHConnectionConfig, JumpConnectionConfig } from '../types.ts';
 import type { HostPayload, JumpPayload } from './host-payload.ts';
@@ -75,7 +78,8 @@ export function hostConnectConfig(payload: HostPayload): SSHConnectionConfig {
   };
 }
 
-function hostContext(id: string, payload: HostPayload): RunbookHostContext {
+/** Runbook 计划上下文（Worker 路由与 C3 调度 DO 共用）。 */
+export function hostContext(id: string, payload: HostPayload): RunbookHostContext {
   return {
     id,
     name: payload.name,
@@ -91,7 +95,8 @@ function hostContext(id: string, payload: HostPayload): RunbookHostContext {
   };
 }
 
-function positiveInt(value: unknown, field: string, min: number, max: number, fallback: number): number {
+/** 参数校验（Worker 路由与 C3 调度 DO 共用）。 */
+export function positiveInt(value: unknown, field: string, min: number, max: number, fallback: number): number {
   if (value === undefined) return fallback;
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
     throw new APIError(`${field} 必须为 ${min}..${max} 的整数。`);
@@ -99,7 +104,8 @@ function positiveInt(value: unknown, field: string, min: number, max: number, fa
   return value;
 }
 
-function parseHostSelectors(body: Record<string, unknown>): string[] {
+/** 主机选择器校验（Worker 路由与 C3 调度 DO 共用）。 */
+export function parseHostSelectors(body: Record<string, unknown>): string[] {
   const raw = body.hosts ?? body.hostIds;
   if (raw === undefined) throw new APIError('请通过 hosts 指定至少一台主机。');
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > BATCH_MAX_HOSTS) {
@@ -117,7 +123,8 @@ function parseHostSelectors(body: Record<string, unknown>): string[] {
   return selectors;
 }
 
-function parseParamsBody(value: unknown): Record<string, string> {
+/** 参数对象校验（Worker 路由与 C3 调度 DO 共用）。 */
+export function parseParamsBody(value: unknown): Record<string, string> {
   if (value === undefined || value === null) return {};
   if (typeof value !== 'object' || Array.isArray(value)) throw new APIError('params 必须是字符串键值对象。');
   const entries = Object.entries(value as Record<string, unknown>);
@@ -135,19 +142,19 @@ function parseParamsBody(value: unknown): Record<string, string> {
 }
 
 /** 批量执行来源：影响历史摘要里展示的「命令 / Runbook 名」。 */
-type BatchSourceKind = 'command' | 'runbook' | 'runbookId' | 'runbookName';
+export type BatchSourceKind = 'command' | 'runbook' | 'runbookId' | 'runbookName';
 
-interface ResolvedRunbookSource {
+export interface ResolvedRunbookSource {
   runbook: RunbookDef;
   source: BatchSourceKind;
   /** 历史摘要命令名：内联命令为单行命令摘要，runbook 为名称。 */
   commandName: string;
 }
 
-async function resolveRunbook(
+/** 来源解析（Worker 路由与 C3 调度 DO 共用）：命令 / 内联 / 已保存 Runbook 三选一。 */
+export async function resolveRunbook(
   env: Env, accountId: string, body: Record<string, unknown>, params: Record<string, string>,
-): Promise<ResolvedRunbookSource> {
-  const paramNames = Object.keys(params);
+): Promise<ResolvedRunbookSource> {  const paramNames = Object.keys(params);
   const sources: Array<[BatchSourceKind, unknown]> = [
     ['command', body.command],
     ['runbook', body.runbook],
@@ -200,7 +207,8 @@ async function resolveRunbook(
   }
 }
 
-async function resolveHosts(
+/** 主机选择器解析与凭据解密（Worker 路由与 C3 调度 DO 共用）；CLI 令牌按主机范围过滤。 */
+export async function resolveHosts(
   env: Env, accountId: string, selectors: string[], cliToken: CliTokenContext | undefined,
 ): Promise<Array<{ id: string; payload: HostPayload }>> {
   const index = await ensureMetadataIndex(env, accountId);
@@ -234,12 +242,14 @@ async function resolveHosts(
   return hosts;
 }
 
-function collectDangerousSummary(findings: readonly DangerousCommandFinding[]): string {
+/** 危险命令原因摘要（拒绝提示与审计说明共用）。 */
+export function collectDangerousSummary(findings: readonly DangerousCommandFinding[]): string {
   const reasons = [...new Set(findings.flatMap((finding) => finding.reasons))];
   return reasons.join('、') || '危险命令';
 }
 
-function validateDoResponse(value: unknown): BatchExecResponse {
+/** DO 响应校验（Worker 路由与 C3 调度 DO 共用），非法结构抛出 APIError(502)。 */
+export function validateDoResponse(value: unknown): BatchExecResponse {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new APIError('批量执行结果无效。', 502);
   const raw = value as Partial<BatchExecResponse>;
   if (!Array.isArray(raw.results)) throw new APIError('批量执行结果无效。', 502);

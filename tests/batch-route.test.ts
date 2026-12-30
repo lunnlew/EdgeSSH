@@ -10,6 +10,7 @@ const bundle = await build({
   stdin: {
     contents: `export { default as worker } from './src/worker.ts';
       export { batchRoute, hostConnectConfig } from './src/accounts/batch.ts';
+      export { persistBatchJobHistory } from './src/accounts/batch-history.ts';
       export { encryptHost } from './src/accounts/crypto.ts';
       export { createCliToken } from './src/accounts/cli-tokens.ts';
       export { enableOtp, issueStepUpToken } from './src/accounts/security.ts';
@@ -33,7 +34,7 @@ const bundle = await build({
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const {
-  worker, batchRoute, hostConnectConfig, encryptHost, createCliToken, enableOtp, issueStepUpToken,
+  worker, batchRoute, hostConnectConfig, encryptHost, persistBatchJobHistory, createCliToken, enableOtp, issueStepUpToken,
   generateTotpSecret, totpCode, SSHSessionDO, validateSnippet, normalizeHostTags, apiFailure,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
@@ -847,4 +848,41 @@ test('主机连接配置与标签/runbook 校验辅助', () => {
   assert.throws(() => validateSnippet({ name: 'rb', runbook: 'steps: []' }), /runbook 格式无效/);
   assert.throws(() => validateSnippet({ name: 'rb', runbook: 'x'.repeat(32 * 1024 + 1) }), /32 KiB/);
   assert.throws(() => validateSnippet({ name: 'rb', runbook: 'steps:\n  - command: echo\0' }), /控制字符/);
+});
+
+test('定时任务（C3）运行结果复用批量执行历史：来源与摘要按 C2 语义展示', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken({ actions: ['read'], hostIds: null, name: 'CI Bot' });
+  const jobId = crypto.randomUUID();
+  // 模拟调度 DO 成功运行后的落库路径（与 src/schedule/scheduled-jobs-do.ts 的 runJob 相同参数）。
+  await persistBatchJobHistory(f.env, {
+    jobId,
+    accountId: 'owner',
+    source: 'runbookId',
+    commandName: '磁盘巡检',
+    response: {
+      results: [{
+        hostId: hostA, name: 'prod-web', ok: true, exitCode: 0,
+        stdout: 'Filesystem Size\n/dev/sda1 40G', stderr: '', durationMs: 12, steps: [], skipped: [],
+      }],
+      timedOut: false,
+      durationMs: 15,
+    },
+    retentionDays: 30,
+    now: 1_800_000_000_000,
+  });
+  const response = await f.workerCall('GET', '/api/batch/history?limit=10', { token });
+  assert.equal(response.status, 200);
+  const page = await response.json() as { jobs: Array<{ jobId: string; source: string; commandName: string; hostCount: number }> };
+  const entry = page.jobs.find((job) => job.jobId === jobId);
+  assert.ok(entry, '定时任务的运行结果出现在批量执行历史中');
+  assert.equal(entry!.source, 'runbookId');
+  assert.equal(entry!.commandName, '磁盘巡检');
+  assert.equal(entry!.hostCount, 1);
+  const detail = await f.workerCall('GET', `/api/batch/history/${jobId}`, { token });
+  assert.equal(detail.status, 200);
+  const detailBody = await detail.json() as { hosts: Array<{ stdout: string; ok: boolean }> };
+  assert.equal(detailBody.hosts.length, 1);
+  assert.match(detailBody.hosts[0]!.stdout, /dev\/sda1/);
 });

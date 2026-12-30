@@ -30,6 +30,9 @@ export const AUDIT_ACTIONS = [
   'mcp.tool.call',
   'backup.create',
   'backup.download',
+  'scheduled_job.create',
+  'scheduled_job.update',
+  'scheduled_job.delete',
 ] as const;
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -63,6 +66,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'mcp.tool.call': 'MCP 工具调用',
   'backup.create': '创建云端备份',
   'backup.download': '下载云端备份',
+  'scheduled_job.create': '创建定时任务',
+  'scheduled_job.update': '修改定时任务',
+  'scheduled_job.delete': '删除定时任务',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -75,6 +81,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   cli_token: 'CLI 令牌',
   mcp: 'MCP',
   backup: '云端备份',
+  scheduled: '定时任务',
 };
 
 export function auditActionLabel(action: string): string {
