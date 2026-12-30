@@ -32,7 +32,13 @@ function fixture() {
       method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
     }), env, owner, path);
   };
-  return { sqlite, env, request };
+  const requestImport = (body: unknown, owner = 'owner') => {
+    const path = '/api/forward-rules/import';
+    return forwardRulesRoute(new Request(`https://example.com${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }), env, owner, path);
+  };
+  return { sqlite, env, request, requestImport };
 }
 
 test('规则只接受有效名称、所属主机、端口与连接方式', () => {
@@ -70,4 +76,57 @@ test('主机删除后旧规则仍可列出，但无法保存新的无效引用',
   f.sqlite.prepare('DELETE FROM hosts WHERE id = ?').run(hostId);
   assert.equal((await (await f.request()).json() as { rules: unknown[] }).rules.length, 1);
   await assert.rejects(f.request('POST', '', input), /主机不存在/);
+});
+
+test('批量导入校验条目、按账户隔离、密文存储并单独回执失败条目', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const otherHostId = '00000000-0000-4000-8000-000000000002';
+  f.sqlite.prepare('INSERT INTO hosts(id, account_id) VALUES (?, ?)').run(otherHostId, 'other');
+  const imported = await f.requestImport({ rules: [
+    { name: '服务 A', hostId, port: 8080, mode: 'trusted' },
+    { name: '服务 B', hostId, port: 3000, mode: 'isolated' },
+    { name: '越权 C', hostId: otherHostId, port: 80, mode: 'trusted' },
+  ]});
+  assert.equal(imported.status, 201);
+  const body = await imported.json() as { imported: number; results: Array<{ ok: boolean; error?: string }> };
+  assert.equal(body.imported, 2);
+  assert.deepEqual(body.results.map((item) => item.ok), [true, true, false]);
+  assert.match(body.results[2]!.error!, /主机不存在/);
+  const listed = (await (await f.request()).json() as { rules: Array<{ name: string; port: number; mode: string }> }).rules;
+  assert.equal(listed.length, 2);
+  const serviceA = listed.find((item) => item.name === '服务 A')!;
+  const serviceB = listed.find((item) => item.name === '服务 B')!;
+  assert.deepEqual([serviceA.port, serviceA.mode], [8080, 'trusted']);
+  assert.deepEqual([serviceB.port, serviceB.mode], [3000, 'isolated']);
+  const rows = f.sqlite.prepare('SELECT encrypted_payload FROM forward_rules').all();
+  assert.equal(rows.some((row) => String((row as { encrypted_payload: string }).encrypted_payload).includes('服务 A')), false);
+  const empty = await f.requestImport({ rules: [{ name: 'X', hostId, port: 8080, mode: 'trusted' }] }, 'other');
+  assert.equal(empty.status, 200);
+  assert.equal((await empty.json() as { imported: number }).imported, 0);
+});
+
+test('导入整体拒绝非法条目且不写入任何规则', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await assert.rejects(f.requestImport({ rules: [] }), /导入规则数量/);
+  await assert.rejects(f.requestImport({ rules: [{}] }), /规则名称/);
+  await assert.rejects(f.requestImport({ rules: [{ name: 'A', hostId, port: 0, mode: 'trusted' }] }), /端口/);
+  await assert.rejects(f.requestImport({ rules: [{ name: 'A', hostId, port: 8080, mode: 'other' }] }), /转发方式/);
+  assert.equal((await (await f.request()).json() as { rules: unknown[] }).rules.length, 0);
+});
+
+test('导入遵守 200 条上限，超出部分单独回执', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  for (let index = 0; index < 199; index++) {
+    await f.request('POST', '', { name: `R${index}`, hostId, port: 8000 + index, mode: 'trusted' });
+  }
+  const imported = await f.requestImport({ rules: [
+    { name: 'X', hostId, port: 8080, mode: 'trusted' },
+    { name: 'Y', hostId, port: 8081, mode: 'trusted' },
+  ]});
+  assert.equal(imported.status, 201);
+  const body = await imported.json() as { imported: number; results: Array<{ ok: boolean; error?: string }> };
+  assert.equal(body.imported, 1);
+  assert.deepEqual(body.results.map((item) => item.ok), [true, false]);
+  assert.match(body.results[1]!.error!, /200/);
+  assert.equal((await (await f.request()).json() as { rules: unknown[] }).rules.length, 200);
 });

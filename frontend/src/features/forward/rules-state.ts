@@ -13,6 +13,14 @@ export interface ForwardRule {
   updatedAt: number;
 }
 
+export type ForwardRuleCheckStatus = 'checking' | 'ok' | 'fail';
+
+export interface ForwardRuleCheck {
+  status: ForwardRuleCheckStatus;
+  message: string;
+  checkedAt: number;
+}
+
 export class ForwardRulesState {
   private rulesValue: ForwardRule[] = [];
   private loadingValue = false;
@@ -21,6 +29,7 @@ export class ForwardRulesState {
   private selectedIdValue?: string;
   private editingIdValue?: string;
   private savingValue = false;
+  private checksValue = new Map<string, ForwardRuleCheck>();
 
   get rules(): readonly ForwardRule[] {
     return this.rulesValue;
@@ -79,12 +88,30 @@ export class ForwardRulesState {
     return true;
   }
 
-  /** 重置（连接断开 / 切换主机）：作废在途加载并清空选择与错误。 */
+  /** 重置（连接断开 / 切换主机）：作废在途加载并清空选择、错误与自检结果。 */
   reset(): void {
     this.generationValue++;
     this.rulesValue = [];
     this.errorValue = '';
     this.selectedIdValue = undefined;
+    this.checksValue.clear();
+  }
+
+  /** 单条规则最近一次自检结果（checking / ok / fail）。 */
+  checkFor(id: string): ForwardRuleCheck | undefined {
+    return this.checksValue.get(id);
+  }
+
+  beginCheck(id: string): void {
+    this.checksValue.set(id, { status: 'checking', message: '', checkedAt: Date.now() });
+  }
+
+  finishCheck(id: string, ok: boolean, message: string): void {
+    this.checksValue.set(id, { status: ok ? 'ok' : 'fail', message, checkedAt: Date.now() });
+  }
+
+  clearCheck(id: string): void {
+    this.checksValue.delete(id);
   }
 
   selectedRule(): ForwardRule | undefined {
@@ -119,15 +146,17 @@ export class ForwardRulesState {
     this.errorValue = message;
   }
 
-  /** 保存成功：更新/前置规则并选中它（同一 id 不重复）。 */
+  /** 保存成功：更新/前置规则并选中它（同一 id 不重复）；目标变化时作废旧自检。 */
   applySavedRule(rule: ForwardRule): void {
     this.rulesValue = [rule, ...this.rulesValue.filter((item) => item.id !== rule.id)];
     this.selectedIdValue = rule.id;
+    this.clearCheck(rule.id);
   }
 
-  /** 删除成功：移除规则，选中项被删时清空选择。 */
+  /** 删除成功：移除规则，选中项被删时清空选择，自检结果一并清除。 */
   removeRule(id: string): void {
     this.rulesValue = this.rulesValue.filter((item) => item.id !== id);
     if (this.selectedIdValue === id) this.selectedIdValue = undefined;
+    this.clearCheck(id);
   }
 }

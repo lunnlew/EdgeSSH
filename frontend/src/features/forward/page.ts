@@ -1,8 +1,11 @@
-import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount, toWireJump } from '../../shared/cloud-api';
+import { api, hostCredentials, resolveJumpHostInput, jumpAtHop, jumpHopCount } from '../../shared/cloud-api';
 import { applyLanguageAttributes } from '../../app/language';
 import { bilingual } from '../../shared/i18n';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
+import { cancelAuthPrompt } from '../../shared/auth-prompt';
+import {
+  forwardFrameKind, forwardSocketUrl, readServerFrame, respondToAuthPrompt, sendForwardConnect,
+} from './handshake';
 import './page.css';
 import { forwardPageTemplate } from './view';
 import { ForwardRuleController, type ForwardRule } from './rules-controller';
@@ -67,6 +70,8 @@ export class ForwardPage {
       form: this.ruleForm,
       hosts: () => this.hosts,
       activeMode: () => this.activeMode,
+      activeTunnel: () => this.activeTunnel(),
+      selfCheck: (rule) => void this.selfCheck(rule),
       isLocked: () => this.busy || this.ready,
       hasSession: () => Boolean(this.sessionId),
       message: (text) => this.message(text),
@@ -122,6 +127,96 @@ export class ForwardPage {
     }
     this.select.value = hosts.some((host) => host.id === selected) ? selected : '';
     this.render();
+  }
+
+  /** 当前活跃转发隧道（若有），用于规则卡片徽标与列表状态行。 */
+  private activeTunnel(): { port: number; mode: 'trusted' | 'isolated'; expiresAt?: number } | undefined {
+    if (!this.ready || !this.sessionId || !this.port.value) return undefined;
+    const port = Number(this.port.value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    return { port, mode: this.activeMode, ...(this.retentionDeadline ? { expiresAt: this.retentionDeadline } : {}) };
+  }
+
+  /**
+   * 端口可达性自检：复用既有 forward 模式 SSH 会话边界，只探测所选主机回环上的
+   * 127.0.0.1:端口（与真实预览走同一条 direct-tcpip 通道），不做任何内网扫描。
+   */
+  private async selfCheck(rule: ForwardRule): Promise<void> {
+    if (this.busy || this.ready) return;
+    const host = this.hosts.find((item) => item.id === rule.hostId);
+    if (!host) { this.rulesController.finishCheck(rule.id, false, '主机已删除，无法自检。'); return; }
+    if (!host.fingerprint) {
+      this.rulesController.finishCheck(rule.id, false, '首次连接需核对主机指纹，请先连接一次后再自检。');
+      return;
+    }
+    this.rulesController.beginCheck(rule.id);
+    let socket: WebSocket | undefined;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean, message: string): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'forward_close', id: 1 })); } catch { /* already closed */ }
+      socket?.close();
+      this.rulesController.finishCheck(rule.id, ok, message);
+    };
+    try {
+      const [credentials, jump] = await Promise.all([
+        hostCredentials(host.id),
+        host.jump ? resolveJumpHostInput(host.id, host.jump) : Promise.resolve(undefined),
+      ]);
+      if (done) return;
+      const ticket = await api<{ ticket: string; sessionId: string }>('/api/session', 'POST', {});
+      if (done) return;
+      socket = new WebSocket(forwardSocketUrl(ticket));
+      timer = setTimeout(() => finish(false, '自检超时，请检查主机与端口后重试。'), 30_000);
+      socket.addEventListener('open', () => {
+        if (done || socket?.readyState !== WebSocket.OPEN) return;
+        sendForwardConnect(socket, { host, credentials, jump });
+      });
+      socket.addEventListener('message', (event) => {
+        const active = socket;
+        if (done || !active) return;
+        const frame = readServerFrame(event.data);
+        if (!frame) return;
+        // 分支只看归一化后的固定种类，不直接判定报文里的用户可控 type。
+        switch (forwardFrameKind(frame)) {
+          case 'auth_prompt':
+            respondToAuthPrompt(frame, {
+              host, jump, socket: active,
+              isActive: () => !done,
+              onInvalid: () => finish(false, '收到无效的 SSH 验证请求，请重新自检。'),
+              onCancelled: () => finish(false, '已取消 SSH 交互验证。'),
+              onFailed: () => finish(false, 'SSH 交互验证失败，请重新自检。'),
+            });
+            return;
+          case 'host_key':
+            if (frame.trusted !== true) finish(false, '主机指纹未受信任，请先连接一次核对指纹后再自检。');
+            return;
+          case 'ready':
+            if (active.readyState !== WebSocket.OPEN) { finish(false, 'SSH 连接已断开。'); return; }
+            active.send(JSON.stringify({ type: 'forward_open', id: 1, host: '127.0.0.1', port: rule.port }));
+            return;
+          case 'forward_open_ok':
+            finish(true, '端口可达');
+            return;
+          case 'forward_open_error':
+          case 'forward_error':
+            finish(false, typeof frame.message === 'string' && frame.message ? frame.message : '端口不可达');
+            return;
+          case 'error':
+            finish(false, typeof frame.message === 'string' && frame.message ? frame.message : 'SSH 连接失败');
+            return;
+          default:
+            return;
+        }
+      });
+      socket.addEventListener('close', () => { if (!done) finish(false, 'SSH 连接已断开，自检未完成。'); });
+      socket.addEventListener('error', () => { if (!done) finish(false, 'SSH 连接失败，请重新自检。'); });
+    } catch (error) {
+      finish(false, error instanceof Error ? error.message : '自检失败，请重试。');
+    }
   }
 
   show(): void {
@@ -209,75 +304,73 @@ export class ForwardPage {
       const ticket = await api<{ ticket: string; sessionId: string }>('/api/session', 'POST', {});
       if (generation !== this.generation) return;
       this.sessionId = ticket.sessionId;
-      const url = new URL('/api/ssh', location.origin);
-      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      url.searchParams.set('ticket', ticket.ticket); url.searchParams.set('session', ticket.sessionId);
-      const socket = new WebSocket(url);
+      const socket = new WebSocket(forwardSocketUrl(ticket));
       this.socket = socket;
       socket.addEventListener('open', () => {
         if (generation !== this.generation) return;
-        socket.send(JSON.stringify({
-          type: 'connect', mode: 'forward', host: host.host, port: host.port,
-          username: host.username, authMethod: host.authMethod, ...credentials,
-          ...(host.fingerprint ? { expectedFingerprint: host.fingerprint } : {}),
-          ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
-          ...(jump ? { jump: toWireJump(jump) } : {}),
-        }));
-        credentials.password = undefined; credentials.privateKey = undefined;
+        sendForwardConnect(socket, { host, credentials, jump });
         this.message('正在连接 SSH，首次连接请核对主机指纹…');
       });
       socket.addEventListener('message', (event) => {
-        if (generation !== this.generation || typeof event.data !== 'string') return;
-        const message = JSON.parse(event.data) as {
-          type: string; trusted?: boolean; fingerprint?: string; expectedFingerprint?: string;
-          hop?: 'jump' | 'target'; hopIndex?: number; id?: string; name?: string; instruction?: string; prompts?: unknown;
-        };
-        if (message.type === 'auth_prompt') {
-          const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
-          if (!challenge) { this.stop('收到无效的 SSH 验证请求，请重新连接。'); return; }
-          clearTimeout(this.deadline);
-          const isJump = challenge.hop === 'jump';
-          const hopIndex = challenge.hopIndex ?? 1;
-          const jumpHop = isJump ? jumpAtHop(jump, hopIndex) : undefined;
-          const label = isJump
-            ? `${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
-            : `${host.name} (${host.host})`;
-          this.message('等待完成 SSH 交互验证…');
-          void promptAuth(challenge, label).then((responses) => {
-            if (generation !== this.generation || socket.readyState !== WebSocket.OPEN) return;
-            if (responses === null) {
-              socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
-              this.stop('已取消 SSH 交互验证。');
-              return;
+        if (generation !== this.generation) return;
+        const frame = readServerFrame(event.data);
+        if (!frame) return;
+        // 分支只看归一化后的固定种类，不直接判定报文里的用户可控 type。
+        switch (forwardFrameKind(frame)) {
+          case 'auth_prompt':
+            respondToAuthPrompt(frame, {
+              host, jump, socket,
+              isActive: () => generation === this.generation,
+              onInvalid: () => this.stop('收到无效的 SSH 验证请求，请重新连接。'),
+              onPrompted: () => {
+                clearTimeout(this.deadline);
+                this.message('等待完成 SSH 交互验证…');
+              },
+              onCancelled: (challengeId) => {
+                socket.send(JSON.stringify({ type: 'auth_response', id: challengeId, cancelled: true }));
+                this.stop('已取消 SSH 交互验证。');
+              },
+              onSubmitted: () => {
+                this.message('正在连接 SSH，首次连接请核对主机指纹…');
+                this.deadline = setTimeout(() => this.stop('连接超时，请检查主机后重试。'), 60_000);
+              },
+              onFailed: () => { if (generation === this.generation) this.stop('SSH 交互验证失败，请重新连接。'); },
+            });
+            return;
+          case 'host_key': {
+            const key = frame as {
+              trusted?: boolean; fingerprint?: string; expectedFingerprint?: string;
+              hop?: 'jump' | 'target'; hopIndex?: number;
+            };
+            if (!key.trusted) {
+              if (!key.fingerprint || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(key.fingerprint)) {
+                this.stop('收到无效的主机指纹，请重新连接。'); return;
+              }
+              const isJump = key.hop === 'jump';
+              const hopIndex = key.hopIndex ?? 1;
+              const jumpHop = isJump ? jumpAtHop(jump, hopIndex) : undefined;
+              // 新窗口可能已取得焦点，原生 confirm 会被浏览器抑制；站内对话框不会默默拒绝首次连接。
+              this.pendingKey = { socket, fingerprint: key.fingerprint };
+              this.get('[data-key-warning]').textContent = !isJump && key.expectedFingerprint
+                ? `警告：主机指纹已变化！原指纹：${key.expectedFingerprint}` : '首次连接，请通过可信渠道核对主机指纹。';
+              this.get('[data-key-target]').textContent = isJump
+                ? `${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
+                : `${host.name} (${host.host})`;
+              this.get('[data-key-fingerprint]').textContent = key.fingerprint;
+              this.keyDialog.showModal();
             }
-            socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, responses }));
-            this.message('正在连接 SSH，首次连接请核对主机指纹…');
-            this.deadline = setTimeout(() => this.stop('连接超时，请检查主机后重试。'), 60_000);
-          }).catch(() => {
-            if (generation === this.generation) this.stop('SSH 交互验证失败，请重新连接。');
-          });
-          return;
-        }
-        if (message.type === 'host_key' && !message.trusted) {
-          if (!message.fingerprint || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(message.fingerprint)) {
-            this.stop('收到无效的主机指纹，请重新连接。'); return;
+            return;
           }
-          const isJump = message.hop === 'jump';
-          const hopIndex = message.hopIndex ?? 1;
-          const jumpHop = isJump ? jumpAtHop(jump, hopIndex) : undefined;
-          // 新窗口可能已取得焦点，原生 confirm 会被浏览器抑制；站内对话框不会默默拒绝首次连接。
-          this.pendingKey = { socket, fingerprint: message.fingerprint };
-          this.get('[data-key-warning]').textContent = !isJump && message.expectedFingerprint
-            ? `警告：主机指纹已变化！原指纹：${message.expectedFingerprint}` : '首次连接，请通过可信渠道核对主机指纹。';
-          this.get('[data-key-target]').textContent = isJump
-            ? `${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
-            : `${host.name} (${host.host})`;
-          this.get('[data-key-fingerprint]').textContent = message.fingerprint;
-          this.keyDialog.showModal();
-        } else if (message.type === 'ready') {
-          clearTimeout(this.deadline);
-          void this.launch(generation);
-        } else if (message.type === 'error') this.stop('SSH 连接失败，请检查凭据、指纹和服务器状态。');
+          case 'ready':
+            clearTimeout(this.deadline);
+            void this.launch(generation);
+            return;
+          case 'error':
+            this.stop('SSH 连接失败，请检查凭据、指纹和服务器状态。');
+            return;
+          default:
+            return;
+        }
       });
       socket.addEventListener('close', () => { if (generation === this.generation) this.stop('SSH 已断开，预览授权已失效。'); });
       socket.addEventListener('error', () => { if (generation === this.generation) this.stop('SSH 连接失败，请重新连接。'); });

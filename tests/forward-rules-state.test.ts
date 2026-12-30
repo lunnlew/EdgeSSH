@@ -138,3 +138,31 @@ test('删除规则只移除目标；删除选中项清空选择，删除其他�
   state.setError('删除失败，请重试。');
   assert.equal(state.error, '删除失败，请重试。');
 });
+
+test('自检结果按规则独立记录，并在重置/删除/更新目标时清除', () => {
+  const state = new ForwardRulesState();
+  state.resolveLoad(state.beginLoad(), [rule('a'), rule('b')]);
+
+  assert.equal(state.checkFor('a'), undefined);
+  state.beginCheck('a');
+  assert.equal(state.checkFor('a')?.status, 'checking');
+  state.finishCheck('a', true, '端口可达');
+  assert.equal(state.checkFor('a')?.status, 'ok');
+  assert.match(state.checkFor('a')!.message, /端口可达/);
+  assert.equal(state.checkFor('b'), undefined);
+
+  state.finishCheck('b', false, '连接被拒绝');
+  assert.equal(state.checkFor('b')?.status, 'fail');
+  assert.match(state.checkFor('b')!.message, /拒绝/);
+
+  // 更新目标清除该规则旧自检；删除清除对应条目；reset 清空全部。
+  state.applySavedRule(rule('a', { port: 9090 }));
+  assert.equal(state.checkFor('a'), undefined);
+  state.removeRule('b');
+  assert.equal(state.checkFor('b'), undefined);
+
+  state.beginCheck('a');
+  state.finishCheck('a', true, '端口可达');
+  state.reset();
+  assert.equal(state.checkFor('a'), undefined);
+});
