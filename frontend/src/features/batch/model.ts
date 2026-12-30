@@ -332,3 +332,107 @@ export function batchJson(response: BatchExecApiResponse, request?: Partial<Batc
     ...response,
   }, null, 2);
 }
+
+/** 批量执行历史（C2）：/api/batch/history 的只读视图，与 src/accounts/batch-history.ts 对齐。 */
+export interface BatchJobHistoryEntry {
+  jobId: string;
+  source: string;
+  commandName: string;
+  hostCount: number;
+  okCount: number;
+  failedCount: number;
+  skippedCount: number;
+  timedOut: boolean;
+  durationMs: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface BatchJobHostRecord {
+  hostId: string;
+  name: string;
+  ok: boolean;
+  exitCode: number | null;
+  durationMs: number;
+  error: string | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  skipped: BatchSkippedStep[];
+  timedOut: boolean;
+}
+
+export interface BatchHistoryListResponse {
+  jobs: BatchJobHistoryEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  retentionDays: number;
+}
+
+export interface BatchHistoryDetailResponse {
+  job: BatchJobHistoryEntry;
+  hosts: BatchJobHostRecord[];
+}
+
+export type BatchJobStatus = 'ok' | 'partial' | 'failed' | 'timeout';
+
+/** 任务级状态徽标：超时优先，其次全失败/全成功，其余为部分成功。 */
+export function batchJobStatus(job: BatchJobHistoryEntry): BatchJobStatus {
+  if (job.timedOut) return 'timeout';
+  if (job.failedCount === 0 && job.hostCount > 0) return 'ok';
+  if (job.okCount === 0) return 'failed';
+  return 'partial';
+}
+
+export function batchJobStatusLabel(status: BatchJobStatus): string {
+  if (status === 'ok') return '成功';
+  if (status === 'timeout') return '超时';
+  if (status === 'failed') return '失败';
+  return '部分成功';
+}
+
+export const BATCH_HISTORY_PAGE_SIZE = 20;
+
+export function buildBatchHistoryQuery(offset: number): string {
+  return `/api/batch/history?limit=${BATCH_HISTORY_PAGE_SIZE}&offset=${Math.max(0, offset)}`;
+}
+
+/** 把历史库中的每主机行映射为结果卡片视图模型（steps 为空：历史不落步骤明细）。 */
+export function mapHistoryHost(record: BatchJobHostRecord): BatchHostResult {
+  return {
+    hostId: record.hostId,
+    name: record.name,
+    ok: record.ok,
+    exitCode: record.exitCode,
+    stdout: record.stdout,
+    stderr: record.stderr,
+    durationMs: record.durationMs,
+    steps: [],
+    skipped: record.skipped,
+    ...(record.timedOut ? { timedOut: true } : {}),
+    ...(record.error ? { error: record.error } : {}),
+  };
+}
+
+export function formatHistoryTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  return new Date(ms).toLocaleString();
+}
+
+/** 任务摘要行：jobId 短码、来源、命令/Runbook 名、时间与计数。 */
+export function batchJobSummaryLine(job: BatchJobHistoryEntry): string {
+  const status = batchJobStatus(job);
+  const counts = `共 ${job.hostCount} 台 · 成功 ${job.okCount} · 失败 ${job.failedCount}` +
+    (job.skippedCount > 0 ? ` · 条件跳过 ${job.skippedCount}` : '');
+  return `${batchJobStatusLabel(status)} · ${counts} · 总耗时 ${formatDuration(job.durationMs)}`;
+}
+
+export function batchHistorySourceLabel(source: string): string {
+  if (source === 'command') return '内联命令';
+  if (source === 'runbook') return '内联 Runbook';
+  if (source === 'runbookId' || source === 'runbookName') return 'Runbook';
+  return '批量任务';
+}

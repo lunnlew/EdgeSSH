@@ -1,4 +1,10 @@
-import { formatDuration, hostStatus, hostStatusLabel, isHostTruncated, type BatchHostResult, type BatchStepResult } from './model';
+import {
+  batchHistorySourceLabel, batchJobStatus, batchJobStatusLabel, batchJobSummaryLine,
+  formatDuration, formatHistoryTime, hostStatus, hostStatusLabel, isHostTruncated,
+  mapHistoryHost,
+  type BatchHistoryDetailResponse, type BatchJobHistoryEntry,
+  type BatchHostResult, type BatchStepResult,
+} from './model';
 
 export function batchPageTemplate(): string {
   return `
@@ -9,6 +15,11 @@ export function batchPageTemplate(): string {
       <p class="batch-security-note" id="batch-security-hint" role="status"></p>
     </header>
     <p class="batch-status" id="batch-status" role="status" aria-live="polite">准备就绪。</p>
+    <div class="batch-tabs" role="tablist" aria-label="批量执行视图">
+      <button type="button" class="batch-tab is-active" id="batch-tab-exec" role="tab" aria-selected="true" aria-controls="batch-exec-view">执行</button>
+      <button type="button" class="batch-tab" id="batch-tab-history" role="tab" aria-selected="false" aria-controls="batch-history-view">历史</button>
+    </div>
+    <div id="batch-exec-view" role="tabpanel" aria-label="批量执行">
     <form class="batch-form" id="batch-form" autocomplete="off" novalidate>
       <fieldset class="batch-section">
         <legend>1. 选择目标主机 <span id="batch-host-count" class="batch-count">0 / 20</span></legend>
@@ -64,6 +75,20 @@ export function batchPageTemplate(): string {
         <ul id="batch-audit-list"></ul>
       </details>
     </section>
+    </div>
+    <section class="batch-history" id="batch-history-view" role="tabpanel" aria-label="批量执行历史" hidden>
+      <div class="batch-history-toolbar">
+        <p class="batch-summary" id="batch-history-summary" role="status">保留期内的批量任务会自动记录，可展开复核每台主机的退出码与输出摘要。</p>
+        <div class="batch-results-actions">
+          <button type="button" class="home-button" id="batch-history-refresh">刷新</button>
+        </div>
+      </div>
+      <p class="batch-status" id="batch-history-status" role="status" aria-live="polite" hidden></p>
+      <div class="batch-history-list" id="batch-history-list"></div>
+      <div class="batch-history-more">
+        <button type="button" class="home-button" id="batch-history-more" hidden>加载更多</button>
+      </div>
+    </section>
     <dialog class="batch-dialog" id="batch-danger-dialog" aria-labelledby="batch-danger-title">
       <form id="batch-danger-form" autocomplete="off">
         <h2 id="batch-danger-title">危险命令确认</h2>
@@ -105,9 +130,9 @@ function renderStep(step: BatchStepResult): HTMLElement {
 }
 
 /** 按主机渲染输出、退出码、耗时、状态、截断/超时/失败提示与步骤详情。 */
-export function renderHostResult(result: BatchHostResult): HTMLElement {
+export function renderHostResult(result: BatchHostResult, options: { truncated?: boolean } = {}): HTMLElement {
   const status = hostStatus(result);
-  const truncated = isHostTruncated(result);
+  const truncated = options.truncated === true || isHostTruncated(result);
   const card = element('article', `batch-result-card is-${status}`);
   card.dataset.hostId = result.hostId;
   card.dataset.status = status;
@@ -158,4 +183,53 @@ export function renderHostResult(result: BatchHostResult): HTMLElement {
     card.append(details);
   }
   return card;
+}
+
+export interface BatchHistoryItemNodes {
+  item: HTMLElement;
+  detail: HTMLElement;
+  toggle: HTMLButtonElement;
+}
+
+/** 历史列表单行：任务摘要 + 「查看」展开按钮 + 可折叠的每主机结果容器。 */
+export function renderHistoryJobItem(job: BatchJobHistoryEntry): BatchHistoryItemNodes {
+  const status = batchJobStatus(job);
+  const item = element('article', 'batch-history-item');
+  item.dataset.jobId = job.jobId;
+  item.dataset.status = status;
+  const head = element('header', 'batch-history-head');
+  const identity = element('div', 'batch-history-identity');
+  identity.append(
+    element('strong', 'batch-history-name', job.commandName || batchHistorySourceLabel(job.source)),
+    element('small', 'batch-history-id', `${job.jobId.slice(0, 8)} · ${batchHistorySourceLabel(job.source)} · ${formatHistoryTime(job.createdAt)}`),
+  );
+  const meta = element('div', 'batch-history-meta');
+  meta.append(
+    element('span', `batch-status-badge is-${status}`, batchJobStatusLabel(status)),
+    element('span', 'batch-history-counts', batchJobSummaryLine(job)),
+  );
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'home-button';
+  toggle.dataset.historyJob = job.jobId;
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.textContent = '查看';
+  meta.append(toggle);
+  head.append(identity, meta);
+  const detail = element('div', 'batch-history-detail');
+  detail.hidden = true;
+  item.append(head, detail);
+  return { item, detail, toggle };
+}
+
+/** 展开单任务：任务时间摘要 + 复用现有结果卡片渲染的每主机输出/退出码/耗时。 */
+export function renderHistoryDetail(detail: BatchHistoryDetailResponse): DocumentFragment {
+  const fragment = document.createDocumentFragment();
+  const summary = element('p', 'batch-summary', `任务 ${detail.job.jobId} · 执行时间 ${formatHistoryTime(detail.job.createdAt)} · ` +
+    batchJobSummaryLine(detail.job));
+  fragment.append(summary);
+  const list = element('div', 'batch-result-list');
+  for (const host of detail.hosts) list.append(renderHostResult(mapHistoryHost(host), { truncated: host.truncated }));
+  fragment.append(list);
+  return fragment;
 }

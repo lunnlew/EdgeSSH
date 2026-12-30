@@ -82,10 +82,33 @@ body[data-route='batch'] { overflow-y: auto; background: var(--home-bg); }
 .batch-danger-error { color: var(--home-danger); }
 .batch-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .batch-page :is(input, textarea, select, button):focus-visible { outline: 2px solid var(--home-accent); outline-offset: 2px; }
+.batch-tabs { display: flex; gap: 6px; margin: 0 0 16px; border-bottom: 1px solid var(--home-line); }
+.batch-tab { padding: 8px 16px; border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; background: transparent; color: var(--home-muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+.batch-tab:hover { color: var(--home-ink); }
+.batch-tab.is-active { color: var(--home-ink); border-color: var(--home-line); background: var(--home-surface); }
+.batch-history { display: grid; gap: 14px; }
+.batch-history-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.batch-history-toolbar .batch-summary { max-width: none; }
+.batch-history-list { display: grid; gap: 10px; }
+.batch-history-item { padding: 12px 16px; border: 1px solid var(--home-line); border-left: 3px solid var(--home-muted); border-radius: 10px; background: var(--home-surface); }
+.batch-history-item.is-ok { border-left-color: var(--home-success); }
+.batch-history-item.is-partial { border-left-color: var(--home-warning); }
+.batch-history-item.is-failed { border-left-color: var(--home-danger); }
+.batch-history-item.is-timeout { border-left-color: var(--home-warning); }
+.batch-history-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.batch-history-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.batch-history-name { font-size: 14px; }
+.batch-history-id { color: var(--home-muted); font: 11px var(--mono); }
+.batch-history-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.batch-status-badge.is-partial { color: var(--home-warning); border-color: var(--home-warning); }
+.batch-history-counts { color: var(--home-muted); }
+.batch-history-detail { display: grid; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--home-line); }
+.batch-history-more { display: flex; justify-content: center; }
 
 @media (max-width: 720px) {
   .batch-page { padding: 20px 14px 40px; }
   .batch-heading h1 { font-size: 22px; }
   .batch-section { padding: 14px 12px; }
   .batch-results-head { flex-direction: column; }
+  .batch-history-head { flex-direction: column; }
 }

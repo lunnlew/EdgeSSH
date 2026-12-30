@@ -4,7 +4,9 @@
  * - 按主机完成参数替换、条件跳过与危险命令预检；
  * - 复用 step-up 或显式 confirmDangerous 二次确认，默认拒绝危险命令；
  * - 通过单个 Durable Object 的 /batch-exec 内部入口并行执行，D1 只聚合写入审计；
- * - 返回按主机聚合的 stdout/stderr/exitCode/durationMs。
+ * - 返回按主机聚合的 stdout/stderr/exitCode/durationMs；
+ * - 结果校验后把任务摘要与每主机结果落库（C2 批量执行历史），
+ *   并提供 GET /api/batch/history 分页查询与单任务详情。
  */
 import type { Env, SSHConnectionConfig, JumpConnectionConfig } from '../types.ts';
 import type { HostPayload, JumpPayload } from './host-payload.ts';
@@ -16,6 +18,10 @@ import { listSnippets } from './snippets.ts';
 import { recordAudit, recordAuditBatch, requestAuditSource, type AuditBatchEntry } from './audit.ts';
 import { otpStatus, requireStepUp } from './security.ts';
 import { assertCliTokenAction, cliTokenAllowsHost, type CliTokenContext } from './cli-tokens.ts';
+import {
+  getBatchJobDetail, parseBatchHistoryPagination, persistBatchJobHistory,
+  queryBatchJobHistory, batchHistoryRetentionDays,
+} from './batch-history.ts';
 import {
   BATCH_DEFAULT_CONCURRENCY, BATCH_DEFAULT_MAX_OUTPUT_BYTES, BATCH_DEFAULT_TASK_TIMEOUT_MS,
   BATCH_DEFAULT_TOTAL_TIMEOUT_MS, BATCH_MAX_CONCURRENCY, BATCH_MAX_HOSTS, BATCH_MAX_OUTPUT_BYTES,
@@ -128,45 +134,66 @@ function parseParamsBody(value: unknown): Record<string, string> {
   return params;
 }
 
+/** 批量执行来源：影响历史摘要里展示的「命令 / Runbook 名」。 */
+type BatchSourceKind = 'command' | 'runbook' | 'runbookId' | 'runbookName';
+
+interface ResolvedRunbookSource {
+  runbook: RunbookDef;
+  source: BatchSourceKind;
+  /** 历史摘要命令名：内联命令为单行命令摘要，runbook 为名称。 */
+  commandName: string;
+}
+
 async function resolveRunbook(
   env: Env, accountId: string, body: Record<string, unknown>, params: Record<string, string>,
-): Promise<RunbookDef> {
+): Promise<ResolvedRunbookSource> {
   const paramNames = Object.keys(params);
-  const sources = [
-    body.command !== undefined && body.command !== null ? 'command' : null,
-    body.runbook !== undefined && body.runbook !== null ? 'runbook' : null,
-    body.runbookId !== undefined && body.runbookId !== null ? 'runbookId' : null,
-    body.runbookName !== undefined && body.runbookName !== null ? 'runbookName' : null,
-  ].filter((item): item is string => item !== null);
-  if (sources.length === 0) throw new APIError('请提供 command、runbook、runbookId 或 runbookName 之一。');
-  if (sources.length > 1) throw new APIError('command、runbook、runbookId 与 runbookName 只能提供一个。');
-  const source = sources[0];
+  const sources: Array<[BatchSourceKind, unknown]> = [
+    ['command', body.command],
+    ['runbook', body.runbook],
+    ['runbookId', body.runbookId],
+    ['runbookName', body.runbookName],
+  ];
+  const present = sources.filter(([, value]) => value !== undefined && value !== null);
+  if (present.length === 0) throw new APIError('请提供 command、runbook、runbookId 或 runbookName 之一。');
+  if (present.length > 1) throw new APIError('command、runbook、runbookId 与 runbookName 只能提供一个。');
+  const [source, rawValue] = present[0]!;
   try {
     if (source === 'command') {
-      if (typeof body.command !== 'string' || !body.command.trim() || body.command.includes('\0')) {
+      const command = rawValue as unknown;
+      if (typeof command !== 'string' || !command.trim() || command.includes('\0')) {
         throw new APIError('命令不能为空或包含非法字符。');
       }
-      if (new TextEncoder().encode(body.command).length > 4096) throw new APIError('命令超过 4096 字节上限。');
-      return commandRunbook(body.command, paramNames);
+      if (new TextEncoder().encode(command).length > 4096) throw new APIError('命令超过 4096 字节上限。');
+      return { runbook: commandRunbook(command, paramNames), source, commandName: command };
     }
-    if (source === 'runbook') return parseRunbook(body.runbook);
+    if (source === 'runbook') {
+      const runbook = parseRunbook(rawValue);
+      return {
+        runbook,
+        source,
+        commandName: runbook.name?.trim() || '(内联 Runbook)',
+      };
+    }
     const snippets = await listSnippets(env, accountId);
     if (source === 'runbookId') {
-      if (typeof body.runbookId !== 'string' || !HOST_ID_PATTERN.test(body.runbookId)) {
+      if (typeof rawValue !== 'string' || !HOST_ID_PATTERN.test(rawValue)) {
         throw new APIError('runbookId 无效。');
       }
-      const snippet = snippets.find((item) => item.id === body.runbookId);
+      const snippet = snippets.find((item) => item.id === rawValue);
       if (!snippet) throw new APIError('runbook 不存在。', 404);
-      return snippet.runbook ? parseRunbook(snippet.runbook) : commandRunbook(snippet.command, paramNames);
+      const runbook = snippet.runbook ? parseRunbook(snippet.runbook) : commandRunbook(snippet.command, paramNames);
+      return { runbook, source, commandName: snippet.name };
     }
-    if (typeof body.runbookName !== 'string' || !body.runbookName.trim() || body.runbookName.length > 80) {
+    if (typeof rawValue !== 'string' || !rawValue.trim() || rawValue.length > 80) {
       throw new APIError('runbookName 无效。');
     }
-    const matches = snippets.filter((item) => item.name === body.runbookName);
+    const matches = snippets.filter((item) => item.name === rawValue);
     if (matches.length === 0) throw new APIError('runbook 不存在。', 404);
     if (matches.length > 1) throw new APIError('runbook 名称不唯一，请使用 runbookId。', 409);
-    const snippet = matches[0];
-    return snippet.runbook ? parseRunbook(snippet.runbook) : commandRunbook(snippet.command, paramNames);
+    const snippet = matches[0]!;
+    const runbook = snippet.runbook ? parseRunbook(snippet.runbook) : commandRunbook(snippet.command, paramNames);
+    return { runbook, source, commandName: snippet.name };
   } catch (error) {
     if (error instanceof RunbookError) throw new APIError(`runbook 格式无效：${error.message}`);
     throw error;
@@ -245,6 +272,27 @@ function validateDoResponse(value: unknown): BatchExecResponse {
 export async function batchRoute(
   request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
+  if (pathname === '/api/batch/history' || pathname.startsWith('/api/batch/history/')) {
+    if (request.method !== 'GET') throw new APIError('不支持此请求方法。', 405);
+    assertCliTokenAction(cliToken, 'read');
+    if (pathname === '/api/batch/history') {
+      const params = new URL(request.url).searchParams;
+      const pagination = parseBatchHistoryPagination(params);
+      const page = await queryBatchJobHistory(env, accountId, pagination, cliToken);
+      return json({
+        jobs: page.jobs,
+        total: page.total,
+        limit: page.limit,
+        offset: page.offset,
+        hasMore: page.hasMore,
+        nextOffset: page.nextOffset,
+        retentionDays: batchHistoryRetentionDays(env),
+      });
+    }
+    const jobId = pathname.slice('/api/batch/history/'.length);
+    const detail = await getBatchJobDetail(env, accountId, jobId, cliToken);
+    return json(detail);
+  }
   if (pathname !== '/api/batch/exec') throw new APIError('接口不存在。', 404);
   if (request.method !== 'POST') throw new APIError('不支持此请求方法。', 405);
   assertCliTokenAction(cliToken, 'exec');
@@ -263,7 +311,8 @@ export async function batchRoute(
   const taskTimeoutMs = positiveInt(body.taskTimeoutMs, 'taskTimeoutMs', 1_000, BATCH_MAX_TASK_TIMEOUT_MS, BATCH_DEFAULT_TASK_TIMEOUT_MS);
   const maxOutputBytes = positiveInt(body.maxOutputBytes, 'maxOutputBytes', 1, BATCH_MAX_OUTPUT_BYTES, BATCH_DEFAULT_MAX_OUTPUT_BYTES);
 
-  const runbook = await resolveRunbook(env, accountId, body, params);
+  const resolvedSource = await resolveRunbook(env, accountId, body, params);
+  const runbook = resolvedSource.runbook;
   try { validateRunbookParams(runbook, params); }
   catch (error) {
     if (error instanceof RunbookError) throw new APIError(error.message);
@@ -346,6 +395,15 @@ export async function batchRoute(
     })),
   ];
   await recordAuditBatch(env, accountId, auditEntries, auditSource);
+  // 批量执行历史（C2）：与审计同路径聚合落库，失败不影响已完成的执行结果。
+  await persistBatchJobHistory(env, {
+    jobId,
+    accountId,
+    source: resolvedSource.source,
+    commandName: resolvedSource.commandName,
+    response: result,
+    retentionDays: batchHistoryRetentionDays(env),
+  });
 
   const payload: BatchExecApiResponse = {
     jobId,

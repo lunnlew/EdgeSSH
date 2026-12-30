@@ -12,7 +12,8 @@ const assetsDir = join(distDir, 'assets');
 const BUDGETS = {
   totalJs: 1980,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
-  totalCss: 154,
+  // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
+  totalCss: 157,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
   entryJs: 53,
   entryCss: 64,

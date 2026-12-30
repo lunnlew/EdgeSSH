@@ -162,6 +162,8 @@ export interface Env {
   AUDIT_LIMIT?: string;
   /** session.create 审计开关/采样：on（默认，逐条记录）、off（不记录）、或 N（每 N 条记录 1 条）。 */
   AUDIT_SESSION_CREATE?: string;
+  /** 批量执行历史保留天数（C2）：1–365 的整数，默认 30；过期任务按有界删除自动清理。 */
+  BATCH_HISTORY_RETENTION_DAYS?: string;
   /** 会话录制总开关：off/0/false 关闭；默认开启（需客户端显式请求 record=true）。 */
   RECORDING_ENABLED?: string;
   RECORDING_MAX_BYTES?: string;
