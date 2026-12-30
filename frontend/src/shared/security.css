@@ -45,6 +45,10 @@
   .security-dialog .host-form-grid :is(input, select, textarea), .login-mfa-dialog .host-form-grid :is(input, select, textarea), #step-up-dialog .host-form-grid :is(input, select, textarea) { font-size: 16px; }
 }
 .security-passkey-list { margin-top: 10px; }
+.backup-job-badge { flex: none; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 10px; line-height: 1.4; }
+.backup-job-badge.is-ok { color: var(--home-success, #15803d); }
+.backup-job-badge.is-failed { color: var(--home-danger, #b91c1c); }
+.backup-job-actions { justify-content: flex-end; }
 .security-recovery-codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0; padding: 10px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-bg); font-family: var(--home-mono); font-size: 12px; user-select: all; }
 .security-recovery-code { padding: 4px 6px; border-radius: 4px; background: var(--home-surface, transparent); }
 .step-up-actions { flex-wrap: wrap; align-items: center; }

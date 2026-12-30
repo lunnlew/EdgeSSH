@@ -53,3 +53,14 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 这是高级可选步骤，不是普通部署前置条件。不要为已经有数据的实例生成替代密钥，不要使用在线生成器、普通密码或 UUID。
 
 GitHub 会话签名通过 HKDF 从现有密钥派生独立用途的签名密钥；不需要再配置 `SESSION_SECRET`，GitHub access token 不写入浏览器或数据库。
+
+## 云端加密备份（C5）的密钥模型与威胁边界
+
+云端自动备份没有用户口令可用：快照只能用**同一套** `ENCRYPTION_KEY` / `ENCRYPTION_KEYS` 派生的密钥加密（v2 envelope，AAD 绑定账户与固定用途 `backup:snapshot:v1`），写入 R2 `BACKUPS` 桶。**这与 CLI `export/import`、网页「备份 / 恢复」的「口令加解密、密钥不出浏览器」模型不同**：
+
+- 能防：D1 丢失、损坏、误迁移或误清空时，从 R2 快照恢复数据；
+- **不能防：`ENCRYPTION_KEY`（或 `ENCRYPTION_KEYS` 中的任一密钥）泄露**——能读到该 Secret 的人同样能解开全部 R2 快照，快照的安全性等于 D1 本身，不是端到端加密；
+- 需要更强保证时继续使用口令加密导出（密钥不出浏览器），两者互补；
+- 丢失全部密钥后，快照与 D1 数据一样无法解密；轮换密钥时旧快照仍需保留对应旧密钥才能解密（密文头带 `kid`，与 D1 行级密文行为一致）。
+
+备份开关与配额（默认关闭，未启用或未绑定 R2 时不写 D1、不发存储请求）：`CRON_BACKUP_ENABLED`、`CRON_BACKUP_INTERVAL_MINUTES`（默认 1440）、`CRON_BACKUP_RETENTION`（默认 7）。功能说明见 `docs/features/c5-backup-r2.md`。

@@ -14,6 +14,7 @@ const BACKUP_FORMAT = 'edgessh-backup';
 const BACKUP_VERSION = 1;
 const DATA_FORMAT = 'edgessh-backup-data';
 const DATA_VERSION = 1;
+const DATA_FORMAT_PREFIX = /^\s*\{\s*"format"\s*:\s*"edgessh-backup-data"/;
 const KDF_PARAMS = { name: 'scrypt', N: 32768, r: 8, p: 1 } as const;
 const CIPHER_NAME = 'aes-256-gcm';
 const AAD = new TextEncoder().encode('edgessh-backup:v1');
@@ -82,6 +83,11 @@ export interface BackupPayload {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 轻量识别云端快照下载的数据文件（edgessh-backup-data）：无需口令即可进入校验/恢复。 */
+export function isBackupDataFile(text: string): boolean {
+  return typeof text === 'string' && DATA_FORMAT_PREFIX.test(text.slice(0, 256));
 }
 
 export function validateBackupPassphrase(passphrase: string): string {
@@ -245,12 +251,15 @@ export function sanitizeBackupData(raw: unknown): BackupPayload {
 }
 
 export async function decryptBackupText(text: string, passphrase: string): Promise<BackupPayload> {
-  validateBackupPassphrase(passphrase);
   if (typeof text !== 'string' || new TextEncoder().encode(text).length > MAX_BACKUP_BYTES) {
     throw new Error('备份文件过大或格式无效。');
   }
   let envelope: unknown;
   try { envelope = JSON.parse(text); } catch { throw new Error('备份文件不是有效的 JSON。'); }
+  // 云端加密备份（C5）下载的数据文件（edgessh-backup-data）已在服务端用部署密钥解密：
+  // 无需口令，直接进入与口令备份相同的字段白名单/引用/跳板链校验。
+  if (isRecord(envelope) && envelope.format === DATA_FORMAT) return sanitizeBackupData(envelope);
+  validateBackupPassphrase(passphrase);
   if (!isRecord(envelope) || envelope.format !== BACKUP_FORMAT || envelope.version !== BACKUP_VERSION) {
     throw new Error('不支持的备份文件格式。');
   }

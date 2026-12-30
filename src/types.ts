@@ -157,6 +157,8 @@ export interface Env {
   AUDIT_CHAIN?: DurableObjectNamespace;
   /** 录制正文 R2 存储（优先）；未绑定时退回 D1 分片。 */
   RECORDINGS?: R2Bucket;
+  /** 云端加密备份（C5）快照 R2 桶；未绑定时定时与手动备份均拒绝执行，不写 D1。 */
+  BACKUPS?: R2Bucket;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
   AUDIT_LIMIT?: string;
@@ -193,6 +195,12 @@ export interface Env {
   CRON_NOTIFY_EMPTY?: string;
   CRON_EMAIL_TO?: string;
   CRON_EMAIL_FROM?: string;
+  /** 云端加密备份（C5）：总开关；缺省或非真值时定时与手动备份都不执行、不写 D1。 */
+  CRON_BACKUP_ENABLED?: string;
+  /** 备份快照间隔（分钟），默认 1440（每日），可配 60–7 天。 */
+  CRON_BACKUP_INTERVAL_MINUTES?: string;
+  /** 每账户保留的成功快照份数，默认 7，超出部分连同 R2 对象一起清理。 */
+  CRON_BACKUP_RETENTION?: string;
   /** 可选 Workers 邮件发送绑定（send_email）。 */
   EMAIL?: {
     send(message: {

@@ -27,5 +27,7 @@ export const AUDIT_ACTIONS = [
   'cli_token.create',
   'cli_token.revoke',
   'mcp.tool.call',
+  'backup.create',
+  'backup.download',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];

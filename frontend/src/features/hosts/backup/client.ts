@@ -3,8 +3,8 @@
  * 备份文件格式与 CLI `edgessh export/import` 一致。
  */
 import {
-  decryptBackupText, encryptBackupPayload, MAX_BACKUP_HOSTS, MAX_BACKUP_KEYCHAIN, validateBackupPassphrase,
-  type BackupHostData, type BackupJumpData, type BackupKeychainEntry,
+  decryptBackupText, encryptBackupPayload, isBackupDataFile, MAX_BACKUP_HOSTS, MAX_BACKUP_KEYCHAIN,
+  validateBackupPassphrase, type BackupHostData, type BackupJumpData, type BackupKeychainEntry,
 } from './crypto';
 import { api, exportKeychainKey, hostCredentials, hostJumpCredentials, listHosts, type KeychainKey } from '../../../shared/cloud-api';
 import type { CloudHost, CloudHostJump } from '../../../../../src/shared/host-contracts';
@@ -181,7 +181,8 @@ export async function restoreBrowserBackup(text: string, passphrase: string, opt
   dryRun?: boolean;
   onProgress?: BackupProgress;
 } = {}): Promise<BrowserRestoreResult> {
-  validateBackupPassphrase(passphrase);
+  // 云端快照数据文件（edgessh-backup-data）无需口令；口令备份仍按 12–1024 字节校验。
+  if (!isBackupDataFile(text)) validateBackupPassphrase(passphrase);
   options.onProgress?.('正在本地解密并校验备份…');
   const data = await decryptBackupText(text, passphrase);
   if (options.dryRun) {

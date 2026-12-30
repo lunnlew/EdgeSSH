@@ -28,7 +28,8 @@ function extractBuckets(result: unknown): R2BucketInfo[] {
 }
 
 /**
- * 查找并复用已有 R2 桶；不存在时才创建。R2 桶用于会话录制加密分片（优先于 D1 回退）。
+ * 查找并复用已有 R2 桶；不存在时才创建。R2 桶用于会话录制加密分片（优先于 D1 回退）
+ * 与云端加密备份快照（C5）。
  */
 export async function ensureR2Bucket(settings: R2Settings, fetcher: typeof fetch = fetch): Promise<R2BucketInfo> {
   const request = r2Request(settings, fetcher);
@@ -48,5 +49,15 @@ export async function ensureR2Bucket(settings: R2Settings, fetcher: typeof fetch
     const existing = extractBuckets(result).find((bucket) => bucket.name === settings.bucketName);
     if (existing) return existing;
     throw error;
+  }
+}
+
+/** 依次确保 wrangler.toml 中声明的每个 R2 绑定桶存在（录制 + 云端备份）。 */
+export async function ensureR2Buckets(
+  settings: Omit<R2Settings, 'bucketName'>, bucketNames: readonly string[], fetcher: typeof fetch = fetch,
+): Promise<void> {
+  for (const bucketName of bucketNames) {
+    if (!bucketName) continue;
+    await ensureR2Bucket({ ...settings, bucketName }, fetcher);
   }
 }
