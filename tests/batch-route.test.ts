@@ -256,6 +256,26 @@ test('CLI 令牌权限与主机范围：缺少 exec 拒绝，范围外主机不�
   assert.deepEqual(f.auditRows().map((row) => row.action), ['batch.exec', 'batch.exec.host_failed']);
 });
 
+test('hostIds 字段与 hosts 等价：MCP runbook 工具复用的主机选择键', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken({ actions: ['exec'], hostIds: [hostA], name: 'HostIds Bot' });
+  const response = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hostIds: [hostA], command: 'echo {{host.name}}' },
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json() as any;
+  assert.deepEqual(result.summary, { total: 1, ok: 1, failed: 0, skipped: 0 });
+  assert.equal(f.doCalls[0]!.body.hosts[0].hostId, hostA);
+  assert.equal(f.auditRows()[0]!.source, 'cli:HostIds Bot');
+
+  const empty = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hostIds: [], command: 'uptime' },
+  });
+  assert.equal(empty.status, 400);
+  assert.match((await empty.json() as any).error, /hosts 必须包含/);
+});
+
 test('runbook 名称/ID/片段命令：条件跳过、参数替换与按主机计划展开', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
   await f.insertHost(hostA, hostPayloads[hostA]!);

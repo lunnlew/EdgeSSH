@@ -8,3 +8,23 @@ export const MCP_MAX_TIMEOUT_MS = 600_000;
 export const MCP_MAX_BODY_BYTES = 8 * 1024 * 1024;
 export const MCP_MAX_SESSION_AUDIT_LIMIT = 50;
 export const MCP_MAX_HOSTS_PROBE = 10;
+
+/**
+ * runbook 工具（批量执行）上限：镜像 backend/batch-exec.ts 的 BATCH_* 常量，
+ * 服务端强制校验仍以 batchRoute / /batch-exec DO 为准，这里只约束 MCP 入参提示与默认值。
+ */
+export const MCP_RUNBOOK_MAX_HOSTS = 20;
+export const MCP_RUNBOOK_MAX_CONCURRENCY = 5;
+export const MCP_RUNBOOK_DEFAULT_CONCURRENCY = 4;
+export const MCP_RUNBOOK_MAX_OUTPUT_BYTES = 256 * 1024;
+export const MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES = 64 * 1024;
+export const MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS = 600_000;
+export const MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS = 120_000;
+export const MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS = 300_000;
+export const MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS = 30_000;
+
+/** audit 工具分页上限：与 /api/audit 的 AUDIT_MAX_PAGE_SIZE / AUDIT_MAX_OFFSET 一致，默认返回更小的页。 */
+export const MCP_AUDIT_MAX_LIMIT = 200;
+export const MCP_AUDIT_DEFAULT_LIMIT = 20;
+export const MCP_AUDIT_MAX_OFFSET = 100_000;
+export const MCP_AUDIT_MAX_ACTIONS = 20;

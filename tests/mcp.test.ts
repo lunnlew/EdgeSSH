@@ -13,6 +13,7 @@ const bundle = await build({
       export { createCliToken, verifyCliToken } from './src/accounts/cli-tokens.ts';
       export { encryptHost, decryptHost } from './src/accounts/crypto.ts';
       export { recordAudit } from './src/accounts/audit.ts';
+      export { resetRateLimitForTests } from './src/rate-limit.ts';
       export { driveExec, driveSftp, VirtualWebSocket } from './src/backend/mcp-driver.ts';
       export { SSHSessionDO } from './src/backend/durable-object.ts';
       export { ConnectionPipeline } from './src/backend/connection-pipeline.ts';`,
@@ -35,7 +36,7 @@ const bundle = await build({
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const {
-  mcpRoute, worker, createCliToken, encryptHost, decryptHost, recordAudit,
+  mcpRoute, worker, createCliToken, encryptHost, decryptHost, recordAudit, resetRateLimitForTests,
   driveExec, driveSftp, VirtualWebSocket, SSHSessionDO, ConnectionPipeline,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
@@ -43,13 +44,14 @@ const origin = 'https://ssh.example.com';
 const hostA = '11111111-1111-4111-8111-111111111111';
 const hostB = '22222222-2222-4222-8222-222222222222';
 const unknownHost = '33333333-3333-4333-8333-333333333333';
+const hostC = '44444444-4444-4444-8444-444444444444';
 const encryptionKey = Buffer.alloc(32, 9).toString('base64');
 const migrationNames = [
   '0001_accounts.sql', '0002_workspace_state.sql', '0003_snippets.sql', '0004_forward_rules.sql',
   '0005_keychain.sql', '0006_security_audit.sql', '0007_access_admin.sql', '0008_cli_auth_codes.sql',
   '0009_cli_tokens.sql', '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
-  '0016_metadata_index.sql', '0017_step_up_uses.sql', '0020_audit_chain_and_recordings.sql',
+  '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_host_health.sql', '0020_audit_chain_and_recordings.sql',
 ];
 
 const hostAConfig = {
@@ -67,6 +69,12 @@ const hostBConfig = {
   password: 'host-b-secret', initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8', fingerprint: '',
   location: { city: 'Tokyo', country: 'Japan', countryCode: 'JP', latitude: 35.6762, longitude: 139.6503 },
   locationCheckedAt: Date.now(), sessionPlacement: 'auto',
+};
+const hostCConfig = {
+  name: '暂存 C', group: 'staging', host: '9.9.9.9', port: 22, username: 'ops', authMethod: 'password',
+  password: 'host-c-secret', initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8', fingerprint: '',
+  location: { city: 'Tokyo', country: 'Japan', countryCode: 'JP', latitude: 35.6762, longitude: 139.6503 },
+  locationCheckedAt: Date.now(), sessionPlacement: 'auto', tags: ['staging'],
 };
 
 interface SessionCall {
@@ -95,6 +103,15 @@ function fixture() {
   const insertHost = async (id: string, payload: Record<string, unknown>, accountId = 'owner') => {
     sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
       .run(id, accountId, await encryptHost(payload, encryptionKey, accountId, id), Date.now());
+  };
+  const insertSnippet = async (name: string, payload: { command?: string; runbook?: string }) => {
+    const id = crypto.randomUUID();
+    sqlite.prepare('INSERT INTO snippets(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
+      .run(id, 'owner', await encryptHost(
+        { name, command: payload.command ?? '', ...(payload.runbook ? { runbook: payload.runbook } : {}) },
+        encryptionKey, 'owner', `snippet:${id}`,
+      ), Date.now());
+    return id;
   };
   const sessionCalls: SessionCall[] = [];
   let sessionHandler: (path: string, body: any) => Promise<Response> = async () => Response.json({ ok: true });
@@ -161,7 +178,7 @@ function fixture() {
     return { response, body, result: body.result };
   };
   return {
-    sqlite, env, insertHost, sessionCalls, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
+    sqlite, env, insertHost, insertSnippet, sessionCalls, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
     create, callMcp, callTool,
   };
 }
@@ -219,7 +236,7 @@ test('Remote MCP：端点协议约束、initialize/tools/list、令牌校验与 
   assert.equal(listed.status, 200);
   const tools = (await listed.json() as any).result.tools as any[];
   assert.deepEqual(tools.map((tool) => tool.name).sort(),
-    ['exec', 'forward', 'get', 'hosts', 'ls', 'put', 'read', 'session']);
+    ['audit', 'exec', 'forward', 'get', 'health', 'hosts', 'ls', 'put', 'read', 'recordings', 'runbook', 'session']);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object');
     assert.equal(typeof tool.description, 'string');
@@ -229,6 +246,15 @@ test('Remote MCP：端点协议约束、initialize/tools/list、令牌校验与 
   const execSchema = tools.find((tool) => tool.name === 'exec');
   assert.deepEqual(execSchema.inputSchema.required, ['hostId', 'command']);
   assert.equal(execSchema.inputSchema.properties.timeoutMs.maximum, 600_000);
+  const runbookSchema = tools.find((tool) => tool.name === 'runbook');
+  assert.deepEqual(runbookSchema.inputSchema.required, ['hostIds']);
+  assert.equal(runbookSchema.inputSchema.properties.hostIds.maxItems, 20);
+  assert.equal(runbookSchema.inputSchema.properties.maxOutputBytes.maximum, 256 * 1024);
+  const healthSchema = tools.find((tool) => tool.name === 'health');
+  assert.deepEqual(healthSchema.inputSchema.required, ['hostId']);
+  assert.deepEqual(healthSchema.inputSchema.properties.range.enum, ['24h', '7d', '30d', '90d']);
+  const auditSchema = tools.find((tool) => tool.name === 'audit');
+  assert.equal(auditSchema.inputSchema.properties.limit.maximum, 200);
 
   const unknownMethod = await f.callMcp({ jsonrpc: '2.0', id: 5, method: 'resources/list' }, { token: token.token });
   assert.equal(unknownMethod.status, 200);
@@ -558,6 +584,246 @@ test('Remote MCP session 工具仅 manage 令牌可用并返回审计与会话�
   assert.equal(forbidden.response.status, 403);
   const badLimit = await f.callTool(admin.token, 'session', { limit: 51 });
   assert.equal(badLimit.body.error.code, -32602);
+});
+
+test('Remote MCP runbook 工具复用批量执行通道：范围校验、危险命令确认与审计聚合', async (context) => {
+  resetRateLimitForTests();
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  await f.insertHost(hostB, hostBConfig);
+  await f.insertHost(hostC, hostCConfig);
+  const token = await f.create(['read', 'exec'], [hostA, hostB], 'Batch Agent');
+  f.setSessionHandler(async (path: string, body: any) => {
+    if (path !== '/batch-exec') return Response.json({ error: 'unexpected request' }, { status: 500 });
+    return Response.json({
+      results: body.hosts.map((host: any) => ({
+        hostId: host.hostId, name: host.name, ok: true, exitCode: 0,
+        stdout: `out:${host.name}`, stderr: '', durationMs: 3, steps: [], skipped: host.skipped,
+      })),
+      timedOut: false, durationMs: 3,
+    });
+  });
+
+  const run = await f.callTool(token.token, 'runbook', {
+    hostIds: [hostA, hostB], command: 'echo {{params.msg}}', params: { msg: 'hi' },
+    concurrency: 2, timeoutMs: 5000, taskTimeoutMs: 2000, maxOutputBytes: 4096,
+  });
+  assert.equal(run.response.status, 200);
+  const payload = JSON.parse(run.result.content[0].text);
+  assert.match(payload.jobId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(payload.summary, { total: 2, ok: 2, failed: 0, skipped: 0 });
+  assert.deepEqual(payload.results.map((item: any) => item.hostId), [hostA, hostB]);
+  assert.equal(payload.results[0].stdout, 'out:生产 A');
+  const batchCall = f.sessionCalls.at(-1)!;
+  assert.equal(batchCall.path, '/batch-exec');
+  assert.equal(batchCall.headers['x-account-id'], 'owner');
+  assert.equal(batchCall.body.concurrency, 2);
+  assert.equal(batchCall.body.timeoutMs, 5000);
+  assert.equal(batchCall.body.taskTimeoutMs, 2000);
+  assert.equal(batchCall.body.maxOutputBytes, 4096);
+  assert.equal(batchCall.body.hosts[0].steps[0].command, 'echo hi');
+  assert.equal(batchCall.body.hosts[0].config.password, 'host-a-secret');
+
+  const callsBeforeFailure = f.sessionCalls.length;
+  const outOfScope = await f.callTool(token.token, 'runbook', { hostIds: [hostA, hostC], command: 'uptime' });
+  assert.equal(outOfScope.response.status, 403);
+  assert.equal(outOfScope.body.error.code, -32003);
+  assert.equal(f.sessionCalls.length, callsBeforeFailure);
+  const allToken = await f.create(['read', 'exec'], null, 'Batch All');
+  const missing = await f.callTool(allToken.token, 'runbook', { hostIds: ['no-such-host'], command: 'uptime' });
+  assert.equal(missing.response.status, 404);
+  assert.equal(missing.body.error.code, -32004);
+  assert.equal(f.sessionCalls.length, callsBeforeFailure);
+
+  const blocked = await f.callTool(token.token, 'runbook', {
+    hostIds: [hostA], command: 'rm -rf /tmp/{{params.dir}}', params: { dir: 'cache' },
+  });
+  assert.equal(blocked.response.status, 200);
+  assert.equal(blocked.result.isError, true);
+  assert.match(blocked.result.content[0].text, /危险命令/);
+  assert.equal(f.sessionCalls.length, callsBeforeFailure);
+
+  const confirmed = await f.callTool(token.token, 'runbook', {
+    hostIds: [hostA], command: 'rm -rf /tmp/cache', confirmDangerous: true,
+  });
+  assert.equal(confirmed.response.status, 200);
+  assert.equal(JSON.parse(confirmed.result.content[0].text).summary.total, 1);
+  assert.equal(f.sessionCalls.length, callsBeforeFailure + 1);
+
+  const runbookId = await f.insertSnippet('deploy', {
+    runbook: 'steps:\n  - id: hello\n    command: echo rb {{host.name}}\n',
+  });
+  const byRunbook = await f.callTool(token.token, 'runbook', { hostIds: [hostB], runbookId });
+  assert.equal(byRunbook.response.status, 200);
+  assert.equal(JSON.parse(byRunbook.result.content[0].text).summary.total, 1);
+  assert.equal(f.sessionCalls.at(-1)!.body.hosts[0].steps[0].command, 'echo rb 测试 B');
+  const missingRunbook = await f.callTool(token.token, 'runbook', {
+    hostIds: [hostA], runbookId: '99999999-9999-4999-8999-999999999999',
+  });
+  assert.equal(missingRunbook.response.status, 404);
+
+  const tooManyHosts = await f.callTool(token.token, 'runbook', {
+    hostIds: Array.from({ length: 21 }, () => hostA), command: 'uptime',
+  });
+  assert.equal(tooManyHosts.body.error.code, -32602);
+  const bothSources = await f.callTool(token.token, 'runbook', { hostIds: [hostA], command: 'uptime', runbookId });
+  assert.equal(bothSources.body.error.code, -32602);
+  const noSource = await f.callTool(token.token, 'runbook', { hostIds: [hostA] });
+  assert.equal(noSource.body.error.code, -32602);
+  const badRunbookId = await f.callTool(token.token, 'runbook', { hostIds: [hostA], runbookId: 'not-a-uuid' });
+  assert.equal(badRunbookId.body.error.code, -32602);
+
+  const reader = await f.create(['read'], [hostA], 'Batch Reader');
+  const forbidden = await f.callTool(reader.token, 'runbook', { hostIds: [hostA], command: 'uptime' });
+  assert.equal(forbidden.response.status, 403);
+
+  const auditRows = f.sqlite.prepare(
+    `SELECT action, target_type, target_id, source FROM audit_log WHERE account_id = 'owner' ORDER BY rowid`,
+  ).all() as any[];
+  const dangerous = auditRows.filter((row) => row.action === 'dangerous_command');
+  assert.equal(dangerous.length, 2);
+  assert.ok(dangerous.every((row) => row.target_type === 'batch' && row.source === 'cli:Batch Agent'));
+  const batchExec = auditRows.filter((row) => row.action === 'batch.exec');
+  assert.equal(batchExec.length, 3);
+  assert.ok(batchExec.every((row) => row.target_type === 'batch' && row.source === 'cli:Batch Agent'));
+  const toolCalls = auditRows.filter((row) => row.action === 'mcp.tool.call' && row.target_id === 'runbook'
+    && row.source === 'cli:Batch Agent');
+  assert.equal(toolCalls.length, 6);
+  assert.ok(toolCalls.every((row) => row.target_type === 'mcp'));
+});
+
+test('Remote MCP runbook 工具复用 batch-exec 限流规则（20 次/分钟）', async (context) => {
+  resetRateLimitForTests();
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  const token = await f.create(['read', 'exec'], [hostA], 'Rate Agent');
+  f.setSessionHandler(async (_path: string, body: any) => Response.json({
+    results: body.hosts.map((host: any) => ({
+      hostId: host.hostId, name: host.name, ok: true, exitCode: 0,
+      stdout: 'ok', stderr: '', durationMs: 1, steps: [], skipped: host.skipped,
+    })),
+    timedOut: false, durationMs: 1,
+  }));
+  for (let index = 0; index < 20; index++) {
+    const call = await f.callTool(token.token, 'runbook', { hostIds: [hostA], command: 'true' });
+    assert.equal(call.response.status, 200, `第 ${index + 1} 次调用应放行`);
+  }
+  const limited = await f.callTool(token.token, 'runbook', { hostIds: [hostA], command: 'true' });
+  assert.equal(limited.response.status, 429);
+  assert.ok(Number(limited.response.headers.get('Retry-After')) >= 1);
+  assert.equal(limited.body.error.code, -32000);
+  assert.match(limited.body.error.message, /频繁/);
+  const toolCalls = f.sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM audit_log WHERE action = 'mcp.tool.call' AND target_id = 'runbook'",
+  ).get() as any;
+  assert.equal(toolCalls.count, 20);
+});
+
+test('Remote MCP health/recordings/audit 只读工具与越权/跨账号语义', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  await f.insertHost(hostB, hostBConfig);
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  f.sqlite.prepare(
+    `INSERT INTO host_health_daily(host_id, account_id, day, samples, online_samples, offline_samples,
+      unknown_samples, latency_count, latency_sum, latency_min, latency_max, latency_hist, offline_events,
+      offline_ms, updated_at) VALUES (?, 'owner', ?, 4, 3, 1, 0, 3, 300, 80, 120, '[80,100,120]', 1, 5000, ?)`,
+  ).run(hostA, day, now);
+  f.sqlite.prepare(
+    `INSERT INTO host_health_events(id, account_id, host_id, started_at, ended_at, duration_ms, samples, updated_at)
+     VALUES ('evt-1', 'owner', ?, ?, ?, 60000, 3, ?)`,
+  ).run(hostA, now - 600_000, now - 540_000, now);
+  const insertRecording = (
+    id: string, hostId: string, accountId = 'owner', expiresAt = now + 6 * 86_400_000,
+  ) => {
+    f.sqlite.prepare(
+      `INSERT INTO recordings(id, account_id, host_id, session_id, mode, storage, status, size_bytes, chunk_count,
+        started_at, ended_at, expires_at, redacted_count, truncated)
+       VALUES (?, ?, ?, 'sess-1', 'terminal', 'd1', 'complete', 1200, 1, ?, ?, ?, 2, 0)`,
+    ).run(id, accountId, hostId, now - 60_000, now - 50_000, expiresAt);
+  };
+  insertRecording('rec-a', hostA);
+  insertRecording('rec-b', hostB);
+  insertRecording('rec-other', hostA, 'someone-else');
+  insertRecording('rec-expired', hostA, 'owner', now - 1000);
+  await recordAudit(f.env, 'owner', 'host.create', 'host', hostA, 'web');
+  await recordAudit(f.env, 'owner', 'session.create', 'host', hostB, 'cli:Seeder');
+
+  const scoped = await f.create(['read'], [hostA], 'Ops Reader');
+  const all = await f.create(['read'], null, 'All Reader');
+
+  const health = await f.callTool(scoped.token, 'health', { hostId: hostA, range: '24h' });
+  assert.equal(health.response.status, 200);
+  const healthPayload = JSON.parse(health.result.content[0].text);
+  assert.equal(healthPayload.hostId, hostA);
+  assert.equal(healthPayload.range, '24h');
+  assert.equal(healthPayload.daily.length, 1);
+  assert.equal(healthPayload.summary.samples, 4);
+  assert.equal(healthPayload.events.length, 1);
+  assert.equal(healthPayload.events[0].id, 'evt-1');
+
+  const defaultRange = await f.callTool(scoped.token, 'health', { hostId: hostA });
+  assert.equal(JSON.parse(defaultRange.result.content[0].text).range, '7d');
+
+  const outOfScope = await f.callTool(scoped.token, 'health', { hostId: hostB });
+  assert.equal(outOfScope.response.status, 403);
+  assert.equal(outOfScope.body.error.code, -32003);
+  const crossAccount = await f.callTool(all.token, 'health', { hostId: '55555555-5555-4555-8555-555555555555' });
+  assert.equal(crossAccount.response.status, 404);
+  assert.equal(crossAccount.body.error.code, -32004);
+  const badRange = await f.callTool(scoped.token, 'health', { hostId: hostA, range: '1y' });
+  assert.equal(badRange.body.error.code, -32602);
+
+  const recordings = await f.callTool(scoped.token, 'recordings', {});
+  assert.equal(recordings.response.status, 200);
+  const recordingsPayload = JSON.parse(recordings.result.content[0].text);
+  assert.deepEqual(recordingsPayload.recordings.map((item: any) => item.id), ['rec-a']);
+  assert.equal(recordingsPayload.total, 1);
+
+  const byHost = await f.callTool(scoped.token, 'recordings', { hostId: hostA });
+  assert.equal(JSON.parse(byHost.result.content[0].text).total, 1);
+  const outOfScopeRecording = await f.callTool(scoped.token, 'recordings', { hostId: hostB });
+  assert.equal(outOfScopeRecording.response.status, 403);
+
+  const allRecordings = JSON.parse((await f.callTool(all.token, 'recordings', {})).result.content[0].text);
+  assert.deepEqual(allRecordings.recordings.map((item: any) => item.id), ['rec-b', 'rec-a']);
+  const allByHost = JSON.parse((await f.callTool(all.token, 'recordings', { hostId: hostA })).result.content[0].text);
+  assert.deepEqual(allByHost.recordings.map((item: any) => item.id), ['rec-a']);
+
+  const audit = await f.callTool(scoped.token, 'audit', { actions: ['host.create'], limit: 10 });
+  assert.equal(audit.response.status, 200);
+  const auditPage = JSON.parse(audit.result.content[0].text);
+  assert.equal(auditPage.entries.length, 1);
+  assert.equal(auditPage.entries[0].action, 'host.create');
+  assert.equal(auditPage.entries[0].targetId, hostA);
+  assert.equal(auditPage.entries[0].source, 'web');
+  assert.equal(auditPage.total, 1);
+
+  const windowed = JSON.parse((await f.callTool(scoped.token, 'audit', {
+    from: new Date(now - 3_600_000).toISOString(), to: new Date(now + 3_600_000).toISOString(), limit: 50,
+  })).result.content[0].text);
+  assert.ok(windowed.entries.length >= 3);
+  assert.ok(windowed.entries.some((entry: any) => entry.action === 'session.create'));
+
+  const badAction = await f.callTool(scoped.token, 'audit', { actions: ['not.an.action'] });
+  assert.equal(badAction.body.error.code, -32602);
+  const badFrom = await f.callTool(scoped.token, 'audit', { from: 'yesterday' });
+  assert.equal(badFrom.body.error.code, -32602);
+  const badLimit = await f.callTool(scoped.token, 'audit', { limit: 201 });
+  assert.equal(badLimit.body.error.code, -32602);
+
+  const manageToken = await f.create(['read', 'manage'], null, 'Manager');
+  const manageAudit = await f.callTool(manageToken.token, 'audit', {});
+  assert.equal(manageAudit.response.status, 200);
+
+  // 形状合法的调用（含越权 403 与动作名/时间格式被 /api/audit 语义拒绝的 400）都会写 mcp.tool.call 审计；
+  // 仅 MCP 参数结构错误（-32602 解析失败）不写。
+  const toolCallAudit = f.sqlite.prepare(
+    `SELECT target_id FROM audit_log WHERE action = 'mcp.tool.call'
+     AND target_id IN ('health', 'recordings', 'audit') AND source = 'cli:Ops Reader' ORDER BY rowid`,
+  ).all() as any[];
+  assert.equal(toolCallAudit.length, 10);
 });
 
 // ---- mcp-driver：虚拟 WebSocket 与 exec/SFTP 驱动 ----
