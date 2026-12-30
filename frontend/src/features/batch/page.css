@@ -1,0 +1,91 @@
+body[data-route='batch'] { overflow-y: auto; background: var(--home-bg); }
+.batch-page {
+  min-width: 0; width: 100%; max-width: 1360px; margin-inline: auto; padding: 32px 32px 56px;
+  color: var(--home-ink); background: var(--home-bg); color-scheme: var(--home-scheme, light);
+}
+.batch-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 18px; }
+.batch-heading h1 { margin: 4px 0 8px; font-size: 28px; font-family: var(--home-display); }
+.batch-heading p { margin: 0; color: var(--home-muted); font-size: 13px; line-height: 1.6; }
+.batch-heading .home-eyebrow { font: 10px var(--mono); letter-spacing: 1.6px; }
+.batch-security-note { max-width: 340px; padding: 10px 12px; border: 1px solid var(--home-line); border-radius: 8px; background: var(--home-surface); font-size: 12px !important; }
+.batch-status { margin: 0 0 16px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--home-line); background: var(--home-surface); font-size: 13px; }
+.batch-status[data-kind='ok'] { border-color: var(--home-success); color: var(--home-success); }
+.batch-status[data-kind='error'] { border-color: var(--home-danger); color: var(--home-danger); }
+.batch-status[data-step-up='cancelled'] { font-weight: 600; }
+.batch-form { display: grid; gap: 16px; }
+.batch-section { min-width: 0; margin: 0; padding: 18px 20px; border: 1px solid var(--home-line); border-radius: 12px; background: var(--home-surface); }
+.batch-section legend { padding: 0 8px; font-size: 13px; font-weight: 700; color: var(--home-ink); }
+.batch-count { margin-left: 8px; font: 11px var(--mono); color: var(--home-muted); font-weight: 400; }
+.batch-host-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.batch-host-toolbar input { flex: 1 1 220px; min-width: 120px; }
+.batch-host-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 8px; max-height: 220px; overflow-y: auto; padding: 2px; }
+.batch-host-option { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 10px; border: 1px solid var(--home-line); border-radius: 8px; cursor: pointer; font-size: 13px; }
+.batch-host-option:hover { border-color: var(--home-accent); }
+.batch-host-option:has(input:checked) { border-color: var(--home-accent); background: var(--home-accent-soft); }
+.batch-host-option input { flex-shrink: 0; width: 16px; height: 16px; accent-color: var(--home-accent); }
+.batch-host-identity { min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.batch-host-identity small { color: var(--home-muted); font: 11px var(--mono); }
+.batch-source-options { display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; }
+.batch-source-options label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.batch-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.batch-field-hint { margin: 6px 0 0; color: var(--home-muted); font-size: 12px; }
+.batch-params { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 12px; margin-top: 14px; }
+.batch-param { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.batch-param small { color: var(--home-muted); }
+.batch-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 12px; }
+.batch-options label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--home-muted); }
+.batch-danger-warning { margin: 12px 0 0; padding: 8px 12px; border-radius: 7px; border: 1px solid var(--home-danger); color: var(--home-danger); font-size: 12px; }
+.batch-form-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
+.batch-results { margin-top: 24px; }
+.batch-results-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+.batch-results-head h2 { margin: 0 0 6px; font-size: 18px; }
+.batch-summary { margin: 0; color: var(--home-muted); font-size: 12px; overflow-wrap: anywhere; }
+.batch-results-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.batch-alerts { margin: 0 0 14px; padding: 12px 16px 12px 32px; border-radius: 8px; border: 1px solid var(--home-warning); background: var(--home-accent-soft); color: var(--home-ink); font-size: 12px; line-height: 1.7; }
+.batch-result-list { display: grid; gap: 12px; }
+.batch-result-card { min-width: 0; padding: 14px 16px; border: 1px solid var(--home-line); border-left: 3px solid var(--home-muted); border-radius: 10px; background: var(--home-surface); }
+.batch-result-card.is-ok { border-left-color: var(--home-success); }
+.batch-result-card.is-failed { border-left-color: var(--home-danger); }
+.batch-result-card.is-timeout { border-left-color: var(--home-warning); }
+.batch-result-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.batch-result-identity { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.batch-result-name { font-size: 14px; }
+.batch-result-id { color: var(--home-muted); font: 11px var(--mono); }
+.batch-result-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.batch-status-badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--home-line); }
+.batch-status-badge.is-ok { color: var(--home-success); border-color: var(--home-success); }
+.batch-status-badge.is-failed { color: var(--home-danger); border-color: var(--home-danger); }
+.batch-status-badge.is-timeout { color: var(--home-warning); border-color: var(--home-warning); }
+.batch-exit, .batch-duration { color: var(--home-muted); font: 11px var(--mono); }
+.batch-truncated-badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--home-warning); border: 1px solid var(--home-warning); }
+.batch-result-error, .batch-result-timeout { margin: 10px 0 0; color: var(--home-danger); font-size: 12px; overflow-wrap: anywhere; }
+.batch-result-timeout { color: var(--home-warning); }
+.batch-result-outputs { display: grid; gap: 10px; margin-top: 12px; }
+.batch-output h3 { margin: 0 0 4px; font-size: 11px; color: var(--home-muted); font-weight: 600; }
+.batch-output pre, .batch-step-command { margin: 0; padding: 10px 12px; border-radius: 6px; background: var(--home-bg); border: 1px solid var(--home-line); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
+.batch-stderr { border-color: var(--home-danger); color: var(--home-danger); }
+.batch-steps, .batch-skipped, .batch-audit { margin-top: 10px; font-size: 12px; }
+.batch-steps summary, .batch-skipped summary, .batch-audit summary { cursor: pointer; color: var(--home-muted); }
+.batch-step-list { display: grid; gap: 8px; margin-top: 8px; }
+.batch-step { padding: 8px 10px; border: 1px solid var(--home-line); border-radius: 6px; }
+.batch-step.is-error { border-color: var(--home-danger); }
+.batch-step-meta { display: block; margin-top: 2px; color: var(--home-muted); font: 11px var(--mono); overflow-wrap: anywhere; }
+.batch-step-command { margin-top: 6px; max-height: 100px; }
+.batch-skipped ul, .batch-audit ul { margin: 8px 0 0; padding-left: 20px; color: var(--home-muted); line-height: 1.7; }
+.batch-audit { margin-top: 14px; }
+.batch-dialog { width: min(92vw, 480px); padding: 0; border: 1px solid var(--home-line); border-radius: 12px; color: var(--home-ink); background: var(--home-surface); box-shadow: 0 20px 80px var(--home-shadow); }
+.batch-dialog::backdrop { background: var(--home-overlay); }
+.batch-dialog form { padding: 22px; display: grid; gap: 12px; }
+.batch-dialog h2 { margin: 0; font-size: 18px; }
+.batch-dialog p { margin: 0; font-size: 13px; line-height: 1.6; color: var(--home-muted); overflow-wrap: anywhere; }
+.batch-danger-ack { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.batch-danger-error { color: var(--home-danger); }
+.batch-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.batch-page :is(input, textarea, select, button):focus-visible { outline: 2px solid var(--home-accent); outline-offset: 2px; }
+
+@media (max-width: 720px) {
+  .batch-page { padding: 20px 14px 40px; }
+  .batch-heading h1 { font-size: 22px; }
+  .batch-section { padding: 14px 12px; }
+  .batch-results-head { flex-direction: column; }
+}

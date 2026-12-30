@@ -170,6 +170,10 @@ async function initialize(): Promise<void> {
     const { RecordingsPage } = await import('./features/recordings/page');
     return new RecordingsPage();
   };
+  const loadBatch = async () => {
+    const { BatchConsolePage } = await import('./features/batch/page');
+    return new BatchConsolePage();
+  };
   const navigate = (name: RouteName, params?: RouteParams): Promise<boolean> =>
     navigation ? navigation.navigate(name, params) : Promise.resolve(false);
   const loadHome = async () => {
@@ -200,6 +204,7 @@ async function initialize(): Promise<void> {
     keychain: ensureKeychain,
     recordings: loadRecordings,
     agentCli: loadAgentCli,
+    batch: loadBatch,
   }, {
     navigate,
     leaveWorkspace,

@@ -7,7 +7,8 @@ export type RouteName =
   | 'forward'
   | 'keychain'
   | 'recordings'
-  | 'agent-cli';
+  | 'agent-cli'
+  | 'batch';
 
 export interface RouteParams {
   hostId?: string;
@@ -34,6 +35,7 @@ const ROUTE_DEFINITIONS: readonly RouteDefinition[] = [
   { name: 'keychain', pattern: /^\/keychain\/?$/, keys: [] },
   { name: 'recordings', pattern: /^\/recordings\/?$/, keys: [] },
   { name: 'agent-cli', pattern: /^\/agent-cli\/?$/, keys: [] },
+  { name: 'batch', pattern: /^\/batch\/?$/, keys: [] },
 ];
 
 export function matchRoute(pathname: string): RouteLocation | null {
@@ -76,6 +78,8 @@ export function routePath(name: RouteName, params: RouteParams = {}): string {
       return '/recordings';
     case 'agent-cli':
       return '/agent-cli';
+    case 'batch':
+      return '/batch';
   }
 }
 

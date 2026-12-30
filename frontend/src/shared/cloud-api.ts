@@ -16,7 +16,7 @@ export type HostInput = Omit<CloudHost, 'id' | 'location' | 'system' | 'hasCrede
 };
 
 export class APIError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly status: number, readonly code?: string) { super(message); }
 }
 
 async function performRequest(path: string, method: string, body: unknown, withStepUp: boolean): Promise<Response> {
@@ -61,7 +61,11 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
       clearStepUpToken();
       window.dispatchEvent(new Event('auth-required'));
     }
-    throw new APIError(typeof data.error === 'string' ? data.error : '请求失败，请重试。', response.status);
+    throw new APIError(
+      typeof data.error === 'string' ? data.error : '请求失败，请重试。',
+      response.status,
+      typeof data.code === 'string' ? data.code : undefined,
+    );
   }
   return data as T;
 }
