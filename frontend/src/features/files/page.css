@@ -74,6 +74,7 @@ body[data-route='files'] #host-key-dialog .primary-button { color: var(--home-su
 .files-page .file-table th:first-child { width: 32%; }
 .files-page .file-table th:nth-child(6), .files-page .file-table th:nth-child(7) { width: 8.5%; }
 .files-page .file-kind-icon { width: 20px; flex-basis: 20px; font-size: 16px; }
+.files-page .file-symlink-target { color: var(--home-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files-page .file-manager-state { font-size: 14px; line-height: 1.8; }
 .files-page .file-statusbar { min-height: 42px; padding: 8px 16px; font-size: 11px; flex-wrap: wrap; }
 .files-page .file-progress { max-width: 100%; }

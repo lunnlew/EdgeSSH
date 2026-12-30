@@ -15,7 +15,8 @@ const BUDGETS = {
   entryJs: 52,
   entryCss: 64,
   precacheTotal: 234,
-  defaultJsChunk: 100,
+  // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
+  defaultJsChunk: 104,
   defaultCssChunk: 40,
   // 按 chunk 基础名匹配（Vite 文件名形如 name-HASH.js），每个规则约束匹配项中最大的 chunk。
   namedChunks: [

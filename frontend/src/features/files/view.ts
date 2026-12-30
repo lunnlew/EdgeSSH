@@ -15,7 +15,7 @@ export function fileManagerPanelTemplate(): string {
     </label>
     <label class="file-filter-field" for="file-filter">
       <span class="sr-only" data-i18n-zh="按名称筛选当前目录" data-i18n-en="Filter current folder by name">按名称筛选当前目录</span>
-      <input id="file-filter" type="search" autocomplete="off" spellcheck="false" placeholder="筛选当前目录…" data-i18n-placeholder-zh="筛选当前目录…" data-i18n-placeholder-en="Filter current folder…" aria-label="按名称筛选当前目录" data-i18n-aria-label-zh="按名称筛选当前目录" data-i18n-aria-label-en="Filter current folder by name" disabled />
+      <input id="file-filter" type="search" autocomplete="off" spellcheck="false" placeholder="筛选当前目录，回车递归搜索…" data-i18n-placeholder-zh="筛选当前目录，回车递归搜索…" data-i18n-placeholder-en="Filter folder, Enter to search recursively…" aria-label="按名称筛选当前目录或回车递归搜索" data-i18n-aria-label-zh="按名称筛选当前目录或回车递归搜索" data-i18n-aria-label-en="Filter current folder or press Enter to search recursively" disabled />
     </label>
     <div class="file-actions" aria-label="文件操作" data-i18n-aria-label-zh="文件操作" data-i18n-aria-label-en="File actions">
       <button id="file-back" class="file-action" type="button" disabled data-i18n-aria-label-zh="返回" data-i18n-aria-label-en="Back" aria-label="返回" title="返回" data-i18n-title-zh="返回" data-i18n-title-en="Back">&#8592;</button>
@@ -23,12 +23,15 @@ export function fileManagerPanelTemplate(): string {
       <button id="file-home" class="file-action" type="button" disabled data-i18n-aria-label-zh="主目录" data-i18n-aria-label-en="Home" aria-label="主目录" title="主目录" data-i18n-title-zh="主目录" data-i18n-title-en="Home">&#8962;</button>
       <button id="file-refresh" class="file-action" type="button" disabled data-i18n-aria-label-zh="刷新" data-i18n-aria-label-en="Refresh" aria-label="刷新" title="刷新" data-i18n-title-zh="刷新" data-i18n-title-en="Refresh">&#8635;</button>
       <span class="file-action-separator" aria-hidden="true"></span>
+      <button id="file-search" class="file-action file-action-wide" type="button" disabled data-i18n-zh="搜索" data-i18n-en="Search">搜索</button>
       <button id="file-upload" class="file-action file-action-wide" type="button" disabled data-i18n-zh="上传" data-i18n-en="Upload">上传</button>
       <button id="file-upload-folder" class="file-action file-action-wide" type="button" disabled data-i18n-zh="上传目录" data-i18n-en="Upload folder">上传目录</button>
       <button id="file-download" class="file-action file-action-wide" type="button" disabled data-i18n-zh="下载" data-i18n-en="Download">下载</button>
       <button id="file-edit" class="file-action file-action-wide" type="button" disabled data-i18n-zh="编辑" data-i18n-en="Edit">编辑</button>
+      <button id="file-readlink" class="file-action file-action-wide" type="button" disabled data-i18n-zh="链接目标" data-i18n-en="Link target">链接目标</button>
       <button id="file-chmod" class="file-action file-action-wide" type="button" disabled data-i18n-zh="权限" data-i18n-en="Permissions">权限</button>
       <button id="file-mkdir" class="file-action file-action-wide" type="button" disabled data-i18n-zh="新建文件夹" data-i18n-en="New folder">新建文件夹</button>
+      <button id="file-symlink" class="file-action file-action-wide" type="button" disabled data-i18n-zh="新建链接" data-i18n-en="New link">新建链接</button>
       <button id="file-rename" class="file-action file-action-wide" type="button" disabled data-i18n-zh="重命名" data-i18n-en="Rename">重命名</button>
       <button id="file-delete" class="file-action file-action-wide danger" type="button" disabled data-i18n-zh="删除" data-i18n-en="Delete">删除</button>
       <input id="file-upload-input" class="sr-only" type="file" tabindex="-1" />

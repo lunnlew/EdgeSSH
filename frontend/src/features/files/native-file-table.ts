@@ -88,6 +88,13 @@ export class NativeFileTable {
       const name = document.createElement('span');
       name.textContent = entry.name;
       nameWrap.append(icon, name);
+      if (entry.type === 'symlink' && entry.target) {
+        const target = document.createElement('span');
+        target.className = 'file-symlink-target';
+        target.textContent = ` → ${entry.target}`;
+        target.title = entry.target;
+        nameWrap.append(target);
+      }
       nameCell.append(nameWrap);
       const columns = this.host.columnValues(entry);
       row.append(

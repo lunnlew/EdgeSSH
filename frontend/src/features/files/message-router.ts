@@ -4,6 +4,7 @@ import type { FileConnectionController, FileConnectionData } from './connection-
 import type { FileDirectoryController } from './directory-controller';
 import type { FileEditorSession } from './editor-session';
 import type { FileFeedbackController } from './feedback-controller';
+import type { FileBrowserController } from './list-controller';
 import type { FileRequestTracker } from './request-tracker';
 import type { FileTransferController } from './transfer-controller';
 
@@ -12,6 +13,7 @@ export interface FileMessageRouterDeps {
   requests: FileRequestTracker;
   feedback: FileFeedbackController;
   directory: FileDirectoryController;
+  browser: FileBrowserController;
   editorSession: FileEditorSession;
   transfer: FileTransferController;
   actions: FileActionController;
@@ -49,6 +51,22 @@ export class FileMessageRouter {
     }
     if (type === 'sftp_list_result') {
       this.deps.directory.handleListResult(message);
+      return;
+    }
+    if (type === 'sftp_search_progress') {
+      this.deps.browser.handleSearchProgress(message);
+      return;
+    }
+    if (type === 'sftp_search_result') {
+      this.deps.browser.handleSearchResult(message);
+      return;
+    }
+    if (type === 'sftp_search_cancelled') {
+      this.deps.browser.handleSearchCancelled(message);
+      return;
+    }
+    if (type === 'sftp_readlink_result') {
+      this.deps.browser.handleReadlinkResult(message);
       return;
     }
     if (type === 'sftp_read_text_start' && typeof message.requestId === 'string') {
@@ -134,6 +152,7 @@ export class FileMessageRouter {
     if (requestId && (!pending || pending.generation !== this.deps.connection.generation)) return;
     if (requestId) this.deps.requests.delete(requestId);
     if (this.deps.directory.handleListError(requestId, pending) !== 'continue') return;
+    this.deps.browser.handleSearchError(requestId);
     const fallback = this.deps.feedback.localize({ zh: '文件操作失败。', en: 'The file operation failed.' });
     const serverMessage = typeof message.message === 'string' && message.message ? message.message : fallback;
     if (this.deps.transfer.handleServerError(message, requestId, serverMessage)) return;

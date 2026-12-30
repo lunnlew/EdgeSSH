@@ -263,8 +263,8 @@ test('当前目录筛选保留可见选择、键盘与空结果', { tag: '@files
   const list = page.locator('.files-list');
   const filter = page.locator('#file-filter');
   await expect(filter).toBeEnabled();
-  await expect(filter).toHaveAttribute('placeholder', '筛选当前目录…');
-  await expect(filter).toHaveAttribute('aria-label', '按名称筛选当前目录');
+  await expect(filter).toHaveAttribute('placeholder', '筛选当前目录，回车递归搜索…');
+  await expect(filter).toHaveAttribute('aria-label', '按名称筛选当前目录或回车递归搜索');
 
   await list.getByRole('treeitem', { name: 'README.md', exact: true }).click();
   await filter.fill('readme');
@@ -319,8 +319,8 @@ test('英文界面筛选占位、状态与空结果同步本地化', { tag: '@fi
   await fileFixture(page);
   await connectFiles(page);
   const filter = page.locator('#file-filter');
-  await expect(filter).toHaveAttribute('placeholder', 'Filter current folder…');
-  await expect(filter).toHaveAttribute('aria-label', 'Filter current folder by name');
+  await expect(filter).toHaveAttribute('placeholder', 'Filter folder, Enter to search recursively…');
+  await expect(filter).toHaveAttribute('aria-label', 'Filter current folder or press Enter to search recursively');
   await filter.fill('missing');
   await expect(page.locator('#file-manager-empty')).toHaveText('No matching items');
   await expect(page.locator('#file-manager-status')).toHaveText('0 of 4 items match');

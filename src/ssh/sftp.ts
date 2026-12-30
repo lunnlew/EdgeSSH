@@ -287,6 +287,40 @@ export class SFTPClient {
     ]);
   }
 
+  readlink(path: string): Promise<string> {
+    return this.request(SFTP_PACKET_TYPES.READLINK, [encodeString(path, 'path')], (type, reader, id) => {
+      this.throwStatusOrUnexpected(type, reader, id, SFTP_PACKET_TYPES.NAME);
+      const entries = this.parseName(reader);
+      if (entries.length !== 1) throw new SFTPProtocolError('Malformed SFTP READLINK response: expected one name');
+      const target = entries[0].filename;
+      if (target.length === 0) throw new SFTPProtocolError('Malformed SFTP READLINK response: empty target');
+      return target;
+    });
+  }
+
+  symlink(linkPath: string, targetPath: string): Promise<void> {
+    // SFTP v3 SSH_FXP_SYMLINK wire order: linkpath first, targetpath second.
+    return this.request(SFTP_PACKET_TYPES.SYMLINK, [
+      encodeString(linkPath, 'link path'),
+      encodeString(targetPath, 'target path'),
+    ], (type, reader, id) => {
+      if (type === SFTP_PACKET_TYPES.STATUS) {
+        const status = parseStatus(reader);
+        if (status.code !== SFTP_STATUS.OK) {
+          throw new SFTPStatusError(status.code, id, status.description, status.language);
+        }
+        return;
+      }
+      // Some SFTP v3 servers answer SYMLINK with an empty NAME packet instead of STATUS OK.
+      if (type === SFTP_PACKET_TYPES.NAME) {
+        const entries = this.parseName(reader);
+        if (entries.length === 0) return;
+        throw new SFTPProtocolError('Malformed SFTP SYMLINK response: unexpected name entries');
+      }
+      this.unexpected(type, SFTP_PACKET_TYPES.STATUS);
+    });
+  }
+
   private request<T>(
     type: number,
     fields: readonly Uint8Array[],

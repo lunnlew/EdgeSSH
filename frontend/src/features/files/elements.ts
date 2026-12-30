@@ -12,6 +12,9 @@ export interface FileManagerElements {
   edit: HTMLButtonElement;
   chmod: HTMLButtonElement;
   mkdir: HTMLButtonElement;
+  search: HTMLButtonElement;
+  readlink: HTMLButtonElement;
+  symlink: HTMLButtonElement;
   rename: HTMLButtonElement;
   delete: HTMLButtonElement;
   uploadInput: HTMLInputElement;
@@ -50,6 +53,9 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     edit: requiredElement(root, 'file-edit'),
     chmod: requiredElement(root, 'file-chmod'),
     mkdir: requiredElement(root, 'file-mkdir'),
+    search: requiredElement(root, 'file-search'),
+    readlink: requiredElement(root, 'file-readlink'),
+    symlink: requiredElement(root, 'file-symlink'),
     rename: requiredElement(root, 'file-rename'),
     delete: requiredElement(root, 'file-delete'),
     uploadInput: requiredElement(root, 'file-upload-input'),

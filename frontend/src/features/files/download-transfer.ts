@@ -2,7 +2,7 @@ import type {
   DownloadProgressView, DownloadQueueState, DownloadTask, DownloadTaskInput,
 } from './download-queue';
 import {
-  validateName, joinPath, numberValue, sizeExceedsLimit, transferSize,
+  validateName, entryPath, joinPath, numberValue, sizeExceedsLimit, transferSize,
   type JsonRecord, type SFTPEntry,
 } from './model';
 import type { FileTransferDeps, TransferHost } from './transfer-types';
@@ -227,7 +227,7 @@ export class DownloadTransfer {
           continue;
         }
         let path: string;
-        try { path = joinPath(this.deps.cwd(), entry.name); } catch { continue; }
+        try { path = entryPath(this.deps.cwd(), entry); } catch { continue; }
         jobs.push({
           kind: 'file', path, name: entry.name, folderRoot: null, expectedSize: transferSize(entry.size),
         });

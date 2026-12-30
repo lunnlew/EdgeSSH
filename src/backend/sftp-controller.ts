@@ -4,8 +4,8 @@ import { SFTPHandler } from './sftp-handler';
 import type { DownloadStreamResult } from './sftp-download';
 import type { SftpServerMessage } from '../shared/protocol';
 import {
-  parseDownloadRequest, parsePermissionMode, parseSftpPath,
-  parseSftpRequestId, parseUploadStart,
+  parseDownloadRequest, parsePermissionMode, parseSearchRequest, parseSftpPath,
+  parseSftpRequestId, parseSymlinkRequest, parseUploadStart,
 } from './sftp-control-parser';
 import { SftpTaskScheduler } from './sftp-task-scheduler';
 import { RawSftpBridge } from './sftp-raw-bridge';
@@ -151,9 +151,19 @@ export class SftpController {
       }
       return;
     }
+    if (value.type === 'sftp_search_cancel') {
+      try {
+        const requestId = parseSftpRequestId(value.requestId);
+        this.handler?.cancelSearch(requestId);
+      } catch (error) {
+        this.sendError('search_cancel', error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
     const operation = typeof value.type === 'string' ? value.type.replace(/^sftp_/, '') : 'protocol';
     const requestId = parseSftpRequestId(value.requestId, false);
-    if (operation === 'list' || operation === 'download' || operation === 'read_text') {
+    if (operation === 'list' || operation === 'download' || operation === 'read_text'
+      || operation === 'search' || operation === 'readlink') {
       // 只读请求直接调度，避免目录树预取 / 面板加载与传输互相阻塞；
       // 数量由有界并发槽控制，错误仍在会话内转换为 sftp_error。
       this.tasks.concurrent(operation, requestId, () => this.runControl(operation, value));
@@ -204,6 +214,11 @@ export class SftpController {
     if (!this.handler) throw new Error('SFTP is not initialized');
     const requestId = parseSftpRequestId(value.requestId);
     if (type === 'sftp_list') return this.handler.list(requestId, parseSftpPath(value.path));
+    if (type === 'sftp_search') {
+      const search = parseSearchRequest(value);
+      return this.handler.search(requestId, search.path, search.query);
+    }
+    if (type === 'sftp_readlink') return this.handler.readlink(requestId, parseSftpPath(value.path));
     if (type === 'sftp_read_text') return this.handler.readText(requestId, parseSftpPath(value.path));
     if (type === 'sftp_download') {
       const { offset, expectedSize, expectedMtime } = parseDownloadRequest(value);
@@ -223,6 +238,10 @@ export class SftpController {
     if (type === 'sftp_rename') return this.handler.rename(requestId, parseSftpPath(value.oldPath), parseSftpPath(value.newPath));
     if (type === 'sftp_chmod') {
       return this.handler.chmod(requestId, parseSftpPath(value.path), parsePermissionMode(value.mode));
+    }
+    if (type === 'sftp_symlink') {
+      const symlink = parseSymlinkRequest(value);
+      return this.handler.symlink(requestId, symlink.linkPath, symlink.target);
     }
     throw new Error('Unsupported SFTP control message');
   }

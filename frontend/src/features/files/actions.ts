@@ -1,10 +1,10 @@
 import type { SftpClientMessage } from '../../../../src/shared/protocol';
 import {
-  joinPath, parseNewDirectoryPath,
+  entryPath, joinPath, parseNewDirectoryPath,
   type LocalizedText, type SFTPEntry, type JsonRecord, type NewDirectoryPath,
 } from './model';
 
-const MUTATION_OPERATIONS = ['mkdir', 'mkdirp', 'rename', 'delete', 'rmdir', 'rmtree', 'chmod'];
+const MUTATION_OPERATIONS = ['mkdir', 'mkdirp', 'rename', 'delete', 'rmdir', 'rmtree', 'chmod', 'symlink'];
 
 export interface FileActionDeps {
   localize(copy: LocalizedText): string;
@@ -66,7 +66,7 @@ export class FileActionController {
       this.deps.showError(this.deps.localize({ zh: '文件名无效。', en: 'The file name is invalid.' }));
       return;
     }
-    const oldPath = joinPath(this.deps.cwd(), entry.name);
+    const oldPath = entryPath(this.deps.cwd(), entry);
     const requestId = this.deps.createRequest('rename', oldPath);
     this.deps.send({ type: 'sftp_rename', requestId, oldPath, newPath });
     this.deps.setStatus({ zh: '正在重命名…', en: 'Renaming…' });
@@ -84,7 +84,7 @@ export class FileActionController {
       en: `Delete “${entry.name}”? This cannot be undone.`,
     }));
     if (!confirmed) return;
-    const path = joinPath(this.deps.cwd(), entry.name);
+    const path = entryPath(this.deps.cwd(), entry);
     const operation = directory ? 'rmtree' : 'delete';
     const requestId = this.deps.createRequest(operation, path);
     this.deps.send(directory
@@ -112,10 +112,19 @@ export class FileActionController {
       return;
     }
     const mode = Number.parseInt(trimmed, 8);
-    const path = joinPath(this.deps.cwd(), entry.name);
+    const path = entryPath(this.deps.cwd(), entry);
     const requestId = this.deps.createRequest('chmod', path);
     this.deps.send({ type: 'sftp_chmod', requestId, path, mode });
     this.deps.setStatus({ zh: '正在修改权限…', en: 'Updating permissions…' });
+  }
+
+  async createSymlink(): Promise<void> {
+    const ops = await import('./search-controller.ts');
+    await ops.createSymlink(this.deps);
+  }
+
+  readlinkSelected(): void {
+    void import('./search-controller.ts').then((ops) => ops.readlinkSelected(this.deps));
   }
 
   handleMutationResult(message: JsonRecord): void {

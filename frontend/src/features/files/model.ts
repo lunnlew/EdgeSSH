@@ -13,6 +13,10 @@ export interface SFTPEntry {
   gid?: string | number;
   owner?: string;
   group?: string;
+  /** 搜索结果中的完整远端路径；存在时操作该条目直接使用它而非拼接当前目录。 */
+  path?: string;
+  /** 符号链接目标。 */
+  target?: string;
 }
 
 export interface LocalizedText {
@@ -43,6 +47,11 @@ export function validateName(input: string): string {
 
 export function joinPath(parent: string, name: string): string {
   return normalizePath(`${parent.endsWith('/') ? parent : `${parent}/`}${validateName(name)}`);
+}
+
+/** 搜索结果可能包含相对子路径，此时应优先使用服务端给出的完整路径。 */
+export function entryPath(cwd: string, entry: SFTPEntry): string {
+  return entry.path ? normalizePath(entry.path) : joinPath(cwd, entry.name);
 }
 
 /** 单级相对名称沿用 mkdir；多级、带 ./ 或绝对路径用 mkdirp 兼容已有目录。 */
@@ -144,5 +153,6 @@ export function parseSftpEntry(value: unknown): SFTPEntry | null {
     gid: typeof value.gid === 'string' || typeof value.gid === 'number' ? value.gid : undefined,
     owner: typeof value.owner === 'string' ? value.owner : undefined,
     group: typeof value.group === 'string' ? value.group : undefined,
+    target: typeof value.target === 'string' && value.target ? value.target : undefined,
   };
 }
