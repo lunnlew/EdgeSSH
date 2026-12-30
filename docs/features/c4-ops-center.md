@@ -1,0 +1,35 @@
+# 运维状态中心（C-4）
+
+主机健康历史（N-6）此前只在主机编辑弹窗里逐台查看，cron 巡检（N-1）结果只进 `cron_state` 与 Webhook。本能力新增一页只读「运维状态中心」，把 N-1 / N-6 的巡检结果集中可视化：全主机在线率概览、离线事件列表、证书临期汇总与四个巡检任务的最近运行状态。
+
+## 页面
+
+新增 `/ops` 路由（侧栏「运维状态」入口），按需动态加载，不参与首页空闲预加载：
+
+- **健康总览**：每台主机的 7 天在线率（复用 N-6 `host_health_daily` 按天聚合）、采样数、离线事件/离线时长与健康状态机最近状态；
+- **离线事件**：账号内最近 7 天离线事件列表（主机名、起止时间、时长、采样数、探测原因）；
+- **证书临期**：账号内证书检查计数（检查主机、临期、过期、无效）与临期/过期主机名单；
+- **巡检任务**：offline / cert / anomaly / cleanup 四个任务的最近运行时间与状态（正常 / 失败 / 未运行），offline 任务附账号内当前离线主机数与最近探测时间，cert 任务附账号内临期/过期计数。
+
+## 接口
+
+`GET /api/ops/status`（只读，仅 GET；CLI 令牌需 `read` 动作并按 `hostIds` 收窄结果）：
+
+- 主机/健康/离线/证书数据全部按 `account_id` 过滤，跨账号数据不出现；
+- 四个任务的 `last_run_at` / `last_status` 取自 `cron_state`（全局运行元数据）；各任务计数由账号内数据重新计算，**不转发** `cron_state.last_summary`，避免跨账号聚合计数泄漏；
+- 证书检查复用 N-1 cert 任务的 `inspectCertificate` 语义与 `CRON_CERT_WARNING_DAYS`（默认 14 天），只扫描当前账号主机与跳板机证书；
+- 不写 D1、不触发探测、不调用 Durable Object。
+
+## 敏感信息
+
+页面与接口均不暴露 Webhook URL / 令牌、加密密钥或任何环境变量值；离线事件 `detail` 复用探测结果的安全失败原因（连接超时 / 连接被拒绝等），不含主机地址或凭据。
+
+## 开关提示
+
+`HOST_HEALTH_ENABLED` / `CRON_ENABLED` 未开启时，页面顶部明确提示对应巡检未开启，历史数据仍按已落库内容展示。
+
+## 实现位置
+
+- 后端汇总接口：`src/ops/ops-status.ts`（路由注册于 `src/worker.ts`）
+- 前端页面：`frontend/src/features/ops/`（`page.ts` / `view.ts` / `page.css`），路由与导航：`frontend/src/app/routes.ts`、`shell.ts`、`navigation.ts`、`main.ts`、`frontend/src/features/home/`
+- 测试：`tests/ops-status.test.ts`（单元）、`tests/browser/ops.spec.ts`（桌面 + 移动视口）

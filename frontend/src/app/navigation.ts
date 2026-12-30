@@ -123,6 +123,9 @@ export class AppNavigator {
       case 'batch':
         await this.deps.shell.showBatch();
         return;
+      case 'ops':
+        await this.deps.shell.showOps();
+        return;
       case 'connect':
         await this.enterConnect(to.params.hostId ?? '', generation);
         return;

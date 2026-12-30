@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { build } from 'esbuild';
+import { generateSSHCertificate } from './fixtures/ssh-certificates.ts';
+
+// ops-status 模块间接依赖 cloudflare:sockets（hosts.ts -> host-status.ts），
+// 与其他 cron/host-health 测试一致，经 esbuild 打包并用桩屏蔽真实套接字。
+const bundle = await build({
+  stdin: {
+    contents: `export { loadOpsStatus, opsStatusRoute } from './src/ops/ops-status.ts';`,
+    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    loader: 'ts',
+  },
+  plugins: [{
+    name: 'no-real-sockets',
+    setup(build) {
+      build.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({ path: 'sockets', namespace: 'test' }));
+      build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
+        contents: 'export function connect() { throw Error("Real sockets forbidden"); }',
+      }));
+    },
+  }],
+  bundle: true, format: 'esm', platform: 'neutral', write: false,
+});
+const { loadOpsStatus, opsStatusRoute } =
+  await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
+
+const HOST_A = '11111111-1111-4111-8111-111111111111';
+const HOST_B = '22222222-2222-4222-8222-222222222222';
+const HOST_C = '33333333-3333-4333-8333-333333333333';
+const ACCOUNT = 'owner';
+const OTHER_ACCOUNT = 'other';
+const encryptionKey = Buffer.alloc(32, 17).toString('base64');
+const now = Date.UTC(2026, 0, 10, 12, 0, 0);
+const nowSec = Math.floor(now / 1000);
+
+const expiredCert = generateSSHCertificate('expired-cert', 'ed25519', {}, {
+  validAfter: BigInt(nowSec - 3600), validBefore: BigInt(nowSec - 10),
+}).certificate;
+const expiringCert = generateSSHCertificate('expiring-cert', 'ed25519', {}, {
+  validAfter: BigInt(nowSec - 3600), validBefore: BigInt(nowSec + 3 * 86_400),
+}).certificate;
+const validCert = generateSSHCertificate('valid-cert', 'ed25519', {}, {
+  validAfter: BigInt(nowSec - 3600), validBefore: BigInt(nowSec + 60 * 86_400),
+}).certificate;
+
+const MIGRATIONS = [
+  '0001_accounts.sql', '0005_keychain.sql', '0010_host_metadata.sql', '0016_metadata_index.sql',
+  '0018_cron.sql', '0018_host_health.sql',
+];
+
+interface HostSeed {
+  id: string;
+  accountId?: string;
+  name?: string;
+  group?: string;
+  certificate?: string;
+  jump?: { host: string; port: number; certificate?: string };
+}
+
+function hostMetadata(seed: HostSeed) {
+  return {
+    name: seed.name ?? `host-${seed.id}`,
+    group: seed.group ?? 'test',
+    host: '8.8.8.8',
+    port: 22,
+    username: 'root',
+    authMethod: 'password',
+    ...(seed.certificate ? { certificate: seed.certificate } : {}),
+    initialCommand: '',
+    termType: 'xterm-256color',
+    encoding: 'utf-8',
+    fingerprint: 'SHA256:test',
+    location: null,
+    sessionPlacement: 'auto',
+    hasCredential: true,
+    ...(seed.jump ? {
+      jump: {
+        host: seed.jump.host, port: seed.jump.port, username: 'jump', authMethod: 'publickey',
+        ...(seed.jump.certificate ? { certificate: seed.jump.certificate } : {}),
+        fingerprint: 'SHA256:jump', hasCredential: true,
+      },
+    } : {}),
+  };
+}
+
+function fixture(overrides: Record<string, unknown> = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  for (const name of MIGRATIONS) {
+    sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
+  }
+  const prepare = (sql: string) => {
+    let params: any[] = [];
+    const query = sqlite.prepare(sql);
+    const statement: any = {
+      bind(...values: any[]) { params = values; return statement; },
+      async first() { return query.get(...params) ?? null; },
+      async all() { return { results: query.all(...params) }; },
+      async run() { return { meta: { changes: Number(query.run(...params).changes) } }; },
+    };
+    return statement;
+  };
+  const env = {
+    ENCRYPTION_KEY: encryptionKey,
+    DB: { prepare, batch: async (statements: any[]) => Promise.all(statements.map((statement) => statement.run())) },
+    ...overrides,
+  };
+  return { sqlite, env };
+}
+
+function insertHost(sqlite: DatabaseSync, seed: HostSeed) {
+  const accountId = seed.accountId ?? ACCOUNT;
+  const metadata = hostMetadata(seed);
+  sqlite.prepare(`INSERT INTO hosts(id, account_id, updated_at, name, group_name, host, port, username, auth_method, metadata_json, encrypted_payload)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    seed.id, accountId, 100, metadata.name, metadata.group, metadata.host, metadata.port,
+    metadata.username, metadata.authMethod, JSON.stringify(metadata), 'cipher',
+  );
+  return { accountId, metadata };
+}
+
+function insertDaily(sqlite: DatabaseSync, hostId: string, day: string, delta: {
+  samples?: number; online?: number; offline?: number; events?: number; offlineMs?: number;
+}, accountId = ACCOUNT, updatedAt = now) {
+  sqlite.prepare(`INSERT INTO host_health_daily
+      (host_id, account_id, day, samples, online_samples, offline_samples, unknown_samples, offline_events, offline_ms, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`).run(
+    hostId, accountId, day,
+    delta.samples ?? 0, delta.online ?? 0, delta.offline ?? 0,
+    delta.events ?? 0, delta.offlineMs ?? 0, updatedAt,
+  );
+}
+
+function insertState(sqlite: DatabaseSync, hostId: string, status: string, checkedAt: number, accountId = ACCOUNT) {
+  sqlite.prepare(`INSERT INTO host_health_state
+      (host_id, account_id, status, consecutive_offline, offline_alerted, degraded_alerted, last_checked_at, updated_at)
+    VALUES (?, ?, ?, 0, 0, 0, ?, ?)`).run(hostId, accountId, status, checkedAt, now);
+}
+
+function insertEvent(sqlite: DatabaseSync, id: string, hostId: string, startedAt: number, endedAt: number | null, samples = 1, detail: string | null = null, accountId = ACCOUNT) {
+  sqlite.prepare(`INSERT INTO host_health_events
+      (id, account_id, host_id, started_at, ended_at, duration_ms, samples, detail, updated_at)
+    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`).run(
+    id, accountId, hostId, startedAt, endedAt, samples, detail, now,
+  );
+}
+
+function insertOfflineStatus(sqlite: DatabaseSync, hostId: string, status: string, checkedAt: number, accountId = ACCOUNT) {
+  sqlite.prepare(`INSERT INTO cron_host_status
+      (host_id, account_id, status, consecutive_failures, last_checked_at, offline_since)
+    VALUES (?, ?, ?, 3, ?, ?)`).run(hostId, accountId, status, checkedAt, status === 'offline' ? checkedAt - 60_000 : null);
+}
+
+function insertCronState(sqlite: DatabaseSync, task: string, lastRunAt: number, lastStatus: string) {
+  sqlite.prepare('INSERT INTO cron_state(task, last_run_at, last_status, last_summary) VALUES (?, ?, ?, ?)')
+    .run(task, lastRunAt, lastStatus, JSON.stringify({ checked: 1 }));
+}
+
+function seedOwnerAccount(sqlite: DatabaseSync) {
+  insertHost(sqlite, { id: HOST_A, name: 'web-prod', group: 'prod', certificate: expiredCert });
+  insertHost(sqlite, { id: HOST_B, name: 'db-backup', group: 'backup', certificate: validCert });
+  const today = new Date(now).toISOString().slice(0, 10);
+  const twoDaysAgo = new Date(now - 2 * 86_400_000).toISOString().slice(0, 10);
+  insertDaily(sqlite, HOST_A, today, { samples: 10, online: 9, offline: 1, events: 1, offlineMs: 300_000 });
+  insertDaily(sqlite, HOST_A, twoDaysAgo, { samples: 10, online: 10 });
+  insertDaily(sqlite, HOST_B, today, { samples: 5, online: 5 });
+  insertState(sqlite, HOST_A, 'online', now - 60_000);
+  insertState(sqlite, HOST_B, 'offline', now - 120_000);
+  insertEvent(sqlite, 'e-ongoing', HOST_A, now - 3_600_000, null, 4, '连接超时');
+  insertEvent(sqlite, 'e-ended', HOST_B, now - 2 * 86_400_000, now - 2 * 86_400_000 + 3_600_000, 2, '连接被拒绝');
+  insertOfflineStatus(sqlite, HOST_B, 'offline', now - 60_000);
+}
+
+test('运维状态汇总：账号内主机在线率、离线事件、证书临期与巡检任务状态', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true' });
+  seedOwnerAccount(sqlite);
+  insertHost(sqlite, { id: HOST_C, accountId: OTHER_ACCOUNT, name: 'other-host', certificate: expiringCert });
+  insertDaily(sqlite, HOST_C, new Date(now).toISOString().slice(0, 10), { samples: 100, online: 50, offline: 50 }, OTHER_ACCOUNT);
+  insertState(sqlite, HOST_C, 'offline', now - 60_000, OTHER_ACCOUNT);
+  insertEvent(sqlite, 'e-other', HOST_C, now - 3_600_000, null, 1, '连接超时', OTHER_ACCOUNT);
+  insertOfflineStatus(sqlite, HOST_C, 'offline', now - 60_000, OTHER_ACCOUNT);
+  for (const [task, status] of [['offline', 'ok'], ['cert', 'ok'], ['anomaly', 'ok'], ['cleanup', 'failed']] as const) {
+    insertCronState(sqlite, task, now - 3_600_000, status);
+  }
+
+  const status = await loadOpsStatus(env, ACCOUNT, null, now);
+  assert.equal(status.hostHealthEnabled, false);
+  assert.equal(status.cronEnabled, true);
+
+  assert.equal(status.hosts.length, 2);
+  const [hostA, hostB] = status.hosts;
+  assert.equal(hostA.id, HOST_A);
+  assert.equal(hostA.name, 'web-prod');
+  assert.equal(hostA.group, 'prod');
+  // 9/10 在线 + 10/10 在线 -> 19/20 = 95%
+  assert.equal(hostA.onlineRate, 95);
+  assert.equal(hostA.samples, 20);
+  assert.equal(hostA.offlineEvents, 1);
+  assert.equal(hostA.offlineDurationMs, 300_000);
+  assert.equal(hostA.status, 'online');
+  assert.equal(hostA.lastCheckedAt, now - 60_000);
+  assert.equal(hostB.onlineRate, 100);
+  assert.equal(hostB.samples, 5);
+  assert.equal(hostB.status, 'offline');
+
+  assert.equal(status.offlineEvents.length, 2);
+  const ongoing = status.offlineEvents.find((event: any) => event.id === 'e-ongoing');
+  assert.equal(ongoing.hostName, 'web-prod');
+  assert.equal(ongoing.ongoing, true);
+  assert.equal(ongoing.detail, '连接超时');
+  const ended = status.offlineEvents.find((event: any) => event.id === 'e-ended');
+  assert.equal(ended.hostName, 'db-backup');
+  assert.equal(ended.ongoing, false);
+  assert.equal(ended.durationMs, 3_600_000);
+
+  assert.deepEqual(status.certificates, {
+    checked: 2, expiring: 0, expired: 1, invalid: 0,
+    flagged: [{ id: HOST_A, name: 'web-prod', group: 'prod' }],
+  });
+
+  assert.deepEqual(status.cronTasks.map((task: any) => task.task), ['offline', 'cert', 'anomaly', 'cleanup']);
+  const offlineTask = status.cronTasks[0];
+  assert.equal(offlineTask.lastRunAt, now - 3_600_000);
+  assert.equal(offlineTask.lastStatus, 'ok');
+  assert.deepEqual(offlineTask.counts, { offline: 1, offlineCheckedAt: now - 60_000 });
+  const certTask = status.cronTasks[1];
+  assert.deepEqual(certTask.counts, { certChecked: 2, certExpiring: 0, certExpired: 1 });
+  const cleanupTask = status.cronTasks[3];
+  assert.equal(cleanupTask.lastStatus, 'failed');
+  assert.equal(cleanupTask.counts, undefined);
+  assert.equal(status.generatedAt, now);
+});
+
+test('账号隔离：另一账号只看到自己的主机、事件、证书与离线计数', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true' });
+  seedOwnerAccount(sqlite);
+  insertHost(sqlite, { id: HOST_C, accountId: OTHER_ACCOUNT, name: 'other-host', certificate: expiringCert });
+  insertDaily(sqlite, HOST_C, new Date(now).toISOString().slice(0, 10), { samples: 100, online: 50, offline: 50 }, OTHER_ACCOUNT);
+  insertState(sqlite, HOST_C, 'offline', now - 60_000, OTHER_ACCOUNT);
+  insertEvent(sqlite, 'e-other', HOST_C, now - 3_600_000, null, 1, '连接超时', OTHER_ACCOUNT);
+  insertOfflineStatus(sqlite, HOST_C, 'offline', now - 60_000, OTHER_ACCOUNT);
+
+  const status = await loadOpsStatus(env, OTHER_ACCOUNT, null, now);
+  assert.deepEqual(status.hosts.map((host: any) => host.id), [HOST_C]);
+  assert.equal(status.hosts[0].onlineRate, 50);
+  assert.equal(status.offlineEvents.length, 1);
+  assert.equal(status.offlineEvents[0].hostId, HOST_C);
+  assert.deepEqual(status.certificates, {
+    checked: 1, expiring: 1, expired: 0, invalid: 0,
+    flagged: [{ id: HOST_C, name: 'other-host', group: 'test' }],
+  });
+  assert.equal(status.cronTasks.find((task: any) => task.task === 'offline').counts.offline, 1);
+
+  const ownerView = await loadOpsStatus(env, ACCOUNT, null, now);
+  assert.equal(ownerView.hosts.some((host: any) => host.id === HOST_C), false);
+  assert.equal(ownerView.offlineEvents.some((event: any) => event.hostId === HOST_C), false);
+});
+
+test('开关缺省为关闭，空数据返回空汇总且不崩溃', async () => {
+  const { env } = fixture();
+  // 空数据的完整响应结构：deepEqual 证明除白名单字段外不返回任何其他内容。
+  assert.deepEqual(await loadOpsStatus(env, ACCOUNT, null, now), {
+    hostHealthEnabled: false,
+    cronEnabled: false,
+    hosts: [],
+    offlineEvents: [],
+    certificates: { checked: 0, expiring: 0, expired: 0, invalid: 0, flagged: [] },
+    cronTasks: [
+      { task: 'offline', lastRunAt: null, lastStatus: null, counts: { offline: 0 } },
+      { task: 'cert', lastRunAt: null, lastStatus: null, counts: { certChecked: 0, certExpiring: 0, certExpired: 0 } },
+      { task: 'anomaly', lastRunAt: null, lastStatus: null },
+      { task: 'cleanup', lastRunAt: null, lastStatus: null },
+    ],
+    generatedAt: now,
+  });
+});
+
+test('路由：仅 GET、CLI 令牌 read 动作、主机范围收窄且不泄漏敏感配置', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true', CRON_WEBHOOK_URL: 'https://hooks.example.com/secret-token' });
+  seedOwnerAccount(sqlite);
+
+  const ok = await opsStatusRoute(new Request(`https://ssh.example.com/api/ops/status`), env, ACCOUNT);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('Cache-Control'), 'no-store');
+  const body = await ok.json() as any;
+  assert.equal(body.hosts.length, 2);
+  // 白名单断言：响应只暴露汇总字段；CRON_WEBHOOK_URL 等配置不在其中。
+  assert.deepEqual(Object.keys(body).sort(),
+    ['certificates', 'cronEnabled', 'cronTasks', 'generatedAt', 'hostHealthEnabled', 'hosts', 'offlineEvents']);
+  assert.deepEqual(Object.keys(body.certificates).sort(), ['checked', 'expired', 'expiring', 'flagged', 'invalid']);
+
+  await assert.rejects(
+    opsStatusRoute(new Request('https://ssh.example.com/api/ops/status', { method: 'POST' }), env, ACCOUNT),
+    (error: any) => error.status === 405,
+  );
+  await assert.rejects(
+    opsStatusRoute(new Request('https://ssh.example.com/api/ops/status'), env, ACCOUNT, {
+      id: 'token-1', name: 'cli', actions: ['connect'], hostIds: null, expiresAt: now + 60_000, createdAt: now,
+    }),
+    (error: any) => error.status === 403,
+  );
+
+  const scoped = await opsStatusRoute(new Request('https://ssh.example.com/api/ops/status'), env, ACCOUNT, {
+    id: 'token-1', name: 'cli', actions: ['read'], hostIds: [HOST_A], expiresAt: now + 60_000, createdAt: now,
+  });
+  assert.equal(scoped.status, 200);
+  const scopedBody = await scoped.json() as any;
+  assert.deepEqual(scopedBody.hosts.map((host: any) => host.id), [HOST_A]);
+  assert.deepEqual(scopedBody.offlineEvents.map((event: any) => event.hostId), [HOST_A]);
+  assert.deepEqual(scopedBody.certificates.flagged.map((host: any) => host.id), [HOST_A]);
+});
+
+test('证书扫描覆盖主机与跳板机证书：临期/过期/无效计数', async () => {
+  const { sqlite, env } = fixture();
+  insertHost(sqlite, { id: HOST_A, name: 'expiring-host', certificate: expiringCert });
+  insertHost(sqlite, { id: HOST_B, name: 'jump-host', certificate: validCert, jump: { host: '10.0.0.5', port: 22, certificate: expiredCert } });
+  insertHost(sqlite, { id: HOST_C, name: 'invalid-host', certificate: 'not-an-ssh-certificate' });
+
+  const status = await loadOpsStatus(env, ACCOUNT, null, now);
+  assert.equal(status.certificates.checked, 3);
+  assert.equal(status.certificates.expiring, 1);
+  assert.equal(status.certificates.expired, 1);
+  assert.equal(status.certificates.invalid, 1);
+  const flaggedIds = status.certificates.flagged.map((host: any) => host.id).sort();
+  assert.deepEqual(flaggedIds, [HOST_A, HOST_B]);
+});
