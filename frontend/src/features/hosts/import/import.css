@@ -1,0 +1,14 @@
+/* 主机 CSV 批量导入向导：预览表、失败回执与步骤布局（复用 dashboard.css 的 host-dialog 基础样式）。 */
+.host-import-dialog { width: min(680px, calc(100vw - 32px)); }
+.host-import-step h3 { margin: 0 0 10px; font-size: 15px; }
+.host-import-summary { margin: 0 0 12px; color: var(--home-muted); font-size: 12px; }
+.host-import-table-wrap { max-height: 300px; overflow-y: auto; border: 1px solid var(--home-line); border-radius: 8px; margin-bottom: 14px; }
+.host-import-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.host-import-table th { position: sticky; top: 0; padding: 8px 10px; text-align: left; color: var(--home-muted); background: var(--home-surface); border-bottom: 1px solid var(--home-line); font-weight: 600; white-space: nowrap; }
+.host-import-table td { padding: 7px 10px; border-bottom: 1px solid var(--home-line); vertical-align: top; overflow-wrap: anywhere; }
+.host-import-table tr:last-child td { border-bottom: 0; }
+.host-import-status.ok { color: var(--home-success, #15803d); white-space: nowrap; }
+.host-import-status.problem { color: var(--home-danger); }
+.host-import-failures { margin: 0 0 12px; }
+.host-import-failure-list { margin: 0; padding: 0 0 0 18px; font-size: 12px; line-height: 1.9; color: var(--home-danger); }
+.host-import-disclosure { margin: 12px 0 0; }

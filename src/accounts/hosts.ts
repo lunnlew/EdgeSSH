@@ -9,8 +9,10 @@ import {
 } from './host-payload';
 import type { StoredHostMetadata } from './host-metadata';
 import {
-  ensureMetadataIndex, hostIndexEntry, removeHostIndexEntry, syncHostIndexEntry, type AccountMetadataIndex,
+  ensureMetadataIndex, hostIndexEntry, removeHostIndexEntry, syncHostIndexEntry, updateMetadataIndex,
+  type AccountMetadataIndex,
 } from './metadata-index';
+import { hostCsvIdentityKey, parseHostCsv, type HostCsvRow } from '../shared/host-csv';
 import { readKeychainKey } from './keychain';
 import { parseHostCaKey } from '../ssh/host-certificate';
 import { base64Bytes, toBufferSource } from '../ssh/utils';
@@ -165,6 +167,11 @@ export async function hostsRoute(
   request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext, ctx?: BackgroundTasks,
 ): Promise<Response> {
   const auditSource = requestAuditSource(env, cliToken);
+  if (pathname === '/api/hosts/import') {
+    if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
+    assertCliTokenAction(cliToken, 'manage');
+    return await importHosts(request, env, accountId, auditSource);
+  }
   const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status|host-key))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
@@ -322,4 +329,113 @@ export async function hostsRoute(
     await recordAudit(env, accountId, 'host.create', 'host', hostId, auditSource);
   }
   return json({ host: hostMetadata(hostId, payload, now) }, id ? 200 : 201);
+}
+
+/** 账户主机配额上限：与单主机新增路径的 SQL 检查保持一致。 */
+const HOST_QUOTA = 200;
+
+function importFailure(line: number, name: string, reason: string): { line: number; name: string; reason: string } {
+  return { line, name, reason };
+}
+
+/**
+ * CSV 行校验：复用 validate 的地址/端口/用户名/名称/分组/标签规则。
+ * CSV 不含凭据，空密码仅用于通过连接消息校验（password 认证必须携带该字段），落库前清除，
+ * 因此导入的主机 hasCredential 为 false，连接时由用户现场输入凭据。
+ */
+function validateImportRow(row: HostCsvRow): { payload: HostPayload } | { error: string } {
+  const rawPort = row.port.trim();
+  if (!/^\d+$/.test(rawPort)) return { error: '端口必须是 1–65535 的整数。' };
+  const port = Number(rawPort);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return { error: '端口必须是 1–65535 的整数。' };
+  if (port === 25) return { error: '不支持端口 25。' };
+  try {
+    const payload = validate({
+      name: row.name, group: row.group, host: row.host, port,
+      username: row.username, authMethod: 'password', password: '', tags: row.tags,
+    });
+    delete payload.password;
+    return { payload };
+  } catch (error) {
+    return { error: error instanceof APIError ? error.message : '主机信息格式无效。' };
+  }
+}
+
+/**
+ * POST /api/hosts/import：CSV 批量导入主机元数据（不含凭据）。
+ * 服务端权威解析与逐条校验：成功行逐条落库（复用 encryptHost 加密元数据载荷），
+ * 失败行单独回执并说明原因；表头出现凭据列时整体拒绝，绝不写入任何凭据。
+ * 审计只记录导入动作、计数与来源，不包含主机明细。
+ */
+export async function importHosts(request: Request, env: Env, accountId: string, auditSource: string | null): Promise<Response> {
+  // 客户端上限 200 KiB CSV；JSON 转义后请求体可达约两倍，服务端按 512 KiB 接收。
+  const body = await readJSON(request, 512 * 1024);
+  const csv = typeof body.csv === 'string' ? body.csv : null;
+  if (csv === null || !csv.trim()) throw new APIError('请提供 CSV 内容。');
+  const parsed = parseHostCsv(csv);
+  if (parsed.headerErrors.length > 0) throw new APIError(`CSV 格式无效：${parsed.headerErrors.join('')}`);
+
+  const countRow = await env.DB.prepare('SELECT COUNT(*) AS total FROM hosts WHERE account_id = ?')
+    .bind(accountId).first<{ total: number }>();
+  const baseCount = Number(countRow?.total ?? 0);
+
+  const existing = await listHostMetadata(env, accountId, null);
+  const existingKeys = new Set(existing.map((host) => hostCsvIdentityKey(host.host, String(host.port), host.username)));
+
+  const failed: Array<{ line: number; name: string; reason: string }> = [];
+  const imported: Array<{ hostId: string; payload: HostPayload; updatedAt: number; encrypted: string }> = [];
+  const seen = new Set<string>();
+  for (const row of parsed.rows) {
+    const key = hostCsvIdentityKey(row.host, row.port, row.username);
+    if (seen.has(key)) {
+      failed.push(importFailure(row.line, row.name || row.host, '与文件内前面的行重复（同一地址、端口与用户名）。'));
+      continue;
+    }
+    seen.add(key);
+    if (existingKeys.has(key)) {
+      failed.push(importFailure(row.line, row.name || row.host, '该主机已存在（同一地址、端口与用户名）。'));
+      continue;
+    }
+    if (baseCount + imported.length >= HOST_QUOTA) {
+      failed.push(importFailure(row.line, row.name || row.host, `主机数量已达上限（${HOST_QUOTA} 台），请先清理或删除主机。`));
+      continue;
+    }
+    const result = validateImportRow(row);
+    if ('error' in result) {
+      failed.push(importFailure(row.line, row.name || row.host, result.error));
+      continue;
+    }
+    const hostId = crypto.randomUUID();
+    const updatedAt = Date.now();
+    const encrypted = await encryptHost(result.payload, env, accountId, hostId);
+    imported.push({ hostId, payload: result.payload, updatedAt, encrypted });
+  }
+
+  if (imported.length > 0) {
+    // 单条 SQL 内再次检查配额，避免并发新增绕过限制；D1 支持 batch 时一次聚合写入。
+    const statements = imported.map((item) => env.DB.prepare(
+      `INSERT INTO hosts(id, account_id, encrypted_payload, updated_at)
+       SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM hosts WHERE account_id = ?) < 200`,
+    ).bind(item.hostId, accountId, item.encrypted, item.updatedAt, accountId));
+    if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
+    else for (const statement of statements) await statement.run();
+    // 索引是派生数据：一次写回全部新条目；失败时读取路径按行 updated_at 回退解密自愈。
+    try {
+      await updateMetadataIndex(env, accountId, (index) => {
+        for (const item of imported) index.hosts[item.hostId] = hostIndexEntry(item.payload, item.updatedAt);
+      });
+    } catch {
+      // 忽略：列表读取会自愈。
+    }
+  }
+
+  await recordAudit(env, accountId, 'host.import', 'host', String(imported.length), auditSource);
+  return json({
+    imported: imported.length,
+    total: parsed.rows.length + parsed.rowErrors.length,
+    failed: [
+      ...parsed.rowErrors.map((error) => importFailure(error.line, '', error.reason)),
+      ...failed,
+    ],
+  });
 }

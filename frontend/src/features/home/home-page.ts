@@ -6,6 +6,7 @@ import type { HostGlobe } from './globe';
 import type { Keychain } from '../keychain/page';
 import { LazyHostEditor, type HostEditorHandle } from '../hosts/editor-loader';
 import type { BackupDialog } from '../hosts/backup/dialog';
+import type { HostImportWizard } from '../hosts/import/wizard';
 import type { KnownHostsDialog } from '../hosts/known-hosts-dialog';
 import { HostAlertsController } from '../hosts/alerts';
 import { HostListView } from '../hosts/list';
@@ -38,6 +39,8 @@ export class HomePage {
   private readonly editor: HostEditorHandle;
   private backup: BackupDialog | null = null;
   private backupLoading: Promise<BackupDialog> | null = null;
+  private importWizard: HostImportWizard | null = null;
+  private importWizardLoading: Promise<HostImportWizard> | null = null;
   private knownHosts: KnownHostsDialog | null = null;
   private knownHostsLoading: Promise<KnownHostsDialog> | null = null;
   private securityDialog: SecurityDialog | null = null;
@@ -104,6 +107,7 @@ export class HomePage {
 
     this.get('#open-security').addEventListener('click', () => { void this.openSecurityDialog(); });
     this.get('#open-backup').addEventListener('click', () => { void this.openBackup(); });
+    this.get('#open-import-hosts').addEventListener('click', () => { void this.openImportWizard(); });
     this.get('#open-known-hosts').addEventListener('click', () => { void this.openKnownHosts(); });
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
@@ -249,6 +253,7 @@ export class HomePage {
 
   prepareWorkspace(): void {
     if (this.backup?.isOpen && !this.backup.isBusy) this.backup.close();
+    if (this.importWizard?.isOpen && !this.importWizard.isBusy) this.importWizard.close();
     if (this.knownHosts?.isOpen && !this.knownHosts.isBusy) this.knownHosts.close();
     if (this.securityDialog?.open) this.securityDialog.close();
     this.commandMenu.close();
@@ -277,6 +282,7 @@ export class HomePage {
     this.alerts.reset();
     if (this.securityDialog?.open) this.securityDialog.close();
     if (this.knownHosts?.isOpen && !this.knownHosts.isBusy) this.knownHosts.close();
+    if (this.importWizard?.isOpen && !this.importWizard.isBusy) this.importWizard.close();
     this.authenticated = false;
     this.authProvider = 'github';
     this.get('#account-label').textContent = '未登录';
@@ -284,7 +290,7 @@ export class HomePage {
     action.href = '/auth/login'; action.textContent = '登录'; action.title = '管理员登录';
     this.setHosts([]);
     this.get('#host-list').textContent = '请点击右上角「登录」验证管理员身份。';
-    this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-ops').forEach((button) => { button.disabled = true; });
+    this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-ops, #open-import-hosts').forEach((button) => { button.disabled = true; });
   }
 
   private updateHostStatusElement(hostId: string): void {
@@ -329,6 +335,41 @@ export class HomePage {
     const backup = new BackupDialog(this.root, { refresh: () => this.refresh() });
     this.backup = backup;
     return backup;
+  }
+
+  private async openImportWizard(): Promise<void> {
+    if (!this.authenticated || this.importWizard?.isBusy || this.importWizard?.isOpen || this.securityDialog?.open
+      || this.backup?.isOpen || this.knownHosts?.isOpen) return;
+    this.commandMenu.close();
+    let wizard = this.importWizard;
+    if (!wizard) {
+      if (this.importWizardLoading) return;
+      this.importWizardLoading = this.loadImportWizard();
+      try {
+        wizard = await this.importWizardLoading;
+      } catch {
+        this.notice('导入向导加载失败，请刷新页面重试。');
+        return;
+      } finally {
+        this.importWizardLoading = null;
+      }
+    }
+    if (!this.authenticated || wizard.isOpen || wizard.isBusy || this.securityDialog?.open || this.backup?.isOpen || this.knownHosts?.isOpen) return;
+    wizard.open();
+  }
+
+  private async loadImportWizard(): Promise<HostImportWizard> {
+    const [{ HostImportWizard }, { hostImportDialogTemplate }] = await Promise.all([
+      import('../hosts/import/wizard'),
+      import('../hosts/import/view'),
+    ]);
+    if (!this.root.querySelector('#host-import-dialog')) this.root.insertAdjacentHTML('beforeend', hostImportDialogTemplate());
+    const wizard = new HostImportWizard(this.root, {
+      hosts: () => this.hosts,
+      refresh: () => this.refresh(),
+    });
+    this.importWizard = wizard;
+    return wizard;
   }
 
   private async openKnownHosts(): Promise<void> {

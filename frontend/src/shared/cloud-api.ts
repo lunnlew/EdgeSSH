@@ -184,6 +184,11 @@ export const updateHostTrust = async (id: string, input: HostTrustInput): Promis
   (await api<{ host: CloudHost }>(`/api/hosts/${encodeURIComponent(id)}/host-key`, 'POST', input)).host;
 export const removeHost = (id: string): Promise<{ ok: boolean }> => api(`/api/hosts/${id}`, 'DELETE');
 
+/** CSV 批量导入主机元数据（不含凭据）：成功计数 + 失败行回执（行号、名称、原因）。 */
+export interface HostImportFailedRow { line: number; name: string; reason: string }
+export interface HostImportResult { imported: number; total: number; failed: HostImportFailedRow[] }
+export const importHosts = (csv: string): Promise<HostImportResult> => api('/api/hosts/import', 'POST', { csv });
+
 export interface KeychainKey { id: string; name: string; publicKey: string; fingerprint: string; certificate?: string; updatedAt: number }
 export interface KeychainInput { name: string; privateKey?: string; publicKey?: string; generate?: boolean; passphrase?: string; certificate?: string }
 export const listKeychain = async (): Promise<KeychainKey[]> => (await api<{ keys: KeychainKey[] }>('/api/keychain')).keys;

@@ -13,11 +13,13 @@ const BUDGETS = {
   totalJs: 1980,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
-  totalCss: 157,
+  // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
+  totalCss: 158,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
   entryJs: 53,
-  entryCss: 64,
-  precacheTotal: 234,
+  entryCss: 65,
+  // C9 入口 CSS +0.7 KiB 连带 precache 同步上调 4 KiB。
+  precacheTotal: 239,
   // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
   defaultJsChunk: 104,
   defaultCssChunk: 40,
