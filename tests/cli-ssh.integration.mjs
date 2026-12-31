@@ -39,6 +39,7 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
     assert.equal(request.headers.origin, origin);
     assert.equal(request.headers.cookie, 'CF_Authorization=test.token.value');
     const value = request.url === '/api/hosts' ? { hosts: [host] }
+      : request.url === '/api/connect' ? { sessionId: 'test', ticket: 'test', host }
       : request.url === `/api/hosts/${id}/credentials` ? { privateKey }
       : request.url === '/api/session' ? { sessionId: 'test', ticket: 'test' }
       : { account: { id: 'test', username: 'test@example.com' }, provider: 'cloudflare' };
@@ -58,7 +59,13 @@ test('CLI against real SSH: command results, SFTP, trust, limits and cleanup', {
     ws.on('message', async (value, binary) => {
       try {
         if (session) return await session.handleClientMessage(binary ? Uint8Array.from(value).buffer : value.toString());
-        const config = parseConnectMessage(JSON.parse(value.toString()));
+        const frame = JSON.parse(value.toString());
+        const { type: _type, hostId: _hostId, ...options } = frame;
+        const config = parseConnectMessage({
+          type: 'connect', host: host.host, port: host.port, username: host.username,
+          ...(options.authMethod === 'agent' ? {} : { authMethod: host.authMethod, privateKey }),
+          ...options,
+        });
         const connection = createConnection(sshPort, '127.0.0.1'); tcp.add(connection); connection.on('close', () => tcp.delete(connection));
         await once(connection, 'connect');
         session = new SSHSession(ws, { readable: Readable.toWeb(connection), writable: Writable.toWeb(connection), close() { connection.destroy(); } }, config);
