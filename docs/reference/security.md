@@ -134,6 +134,9 @@ PWA 离线外壳的信任边界与在线页面不同：Service Worker（`fronten
 
 受保护入口（会话票据 `/api/session`、CLI 授权兑换、WebSocket 升级、安全验证等）在鉴权/解密/Durable Object 调用之前按 IP 与账号双维度固定窗口限流；只有 `CF-Connecting-IP` 被视为可信来源 IP（Worker 不会回退信任 `X-Forwarded-For` 或其它请求头）。判定超限返回 `429 + Retry-After`，不执行后续昂贵操作。
 
+- **Remote MCP（`/mcp`）**：IP 维度（`mcp`，120 次/分钟）在令牌校验与 JSON-RPC 处理之前检查，保护 D1 令牌校验与 DO 调用；鉴权后的账号维度（`mcp-token`，60 次/分钟）按单管理员工作区账号计数，不存明文令牌，在请求体读取与工具派发之前检查。超限按 HTTP/MCP 约定返回 `429 + Retry-After`（JSON-RPC error，`-32000`）。`runbook` 工具仍额外复用 `batch-exec` 规则（20 次/分钟，IP + 账号）。
+- **主机凭据读取**（`POST /api/hosts/:id/credentials`、`/jump-credentials`）：账号 + IP 双维度（`host-credential-read`，600 次/分钟），在解密、step-up 与审计之前检查；额度放行全量备份导出（最多 200 台主机 × 2 次读取/跳板逐跳），避免误伤正常使用。
+- **主机写操作**（`POST/PUT/PATCH/DELETE /api/hosts*`，含创建、更新、删除、批量与导入）：账号 + IP 双维度（`host-write`，600 次/分钟），在 D1 写/加密之前检查；额度放行备份恢复的顺序逐台创建（最多 200 台），避免误伤正常使用。
 - **混合计数（内存 + D1）**：每个 isolate 在内存中为每个 key/窗口维护一个桶 `{ shared, local }`——`shared` 是最近一次观察到的 D1 共享计数（窗口内只作单调下界），`local` 是本 isolate 已放行但尚未聚合写入 D1 的精确增量。判定使用 `shared + local`，因此单 isolate 内计数精确、阈值行为与旧实现一致。
 - **写放大收敛**：旧实现每个受保护请求执行一次原子 UPSERT（写放大 1/请求，Free 计划 D1 写配额约 10 万/日很快被单账号高频使用耗尽）。现在每个 key/窗口首次访问做一次 `SELECT`（廉价读配额，Free 约 500 万/日），之后每累计 `F = 8` 次请求才做一次增量 UPSERT（`count = count + delta`，窗口变化时重置为 delta）。实际写放大 ≈ 1/F，100 次请求约 12 次 D1 写而非 100 次。
 - **最坏超额上界**：跨 isolate 共享同一 D1 时，各 isolate 尚未 flush 的增量最多 `F - 1`，因此最坏超额 ≤ (并发 isolate 数) × (F - 1)。即限流仍是"宽松上界"而非全局精确计数；如需更紧，可下调 `RATE_LIMIT_FLUSH_EVERY`（测试可注入，1 时退化为每请求写）。

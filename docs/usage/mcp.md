@@ -97,7 +97,7 @@ CLI 令牌操作与 MCP 工具的对应关系：
 | `backups` | 无参数 | 文本 JSON：备份 `enabled`/`configured`、间隔、保留份数与最近 20 条备份元数据（含失败记录）。不提供触发或下载；大响应与 step-up/manage 边界保留在 REST 和网页 |
 | `session` | 可选 `limit`（1–50，默认 20） | 文本 JSON：当前令牌元数据、最近审计与 `session.create` 记录；仅 `manage` 令牌可用 |
 
-执行失败（SSH/SFTP 错误、主机密钥不受信任、超时、超限等）以 MCP 工具结果 `isError: true` 返回（HTTP 200）；参数校验错误返回 JSON-RPC `-32602`；认证失败返回 HTTP 401，越权返回 HTTP 403，主机不存在返回 HTTP 404，限流返回 HTTP 429（附 `Retry-After`）。
+执行失败（SSH/SFTP 错误、主机密钥不受信任、超时、超限等）以 MCP 工具结果 `isError: true` 返回（HTTP 200）；参数校验错误返回 JSON-RPC `-32602`；认证失败返回 HTTP 401，越权返回 HTTP 403，主机不存在返回 HTTP 404，限流返回 HTTP 429（附 `Retry-After`，JSON-RPC error）。端点按来源 IP 限流 120 次/分钟（令牌校验前），鉴权后按账号限流 60 次/分钟，超限均返回 429 + `Retry-After`。
 
 ## runbook 批量执行与危险命令确认
 
@@ -207,7 +207,7 @@ curl -sS "$SITE/mcp" \
 - `forward` 工具只保存转发规则，不建立活隧道。
 - 令牌校验复用现有 `workspace_state` 与 `cli_tokens`（2 次 D1 读，`last_used_at` 沿用 60 秒节流写）；`hosts` 只解密账户级加密元数据索引，MCP 只读模式不会回填缺失索引；`exec`/SFTP 每次按需读取目标主机密文 1 次，会话内不逐帧查 D1；`history`/`scheduled`/`ops`/`backups` 均为既有 SELECT 族查询；不新增后台任务、cron、存储表或持久化 MCP 会话。
 - `scheduled_run` 复用定时任务 REST 路由，经 `ScheduledJobsDO /run` 同步执行并返回摘要，不在 MCP 层新增执行内核；需要下载备份或触发备份时请使用 REST/网页。
-- 请求体上限 8 MiB；所有形状合法的工具调用都会写入 `mcp.tool.call` 审计，来源为 `cli:<令牌名称>`，仅记录工具名，不记录命令、stdin、路径、文件内容、凭据或请求体；参数结构错误在写审计前拒绝。`runbook` 在调用前复用 batch-exec 限流规则（20 次/分钟，ip + account 维度）。
+- 请求体上限 8 MiB；所有形状合法的工具调用都会写入 `mcp.tool.call` 审计，来源为 `cli:<令牌名称>`，仅记录工具名，不记录命令、stdin、路径、文件内容、凭据或请求体；参数结构错误在写审计前拒绝。端点在令牌校验前按 IP 限流（`mcp`，120 次/分钟）、鉴权后按账号限流（`mcp-token`，60 次/分钟，不存明文令牌）；`runbook` 在调用前额外复用 batch-exec 限流规则（20 次/分钟，ip + account 维度）。
 
 ## 安全建议
 

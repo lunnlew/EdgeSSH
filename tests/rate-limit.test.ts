@@ -10,6 +10,7 @@ const bundle = await build({
   stdin: {
     contents: `export * from './src/rate-limit.ts';
       export { createCliToken } from './src/accounts/cli-tokens.ts';
+      export { encryptHost } from './src/accounts/crypto.ts';
       export { default as worker } from './src/worker.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
@@ -29,7 +30,7 @@ const {
   RATE_LIMIT_RULES, nextFixedWindow, windowStartFor, retryAfterSeconds, rateLimitKey, rateLimitDecision,
   consumeRateLimit, enforceRateLimits, guardRateLimit, authRateLimitRule, protectedRateLimit,
   createRateLimitState, resetRateLimitForTests, setFlushEveryForTests, RATE_LIMIT_FLUSH_EVERY,
-  createCliToken, worker,
+  createCliToken, encryptHost, worker,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -37,6 +38,7 @@ const encryptionKey = Buffer.alloc(32, 11).toString('base64');
 const base = 1_800_000_000_000;
 
 function fixture() {
+  resetRateLimitForTests();
   const sqlite = new DatabaseSync(':memory:');
   for (const name of ['0001_accounts.sql', '0002_workspace_state.sql', '0005_keychain.sql',
     '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql', '0011_rate_limits.sql',
@@ -91,7 +93,15 @@ function fixture() {
     accountId, username: 'administrator', authRevision: 1, name: 'rate-limit-test',
     actions, hostIds: null, expiresInDays: 30,
   });
-  return { sqlite, env, prepare, workerCall, createToken };
+  const insertHost = async (id: string, accountId = 'owner') => {
+    sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
+      .run(id, accountId, await encryptHost({
+        name: '限流测试主机', group: '', host: '10.0.0.5', port: 22, username: 'ops',
+        authMethod: 'password', password: '{{SECRET_test}}', initialCommand: '', termType: 'xterm-256color',
+        encoding: 'utf-8', fingerprint: '', location: null, locationCheckedAt: 0, sessionPlacement: 'auto',
+      }, encryptionKey, accountId, id), Date.now());
+  };
+  return { sqlite, env, prepare, workerCall, createToken, insertHost };
 }
 
 test('固定窗口计数按时间窗累加并在新窗口重置', () => {
@@ -141,6 +151,31 @@ test('限流 key 包含规则与维度，入口策略映射到对应规则', () 
   assert.deepEqual(protectedRateLimit('DELETE', '/api/security/push/subscriptions/abc'),
     { rule: RATE_LIMIT_RULES.pushSubscribe, dimensions: ['account'] });
   assert.equal(protectedRateLimit('GET', '/api/security/push'), null);
+  // 主机凭据读取（含跳板机逐跳）：账号 + IP 双维度。
+  for (const action of ['credentials', 'jump-credentials']) {
+    assert.deepEqual(protectedRateLimit('POST', `/api/hosts/11111111-1111-4111-8111-111111111111/${action}`),
+      { rule: RATE_LIMIT_RULES.hostCredentialRead, dimensions: ['ip', 'account'] }, action);
+  }
+  assert.equal(protectedRateLimit('GET', '/api/hosts/11111111-1111-4111-8111-111111111111/credentials'), null);
+  // 非 UUID 的凭据路径不匹配凭据读取规则（路由本身 404），落入主机写规则（POST /api/hosts*），无害。
+  assert.deepEqual(protectedRateLimit('POST', '/api/hosts/not-a-uuid/credentials'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度。
+  assert.deepEqual(protectedRateLimit('POST', '/api/hosts'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  assert.deepEqual(protectedRateLimit('PUT', '/api/hosts/11111111-1111-4111-8111-111111111111'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  assert.deepEqual(protectedRateLimit('DELETE', '/api/hosts/11111111-1111-4111-8111-111111111111'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  assert.deepEqual(protectedRateLimit('PATCH', '/api/hosts/bulk'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  assert.deepEqual(protectedRateLimit('DELETE', '/api/hosts/bulk'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  assert.deepEqual(protectedRateLimit('POST', '/api/hosts/import'),
+    { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  assert.equal(protectedRateLimit('GET', '/api/hosts'), null);
+  assert.equal(protectedRateLimit('GET', '/api/hosts/export'), null);
+  assert.equal(protectedRateLimit('GET', '/api/hosts/11111111-1111-4111-8111-111111111111'), null);
 });
 
 test('D1 固定窗口累计、跨窗口重置、按维度隔离并清理过期行', async (context) => {
@@ -412,4 +447,66 @@ test('路由入口在限流存储不可用时 fail-open 并记录错误', async 
   assert.equal(response.status, 302);
   assert.match(response.headers.get('Location')!, /^https:\/\/github\.com\/login\/oauth\/authorize/);
   assert.ok(errors.some((args) => String(args[0]).includes('rate-limit')));
+});
+
+test('新增限流规则 key 前缀按规则名与维度隔离', () => {
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.mcp, 'ip', '203.0.113.60'), 'mcp:ip:203.0.113.60');
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.mcpToken, 'account', 'owner'), 'mcp-token:account:owner');
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.hostCredentialRead, 'account', 'owner'), 'host-credential-read:account:owner');
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.hostWrite, 'ip', '203.0.113.60'), 'host-write:ip:203.0.113.60');
+  assert.notEqual(rateLimitKey(RATE_LIMIT_RULES.hostWrite, 'account', 'owner'), rateLimitKey(RATE_LIMIT_RULES.hostWrite, 'ip', 'owner'));
+});
+
+test('主机凭据读取入口按账号维度限流，超限 429 + Retry-After，窗口重置后放行', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const hostId = 'aaaaaaaa-1111-4111-8111-111111111111';
+  await f.insertHost(hostId);
+  const token = (await f.createToken('owner', ['read', 'connect', 'credentials'])).token;
+  const ipA = '203.0.113.60';
+  const headers = { 'CF-Connecting-IP': ipA };
+  // 预填账号额度到上限：模拟同一账号在窗口内已用满凭据读取配额。
+  for (let i = 0; i < RATE_LIMIT_RULES.hostCredentialRead.limit; i++) {
+    await consumeRateLimit(f.env, RATE_LIMIT_RULES.hostCredentialRead, 'account', 'owner', base);
+  }
+  const limited = await f.workerCall('POST', `/api/hosts/${hostId}/credentials`, { token, body: {}, headers });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) >= 1);
+  assert.deepEqual(await limited.json(), { error: '请求过于频繁，请稍后再试。', code: 'rate_limited' });
+  // 账号维度耗尽：换一个 IP 仍被拦截（IP 维度未耗尽，但账号额度已满）。
+  const otherIp = await f.workerCall('POST', `/api/hosts/${hostId}/credentials`, {
+    token, body: {}, headers: { 'CF-Connecting-IP': '203.0.113.61' },
+  });
+  assert.equal(otherIp.status, 429);
+  // 未认证请求不消耗账号额度：新 IP 的未认证请求返回 401。
+  assert.equal((await f.workerCall('POST', `/api/hosts/${hostId}/credentials`, { body: {}, headers: { 'CF-Connecting-IP': '203.0.113.62' } })).status, 401);
+  // 窗口重置后放行：同账号、新窗口重新计数，进入路由处理（无 MFA 时返回凭据 200）。
+  context.mock.timers.setTime(base + RATE_LIMIT_RULES.hostCredentialRead.windowMs);
+  const reset = await f.workerCall('POST', `/api/hosts/${hostId}/credentials`, { token, body: {}, headers });
+  assert.equal(reset.status, 200);
+  const payload = await reset.json();
+  assert.equal(payload.password, '{{SECRET_test}}');
+});
+
+test('主机写操作入口按账号维度限流，超限 429 + Retry-After，不同入口共享额度', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = (await f.createToken('owner', ['read', 'connect', 'manage'])).token;
+  const ip = '203.0.113.63';
+  for (let i = 0; i < RATE_LIMIT_RULES.hostWrite.limit; i++) {
+    await consumeRateLimit(f.env, RATE_LIMIT_RULES.hostWrite, 'account', 'owner', base);
+  }
+  const limited = await f.workerCall('POST', '/api/hosts', { token, body: {}, headers: { 'CF-Connecting-IP': ip } });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) >= 1);
+  // 同一账号下其它主机写入口共享同一额度：DELETE 单主机也被拦截。
+  const del = await f.workerCall('DELETE', '/api/hosts/aaaaaaaa-1111-4111-8111-111111111111', {
+    token, headers: { 'CF-Connecting-IP': '203.0.113.64' },
+  });
+  assert.equal(del.status, 429);
+  // 窗口重置后放行：进入路由处理（空 body 新建主机 → 400 校验失败，而非 429）。
+  context.mock.timers.setTime(base + RATE_LIMIT_RULES.hostWrite.windowMs);
+  const reset = await f.workerCall('POST', '/api/hosts', { token, body: {}, headers: { 'CF-Connecting-IP': ip } });
+  assert.equal(reset.status, 400);
+  assert.equal(reset.headers.get('Retry-After'), null);
 });

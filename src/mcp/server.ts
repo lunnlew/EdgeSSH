@@ -21,7 +21,7 @@ import { opsStatusRoute } from '../ops/ops-status';
 import { backupsRoute } from '../backups/route';
 import { hostHealthRoute } from '../health/host-health-route';
 import { clientAddress } from '../backend/session-ticket';
-import { guardRateLimit, RATE_LIMIT_RULES } from '../rate-limit';
+import { enforceRateLimits, guardRateLimit, RATE_LIMIT_RULES } from '../rate-limit';
 import { hostProbeTarget, probeHostTarget } from '../backend/host-status';
 import { secureResponse } from '../http-security';
 import type { SessionPlacementRegion, HostHealthRange } from '../shared/host-contracts';
@@ -133,6 +133,11 @@ function mapApiError(id: JsonRpcId | null, error: APIError): Response {
   }
   if (error.status === 503) return rpcHttp(503, rpcError(id, MCP_JSONRPC_ERRORS.internalError, error.message));
   return rpcHttp(200, rpcError(id, -32000, error.message));
+}
+
+/** MCP 端点级限流 429：按 HTTP/MCP 约定返回 JSON-RPC error + Retry-After。 */
+function rateLimitResponse(retryAfter: number): Response {
+  return rpcHttp(429, rpcError(null, -32000, '请求过于频繁，请稍后再试。'), { 'Retry-After': String(retryAfter) });
 }
 
 function mediaType(request: Request): string {
@@ -1024,6 +1029,11 @@ export async function mcpRoute(request: Request, env: Env): Promise<Response> {
       null, MCP_JSONRPC_ERRORS.invalidRequest, 'Content-Type 必须为 application/json 或 application/jsonrpc。',
     ));
   }
+  // IP 维度限流：在令牌校验与 JSON-RPC 处理之前，保护 D1 令牌校验与后续 DO 调用。
+  const ipOutcome = await enforceRateLimits(env, [
+    { rule: RATE_LIMIT_RULES.mcp, dimension: 'ip', value: clientAddress(request) },
+  ]);
+  if (!ipOutcome.allowed) return rateLimitResponse(ipOutcome.retryAfter);
   const rawToken = extractBearer(request);
   if (!rawToken) return authFailure('缺少 Authorization: Bearer CLI 令牌。');
   let provider: 'cloudflare' | 'github';
@@ -1048,6 +1058,13 @@ export async function mcpRoute(request: Request, env: Env): Promise<Response> {
     return rpcHttp(500, rpcError(null, MCP_JSONRPC_ERRORS.internalError, 'CLI 令牌校验失败。'));
   }
   if (!verified) return authFailure('CLI 令牌无效、已过期或已撤销。');
+
+  // 鉴权后的令牌/账号维度限流：不存明文令牌，按账号（单管理员工作区）维度计数，
+  // 在 JSON-RPC 处理（含请求体读取）之前检查，超限返回 429 + Retry-After。
+  const accountOutcome = await enforceRateLimits(env, [
+    { rule: RATE_LIMIT_RULES.mcpToken, dimension: 'account', value: workspace.accountId },
+  ]);
+  if (!accountOutcome.allowed) return rateLimitResponse(accountOutcome.retryAfter);
 
   let body: unknown;
   try {
