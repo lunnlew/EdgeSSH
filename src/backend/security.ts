@@ -147,17 +147,107 @@ async function resolveDnsType(host: string, type: 'A' | 'AAAA'): Promise<string[
   return addresses;
 }
 
-export async function resolvePublicAddresses(host: string, mode: 'strict' | 'best-effort' = 'strict'): Promise<string[]> {
+/** 解析结果缓存 TTL：短窗口限制 DNS rebinding 的有效期。 */
+export const DNS_CACHE_TTL_MS = 60_000;
+/** 每 isolate（DO 内存）最多缓存的 hostname 数量。 */
+export const DNS_CACHE_MAX_ENTRIES = 128;
+/** 与 assertPublicTarget 的地址数量上限保持一致。 */
+export const MAX_TARGET_ADDRESSES = 16;
+
+export interface AddressResolutionCacheOptions {
+  ttlMs?: number;
+  maxEntries?: number;
+  now?: () => number;
+}
+
+/**
+ * 有界 TTL + LRU 的解析结果缓存（仅存当前 isolate/DO 内存，不写 D1/KV）。
+ * 只缓存已通过公网校验、去重后的地址集合；解析失败、含私网地址或超过上限的
+ * 结果不入缓存。
+ */
+export class AddressResolutionCache {
+  private readonly entries = new Map<string, { addresses: readonly string[]; expiresAt: number }>();
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(options: AddressResolutionCacheOptions = {}) {
+    this.ttlMs = Math.max(1, options.ttlMs ?? DNS_CACHE_TTL_MS);
+    this.maxEntries = Math.max(1, options.maxEntries ?? DNS_CACHE_MAX_ENTRIES);
+    this.now = options.now ?? Date.now;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: string): string[] | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    // 命中后移到队尾，保持 LRU 淘汰顺序。
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return [...entry.addresses];
+  }
+
+  set(key: string, addresses: readonly string[]): void {
+    if (addresses.length === 0) return;
+    this.entries.delete(key);
+    this.entries.set(key, { addresses: [...addresses], expiresAt: this.now() + this.ttlMs });
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+/** 进程/isolate 级共享缓存（DO 内模块状态，不跨 isolate 持久化）。 */
+export const publicAddressCache = new AddressResolutionCache();
+
+export function resetPublicAddressCache(): void {
+  publicAddressCache.clear();
+}
+
+function resolutionCacheKey(host: string, mode: 'strict' | 'best-effort'): string {
+  return `${mode}:${host.toLowerCase()}`;
+}
+
+export async function resolvePublicAddresses(
+  host: string,
+  mode: 'strict' | 'best-effort' = 'strict',
+  cache: AddressResolutionCache | null = publicAddressCache,
+): Promise<string[]> {
   if (host.includes(':') || isIPv4(host)) return [host];
+  const key = resolutionCacheKey(host, mode);
+  const cached = cache?.get(key);
+  if (cached) return cached;
   const types = ['A', 'AAAA'] as const;
   const results = await Promise.allSettled(types.map((type) => resolveDnsType(host, type)));
   const addresses: string[] = [];
+  let failed = false;
   for (const result of results) {
     if (result.status === 'rejected') {
       if (mode === 'strict') throw result.reason;
+      failed = true;
       continue;
     }
     addresses.push(...result.value);
+  }
+  if (cache && !failed && addresses.length > 0) {
+    const unique = [...new Set(addresses.map((address) => address.toLowerCase()))];
+    // 仅缓存已通过公网校验的地址集合；任何私网/保留地址都不进入缓存。
+    if (unique.length <= MAX_TARGET_ADDRESSES && unique.every((address) => !isPrivateAddress(address))) {
+      cache.set(key, unique);
+    }
   }
   return addresses;
 }
@@ -179,12 +269,15 @@ export function isInternalTarget(host: string): boolean {
     || value.endsWith('.internal') || value.endsWith('.local');
 }
 
-export async function assertPublicTarget(host: string): Promise<string[]> {
+export async function assertPublicTarget(
+  host: string,
+  cache: AddressResolutionCache | null = publicAddressCache,
+): Promise<string[]> {
   if (isPrivateAddress(host)) throw new Error('Private and reserved SSH targets are disabled');
-  const addresses = await resolvePublicAddresses(host);
+  const addresses = await resolvePublicAddresses(host, 'strict', cache);
   if (addresses.length === 0) throw new Error('SSH target did not resolve to an address');
   for (const address of addresses) if (isPrivateAddress(address)) throw new Error('Target DNS resolves to a private or reserved address');
   const unique = [...new Set(addresses.map((address) => address.toLowerCase()))];
-  if (unique.length > 16) throw new Error('SSH target resolves to too many addresses');
+  if (unique.length > MAX_TARGET_ADDRESSES) throw new Error('SSH target resolves to too many addresses');
   return unique;
 }

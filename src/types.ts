@@ -163,6 +163,8 @@ export interface Env {
   SCHEDULED_JOBS?: DurableObjectNamespace;
   ASSETS?: Fetcher;
   CONNECT_TIMEOUT_MS?: string;
+  /** Happy Eyeballs 错峰竞速延迟（毫秒，默认 250，范围 0–2000）。 */
+  CONNECT_STAGGER_MS?: string;
   AUDIT_LIMIT?: string;
   /** session.create 审计开关/采样：on（默认，逐条记录）、off（不记录）、或 N（每 N 条记录 1 条）。 */
   AUDIT_SESSION_CREATE?: string;

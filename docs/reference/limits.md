@@ -129,6 +129,12 @@
 - **失败重试与隔离**：执行失败按 120 秒间隔最多重试 2 次（`retry_count`），耗尽后等待下一次计划触发（预算重置）；调度表达式损坏的任务自动停用；主机集内已删除主机逐台跳过，全部失效按失败处理；单任务失败不影响其他任务。每次运行状态写入 `cron_state`（`scheduled:<jobId>`：last_status/last_summary；派发轮次 `scheduled_exec`），命令/Runbook 引用与参数经 AES-256-GCM 加密存放（AAD 绑定账户与 `scheduled:<jobId>`），明文列只保存单行命令摘要。
 - **结果与通知**：结果复用 C2 `batch_jobs`/`batch_job_hosts`（受 `BATCH_HISTORY_RETENTION_DAYS` 保留期与 32 KiB 输出截断约束），审计走与手动批量执行相同的聚合路径（来源 `scheduled`）；Webhook 复用 N-1 `CRON_WEBHOOK_*` 配置，失败/拒绝必发，成功仅在 `CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS` 开启时发送，通知只含任务名、计数与耗时。
 
+## 出站地址解析缓存与双栈竞速（S15）
+
+- **解析缓存**：公网目标解析（`resolvePublicAddresses()` / `assertPublicTarget()`）在每个 isolate / DO 内存中使用有界 TTL + LRU 缓存，默认 TTL 60 秒、容量 128 个 hostname，键为 `mode:hostname`（小写；`strict` 与 `best-effort` 分开）。缓存仅保存去重后 1–16 个且全部通过公网校验的地址集合；解析失败、best-effort 单族失败的部分结果、含私网/保留地址或超过地址上限的结果都不缓存；IP 字面量不进入缓存。缓存只存在 isolate 内存，不写 D1/KV，不新增外部请求；TTL 短窗口用于限制 DNS rebinding 的有效期。
+- **双栈/多地址竞速**：直连目标与第一跳公网跳板机经 `assertPublicTarget()` 校验后，`openVerifiedAddress()` 按 A 记录（IPv4）在前的顺序错峰启动连接：先尝试首地址，若其在错峰延迟（`CONNECT_STAGGER_MS`，默认 250 毫秒，可配 0–2000 毫秒，精度取整）内未连通则并行启动下一个已校验地址；已启动地址直接失败时立即启动下一地址而不等待错峰计时。最先成功者胜出，其余尝试的 socket 立即关闭，错峰与超时定时器同时清理；全部地址失败时返回最后一次错误，无可用地址/已取消时返回明确错误。整体建连预算仍受 `CONNECT_TIMEOUT_MS`（默认 10000 毫秒，范围 2000–30000 毫秒）约束，超时返回 `TCP connection timed out`；取消沿用 `pending.cancelled` 语义并关闭所有在途 socket（含竞速期间未决的 Mesh `connect()` 迟到返回的 socket），不泄漏监听定时器或 socket。Mesh 分支（`viaMesh`）保持经 `env.MESH` 绑定拨号，同样受益于该竞速与取消清理。
+- **安全不变量**：所有参与缓存与竞速的地址在发起任何连接前都必须已通过既有公网/SSRF 校验（`assertPublicTarget()` 再次拒绝私网/保留地址、空结果、超过 16 个地址）；缓存命中时仍只返回缓存中已校验的地址并复核，连接只拨号这些已校验 IP，不会因缓存或竞速绕过校验、连接未校验地址，也不改变超时/取消语义。
+
 ## 连接阶段延迟观测（S19，零额外写入）
 
 - **Worker Server-Timing**：所有 `/api/*` 非 101 响应附带 `Server-Timing: auth;dur=…, d1;dur=…, handler;dur=…, total;dur=…`（毫秒，最多一位小数）。`auth` 为限流、登录路由、Cookie/CLI 令牌与账号解析等鉴权阶段；`d1` 为当前请求等待 `env.DB` 查询的累计时间（通过在请求级浅包装 D1 绑定计时，不改变查询语义、不新增读写）；`handler` 为鉴权完成后路由处理耗时；`total` 为 Worker 入口至响应返回。仅输出固定阶段名与数值，不含路由、主机名、账号、令牌或凭据。WebSocket 101 升级响应按 Workers 运行时限制原样透传，不附加该头（避免破坏握手）；失败/限流的 JSON 响应同样附带。不新增 D1/KV 写入或外部请求。

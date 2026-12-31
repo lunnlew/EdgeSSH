@@ -89,6 +89,8 @@ Worker 是 SSH 客户端，需要在内存中处理明文连接凭据。以下�
 
 直连模式下 Worker 会经 Cloudflare DoH 解析目标主机并拒绝私人、回环、链路本地等非公网地址，降低 SSRF 和 DNS 重绑定风险。地理定位服务只接收服务器公网 IP，不接收 SSH 用户名、密码、私钥或命令。
 
+解析结果会在每个 isolate/DO 内存中短时缓存（默认 TTL 60 秒、最多 128 个 hostname，键含解析 mode 与 hostname，不写 D1/KV）；仅缓存去重后全部通过公网校验的地址集合，解析失败、部分失败、含私网/保留地址或超过 16 个地址的结果不缓存。缓存只减少重复连接的 DoH 往返，不扩大可连接目标：命中缓存时仍只使用缓存中已校验的地址并重新执行公网校验，短 TTL 用于限制 DNS rebinding 窗口。多地址建连采用 Happy Eyeballs 风格错峰竞速（默认 250 毫秒启动下一个已校验地址，失败立即启动下一路；整体仍受 `CONNECT_TIMEOUT_MS` 约束，胜出后关闭其余 socket），所有参与竞速的地址在发起连接前均已通过 `assertPublicTarget()` 校验，竞速不会连接未校验地址或绕过 SSRF 校验。
+
 本部署对默认的公网目标校验提供以下受控例外或适配边界，均不会放宽任意公网 SSRF：
 
 - **Cloudflare Mesh + Workers VPC**：`isMeshAddress()` 仅接受 `100.96.0.0/12` 的 IPv4 字面量，不做 DNS 解析，也不接受 IPv6 或域名；Mesh IP 永不发送到地理定位服务，位置来自 Mesh 节点连接的公网出口 IP（`origin_ip`）。

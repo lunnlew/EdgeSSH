@@ -54,4 +54,4 @@
 
 `DB` 是 D1 binding，`SSH_SESSIONS` 是 Durable Object binding，`ASSETS` 是静态资源 binding，`MESH` 是可选 Workers VPC binding；不要创建同名普通变量。
 
-`CONNECT_TIMEOUT_MS` 默认 `10000`，范围 2000–30000 毫秒。本地将 `.env.example` 复制为 `.dev.vars`，仅填所选模式参数，不提供匿名绕过。
+`CONNECT_TIMEOUT_MS` 默认 `10000`，范围 2000–30000 毫秒。可选 `CONNECT_STAGGER_MS` 控制多地址 Happy Eyeballs 错峰竞速延迟（默认 `250`，范围 0–2000 毫秒；首地址失败时立即启动下一地址，不受此延迟等待）。出站公网解析缓存固定为每 isolate/DO 内存 TTL 60 秒、最多 128 个 hostname，不提供环境变量开关且不写 D1/KV。本地将 `.env.example` 复制为 `.dev.vars`，仅填所选模式参数，不提供匿名绕过。

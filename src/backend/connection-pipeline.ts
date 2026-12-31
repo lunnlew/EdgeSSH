@@ -26,7 +26,11 @@ import { ConnectionTimingTracker } from '../shared/connection-timing';
 export interface PendingConnection {
   cancelled: boolean;
   socket?: Socket;
+  /** 双栈竞速期间所有在途尝试的 socket（取消/失败时一并关闭）。 */
+  activeSockets?: Set<Socket>;
   closedSockets: WeakSet<Socket>;
+  /** 取消时唤醒正在等待的建连竞速（由 openVerifiedAddress 注册）。 */
+  onCancel?: () => void;
   /** 连接阶段计时：DNS/TCP 由流水线累加，KEX/认证/通道由各跳 SSHSession 累加。 */
   timings?: ConnectionTimingTracker;
 }
@@ -61,11 +65,25 @@ class ChannelByteStream implements SSHByteStream {
   }
 }
 
-export function closePendingSocket(pending: PendingConnection, socket = pending.socket): void {
-  if (!socket || pending.closedSockets.has(socket)) return;
-  pending.closedSockets.add(socket);
-  if (pending.socket === socket) pending.socket = undefined;
-  try { void socket.close().catch(() => undefined); } catch { /* already closed */ }
+export function closePendingSocket(pending: PendingConnection, socket?: Socket): void {
+  const targets = new Set<Socket>();
+  if (socket) targets.add(socket);
+  else {
+    if (pending.socket) targets.add(pending.socket);
+    for (const active of pending.activeSockets ?? []) targets.add(active);
+  }
+  for (const target of targets) {
+    if (pending.closedSockets.has(target)) continue;
+    pending.closedSockets.add(target);
+    if (pending.socket === target) pending.socket = undefined;
+    pending.activeSockets?.delete(target);
+    try { void target.close().catch(() => undefined); } catch { /* already closed */ }
+  }
+  if (!socket && pending.cancelled && pending.onCancel) {
+    const onCancel = pending.onCancel;
+    pending.onCancel = undefined;
+    onCancel();
+  }
 }
 
 /**
@@ -425,6 +443,12 @@ export class ConnectionPipeline {
     return Number.isFinite(configured) ? Math.min(30_000, Math.max(2_000, Math.floor(configured))) : 10_000;
   }
 
+  /** Happy Eyeballs 错峰延迟：首地址未连通时启动下一地址前的等待时间。 */
+  private connectStagger(): number {
+    const configured = Number(this.host.env.CONNECT_STAGGER_MS ?? 250);
+    return Number.isFinite(configured) ? Math.min(2_000, Math.max(0, Math.floor(configured))) : 250;
+  }
+
   private async openVerifiedAddress(addresses: string[], port: number, pending: PendingConnection, viaMesh = false): Promise<Socket> {
     const startedAt = performance.now();
     try {
@@ -435,47 +459,115 @@ export class ConnectionPipeline {
   }
 
   private async openVerifiedAddressImpl(addresses: string[], port: number, pending: PendingConnection, viaMesh: boolean): Promise<Socket> {
-    let lastError: unknown = new Error('No verified target address is available');
-    for (const address of addresses) {
-      if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
-      if (viaMesh) {
-        let timeoutId: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const socket = await Promise.race([
-            this.host.env.MESH!.connect(`${address}:${port}`),
-            new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TCP connection timed out')), this.connectTimeout()); }),
-          ]);
-          pending.socket = socket;
-          if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
-          return socket;
-        } catch (error) {
-          lastError = error;
-          closePendingSocket(pending);
-          if (pending.cancelled) throw error;
-        } finally {
-          if (timeoutId) clearTimeout(timeoutId);
+    if (addresses.length === 0) throw new Error('No verified target address is available');
+    if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
+    const timeoutMs = this.connectTimeout();
+    const staggerMs = this.connectStagger();
+    const activeSockets = pending.activeSockets ?? (pending.activeSockets = new Set<Socket>());
+    return await new Promise<Socket>((resolve, reject) => {
+      interface Attempt { abandoned: boolean; socket?: Socket }
+      let settled = false;
+      let nextIndex = 0;
+      let inFlight = 0;
+      let lastError: unknown = new Error('No verified target address is available');
+      let staggerTimer: ReturnType<typeof setTimeout> | undefined;
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      const previousOnCancel = pending.onCancel;
+      const attempts: Attempt[] = [];
+
+      const finish = (outcome: { socket: Socket } | { error: unknown }): void => {
+        if (settled) return;
+        settled = true;
+        if (staggerTimer) { clearTimeout(staggerTimer); staggerTimer = undefined; }
+        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = undefined; }
+        pending.onCancel = previousOnCancel;
+        for (const attempt of attempts) attempt.abandoned = true;
+        if ('socket' in outcome) {
+          for (const socket of [...activeSockets]) {
+            if (socket !== outcome.socket) closePendingSocket(pending, socket);
+          }
+          activeSockets.delete(outcome.socket);
+          pending.socket = outcome.socket;
+          resolve(outcome.socket);
+          return;
         }
-        continue;
-      }
-      const socket = connect({ hostname: toSocketHostname(address), port }, { secureTransport: 'off', allowHalfOpen: false });
-      pending.socket = socket;
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          socket.opened,
-          new Promise<never>((_, reject) => { timeoutId = setTimeout(() => reject(new Error('TCP connection timed out')), this.connectTimeout()); }),
-        ]);
-        if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
-        return socket;
-      } catch (error) {
-        lastError = error;
-        closePendingSocket(pending, socket);
-        if (pending.cancelled) throw error;
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId);
-      }
-    }
-    throw lastError;
+        for (const socket of [...activeSockets]) closePendingSocket(pending, socket);
+        activeSockets.clear();
+        for (const attempt of attempts) if (attempt.socket) closePendingSocket(pending, attempt.socket);
+        if (pending.socket) closePendingSocket(pending);
+        reject(outcome.error);
+      };
+
+      const finishCancelled = (): void => finish({ error: new Error('SSH connection attempt was cancelled') });
+
+      const scheduleNext = (delay: number): void => {
+        if (settled || staggerTimer || nextIndex >= addresses.length) return;
+        staggerTimer = setTimeout(() => {
+          staggerTimer = undefined;
+          if (settled) return;
+          if (pending.cancelled) { finishCancelled(); return; }
+          launch();
+          scheduleNext(staggerMs);
+        }, delay);
+      };
+
+      const runAttempt = async (attempt: Attempt, address: string): Promise<void> => {
+        try {
+          if (attempt.abandoned || settled) return;
+          let socket: Socket;
+          if (viaMesh) {
+            socket = await this.host.env.MESH!.connect(`${address}:${port}`);
+            if (attempt.abandoned || settled) { closePendingSocket(pending, socket); return; }
+          } else {
+            socket = connect({ hostname: toSocketHostname(address), port }, { secureTransport: 'off', allowHalfOpen: false });
+          }
+          attempt.socket = socket;
+          activeSockets.add(socket);
+          if (!viaMesh) await socket.opened;
+          if (pending.cancelled) {
+            closePendingSocket(pending, socket);
+            finishCancelled();
+            return;
+          }
+          if (attempt.abandoned || settled) {
+            closePendingSocket(pending, socket);
+            return;
+          }
+          finish({ socket });
+        } catch (error) {
+          if (attempt.socket) closePendingSocket(pending, attempt.socket);
+          if (attempt.abandoned || settled) return;
+          if (pending.cancelled) { finishCancelled(); return; }
+          lastError = error;
+          inFlight -= 1;
+          if (inFlight > 0) return;
+          if (nextIndex < addresses.length) {
+            if (staggerTimer) { clearTimeout(staggerTimer); staggerTimer = undefined; }
+            launch();
+            scheduleNext(staggerMs);
+            return;
+          }
+          finish({ error: lastError });
+        }
+      };
+
+      const launch = (): void => {
+        if (settled || nextIndex >= addresses.length) return;
+        if (pending.cancelled) { finishCancelled(); return; }
+        const address = addresses[nextIndex++];
+        const attempt: Attempt = { abandoned: false };
+        attempts.push(attempt);
+        inFlight += 1;
+        void runAttempt(attempt, address);
+      };
+
+      pending.onCancel = finishCancelled;
+      deadlineTimer = setTimeout(() => {
+        finish({ error: new Error('TCP connection timed out') });
+      }, timeoutMs);
+      launch();
+      scheduleNext(staggerMs);
+    });
   }
 
   private assertActive(ws: WebSocket, pending: PendingConnection, socket?: Socket): void {
