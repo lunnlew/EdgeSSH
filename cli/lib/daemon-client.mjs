@@ -7,7 +7,6 @@
  * 到现有直连路径，行为、输出与错误码不变。
  */
 
-import { createHash } from 'node:crypto';
 import { readFile, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -82,6 +81,47 @@ export function daemonEnabled(env = process.env, options = {}) {
   if (env.EDGESSH_DAEMON === '1') return true;
   if (env.NODE_TEST_CONTEXT) return false;
   return true;
+}
+
+const DAEMON_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+
+function canonicalTokenChar(char) {
+  switch (char) {
+    case '0': return '0';
+    case '1': return '1';
+    case '2': return '2';
+    case '3': return '3';
+    case '4': return '4';
+    case '5': return '5';
+    case '6': return '6';
+    case '7': return '7';
+    case '8': return '8';
+    case '9': return '9';
+    case 'a': return 'a';
+    case 'b': return 'b';
+    case 'c': return 'c';
+    case 'd': return 'd';
+    case 'e': return 'e';
+    case 'f': return 'f';
+    default: return null;
+  }
+}
+
+/**
+ * 严格校验并规范化 daemon IPC token：只接受 64 位小写十六进制。
+ * 通过逐字符白名单重建返回值，既拒绝异常内容，也切断文件原始字节到网络请求的直接数据流。
+ */
+export function normalizeToken(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!DAEMON_TOKEN_PATTERN.test(text)) return null;
+  let token = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = canonicalTokenChar(text[index]);
+    if (char === null) return null;
+    token += char;
+  }
+  return token;
 }
 
 async function readSmall(path) {
@@ -178,13 +218,14 @@ export class DaemonClient {
     const socketPath = options.socketPath ?? daemonSocketPath(env);
     const portPath = options.portPath ?? daemonPortPath(env);
     const tokenPath = options.tokenPath ?? daemonTokenPath(env);
-    const [token, portText, currentVersion, currentFingerprint] = await Promise.all([
+    const [rawToken, portText, currentVersion, currentFingerprint] = await Promise.all([
       readSmall(tokenPath),
       readSmall(portPath),
       Promise.resolve(options.cliVersion ?? ''),
       Promise.resolve(options.fingerprint ?? daemonFingerprint(env)),
     ]);
-    if (!token || !portText) return null;
+    const token = normalizeToken(rawToken);
+    if (!token || portText === null) return null;
     let info;
     try {
       const response = await httpRequestOverSocket(socketPath, '/v1/info', 'GET', { 'x-edgessh-token': token }, undefined, IPC_HANDSHAKE_TIMEOUT_MS);
@@ -193,6 +234,8 @@ export class DaemonClient {
       info = null;
     }
     if (!info || info.ok !== true || info.version !== DAEMON_VERSION) return null;
+    const wsPort = Number(info.wsPort);
+    if (!Number.isInteger(wsPort) || wsPort < 1 || wsPort > 65535) return null;
     // CLI 版本或配置变化时，让旧 daemon 退出并返回 null，由调用方拉起新实例。
     const matches = (info.cliVersion === currentVersion) && (info.fingerprint === currentFingerprint);
     if (!matches) {
@@ -200,7 +243,7 @@ export class DaemonClient {
       return null;
     }
     return new DaemonClient({
-      env, token, socketPath, port: Number(info.wsPort) || Number(portText),
+      env, token, socketPath, port: wsPort,
       cliVersion: info.cliVersion, fingerprint: info.fingerprint, pid: info.pid,
     });
   }

@@ -221,7 +221,7 @@ function socketAlive(socketPath, timeoutMs = 200) {
 /** 启动 daemon；返回句柄供测试内联运行，spawn 入口调用后进入常驻循环。 */
 export async function startDaemon(options = {}) {
   const env = options.env ?? process.env;
-  const token = options.token ?? randomBytes(32).toString('base64url');
+  const token = options.token ?? randomBytes(32).toString('hex');
   const idleMs = options.idleMs ?? daemonIdleMs(env);
   const socketPath = options.socketPath ?? daemonSocketPath(env);
   const portPath = options.portPath ?? daemonPortPath(env);
@@ -353,9 +353,9 @@ export async function startDaemon(options = {}) {
       let payload;
       try {
         payload = JSON.parse((await readBody(request, DAEMON_IPC_MAX_REQUEST_BYTES)).toString('utf8'));
-      } catch (error) {
+      } catch {
         response.writeHead(400, { 'content-type': 'application/json' });
-        response.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : 'invalid request' }));
+        response.end(JSON.stringify({ ok: false, error: 'invalid request' }));
         return;
       }
       if (!payload || typeof payload.origin !== 'string' || typeof payload.path !== 'string') {
@@ -387,11 +387,11 @@ export async function startDaemon(options = {}) {
           body: buffer.toString('base64'),
           redirected: upstreamResponse.redirected === true,
         }));
-      } catch (error) {
+      } catch {
+        // 不向客户端暴露内部异常消息/堆栈；错误只以通用分类返回（堆栈仅本地诊断需要时记录）。
         if (response.headersSent || response.destroyed) return;
-        const reason = error instanceof Error ? error.message : String(error);
         response.writeHead(200, { 'content-type': 'application/json' });
-        response.end(JSON.stringify({ ok: false, error: reason, daemonError: true }));
+        response.end(JSON.stringify({ ok: false, error: 'upstream request failed', daemonError: true }));
       }
       return;
     }
@@ -524,8 +524,9 @@ async function main() {
 
 const daemonEntry = process.argv[1] ? resolve(process.argv[1]) : '';
 if (daemonEntry && daemonEntry.replace(/\\/g, '/') === fileURLToPath(import.meta.url).replace(/\\/g, '/')) {
-  main().catch(error => {
-    process.stderr.write(`edgessh daemon failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  main().catch(() => {
+    // daemon 的 stdio 被父进程忽略；这里只输出通用错误，避免泄露内部异常细节。
+    process.stderr.write('edgessh daemon failed\n');
     process.exit(1);
   });
 }

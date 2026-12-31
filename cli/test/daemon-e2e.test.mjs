@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { DaemonClient } from '../lib/daemon-client.mjs';
+import { DaemonClient, normalizeToken } from '../lib/daemon-client.mjs';
 import { daemonSocketPath, daemonTokenPath } from '../lib/daemon.mjs';
 
 const bin = fileURLToPath(new URL('../bin.mjs', import.meta.url));
@@ -136,7 +136,7 @@ async function withWorkspace(t) {
   const daemonEnv = { ...baseEnv, EDGESSH_DAEMON: '1', EDGESSH_DAEMON_DIR: daemonDir, EDGESSH_DAEMON_IDLE_MS: '15000' };
   t.after(async () => {
     try {
-      const token = (await readFile(daemonTokenPath(daemonEnv), 'utf8').catch(() => null))?.trim();
+      const token = normalizeToken(await readFile(daemonTokenPath(daemonEnv), 'utf8').catch(() => null));
       if (token) await DaemonClient.shutdown(daemonSocketPath(daemonEnv), token);
       await new Promise(resolve => setTimeout(resolve, 250));
     } catch { /* best effort */ }
@@ -158,8 +158,9 @@ test('exec via daemon matches the direct path for JSON output and exit code', as
   assert.deepEqual(JSON.parse(viaDaemon.stdout), { stdout: 'hello daemon\n', stderr: 'warn\n', exitCode: 7, signal: null });
 
   // daemon 确实被使用：token 文件存在且统计到 HTTP 与 WebSocket 请求。
-  const daemonToken = (await readFile(daemonTokenPath(daemonEnv), 'utf8')).trim();
-  assert.match(daemonToken, /^[A-Za-z0-9_-]{32,}$/);
+  const daemonToken = normalizeToken(await readFile(daemonTokenPath(daemonEnv), 'utf8'));
+  assert.ok(daemonToken);
+  assert.match(daemonToken, /^[0-9a-f]{64}$/);
   const status = await daemonInfo(daemonSocketPath(daemonEnv), daemonToken);
   assert.equal(status.ok, true);
   assert.equal(status.stats.requests >= 1, true);

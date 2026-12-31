@@ -11,7 +11,7 @@ import {
   daemonFingerprint, daemonIdleMs, daemonIdentity, daemonPortPath,
   daemonRuntimeDir, daemonSocketPath, daemonTokenPath, DAEMON_VERSION, startDaemon,
 } from '../lib/daemon.mjs';
-import { DaemonClient, DaemonResponse, DaemonUnavailableError, daemonEnabled } from '../lib/daemon-client.mjs';
+import { DaemonClient, DaemonResponse, DaemonUnavailableError, daemonEnabled, normalizeToken } from '../lib/daemon-client.mjs';
 import { Client } from '../lib/client.mjs';
 import { CERT_PEM, PFX } from './tls-fixture.mjs';
 
@@ -101,8 +101,18 @@ test('daemon enablement flags and runtime paths are stable', () => {
   assert.notEqual(base, daemonFingerprint({ EDGESSH_CLI_VERSION: '1', HTTPS_PROXY: 'http://127.0.0.1:7897' }));
 });
 
-test('daemon IPC rejects missing and wrong tokens for info, request and WebSocket upgrade', async t => {
-  const { dir, daemon, client } = await withDaemon(t);
+test('normalizeToken strictly accepts only 64 lowercase hex characters', () => {
+  const valid = '0123456789abcdef'.repeat(4);
+  assert.equal(normalizeToken(valid), valid);
+  assert.equal(normalizeToken(`  ${valid}\n`), valid);
+  assert.equal(normalizeToken('abc'), null);
+  assert.equal(normalizeToken(valid.toUpperCase()), null);
+  assert.equal(normalizeToken(`${valid}0`), null);
+  assert.equal(normalizeToken('g'.repeat(64)), null);
+  assert.equal(normalizeToken(null), null);
+});
+
+test('daemon IPC rejects missing and wrong tokens for info, request and WebSocket upgrade', async t => {  const { dir, daemon, client } = await withDaemon(t);
   assert.equal((await ipcRequest(daemon.socketPath, '/v1/info', undefined)).status, 401);
   assert.equal((await ipcRequest(daemon.socketPath, '/v1/info', 'wrong-token')).status, 401);
   assert.equal((await ipcRequest(daemon.socketPath, '/v1/info', daemon.token)).status, 200);

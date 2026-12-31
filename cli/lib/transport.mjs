@@ -515,10 +515,48 @@ function hasHeader(headers, name) {
   return Object.keys(headers).some(key => key.toLowerCase() === lower);
 }
 
+/**
+ * 将请求头规范化到白名单内的固定属性名，避免把不可信输入用作对象属性名
+ * （CodeQL js/remote-property-injection），同时保持 CLI 实际使用的请求头集合。
+ */
+function sanitizeHeaders(input) {
+  const out = {};
+  if (!input || typeof input !== 'object') return out;
+  for (const rawName of Object.keys(input)) {
+    const rawValue = input[rawName];
+    if (rawValue === undefined || rawValue === null) continue;
+    const value = Array.isArray(rawValue) ? rawValue.map(String) : String(rawValue);
+    switch (String(rawName).toLowerCase()) {
+      case 'authorization': out.Authorization = value; break;
+      case 'cookie': out.Cookie = value; break;
+      case 'origin': out.Origin = value; break;
+      case 'cf-access-token': out['cf-access-token'] = value; break;
+      case 'content-type': out['Content-Type'] = value; break;
+      case 'content-length': out['Content-Length'] = value; break;
+      case 'x-step-up-token': out['X-Step-Up-Token'] = value; break;
+      case 'accept': out.Accept = value; break;
+      case 'accept-encoding': out['Accept-Encoding'] = value; break;
+      case 'accept-language': out['Accept-Language'] = value; break;
+      case 'user-agent': out['User-Agent'] = value; break;
+      case 'cache-control': out['Cache-Control'] = value; break;
+      case 'pragma': out.Pragma = value; break;
+      case 'host': out.Host = value; break;
+      default: break;
+    }
+  }
+  return out;
+}
+
 function deleteHeader(headers, name) {
-  const lower = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === lower) delete headers[key];
+  switch (String(name).toLowerCase()) {
+    case 'authorization': delete headers.Authorization; break;
+    case 'cookie': delete headers.Cookie; break;
+    case 'origin': delete headers.Origin; break;
+    case 'cf-access-token': delete headers['cf-access-token']; break;
+    case 'content-type': delete headers['Content-Type']; break;
+    case 'content-length': delete headers['Content-Length']; break;
+    case 'x-step-up-token': delete headers['X-Step-Up-Token']; break;
+    default: break;
   }
 }
 
@@ -714,11 +752,12 @@ export class OriginTransport {
   }
   // 先检查是否落在直连 IP 优先路径；仅当自定义 Agent 路径生效时走 node:http(s).request。
   async _requestWithRedirects(url, options, redirects) {
+    const requestHeaders = sanitizeHeaders(options.headers);
     if (this.bypassReason) {
       const redirect = options.redirect === 'follow' ? 'follow' : 'manual';
       const init = {
         method: options.method ?? 'GET',
-        headers: options.headers,
+        headers: requestHeaders,
         redirect,
         signal: options.signal,
       };
@@ -730,7 +769,7 @@ export class OriginTransport {
       : originTransport(url.origin, { env: this.env, execArgv: this.execArgv }).agentFor(url.protocol);
     const response = await performRequest(url, {
       method: options.method ?? 'GET',
-      headers: options.headers,
+      headers: requestHeaders,
       body: options.body,
       signal: options.signal,
       agent,
@@ -749,7 +788,7 @@ export class OriginTransport {
         const nextUrl = new URL(location, url);
         let method = options.method ?? 'GET';
         let body = options.body;
-        const headers = { ...(options.headers ?? {}) };
+        const headers = { ...requestHeaders };
         const switchToGet = (response.status === 303 && method !== 'GET' && method !== 'HEAD')
           || ((response.status === 301 || response.status === 302) && method === 'POST');
         if (switchToGet) {
