@@ -36,5 +36,6 @@ export const AUDIT_ACTIONS = [
   'scheduled_job.create',
   'scheduled_job.update',
   'scheduled_job.delete',
+  'recording.export',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];

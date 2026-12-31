@@ -3,6 +3,7 @@ import type { FitAddon } from '@xterm/addon-fit';
 import './page.css';
 import { currentColorScheme, terminalTheme } from '../workspace/theme';
 import { getRecording, listRecordings, type RecordingEvent, type RecordingMetadata } from '../../shared/cloud-api';
+import { fetchRecordingCast } from './export';
 
 function formatTime(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -29,6 +30,7 @@ export class RecordingsPage {
   private readonly meta: HTMLElement;
   private readonly terminalHost: HTMLElement;
   private readonly playButton: HTMLButtonElement;
+  private readonly exportButton: HTMLButtonElement;
   private readonly progress: HTMLProgressElement;
   private readonly timeLabel: HTMLElement;
   private readonly speedSelect: HTMLSelectElement;
@@ -44,6 +46,7 @@ export class RecordingsPage {
   private progressTimer: number | null = null;
   private selectedId: string | null = null;
   private loadToken = 0;
+  private exporting = false;
 
   constructor() {
     this.root.className = 'recordings-page';
@@ -52,7 +55,7 @@ export class RecordingsPage {
     this.root.innerHTML = `
       <header class="recordings-heading">
         <div><h1 id="recordings-heading" tabindex="-1">录制回放</h1>
-        <p>回放已录制并脱敏的终端 / exec 输出。录制文件加密保存，访问仅限当前账号与授权令牌。</p></div>
+        <p>回放已录制并脱敏的终端 / exec 输出。录制文件加密保存，访问仅限当前账号与授权令牌；可按 asciicast v2（.cast）导出用于离线回放，启用 MFA 时导出需二次验证。</p></div>
         <button type="button" class="home-button" id="recordings-refresh">刷新 ↻</button>
       </header>
       <p class="recordings-status" id="recordings-status" role="status">正在加载录制列表…</p>
@@ -63,6 +66,7 @@ export class RecordingsPage {
           <div class="recordings-controls">
             <button type="button" class="home-button primary" id="recording-play">播放</button>
             <button type="button" class="home-button" id="recording-restart">重播</button>
+            <button type="button" class="home-button" id="recording-export">导出 .cast</button>
             <label>速度 <select id="recording-speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
             <progress id="recording-progress" max="1" value="0"></progress>
             <span id="recording-time" class="recordings-time">00:00 / 00:00</span>
@@ -76,12 +80,14 @@ export class RecordingsPage {
     this.meta = this.root.querySelector('#recording-meta')!;
     this.terminalHost = this.root.querySelector('#recording-terminal')!;
     this.playButton = this.root.querySelector('#recording-play')!;
+    this.exportButton = this.root.querySelector('#recording-export')!;
     this.progress = this.root.querySelector('#recording-progress')!;
     this.timeLabel = this.root.querySelector('#recording-time')!;
     this.speedSelect = this.root.querySelector('#recording-speed')!;
     this.root.querySelector('#recordings-refresh')!.addEventListener('click', () => { void this.load(); });
     this.playButton.addEventListener('click', () => { if (this.playing) this.pause(); else this.play(); });
     this.root.querySelector('#recording-restart')!.addEventListener('click', () => this.restart());
+    this.exportButton.addEventListener('click', () => { void this.exportCast(); });
     this.speedSelect.addEventListener('change', () => {
       this.speed = Number(this.speedSelect.value) || 1;
       if (this.playing) {
@@ -137,6 +143,7 @@ export class RecordingsPage {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = `recording-item${item.id === this.selectedId ? ' selected' : ''}`;
+      button.dataset.recordingId = item.id;
       button.setAttribute('role', 'listitem');
       const title = document.createElement('strong');
       title.textContent = `${item.mode === 'exec' ? 'exec' : '终端'} · ${item.hostId ? item.hostId.slice(0, 8) : '直连'}`;
@@ -197,6 +204,7 @@ export class RecordingsPage {
       this.fitTerminal();
       this.renderMeta(detail.recording);
       this.player.hidden = false;
+      this.exportButton.disabled = false;
       this.playButton.textContent = '播放';
       this.updateProgress();
       this.setStatus(detail.recording.truncated
@@ -206,6 +214,32 @@ export class RecordingsPage {
       if (token !== this.loadToken) return;
       this.player.hidden = true;
       this.setStatus(error instanceof Error ? error.message : '加载录制失败，请重试。');
+    }
+  }
+
+  private async exportCast(): Promise<void> {
+    if (!this.selectedId || this.exporting) return;
+    const id = this.selectedId;
+    this.exporting = true;
+    this.exportButton.disabled = true;
+    this.setStatus('正在导出 asciicast v2 录制文件…');
+    try {
+      const { filename, blob } = await fetchRecordingCast(id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      this.setStatus(`已导出 ${filename}（asciicast v2），可使用支持 asciicast v2 的播放器离线回放。`);
+    } catch (error) {
+      this.setStatus(error instanceof Error ? error.message : '导出录制失败，请重试。');
+    } finally {
+      this.exporting = false;
+      this.exportButton.disabled = !this.selectedId;
     }
   }
 

@@ -58,7 +58,7 @@ edgessh hosts
 通过 EdgeSSH CLI 访问 https://ssh.example.com 的工作区。
 先执行 edgessh hosts 获取主机 ID；使用 edgessh exec HOST_ID --json -- 'command' 执行远端命令。
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
-需要跨多台主机执行同一任务时用 edgessh runbook：本地 YAML/JSON Runbook 用 edgessh runbook --file ./runbook.yaml --hosts HOST_ID_1,HOST_ID_2（--file 与已保存名称/--command 互斥，文件 ≤64 KiB，语法错误以服务端返回的消息为准）；管理定时任务用 edgessh scheduled list|show|toggle <JOB_ID> --enable|--disable|run，查询批量历史用 edgessh history list [--limit N]|show <JOB_ID>。
+需要跨多台主机执行同一任务时用 edgessh runbook：本地 YAML/JSON Runbook 用 edgessh runbook --file ./runbook.yaml --hosts HOST_ID_1,HOST_ID_2（--file 与已保存名称/--command 互斥，文件 ≤64 KiB，语法错误以服务端返回的消息为准）；管理定时任务用 edgessh scheduled list|show|toggle <JOB_ID> --enable|--disable|run，查询批量历史用 edgessh history list [--limit N]|show <JOB_ID>，导出会话录制用 edgessh record export RECORDING_ID -o session.cast（asciicast v2）。
 需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；需要把内网端口暴露给远端时可用 --remote 远端端口:本机回环/内网目标:端口（反向隧道，受远端 sshd AllowTcpForwarding/GatewayPorts/PermitListen 约束）。forward 只监听回环地址、SOCKS5 仅 CONNECT、--remote 目标仅限回环/内网、最多 24 个并发连接且最长 600 秒，不支持 UDP，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
 已安装 OpenSSH 且必须使用原生客户端时，可用 sftp -S edgessh-sftp HOST_ID 或 OpenSSH 9+ 的 scp -S edgessh-sftp 传输（目标主机不是 EdgeSSH 主机名时用 EDGESSH_HOST=HOST_ID 指定）；仅支持 SFTP 子系统，单次最长 600 秒、不续传/不重试，不支持旧式 scp 协议或 -i。
 只访问当前 CLI 令牌允许的主机和操作。
@@ -213,6 +213,20 @@ edgessh history show JOB_ID         # 单任务详情 + 每主机结果
 - `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset, retentionDays }`，每项为任务摘要：`jobId`、`source`（`command`/`runbook`/`runbookId`/`runbookName`）、`commandName`、`scheduledJobId`（定时任务 id，手动批量执行为 `null`）、`hostCount`、`okCount`、`failedCount`、`skippedCount`、`timedOut`、`durationMs`、`createdAt`、`expiresAt`。`--limit` 必须是 1..50 的整数，超出范围在联网前以 `usage`（退出码 2）拒绝。
 - `show` 输出与接口字段完全一致的 `{ job, hosts }`：每台主机含 `hostId`、`name`、`ok`、`exitCode`、`durationMs`、`error`、`stdout`、`stderr`、`truncated`、`skipped`、`timedOut`。其中 `stdout`/`stderr` 是服务端按保留策略**截断后的摘要**（单流 ≤ 32 KiB，截断时 `truncated: true` 并带 `…[输出已截断]` 标记），完整输出只在执行当次响应中返回；超过保留期（默认 30 天）的任务已被清理。
 - 退出码遵循统一分类：参数错误 `2`；令牌权限不足或任务超出令牌主机范围（403）`3`；任务不存在/已过期（404）等服务端错误 `4`。stdout 始终是 JSON，`--json` 只影响 CLI 自身错误的 stderr 格式。
+
+### 会话录制导出（record export）
+
+`edgessh record export <id> -o <file.cast>` 读取现有 `GET /api/recording/<id>/export`，将已脱敏的会话录制导出为 asciicast v2（`.cast`），可交给标准 asciinema player 离线回放：
+
+```sh
+edgessh record export RECORDING_ID -o session.cast   # 写文件并输出 JSON 摘要
+edgessh record export RECORDING_ID --output -        # 原始 .cast 写到 stdout
+```
+
+- 权限：与回放接口一致，需要浏览器会话或 CLI `read` 令牌，按令牌主机范围过滤；跨账号/不存在/已过期返回 404（`remote` 4），越权主机或缺少权限返回 403（`auth` 3）。启用 MFA 时导出要求 step-up（与导出私钥/下载云端备份同级）：设置 `EDGESSH_STEP_UP_CODE` 后 CLI 自动完成验证并重试一次，缺少或错误验证码以 `auth`（3）失败；每次成功导出写 `recording.export` 审计，只记录录制 ID 与来源，不含导出内容。
+- `-o, --output <file>` 必填；写入本地文件（0600）时 stdout 输出 `{ ok, file, bytes, filename, contentType }`，`-o -` 写原始 `.cast` 且不能同时使用 `--json`。录制 ID 仅允许 `[A-Za-z0-9_-]{1,64}`；非法 ID、缺少输出路径、`--force`/`--agent` 等组合在联网前以 `usage`（2）拒绝。
+- 格式：header 行含 `version: 2`、`width: 80`、`height: 24`、`timestamp` 与通用 `title`（不含主机/账号等敏感信息）；事件行为 `[time, "o", data]`，时间是相对录制开始的秒数（毫秒精度），终端输出、stdout 与 stderr 均映射为 `o`，录制不含输入因此不产生 `i`，文件结束即会话结束（asciicast v2 无单独结束/resize 事件）。输出经 JSON 转义保持单行，可安全包含控制字符与多字节 UTF-8。
+- 客户端不建立 SSH 会话或 Durable Object；响应带 `Cache-Control: no-store` 与安全文件名 `edgessh-recording-<id>.cast`，服务端逐分片解密流式输出，单录制受既有大小上限约束。
 
 ### Git 智能传输（git-ssh）
 
@@ -430,6 +444,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；`--file` 本地预检 ≤64 KiB 且不在本地解析（服务端仍按 32 KiB 文本上限校验）；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入 |
 | 定时批量任务（`scheduled`） | CLI 0.28.0+；`list`/`show`/`toggle`/`run` 复用 `/api/scheduled/jobs`，服务端统一要求 `manage` 令牌（只读令牌 403 → `auth` 3）；`toggle` 需显式 `--enable`/`--disable`；`run` 同步执行并返回摘要，非 `ok` 状态退出码 4；创建/编辑/删除仅网页；审计来源 `cli:<令牌名>` |
 | 批量执行历史（`history`） | CLI 0.28.0+；只读 `GET /api/batch/history`（`--limit` 1..50，默认 20）与 `GET /api/batch/history/<id>`；需 `read` 令牌，范围令牌越权任务 403 → `auth` 3、未知/过期 404 → `remote` 4；每主机输出为截断摘要（单流 ≤32 KiB，`truncated` 标记）；保留期默认 30 天 |
+| 会话录制导出（`record export`） | `GET /api/recording/<id>/export`；需 `read` 令牌并按主机范围过滤，跨账号/不存在/过期 404 → `remote` 4、越权 403 → `auth` 3；启用 MFA 时要求 step-up（`EDGESSH_STEP_UP_CODE`）；`-o/--output` 必填（`-` 写 stdout，与 `--json` 互斥），文件摘要为 `{ ok, file, bytes, filename, contentType }`；导出 asciicast v2（`version:2`、80×24、`[time,"o",data]`），写 `recording.export` 审计 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
 | 本地转发与反向隧道（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local`、SOCKS5 CONNECT-only `--socks` 与反向隧道 `--remote`（CLI 0.28.0+）均可重复；`--remote` 目标仅限回环/内网（localhost、127/8、::1、10/8、172.16/12、192.168/16、fc00::/7），远端绑定地址默认 `127.0.0.1`；最多 24 并发通道（本地+反向合计），每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接与反向绑定；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 查主机解析、本地端口占用并校验 `--remote` 配置、不建 SSH 会话 |

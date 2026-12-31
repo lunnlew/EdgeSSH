@@ -1,7 +1,13 @@
 import type { Env } from '../types.ts';
 import { APIError, json } from './http.ts';
+import { secureResponse } from '../http-security.ts';
 import { decryptBytes, encryptBytes } from './crypto.ts';
 import { assertCliTokenAction, cliTokenAllowsHost, type CliTokenContext } from './cli-tokens.ts';
+import { requireStepUp } from './security.ts';
+import { recordAudit, requestAuditSource } from './audit.ts';
+import {
+  ASCICAST_CONTENT_TYPE, asciicastEventLine, asciicastHeader, recordingExportFilename,
+} from './recording-asciicast.ts';
 
 export const RECORDING_DEFAULT_MAX_BYTES = 1024 * 1024;
 export const RECORDING_HARD_MAX_BYTES = 5 * 1024 * 1024;
@@ -51,7 +57,7 @@ export interface RecordingDetail {
   truncated: boolean;
 }
 
-export type RecordingEnv = Pick<Env, 'DB' | 'ENCRYPTION_KEY'>
+export type RecordingEnv = Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'AUTH_PROVIDER'>
   & Partial<Pick<Env,
     'ENCRYPTION_KEYS' | 'RECORDINGS' | 'RECORDING_ENABLED' | 'RECORDING_MAX_BYTES'
     | 'RECORDING_QUOTA_BYTES' | 'RECORDING_D1_MAX_BYTES' | 'RECORDING_RETENTION_DAYS'>>;
@@ -491,10 +497,9 @@ async function readEncryptedChunk(env: RecordingEnv, row: RecordingRow, index: n
   return chunk.payload;
 }
 
-export async function getRecording(
-  env: RecordingEnv, accountId: string, id: string, now = Date.now(),
-  options: { purgeExpired?: boolean } = {},
-): Promise<RecordingDetail | null> {
+async function loadRecordingRow(
+  env: RecordingEnv, accountId: string, id: string, now: number, options: { purgeExpired?: boolean } = {},
+): Promise<RecordingRow | null> {
   if (!RECORDING_ID_PATTERN.test(id)) return null;
   const row = await env.DB.prepare(
     `SELECT id, account_id, host_id, session_id, mode, storage, status, size_bytes, chunk_count,
@@ -506,7 +511,10 @@ export async function getRecording(
     if (options.purgeExpired !== false) await purgeExpiredRecordings(env, now, accountId);
     return null;
   }
-  const events: RecordingEvent[] = [];
+  return row;
+}
+
+async function* recordingChunkEvents(env: RecordingEnv, row: RecordingRow): AsyncGenerator<RecordingEvent[]> {
   for (let index = 0; index < Number(row.chunk_count); index++) {
     const encrypted = await readEncryptedChunk(env, row, index);
     let plaintext: Uint8Array;
@@ -521,10 +529,72 @@ export async function getRecording(
     } catch {
       throw new APIError('录制数据格式无效。', 500);
     }
-    if (Array.isArray(parsed.events)) events.push(...parsed.events);
+    yield Array.isArray(parsed.events) ? parsed.events : [];
   }
+}
+
+export async function getRecording(
+  env: RecordingEnv, accountId: string, id: string, now = Date.now(),
+  options: { purgeExpired?: boolean } = {},
+): Promise<RecordingDetail | null> {
+  const row = await loadRecordingRow(env, accountId, id, now, options);
+  if (!row) return null;
+  const events: RecordingEvent[] = [];
+  for await (const chunkEvents of recordingChunkEvents(env, row)) events.push(...chunkEvents);
   const recording = rowToMetadata(row);
   return { recording, events, truncated: recording.truncated };
+}
+
+export async function getRecordingMetadata(
+  env: RecordingEnv, accountId: string, id: string, now = Date.now(),
+  options: { purgeExpired?: boolean } = {},
+): Promise<RecordingMetadata | null> {
+  const row = await loadRecordingRow(env, accountId, id, now, options);
+  return row ? rowToMetadata(row) : null;
+}
+
+/**
+ * 有界导出流：逐分片解密并转换为 asciicast v2 行，单次仅在内存保留一个分片与约 16 KiB 输出批次，
+ * 不把全部事件同时展开；UTF-8 编码按完整行批次进行，不会切断多字节字符。
+ */
+export function createRecordingAsciicastStream(
+  env: RecordingEnv, metadata: RecordingMetadata, row: RecordingRow,
+): ReadableStream<Uint8Array> {
+  const iterator: AsyncGenerator<Uint8Array, void, unknown> = (async function* () {
+    yield encoder.encode(asciicastHeader(metadata));
+    let lastOffsetMs = 0;
+    let batch = '';
+    const flush = function* (): Generator<Uint8Array, void, unknown> {
+      if (batch) { yield encoder.encode(batch); batch = ''; }
+    };
+    for await (const events of recordingChunkEvents(env, row)) {
+      for (const event of events) {
+        if (!event || typeof event.d !== 'string' || typeof event.t !== 'number' || !Number.isFinite(event.t)) continue;
+        const offsetMs = Math.max(lastOffsetMs, Math.max(0, event.t));
+        lastOffsetMs = offsetMs;
+        const streamCode = String(event.s) === 'i' ? 'i' : 'o';
+        const line = asciicastEventLine(offsetMs, streamCode, event.d);
+        if (batch.length > 0 && batch.length + line.length >= 16 * 1024) yield* flush();
+        batch += line;
+        if (batch.length >= 16 * 1024) yield* flush();
+      }
+    }
+    yield* flush();
+  })();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await iterator.next();
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    async cancel() {
+      await iterator.return(undefined);
+    },
+  });
 }
 
 function canAccessRecording(cliToken: CliTokenContext | undefined, recording: RecordingMetadata): boolean {
@@ -535,6 +605,7 @@ function canAccessRecording(cliToken: CliTokenContext | undefined, recording: Re
 /**
  * GET /api/recordings：列出当前账户未过期录制（会话令牌/账号范围校验；CLI 令牌需 read 权限并按主机范围过滤）。
  * GET /api/recording/<id>：解密并返回按时间戳排序的回放事件；跨账户或过期返回 404。
+ * GET /api/recording/<id>/export：流式导出 asciicast v2（.cast），启用 MFA 时要求 step-up，并写 recording.export 审计。
  */
 export async function recordingRoute(
   request: Request, env: RecordingEnv, accountId: string, pathname: string, cliToken?: CliTokenContext,
@@ -547,8 +618,24 @@ export async function recordingRoute(
     const recordings = (await listRecordings(env, accountId, Date.now(), options)).filter((item) => canAccessRecording(cliToken, item));
     return json({ recordings });
   }
-  const id = pathname.slice('/api/recording/'.length);
+  const exportMatch = /^\/api\/recording\/([^/]+)\/export$/.exec(pathname);
+  const id = exportMatch ? exportMatch[1] : pathname.slice('/api/recording/'.length);
   if (!RECORDING_ID_PATTERN.test(id)) throw new APIError('录制不存在或已过期。', 404);
+  if (exportMatch) {
+    const row = await loadRecordingRow(env, accountId, id, Date.now(), options);
+    if (!row) throw new APIError('录制不存在或已过期。', 404);
+    const recording = rowToMetadata(row);
+    if (!canAccessRecording(cliToken, recording)) throw new APIError('CLI 令牌无权访问此录制。', 403);
+    // 导出可离线保留完整脱敏输出，与导出私钥/下载云端备份同属敏感操作：启用 MFA 时必须 step-up。
+    await requireStepUp(request, env, accountId);
+    await recordAudit(env, accountId, 'recording.export', 'recording', id, requestAuditSource(env, cliToken));
+    const headers = new Headers({
+      'Content-Type': ASCICAST_CONTENT_TYPE,
+      'Content-Disposition': `attachment; filename="${recordingExportFilename(id)}"`,
+      'Cache-Control': 'no-store',
+    });
+    return secureResponse(new Response(createRecordingAsciicastStream(env, recording, row), { status: 200, headers }));
+  }
   const detail = await getRecording(env, accountId, id, Date.now(), options);
   if (!detail) throw new APIError('录制不存在或已过期。', 404);
   if (!canAccessRecording(cliToken, detail.recording)) throw new APIError('CLI 令牌无权访问此录制。', 403);
