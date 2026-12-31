@@ -60,6 +60,18 @@ export async function prepareEncryptionSecret(
   return { ENCRYPTION_KEY: randomBytes(32).toString('base64') };
 }
 
+/**
+ * 显式配置的会话/step-up 独立签名密钥由部署者主动同步：
+ * SESSION_SIGNING_KEYS（kid:key 列表，第一项签发，其余验签）用于轮换；
+ * SESSION_SIGNING_KEY 仅在显式提供时同步。未提供时保留 Worker 现有值，旧 ENCRYPTION_KEY 派生回退继续有效。
+ */
+export function prepareSessionSigningSecrets(settings: DeploymentSettings): Partial<RuntimeSecrets> {
+  const explicit: Partial<RuntimeSecrets> = {};
+  if (settings.secrets.SESSION_SIGNING_KEYS) explicit.SESSION_SIGNING_KEYS = settings.secrets.SESSION_SIGNING_KEYS;
+  if (settings.secrets.SESSION_SIGNING_KEY) explicit.SESSION_SIGNING_KEY = settings.secrets.SESSION_SIGNING_KEY;
+  return explicit;
+}
+
 export function maskSecrets(secrets: Partial<RuntimeSecrets>): void {
   if (process.env.GITHUB_ACTIONS === 'true') {
     for (const value of Object.values(secrets)) console.log(`::add-mask::${value}`);

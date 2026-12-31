@@ -48,11 +48,15 @@ run_worker_first = true
 # 投递到 ScheduledJobsDO（SQLite 后端），实际批量 SSH 在 DO alarm 内执行（Free Cron CPU 10ms
 # 上限内不内联 fan-out）。详细配置（webhook URL 等敏感值请用 wrangler secret put 或 Cloudflare
 # 控制台 Secret）见 DEPLOYMENT.md。
+# 会话/step-up 签名密钥（S5）：可选 Worker Secret SESSION_SIGNING_KEYS（kid:key 列表，第一项签发、
+# 其余验签）或 SESSION_SIGNING_KEY；与 ENCRYPTION_KEY 分离，未配置时回退旧派生行为。签名密钥不得写入
+# [vars]。浏览器会话空闲超时（分钟，5–43200，默认 1440=24 小时）可用同名 Variable 覆盖；绝对上限 30 天。
 [triggers]
 crons = ["0 * * * *", "*/5 * * * *"]
 
 [vars]
 CONNECT_TIMEOUT_MS = "10000"
+SESSION_IDLE_TIMEOUT_MINUTES = "1440"
 HOST_HEALTH_ENABLED = "false"
 CRON_ENABLED = "false"
 CRON_BACKUP_ENABLED = "false"

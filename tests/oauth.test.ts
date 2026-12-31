@@ -294,6 +294,8 @@ test('login cookie and signed session last 30 days and expire together', async (
   const now = Math.floor(Date.now() / 1000) * 1000;
   context.mock.timers.enable({ apis: ['Date'], now });
   const runtime = environment();
+  // 本用例只验证 30 天绝对有效期，把空闲超时设为最大 30 天以避免中途因空闲被拒绝。
+  runtime.env.SESSION_IDLE_TIMEOUT_MINUTES = '43200';
   const { response, cookie } = await login(runtime.env);
   const duration = 30 * 24 * 60 * 60;
   const header = response.headers.getSetCookie().find((value) => value.startsWith('__Host-edgessh-session='))!;

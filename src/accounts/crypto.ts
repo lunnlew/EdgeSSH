@@ -5,6 +5,11 @@ const KEY_CACHE_LIMIT = 4;
 
 /** 一条 ENCRYPTION_KEYS 配置允许同时携带的密钥数量上限。 */
 export const MAX_ENCRYPTION_KEYS = 8;
+/** 一条 SESSION_SIGNING_KEYS 配置允许同时携带的签名密钥数量上限。 */
+export const MAX_SESSION_SIGNING_KEYS = 8;
+/** 会话 Cookie 与 step-up JWT 的 HKDF 用途隔离标签（与旧版派生保持兼容）。 */
+export const SESSION_SIGNING_INFO = 'github-oauth-cookie';
+export const STEP_UP_SIGNING_INFO = 'step-up-token';
 // key id 会出现在明文密文头 `v2.<kid>...` 中，只能是 URL 安全的短标识，不得编码密钥内容。
 const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 const BASE64_KEY_PATTERN = /^[A-Za-z0-9+/]{43}=?$/;
@@ -12,6 +17,7 @@ const BASE64_KEY_PATTERN = /^[A-Za-z0-9+/]{43}=?$/;
 const encryptionKeys = new Map<string, Promise<CryptoKey>>();
 const hkdfSigningKeys = new Map<string, Promise<CryptoKey>>();
 const keyRings = new Map<string, Promise<EncryptionKeyRing>>();
+const sessionSigningRings = new Map<string, Promise<SessionSigningKeyRing>>();
 
 function cached<T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> {
   const hit = cache.get(key);
@@ -36,6 +42,7 @@ export function clearCryptoKeyCache(): void {
   encryptionKeys.clear();
   hkdfSigningKeys.clear();
   keyRings.clear();
+  sessionSigningRings.clear();
 }
 
 export function base64(bytes: Uint8Array): string {
@@ -92,13 +99,9 @@ function normalizeKeySecret(value: string, label: string): string {
   return secret;
 }
 
-/**
- * 解析多密钥配置。支持两种等价写法，每项为 `kid:base64key` 或仅 `base64key`（自动派生 kid）：
- *  - 逗号/换行分隔：`k2:<new>,k1:<old>`
- *  - JSON 字符串数组：`["k2:<new>","k1:<old>"]`
- * 第一项始终是当前写密钥，其余仅用于解密旧密文。
- */
-export function parseEncryptionKeyEntries(raw: string, label = 'ENCRYPTION_KEYS'): EncryptionKeyEntry[] {
+function parseKeyEntries(
+  raw: string, label: string, kind: 'encryption key' | 'signing key', maxKeys: number,
+): EncryptionKeyEntry[] {
   const value = raw.trim();
   if (!value) return [];
   let items: unknown[];
@@ -115,8 +118,8 @@ export function parseEncryptionKeyEntries(raw: string, label = 'ENCRYPTION_KEYS'
     items = value.split(/[,\r\n]+/).map((item) => item.trim()).filter((item) => item.length > 0);
   }
   if (!items.length) throw new Error(`${label}: at least one key is required`);
-  if (items.length > MAX_ENCRYPTION_KEYS) {
-    throw new Error(`${label}: at most ${MAX_ENCRYPTION_KEYS} keys are supported`);
+  if (items.length > maxKeys) {
+    throw new Error(`${label}: at most ${maxKeys} keys are supported`);
   }
   const entries: EncryptionKeyEntry[] = [];
   const kids = new Set<string>();
@@ -136,7 +139,7 @@ export function parseEncryptionKeyEntries(raw: string, label = 'ENCRYPTION_KEYS'
     }
     const secret = normalizeKeySecret(secretText, `${label} entry ${index + 1}`);
     const canonical = secret.replace(/=+$/, '');
-    if (secrets.has(canonical)) throw new Error(`${label}: duplicate encryption key at entry ${index + 1}`);
+    if (secrets.has(canonical)) throw new Error(`${label}: duplicate ${kind} at entry ${index + 1}`);
     secrets.add(canonical);
     if (kid !== undefined) {
       if (kids.has(kid)) throw new Error(`${label}: duplicate key id "${kid}" at entry ${index + 1}`);
@@ -145,6 +148,29 @@ export function parseEncryptionKeyEntries(raw: string, label = 'ENCRYPTION_KEYS'
     entries.push(kid === undefined ? { secret } : { kid, secret });
   }
   return entries;
+}
+
+/**
+ * 解析多密钥配置。支持两种等价写法，每项为 `kid:base64key` 或仅 `base64key`（自动派生 kid）：
+ *  - 逗号/换行分隔：`k2:<new>,k1:<old>`
+ *  - JSON 字符串数组：`["k2:<new>","k1:<old>"]`
+ * 第一项始终是当前写密钥，其余仅用于解密旧密文。
+ */
+export function parseEncryptionKeyEntries(raw: string, label = 'ENCRYPTION_KEYS'): EncryptionKeyEntry[] {
+  return parseKeyEntries(raw, label, 'encryption key', MAX_ENCRYPTION_KEYS);
+}
+
+/**
+ * 解析会话/step-up 签名密钥列表，写法与 ENCRYPTION_KEYS 相同：
+ * 第一项用于签发，其余旧密钥仅用于验签（过渡期保留，移除后对应 kid 令牌立即失效）。
+ */
+export function parseSessionSigningKeyEntries(raw: string, label = 'SESSION_SIGNING_KEYS'): EncryptionKeyEntry[] {
+  return parseKeyEntries(raw, label, 'signing key', MAX_SESSION_SIGNING_KEYS);
+}
+
+/** 单密钥配置（SESSION_SIGNING_KEY）的格式校验与规范化：不含 kid，kid 由密钥内容派生。 */
+export function normalizeSessionSigningKeySecret(value: string, label = 'SESSION_SIGNING_KEY'): string {
+  return normalizeKeySecret(value, label);
 }
 
 export interface EncryptionKeyEnv {
@@ -264,6 +290,97 @@ export async function deriveSigningKey(secret: string, info: string): Promise<Cr
     }, material, 256);
     return crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
   });
+}
+
+/**
+ * 会话 / step-up 签名密钥配置（与资料加密密钥分离）：
+ *  - SESSION_SIGNING_KEYS：多密钥列表（写法同 ENCRYPTION_KEYS，第一项签发、其余验签）；
+ *  - SESSION_SIGNING_KEY：单密钥（kid 自动派生），仅在未配置 SESSION_SIGNING_KEYS 时使用；
+ *  - 两者都未配置时沿用旧行为：由 ENCRYPTION_KEY（或 ENCRYPTION_KEYS 第一项）经 HKDF 派生；
+ *  - 旧的无 kid 令牌始终按 ENCRYPTION_KEY 派生密钥回退验签，便于升级过渡。
+ */
+export interface SessionSigningKeyEnv {
+  ENCRYPTION_KEY?: string;
+  ENCRYPTION_KEYS?: string;
+  SESSION_SIGNING_KEY?: string;
+  SESSION_SIGNING_KEYS?: string;
+}
+
+export interface SessionSigningKeyRing {
+  /** 当前签发密钥的 kid。 */
+  activeKid: string;
+  /** 当前签发密钥（Base64）。 */
+  activeSecret: string;
+  /** kid -> Base64 密钥（含显式/派生 kid 与旧 ENCRYPTION_KEY 的派生 kid 兼容条目）。 */
+  keys: ReadonlyMap<string, string>;
+  /** 无 kid 旧令牌与旧派生 kid 的兼容源密钥（由 ENCRYPTION_KEY/ENCRYPTION_KEYS 第一项得到）。 */
+  legacySecret: string;
+}
+
+function resolveSessionSigningRing(key: string, load: () => Promise<SessionSigningKeyRing>): Promise<SessionSigningKeyRing> {
+  return cached(sessionSigningRings, key, load);
+}
+
+/** 解析当前环境的签名密钥环（按配置内容有界缓存，避免每请求重复解析与派生 kid）。 */
+export function resolveSessionSigningKeys(input: SessionSigningKeyEnv): Promise<SessionSigningKeyRing> {
+  const rawKeys = input.SESSION_SIGNING_KEYS?.trim() ?? '';
+  const rawSingle = input.SESSION_SIGNING_KEY?.trim() ?? '';
+  const legacyKey = input.ENCRYPTION_KEY?.trim() ?? '';
+  const legacyKeys = input.ENCRYPTION_KEYS?.trim() ?? '';
+  return resolveSessionSigningRing([rawKeys, rawSingle, legacyKey, legacyKeys].join('\0'), async () => {
+    const legacySecret = signingSecret({ ENCRYPTION_KEY: legacyKey, ENCRYPTION_KEYS: legacyKeys });
+    const keys = new Map<string, string>();
+    const register = (kid: string, secret: string, source: string): void => {
+      const existing = keys.get(kid);
+      if (existing !== undefined && existing !== secret) {
+        throw new Error(`Session signing key id "${kid}" refers to more than one key (${source})`);
+      }
+      keys.set(kid, secret);
+    };
+    const legacyKid = await deriveEncryptionKeyId(legacySecret);
+    // 兼容旧版派生签名（无 kid 走 legacySecret；新代码曾以派生 kid 签发的令牌也能继续验证）。
+    register(legacyKid, legacySecret, 'ENCRYPTION_KEY');
+    let entries: EncryptionKeyEntry[] = [];
+    if (rawKeys) {
+      entries = parseSessionSigningKeyEntries(rawKeys, 'SESSION_SIGNING_KEYS');
+    } else if (rawSingle) {
+      entries = [{ secret: normalizeSessionSigningKeySecret(rawSingle, 'SESSION_SIGNING_KEY') }];
+    }
+    for (const entry of entries) {
+      const derived = await deriveEncryptionKeyId(entry.secret);
+      const kid = entry.kid ?? derived;
+      register(kid, entry.secret, 'SESSION_SIGNING_KEYS');
+      // 显式 kid 之外登记派生 kid，兼容先使用单密钥自动 kid、后显式写成 kid:key 的同一把密钥。
+      if (derived !== kid) register(derived, entry.secret, 'SESSION_SIGNING_KEYS');
+    }
+    const first = entries[0];
+    const activeKid = first ? (first.kid ?? await deriveEncryptionKeyId(first.secret)) : legacyKid;
+    const activeSecret = first ? first.secret : legacySecret;
+    return { activeKid, activeSecret, keys, legacySecret };
+  });
+}
+
+/** 当前用于签发新令牌的签名密钥与 kid（HKDF 按 info 做用途隔离：会话与 step-up 不共用原始密钥）。 */
+export async function activeSessionSigningKey(
+  input: SessionSigningKeyEnv, info: string,
+): Promise<{ kid: string; key: CryptoKey }> {
+  const ring = await resolveSessionSigningKeys(input);
+  return { kid: ring.activeKid, key: await deriveSigningKey(ring.activeSecret, info) };
+}
+
+/**
+ * 按 JWT header 的 kid 选择验签密钥：
+ *  - 有 kid：只在当前配置（含派生 kid 兼容条目）中查找，未知 kid 返回 null（不回落旧密钥）；
+ *  - 无 kid：回退到旧行为，用 ENCRYPTION_KEY 派生密钥验签，兼容升级过渡期的旧会话/step-up 令牌。
+ */
+export async function resolveSessionSigningKey(
+  input: SessionSigningKeyEnv, info: string, kid: string | undefined,
+): Promise<CryptoKey | null> {
+  const ring = await resolveSessionSigningKeys(input);
+  if (kid === undefined) return deriveSigningKey(ring.legacySecret, info);
+  if (!kid) return null;
+  const secret = ring.keys.get(kid);
+  return secret === undefined ? null : deriveSigningKey(secret, info);
 }
 
 export type CiphertextHeader = { version: 'v1' } | { version: 'v2'; kid: string };

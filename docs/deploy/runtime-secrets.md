@@ -6,6 +6,8 @@
 | --- | --- | --- |
 | `ENCRYPTION_KEY` | 两种模式 | 首次安全随机生成；后续保留原值；仅用于解密历史 v1 与派生 kid 的 v2 密文时也可保留 |
 | `ENCRYPTION_KEYS` | 可选（仅轮换/多密钥） | 从 GitHub Actions 同名 Secret 显式同步；`kid:base64key` 列表（逗号分隔或 JSON 数组），第一项为写密钥，其余仅解密 |
+| `SESSION_SIGNING_KEYS` | 可选（会话/step-up 签名轮换） | 从 GitHub Actions 同名 Secret 显式同步；`kid:base64key` 列表（逗号分隔或 JSON 数组，最多 8 把），第一项签发、其余验签；与 `ENCRYPTION_KEY` 分离，未配置时回退旧派生行为 |
+| `SESSION_SIGNING_KEY` | 可选（单会话签名密钥） | 从 GitHub Actions 同名 Secret 显式同步；32 字节 Base64，kid 自动派生；仅在未配置 `SESSION_SIGNING_KEYS` 时使用 |
 | `ACCESS_TEAM_DOMAIN` | Cloudflare | 自动读取 Zero Trust 组织 |
 | `ACCESS_AUD` | Cloudflare | 自动读取对应 Access 应用 |
 | `GH_CLIENT_SECRET` | GitHub | 从 GitHub Actions 同名 Secret 同步 |
@@ -40,7 +42,22 @@ Secret 只通过标准输入交给 Wrangler，不写入文件、命令行参数�
 4. 用只含新密钥的配置再跑一次 `--dry-run`，失败数应为 0（确认没有残留的旧格式/旧 kid 数据）。
 5. 在 Actions 将 `ENCRYPTION_KEYS` 改为只剩新密钥并重新运行 **Deploy**；需要时再在 Cloudflare 控制台或 `wrangler secret delete ENCRYPTION_KEY` 删除旧 Secret。
 
-回滚：过渡期可把 `ENCRYPTION_KEYS` 调整为 `k_old:OLD_KEY_BASE64,k_new:NEW_KEY_BASE64`（旧密钥在前恢复为写密钥，保留新密钥读取过渡期写入的数据）后重新部署；不要在重加密完成前直接移除旧密钥。会话/二次验证签名在有 `ENCRYPTION_KEY` 时继续沿用旧密钥，仅在配置 `ENCRYPTION_KEYS` 时使用第一项；删除 `ENCRYPTION_KEY` 或更换第一项会使现有会话失效。完整步骤与回滚说明见仓库根目录 `DEPLOYMENT.md` 的「加密密钥版本与轮换」。
+回滚：过渡期可把 `ENCRYPTION_KEYS` 调整为 `k_old:OLD_KEY_BASE64,k_new:NEW_KEY_BASE64`（旧密钥在前恢复为写密钥，保留新密钥读取过渡期写入的数据）后重新部署；不要在重加密完成前直接移除旧密钥。会话/二次验证签名优先使用独立的 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY`（见下一节），未配置时仍回退为：有 `ENCRYPTION_KEY` 用旧密钥、仅配置 `ENCRYPTION_KEYS` 用第一项；删除 `ENCRYPTION_KEY` 或更换其内容会使依赖旧派生的无 `kid` 会话失效。完整步骤与回滚说明见仓库根目录 `DEPLOYMENT.md` 的「加密密钥版本与轮换」与「会话 / step-up 签名密钥轮换（S5）」。
+
+## 会话 / step-up 签名密钥与空闲超时（S5）
+
+浏览器会话 Cookie（含登录 flow、Passkey/TOTP 待验证 Cookie）与 `X-Step-Up-Token` JWT 的签名密钥与资料加密密钥分离，可独立轮换：
+
+- **配置**：设置 `SESSION_SIGNING_KEYS`（逗号分隔或 JSON 数组，每项 `kid:base64key` 或仅 `base64key`，最多 8 把；**第一项签发，其余仅验签**）或单密钥 `SESSION_SIGNING_KEY`（kid 由密钥内容派生）。`SESSION_SIGNING_KEYS` 非空时优先且忽略单密钥；两者都未配置时回退从 `ENCRYPTION_KEY`（或 `ENCRYPTION_KEYS` 第一项）经 HKDF 派生，行为与旧版一致。
+- **`kid` 与兼容**：新签发令牌在 JWT header 带 `kid`（显式配置值或密钥内容 SHA-256 前 8 字节派生值）；验签按 `kid` 精确选密钥，显式 `kid` 未知时直接拒绝且不回落旧密钥。无 `kid` 的旧会话与旧 step-up 令牌按 `ENCRYPTION_KEY` 派生密钥回退验签，升级/轮换过渡期旧会话保持有效。
+- **轮换（不强制全员重新登录）**：
+  1. 生成新密钥：`node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` 并安全备份。
+  2. 在 Actions Secrets 配置 `SESSION_SIGNING_KEYS=newkid:NEW_KEY_BASE64,oldkid:OLD_KEY_BASE64`（旧密钥保留原 `kid` 与密钥内容），运行 **Deploy**。部署脚本同步该 Secret；新令牌使用新 `kid` 签发，旧 `kid` 留在列表内继续验签。
+  3. 等待旧会话自然到期（绝对上限 30 天；超过空闲超时也会失效），或在维护窗口执行 `/api/auth/logout` 全量作废旧会话与 CLI 令牌。
+  4. 在 Actions 将 `SESSION_SIGNING_KEYS` 改为只剩新密钥并重新 **Deploy**；旧 `kid` 的会话与未过期 step-up 令牌立即失效。若曾使用单密钥 Secret `SESSION_SIGNING_KEY`，请改用 `SESSION_SIGNING_KEYS` 轮换，并在 Cloudflare 控制台或 `wrangler secret delete SESSION_SIGNING_KEY` 删除旧单密钥，避免以后移除多密钥列表时旧值重新生效。
+  5. 回滚：过渡期把旧密钥放回 `SESSION_SIGNING_KEYS` 第一项（新密钥保留在第二项以验证过渡期签发的令牌）后重新部署即可。
+- **空闲超时**：GitHub 浏览器会话绝对有效期仍为 30 天，另加空闲超时 `SESSION_IDLE_TIMEOUT_MINUTES`（Variable，分钟，5–43200，默认 `1440` = 24 小时；非法值部署时拒绝、运行时回退 24 小时）。每次认证请求按 JWT `iat` 判断空闲时间，超过窗口返回 401；活跃使用时按节流阈值（默认 10 分钟，空闲窗口更短时自动收敛为空闲窗口的一半）重新签发 Cookie 并在响应追加 `Set-Cookie`（`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=<剩余绝对有效期>`），刷新 `iat` 但不延长原始 30 天绝对到期。CLI Bearer 令牌与 Cloudflare Access 模式不适用会话空闲超时。
+- **部署校验**：部署脚本在部署前校验 `SESSION_SIGNING_KEYS` 格式、数量、重复密钥/kid 与与旧派生 `kid` 的冲突，以及 `SESSION_IDLE_TIMEOUT_MINUTES` 范围；非法值在部署阶段失败且不回显密钥内容。
 
 ## 需要独立灾备时
 
@@ -52,7 +69,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 
 这是高级可选步骤，不是普通部署前置条件。不要为已经有数据的实例生成替代密钥，不要使用在线生成器、普通密码或 UUID。
 
-GitHub 会话签名通过 HKDF 从现有密钥派生独立用途的签名密钥；不需要再配置 `SESSION_SECRET`，GitHub access token 不写入浏览器或数据库。
+GitHub 会话签名默认通过 HKDF 从现有加密密钥派生独立用途的签名密钥，也支持用 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 配置与数据加密密钥分离的独立签名密钥；不需要再配置 `SESSION_SECRET`，GitHub access token 不写入浏览器或数据库。会话同时受 30 天绝对有效期与默认 24 小时空闲超时约束，活跃使用按节流阈值滑动刷新 Cookie。
 
 ## 云端加密备份（C5）的密钥模型与威胁边界
 

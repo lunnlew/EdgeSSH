@@ -7,7 +7,12 @@ import { githubAccountForRequest } from './github-auth.ts';
 import { workspaceState, type WorkspaceState } from './workspace.ts';
 import type { CliTokenContext } from './cli-tokens.ts';
 
-export interface WorkspaceAccount { id: string; username: string; cliToken?: CliTokenContext; session?: { jti: string | null; expiresAt: number } }
+export interface WorkspaceAccount {
+  id: string; username: string; cliToken?: CliTokenContext;
+  session?: { jti: string | null; expiresAt: number };
+  /** 浏览器会话滑动刷新时由中间件写回的完整 Set-Cookie 值。 */
+  sessionCookie?: string;
+}
 const resolvers = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
 export async function currentAccount(request: Request, env: Env): Promise<WorkspaceAccount> {
@@ -19,6 +24,7 @@ export async function currentAccount(request: Request, env: Env): Promise<Worksp
       id: identity.accountId, username: identity.username,
       ...(identity.cliToken ? { cliToken: identity.cliToken } : {}),
       ...(identity.session ? { session: identity.session } : {}),
+      ...(identity.sessionCookie ? { sessionCookie: identity.sessionCookie } : {}),
     };
   }
   const workspace = await workspaceState(env);
