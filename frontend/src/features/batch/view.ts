@@ -148,6 +148,7 @@ export function renderHostResult(result: BatchHostResult, options: { truncated?:
     element('span', 'batch-duration', `耗时 ${formatDuration(result.durationMs)}`),
   );
   if (truncated) meta.append(element('span', 'batch-truncated-badge', '输出已截断'));
+  if (result.corrupted) meta.append(element('span', 'batch-truncated-badge', '数据损坏（部分字段无法解密）'));
   head.append(identity, meta);
   card.append(head);
 
@@ -206,6 +207,7 @@ export function renderHistoryJobItem(job: BatchJobHistoryEntry): BatchHistoryIte
   );
   const meta = element('div', 'batch-history-meta');
   if (job.scheduledJobId) meta.append(element('span', 'batch-status-badge is-scheduled', '定时'));
+  if (job.corrupted) meta.append(element('span', 'batch-truncated-badge', '数据损坏'));
   meta.append(
     element('span', `batch-status-badge is-${status}`, batchJobStatusLabel(status)),
     element('span', 'batch-history-counts', batchJobSummaryLine(job)),

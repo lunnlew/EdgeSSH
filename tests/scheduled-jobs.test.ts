@@ -828,7 +828,9 @@ test('调度 DO：Runbook 来源与手动立即执行（force 绕过 due 判定�
   const batchJob = f.sqlite.prepare('SELECT source, command_name, scheduled_job_id FROM batch_jobs WHERE id = ?')
     .get(summary.runJobId) as any;
   assert.equal(batchJob.source, 'runbookId');
-  assert.equal(batchJob.command_name, '磁盘巡检');
+  // S7：批量历史 command_name 落库为 v2 密文信封，不再明文保存。
+  assert.match(batchJob.command_name, /^v2\./);
+  assert.equal(batchJob.command_name.includes('磁盘巡检'), false);
   // 定时任务的手动立即执行同样计入任务级运行历史（scheduled_job_id = 任务 ID）。
   assert.equal(batchJob.scheduled_job_id, created.jobId);
   const audit = f.sqlite.prepare("SELECT action FROM audit_log WHERE action = 'batch.exec'").all() as any[];

@@ -247,6 +247,7 @@ Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable
 - **执行边界**：Worker 只向**一个**新建 Durable Object 发送内部 `/batch-exec` 请求（带 `x-account-id`，DO 拒绝账户不匹配的请求）；DO 使用有界全局信号量（1..5，默认 4）并发建立独立的 SSH 无头会话（复用现有认证、主机指纹/CA、ProxyJump、SSH Agent 与 `exec` 通道），每条命令受单命令超时与整批总超时约束。主机凭据仅在 Worker→DO 内部 binding 传输，不写入 D1、响应或审计。结果仅保存在 DO 内存中，每主机输出默认 64 KiB、最高 256 KiB，超出按 UTF-8 截断并标记 `truncated`；不按主机新建 DO，不在 DO 内重新加密，也不为每主机写 D1。
 - **限流**：该入口纳入受保护限流（每 IP 与账号双维度，20 次/分钟，内存+D1 混合计数）。
 - **审计来源**：沿用 `requestAuditSource`（`cli:<令牌名>` / `web` / `access`），记录批次与每主机结果以及危险命令事件。
+- **批量历史静态加密（S7）**：结果落库前对 `batch_jobs.command_name` 与 `batch_job_hosts.host_name`/`error`/`stdout`/`stderr`/`skipped` 用现有 AES-256-GCM `v2.<kid>.<iv>.<cipher+tag>` 加密（`ENCRYPTION_KEY`/`ENCRYPTION_KEYS`，AAD `edgessh:v2:<kid>:<accountId>:batch-history:<jobId>...` 绑定账户/任务/主机/字段），每流 32 KiB 截断与清洗在加密前完成，明文不落入 D1；列表、详情、CSV 导出与 MCP 读取路径透明解密，现有查询不按 `command_name` 做 SQL 过滤或搜索。密文篡改或密钥不匹配时单字段降级为空值（`error` 为 `null`、`skipped` 为 `[]`）并标记 `corrupted: true`，列表/详情仍返回 200，CSV 导出返回 500 `batch_history_decrypt_failed`；结构化日志 `batch_history.decrypt_failed` 只含受控元数据，不含命令、主机名或输出。`ENCRYPTION_KEYS` 按 `kid` 支持旧密文解密（含 `v1` 旧格式），迁移前无 `v1.`/`v2.` 信封前缀的明文行按 legacy 原样兼容并随保留期（默认 30 天）自然淘汰。
 
 ## 会话边界
 

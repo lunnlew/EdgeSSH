@@ -311,6 +311,9 @@ export async function batchRoute(
       const entries = await queryBatchJobHistoryForExport(env, accountId, cliToken, {
         purgeExpired: options.purgeExpiredHistory,
       });
+      if (entries.some((entry) => entry.corrupted)) {
+        throw new APIError('批量历史解密失败：密钥不匹配或数据已损坏。', 500, 'batch_history_decrypt_failed');
+      }
       return secureResponse(new Response(batchHistoryCsv(entries), {
         headers: {
           'Cache-Control': 'no-store',

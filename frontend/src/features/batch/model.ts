@@ -35,6 +35,8 @@ export interface BatchHostResult {
   skipped: BatchSkippedStep[];
   timedOut?: boolean;
   error?: string;
+  /** 历史敏感字段解密失败（密文损坏/密钥不匹配）时后端标记，字段已降级为空。 */
+  corrupted?: boolean;
 }
 
 export interface BatchExecApiResponse {
@@ -348,6 +350,8 @@ export interface BatchJobHistoryEntry {
   durationMs: number;
   createdAt: number;
   expiresAt: number;
+  /** 敏感字段解密失败时为 true（字段降级为空值）。 */
+  corrupted?: boolean;
 }
 
 export interface BatchJobHostRecord {
@@ -362,6 +366,7 @@ export interface BatchJobHostRecord {
   truncated: boolean;
   skipped: BatchSkippedStep[];
   timedOut: boolean;
+  corrupted?: boolean;
 }
 
 export interface BatchHistoryListResponse {
@@ -421,6 +426,7 @@ export function mapHistoryHost(record: BatchJobHostRecord): BatchHostResult {
     skipped: record.skipped,
     ...(record.timedOut ? { timedOut: true } : {}),
     ...(record.error ? { error: record.error } : {}),
+    ...(record.corrupted ? { corrupted: true } : {}),
   };
 }
 

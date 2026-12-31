@@ -114,7 +114,7 @@ runbook 结果中的 `skipped` 表示因条件（`when.tags`/`hostType` 等）�
 `hosts`、`health`、`recordings`、`audit`、`history`、`scheduled`、`ops`、`backups` 仅做只读查询，都需要 `read` 令牌操作（`session` 仍需 `manage`）：
 
 - `health` 复用主机健康历史查询，`recordings` 只返回录制元数据（不返回回放事件与正文），`audit` 复用 `/api/audit` 的动作白名单、时间窗与分页语义；
-- `history` 复用批量历史列表/详情并按令牌主机范围过滤（任务带 `scheduledJobId`，定时任务运行非空、手动批量为 `null`），`scheduled` 复用定时任务列表/详情（含 `recentRuns` 与 `stats7d`，支持一次性 `once` 调度）并采用同样的全主机范围语义，`ops` 复用运维状态汇总（含 `scheduledTasks`）；
+- `history` 复用批量历史列表/详情并按令牌主机范围过滤（任务带 `scheduledJobId`，定时任务运行非空、手动批量为 `null`），服务端对 D1 中的敏感字段密文透明解密后返回、损坏行带 `corrupted: true`；`scheduled` 复用定时任务列表/详情（含 `recentRuns` 与 `stats7d`，支持一次性 `once` 调度）并采用同样的全主机范围语义，`ops` 复用运维状态汇总（含 `scheduledTasks`）；
 - `backups` 只调用备份列表入口，返回配置摘要与最近 20 条元数据，不触发快照、不读取或下载 R2 对象。
 
 MCP 的只读入口显式关闭 REST 读取路径中的维护写入：不清理过期历史/录制，不同步审计保留窗口，也不回填主机元数据索引。因此除每次调用必需的 `mcp.tool.call` 审计与 CLI 令牌最后使用时间的既有节流更新外，只读工具不写 D1、不调用 Durable Object；`scheduled_run` 是唯一新增的写/执行工具。跨账号数据不会出现在列表结果中，范围外详情返回 403，未知或跨账号详情返回 404。
