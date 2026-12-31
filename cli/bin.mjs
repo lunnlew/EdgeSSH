@@ -480,6 +480,10 @@ try {
             if (legacy > 0 && !details.some((part) => part.includes('legacy'))) details.push(`legacy_rows:${legacy}`);
             const tampered = Array.isArray(result.tampered) ? result.tampered.length : 0;
             if (tampered > 0 && !details.some((part) => part.includes('tampered'))) details.push(`tampered:${tampered}`);
+            const archiveErrors = Array.isArray(result.archiveErrors) ? result.archiveErrors.length : 0;
+            if (archiveErrors > 0 && !details.some((part) => part.includes('archive'))) {
+              details.push(`archive_errors:${archiveErrors}`);
+            }
             const suffix = details.length > 0 ? ` (${details.join('; ')})` : '';
             process.stderr.write(`edgessh: [remote] Audit chain verification failed${suffix}\n`);
             process.exitCode ||= 4;

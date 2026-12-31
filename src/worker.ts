@@ -279,9 +279,12 @@ async function handleRequest(
     if (url.pathname !== '/api/security/step-up' && url.pathname !== '/api/security/step-up/passkey/options') assertCliTokenAction(cliToken, 'manage');
     return corsResponse(await securityRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken)));
   }
-  if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export' || url.pathname === '/api/audit/verify') {
+  if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export' || url.pathname === '/api/audit/verify'
+    || url.pathname === '/api/audit/archives' || url.pathname.startsWith('/api/audit/archives/')) {
     assertCliTokenAction(cliToken, 'manage');
-    return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
+    return corsResponse(await auditRoute(request, env, account!.id, url.pathname, {
+      auditSource: requestAuditSource(env, cliToken),
+    }));
   }
   if (url.pathname === '/api/recordings' || url.pathname.startsWith('/api/recording/')) {
     return corsResponse(await recordingRoute(request, env, account!.id, url.pathname, cliToken));

@@ -27,6 +27,9 @@
 | `MESH_API_TOKEN` | Secret | 仅启用 Mesh 节点自动入网时填写；权限仅需 Cloudflare One Connector: WARP Edit 与 Zero Trust Read，不能复用主部署 Token |
 | `AUDIT_LIMIT` | Variable | 可选，每账号保留的审计记录条数，50–1000 的整数，缺省 200；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 200）。数据库硬上限 1000；单条审计写入仍为单条 INSERT，批量审计（`recordAuditBatch`）在单次 D1 batch 中写入多条带链记录 |
 | `AUDIT_SESSION_CREATE` | Variable | 可选，`session.create` 审计开关/采样：`on`（缺省，逐条记录）、`off`（不记录该动作）或整数 `N ≥ 2`（每 N 条记录 1 条；`1` 等价于 `on`）；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 `on`）。只影响 `session.create`，其它安全敏感审计动作不受影响 |
+| `AUDIT_ARCHIVE_BATCH_SIZE` | Variable | 可选，审计归档单批行数，1–500 的整数，缺省 300；非法值运行时回退 300。D1 行数超过 `AUDIT_LIMIT` 时按最旧顺序分批加密写入 R2，清单成功后再删除 D1 行 |
+| `AUDIT_ARCHIVE_RETENTION_DAYS` | Variable | 可选，R2 审计归档按天数保留，1–3650 的整数，缺省 365；非法值回退 365 |
+| `AUDIT_ARCHIVE_RETENTION_COUNT` | Variable | 可选，R2 审计归档按份数保留，1–10000 的整数，缺省 1000；非法值回退 1000。与天数任一超限即先删 R2 对象再标记清单 `pruned_at` |
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`，需与主站跨 site；普通 `Deploy` 不创建预览 Worker |
 | `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |
 | `ENCRYPTION_KEY` | Secret，仅高级恢复/首次自备 | 32 字节 Base64；已有 Worker 密钥不会被覆盖 |

@@ -174,6 +174,12 @@ export interface Env {
   AUDIT_LIMIT?: string;
   /** session.create 审计开关/采样：on（默认，逐条记录）、off（不记录）、或 N（每 N 条记录 1 条）。 */
   AUDIT_SESSION_CREATE?: string;
+  /** 审计归档单批行数（1–500，默认 300）；D1 超过 AUDIT_LIMIT 时按最旧顺序分批归档到 R2。 */
+  AUDIT_ARCHIVE_BATCH_SIZE?: string;
+  /** R2 审计归档按天数保留（1–3650，默认 365）；与保留份数任一超限即清理旧对象。 */
+  AUDIT_ARCHIVE_RETENTION_DAYS?: string;
+  /** R2 审计归档按份数保留（1–10000，默认 1000）；更旧的归档对象先删对象再标记清单已清理。 */
+  AUDIT_ARCHIVE_RETENTION_COUNT?: string;
   /** 批量执行历史保留天数（C2）：1–365 的整数，默认 30；过期任务按有界删除自动清理。 */
   BATCH_HISTORY_RETENTION_DAYS?: string;
   /** 会话录制总开关：off/0/false 关闭；默认开启（需客户端显式请求 record=true）。 */

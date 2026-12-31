@@ -1,5 +1,8 @@
 import type { Env } from '../types.ts';
-import { base64, deriveSigningKey, resolveEncryptionKeys } from './crypto.ts';
+import { base64, deriveSigningKey, resolveEncryptionKeys, type EncryptionKeyRing } from './crypto.ts';
+import {
+  auditArchiveBucketByName, decryptAuditArchiveBody, type AuditArchiveManifestRow,
+} from './audit-archive.ts';
 
 /** 链首前驱哈希（固定 64 个 0，不参与 HMAC 密钥材料）。 */
 export const GENESIS_HASH = '0'.repeat(64);
@@ -44,11 +47,32 @@ export interface AuditLogRow {
   key_id: string | null;
 }
 
+export interface AuditArchiveVerification {
+  id: string;
+  bucket: string;
+  fromSeq: number;
+  toSeq: number;
+  rowCount: number;
+  bytes: number;
+  kid: string;
+  createdAt: number;
+  pruned: boolean;
+  verified: boolean;
+  reason: string | null;
+}
+
+export interface AuditArchiveError {
+  archiveId: string;
+  reason: 'archive_missing' | 'archive_unavailable' | 'archive_tampered' | 'archive_chain_broken';
+  detail: string;
+}
+
 export interface AuditChainVerification {
   valid: boolean;
-  /** 校验未完全通过（存在篡改/断链或未上链的 legacy 行）时为 true，便于 UI/CLI 统一展示告警。 */
+  /** 校验未完全通过（存在篡改/断链、归档异常或未上链的 legacy 行）时为 true，便于 UI/CLI 统一展示告警。 */
   needsAttention: boolean;
-  /** 非空时说明未通过原因：`tampered:<n>`、`legacy_rows:<n>` 或两者以分号组合。 */
+  /** 非空时说明未通过原因：`tampered:<n>`、`legacy_rows:<n>`、`archive_missing:<n>`、
+   *  `archive_unavailable:<n>`、`archive_tampered:<n>`、`archive_chain_broken:<n>` 以分号组合。 */
   reason: string | null;
   checked: number;
   chained: number;
@@ -58,6 +82,19 @@ export interface AuditChainVerification {
   endSeq: number | null;
   head: AuditChainHead | null;
   tampered: Array<{ id: string; seq: number | null; reason: string }>;
+  /** 清单中记录的归档行总数（含已按保留期清理对象的归档）。 */
+  archived: number;
+  /** 已从 R2 拉取、解密并逐条重算 HMAC 校验通过的归档行数。 */
+  archivedVerified: number;
+  archiveCount: number;
+  /** 已按保留期清理 R2 对象、仅保留哈希锚点清单的归档份数。 */
+  archivePruned: number;
+  archiveStartSeq: number | null;
+  archiveEndSeq: number | null;
+  /** 归档区间与 D1 衔接连续且覆盖到链首 seq=1（无缺失/篡改/断链）时为 true。 */
+  archiveComplete: boolean;
+  archives: AuditArchiveVerification[];
+  archiveErrors: AuditArchiveError[];
 }
 
 /**
@@ -196,13 +233,58 @@ export async function insertChainedAuditBatch(
   else for (const statement of statements) await statement.run();
 }
 
+async function verifyArchiveRows(
+  accountId: string,
+  manifest: AuditArchiveManifestRow,
+  rows: readonly Awaited<ReturnType<typeof decryptAuditArchiveBody>>['rows'][number][],
+  ring: EncryptionKeyRing | null,
+): Promise<string | null> {
+  const fromSeq = Number(manifest.from_seq);
+  const toSeq = Number(manifest.to_seq);
+  if (!Array.isArray(rows) || rows.length !== Number(manifest.row_count)) return 'row_count_mismatch';
+  if (rows.length === 0) return 'empty_archive';
+  const first = rows[0]!;
+  const last = rows[rows.length - 1]!;
+  if (first.seq !== fromSeq || last.seq !== toSeq) return 'seq_range_mismatch';
+  if (first.prevHash !== manifest.prev_hash) return 'anchor_prev_hash_mismatch';
+  if (first.hash !== manifest.first_hash) return 'anchor_first_hash_mismatch';
+  if (last.hash !== manifest.last_hash) return 'anchor_last_hash_mismatch';
+  let expectedSeq = first.seq;
+  let previousHash = first.prevHash;
+  for (const row of rows) {
+    if (row.accountId !== accountId) return 'account_mismatch';
+    if (row.seq !== expectedSeq) return 'sequence_gap';
+    if (row.prevHash !== previousHash) return 'prev_hash_mismatch';
+    const secret = row.keyId ? ring?.keys.get(row.keyId) : undefined;
+    if (!secret) return 'unknown_key';
+    const expected = await computeAuditHash(secret, {
+      id: row.id,
+      accountId,
+      action: row.action,
+      targetType: row.targetType,
+      targetId: row.targetId,
+      createdAt: row.createdAt,
+      source: row.source,
+      seq: row.seq,
+      prevHash: row.prevHash,
+    });
+    if (expected !== row.hash) return 'hash_mismatch';
+    expectedSeq = row.seq + 1;
+    previousHash = row.hash;
+  }
+  return null;
+}
+
 /**
- * 校验某账户的审计哈希链：检查序号连续性、prev_hash 串联、逐条 HMAC 以及链头锚点。
- * 保留窗口裁剪导致的首条 seq > 1 视为 trimmed（不算篡改）；窗口内任何字段被改写、
- * 插入/删除中间记录、链头与末条记录不一致都会被标记为 tampered。
+ * 校验某账户的审计哈希链：检查 D1 现存行的序号连续性、prev_hash 串联、逐条 HMAC 以及链头锚点；
+ * 若最早 D1 行之前存在归档清单，则按清单逐份从 R2（BACKUPS/RECORDINGS）拉取并解密归档对象，
+ * 校验行数、序号范围、锚点哈希与逐条 HMAC，并核对归档之间、归档与 D1 之间的哈希衔接。
+ * 保留窗口裁剪导致的首条 seq > 1 且无可校验归档覆盖时视为 trimmed（不算篡改）；窗口内任何字段
+ * 被改写、插入/删除中间记录、链头与末条记录不一致都会被标记为 tampered；归档对象缺失/被篡改/
+ * 跨归档或归档与 D1 断链时以 archive_* 原因明确报告失败。
  */
 export async function verifyAuditChain(
-  env: Pick<Env, 'DB'> & AuditChainEnv,
+  env: Pick<Env, 'DB'> & AuditChainEnv & Partial<Pick<Env, 'BACKUPS' | 'RECORDINGS'>>,
   accountId: string,
 ): Promise<AuditChainVerification> {
   const tampered: AuditChainVerification['tampered'] = [];
@@ -223,9 +305,19 @@ export async function verifyAuditChain(
   } catch {
     // 旧库尚未执行迁移 0020 时视为无链头；有链记录时会在下方报告 head 缺失。
   }
+  let manifests: AuditArchiveManifestRow[] = [];
+  try {
+    manifests = (await env.DB.prepare(
+      `SELECT id, account_id, object_key, bucket, format_version, from_seq, to_seq,
+         prev_hash, first_hash, last_hash, row_count, size_bytes, kid, created_at, pruned_at
+       FROM audit_archives WHERE account_id = ? ORDER BY from_seq ASC`,
+    ).bind(accountId).all<AuditArchiveManifestRow>()).results ?? [];
+  } catch {
+    // 旧库尚未执行迁移 0030（无归档清单）时按无归档处理。
+  }
 
   const list = rows.results ?? [];
-  const ring = list.length > 0 ? await resolveEncryptionKeys(env) : null;
+  const ring = list.length > 0 || manifests.length > 0 ? await resolveEncryptionKeys(env) : null;
   const startSeq = list.length > 0 ? list[0].seq : null;
   const endSeq = list.length > 0 ? list[list.length - 1].seq : null;
   let previousHash: string | null = null;
@@ -272,19 +364,174 @@ export async function verifyAuditChain(
     lastRow = row;
   }
 
+  // 跨归档校验：逐份拉取/解密并验证，再核对归档之间与归档↔D1 的哈希锚点衔接。
+  const archives: AuditArchiveVerification[] = [];
+  const archiveErrors: AuditArchiveError[] = [];
+  const archiveErrorCounts = new Map<string, number>();
+  const addArchiveError = (archiveId: string, reason: AuditArchiveError['reason'], detail: string): void => {
+    archiveErrors.push({ archiveId, reason, detail });
+    archiveErrorCounts.set(reason, (archiveErrorCounts.get(reason) ?? 0) + 1);
+  };
+  let archivedTotal = 0;
+  let archivedVerified = 0;
+  let previousArchive: { id: string; toSeq: number; lastHash: string } | null = null;
+
+  for (const manifest of manifests) {
+    const id = String(manifest.id);
+    const pruned = manifest.pruned_at !== null && manifest.pruned_at !== undefined;
+    const fromSeq = Number(manifest.from_seq);
+    const toSeq = Number(manifest.to_seq);
+    const rowCount = Number(manifest.row_count);
+    const view: AuditArchiveVerification = {
+      id,
+      bucket: String(manifest.bucket),
+      fromSeq,
+      toSeq,
+      rowCount: Number.isFinite(rowCount) ? rowCount : 0,
+      bytes: Number(manifest.size_bytes) || 0,
+      kid: String(manifest.kid),
+      createdAt: Number(manifest.created_at) || 0,
+      pruned,
+      verified: false,
+      reason: null,
+    };
+    if (Number.isFinite(rowCount) && rowCount > 0) archivedTotal += rowCount;
+
+    const structural: string[] = [];
+    if (Number(manifest.format_version) !== 1) structural.push('unsupported_format');
+    if (!Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(toSeq) || fromSeq < 1 || toSeq < fromSeq
+      || !Number.isSafeInteger(rowCount) || rowCount !== toSeq - fromSeq + 1) structural.push('invalid_range');
+    if (typeof manifest.prev_hash !== 'string' || !manifest.prev_hash
+      || typeof manifest.first_hash !== 'string' || !manifest.first_hash
+      || typeof manifest.last_hash !== 'string' || !manifest.last_hash) structural.push('invalid_anchor');
+    if (structural.length > 0) {
+      addArchiveError(id, 'archive_tampered', structural.join(','));
+    } else if (!pruned) {
+      const bucket = auditArchiveBucketByName(env, String(manifest.bucket));
+      if (!bucket) {
+        addArchiveError(id, 'archive_unavailable', 'bucket_not_bound');
+      } else {
+        try {
+          const object = await bucket.get(manifest.object_key);
+          if (!object) {
+            addArchiveError(id, 'archive_missing', 'object_not_found');
+          } else {
+            const body = await object.text();
+            let rows: Awaited<ReturnType<typeof decryptAuditArchiveBody>>['rows'] | null = null;
+            try {
+              rows = (await decryptAuditArchiveBody(env, accountId, id, body)).rows;
+            } catch (error) {
+              addArchiveError(id, 'archive_tampered', `decrypt_failed:${error instanceof Error ? error.message : 'unknown'}`);
+            }
+            if (rows !== null) {
+              const problem = await verifyArchiveRows(accountId, manifest, rows, ring);
+              if (problem) {
+                addArchiveError(id, 'archive_tampered', problem);
+              } else if (rows.length > 0) {
+                view.verified = true;
+                archivedVerified += rows.length;
+              }
+            }
+          }
+        } catch (error) {
+          addArchiveError(id, 'archive_tampered', `object_read_failed:${error instanceof Error ? error.message : 'unknown'}`);
+        }
+      }
+    }
+
+    // 归档之间的连续性：首份从 seq=1 起必须以 GENESIS_HASH 为前驱；后续必须紧接上一份且前驱哈希一致。
+    if (Number.isSafeInteger(fromSeq)) {
+      if (fromSeq === 1) {
+        if (manifest.prev_hash !== GENESIS_HASH) addArchiveError(id, 'archive_chain_broken', 'genesis_prev_hash_mismatch');
+      } else if (previousArchive) {
+        if (fromSeq !== previousArchive.toSeq + 1) addArchiveError(id, 'archive_chain_broken', 'sequence_gap');
+        else if (manifest.prev_hash !== previousArchive.lastHash) {
+          addArchiveError(id, 'archive_chain_broken', 'prev_hash_mismatch');
+        }
+      }
+    }
+    if (Number.isSafeInteger(toSeq) && typeof manifest.last_hash === 'string') {
+      previousArchive = { id, toSeq, lastHash: manifest.last_hash };
+    }
+    archives.push(view);
+  }
+
+  // 归档末份与 D1 最早一行（及其后一行）的衔接校验。
+  const lastManifest = manifests.length > 0 ? manifests[manifests.length - 1] : null;
+  if (lastManifest && list.length > 0) {
+    const lastArchiveId = String(lastManifest.id);
+    const lastToSeq = Number(lastManifest.to_seq);
+    const lastFromSeq = Number(lastManifest.from_seq);
+    const lastHash = lastManifest.last_hash;
+    const d1First = list[0]!;
+    const d1FirstSeq = typeof d1First.seq === 'number' ? d1First.seq : null;
+    if (Number.isSafeInteger(lastToSeq) && Number.isSafeInteger(lastFromSeq) && typeof lastHash === 'string') {
+      if (d1FirstSeq === lastToSeq + 1) {
+        if (d1First.prev_hash !== lastHash) {
+          addArchiveError(lastArchiveId, 'archive_chain_broken', 'prev_hash_mismatch_to_d1');
+        }
+      } else if (d1FirstSeq !== null && d1FirstSeq > lastToSeq + 1) {
+        addArchiveError(lastArchiveId, 'archive_chain_broken', 'sequence_gap_to_d1');
+      } else if (d1FirstSeq !== null && d1FirstSeq >= lastFromSeq && d1FirstSeq <= lastToSeq) {
+        // D1 中仍残留已归档行（上次清单写入后 D1 删除失败）：核对边界哈希，等待下一轮清理。
+        const boundary = list.find((row) => row.seq === lastToSeq);
+        if (boundary && boundary.hash !== lastHash) {
+          addArchiveError(lastArchiveId, 'archive_chain_broken', 'overlap_hash_mismatch');
+        }
+        const nextRow = list.find((row) => row.seq === lastToSeq + 1);
+        if (nextRow && nextRow.prev_hash !== lastHash) {
+          addArchiveError(lastArchiveId, 'archive_chain_broken', 'prev_hash_mismatch_to_d1');
+        }
+      }
+    }
+  }
+
+  for (const view of archives) {
+    if (view.pruned) {
+      view.reason = 'pruned';
+      continue;
+    }
+    const firstError = archiveErrors.find((item) => item.archiveId === view.id);
+    view.reason = firstError ? firstError.reason : null;
+  }
+
   if (lastRow) {
     if (!head) {
       tampered.push({ id: lastRow.id, seq: lastRow.seq, reason: 'missing_head' });
     } else if (head.seq !== lastRow.seq || head.hash !== lastRow.hash) {
       tampered.push({ id: lastRow.id, seq: lastRow.seq, reason: 'head_mismatch' });
     }
+  } else if (lastManifest) {
+    // D1 现存行为空但存在归档：链头必须与最后一份归档的末行哈希一致。
+    const lastToSeq = Number(lastManifest.to_seq);
+    if (!head) {
+      tampered.push({ id: 'head', seq: Number.isSafeInteger(lastToSeq) ? lastToSeq : null, reason: 'missing_head' });
+    } else if (head.seq !== lastToSeq || head.hash !== lastManifest.last_hash) {
+      tampered.push({ id: String(lastManifest.id), seq: head.seq, reason: 'head_mismatch' });
+    }
   } else if (head) {
     tampered.push({ id: 'head', seq: head.seq, reason: 'missing_chain_rows' });
   }
 
+  const archiveStartSeq = manifests.length > 0 ? Number(manifests[0].from_seq) : null;
+  const archiveEndSeq = manifests.length > 0 ? Number(manifests[manifests.length - 1].to_seq) : null;
+  const archivePruned = archives.filter((item) => item.pruned).length;
+  const earliestKnownSeq = archiveStartSeq !== null && Number.isFinite(archiveStartSeq)
+    ? (startSeq !== null ? Math.min(startSeq, archiveStartSeq) : archiveStartSeq)
+    : startSeq;
+  const trimmed = earliestKnownSeq !== null && earliestKnownSeq > 1;
+  // 链可完整核验：无归档错误、无按保留期清理的归档、且最早已知序号覆盖到 seq=1。
+  const archiveComplete = archiveErrors.length === 0 && archivePruned === 0
+    && (earliestKnownSeq === null || earliestKnownSeq === 1);
+  const archiveReasonParts: string[] = [];
+  for (const token of ['archive_missing', 'archive_unavailable', 'archive_tampered', 'archive_chain_broken'] as const) {
+    const count = archiveErrorCounts.get(token) ?? 0;
+    if (count > 0) archiveReasonParts.push(`${token}:${count}`);
+  }
   const reason = [
     tampered.length > 0 ? `tampered:${tampered.length}` : null,
     legacy > 0 ? `legacy_rows:${legacy}` : null,
+    ...archiveReasonParts,
   ].filter((value): value is string => value !== null).join(';');
   const valid = reason.length === 0;
   return {
@@ -294,10 +541,19 @@ export async function verifyAuditChain(
     checked: list.length,
     chained: list.length,
     legacy,
-    trimmed: startSeq !== null && startSeq > 1,
+    trimmed,
     startSeq,
     endSeq,
     head,
     tampered,
+    archived: archivedTotal,
+    archivedVerified,
+    archiveCount: manifests.length,
+    archivePruned,
+    archiveStartSeq,
+    archiveEndSeq,
+    archiveComplete,
+    archives,
+    archiveErrors,
   };
 }

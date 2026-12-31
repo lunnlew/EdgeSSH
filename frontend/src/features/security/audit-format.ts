@@ -41,6 +41,7 @@ export const AUDIT_ACTIONS = [
   'folder_export.download',
   'folder_export.cancel',
   'folder_export.retry',
+  'audit.archive.download',
 ] as const;
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -85,6 +86,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'folder_export.download': '下载目录后台导出',
   'folder_export.cancel': '取消目录后台导出',
   'folder_export.retry': '重试目录后台导出',
+  'audit.archive.download': '下载审计归档',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -100,6 +102,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   scheduled: '定时任务',
   recording: '会话录制',
   folder_export: '目录导出',
+  audit_archive: '审计归档',
   push: 'Web Push',
 };
 
