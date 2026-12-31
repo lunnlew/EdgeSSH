@@ -12,6 +12,7 @@ export interface MainAttachment {
   binding?: SessionTargetBinding;
   hostId?: string;
   jti?: string;
+  cliTokenId?: string;
 }
 export interface SFTPAttachment { role: 'sftp'; phase: 'connected' }
 export interface ProcessAttachment { role: 'process'; phase: 'connected' }

@@ -2,7 +2,7 @@ import type { Env } from '../types';
 import type { SessionPlacementRegion } from '../shared/host-contracts';
 import { jsonError, secureResponse } from '../http-security';
 import { hostSessionContext } from '../accounts/session-placement';
-import { cliTokenAllows, cliTokenAllowsHost, type CliTokenContext } from '../accounts/cli-tokens';
+import { cliTokenAllows, cliTokenAllowsHost, isCliTokenId, type CliTokenContext } from '../accounts/cli-tokens';
 import { recordAudit, requestAuditSource, shouldAuditSessionCreate } from '../accounts/audit';
 import { isSessionJti } from '../accounts/sessions';
 import {
@@ -75,8 +75,11 @@ export async function issueSessionTicket(
   // 仅用于可观测性日志的主机标识哈希，不参与授权校验。
   if (hostId) headers['x-host-id'] = hostId;
   if (cliToken) {
+    // 只传令牌行 id（不含明文令牌或摘要），供 DO 在连接建立与已建立会话的周期检查中核对有效性。
+    if (!isCliTokenId(cliToken.id)) return jsonError('Unable to create a session ticket', 503);
     headers['x-session-mode'] = mode!;
     headers['x-session-binding'] = encodeSessionTargetBinding(binding!);
+    headers['x-cli-token-id'] = cliToken.id.toLowerCase();
   }
   // 浏览器会话 jti 贯穿到 DO，供连接建立与已建立连接的定时吊销检查。
   if (sessionJti && isSessionJti(sessionJti)) headers['x-session-jti'] = sessionJti;

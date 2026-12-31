@@ -1,5 +1,6 @@
 import type { Env } from '../types';
 import { isSessionJti } from '../accounts/sessions';
+import { isCliTokenId } from '../accounts/cli-tokens';
 import { logObservabilityEvent } from '../observability/log';
 
 /**
@@ -28,8 +29,30 @@ export async function sessionRevokedInStore(
   return row !== null;
 }
 
-/** 仅用于日志：吊销检查失败时记录，不包含 jti / Cookie / IP 等敏感字段。 */
-export function logRevocationCheckFailure(error: unknown): void {
+/**
+ * CLI 令牌是否已失效（撤销 / 过期 / authRevision 变更）。
+ * 判定与 verifyCliToken 保持一致：令牌行仍存在、属于该账号、未过期（毫秒时间戳），
+ * 且行的 auth_revision 等于当前 workspace_state.auth_revision；退出登录提升 authRevision
+ * 或删除 cli_tokens 行后，下一次检查立即命中。只做单行主键点查（低频），D1 不可用时抛错，
+ * 由调用方决定 fail-open/fail-closed。
+ */
+export async function cliTokenRevokedInStore(
+  env: Pick<Env, 'DB'>, tokenId: string, accountId: string, nowMs: number,
+): Promise<boolean> {
+  if (!isCliTokenId(tokenId)) return true;
+  const row = await env.DB.prepare(
+    `SELECT 1 AS valid
+     FROM cli_tokens t
+     JOIN workspace_state w ON w.id = 1
+     WHERE t.id = ? AND t.account_id = ? AND t.expires_at > ?
+       AND t.auth_revision = w.auth_revision AND w.account_id = t.account_id
+       AND w.auth_provider = 'github'`,
+  ).bind(tokenId.toLowerCase(), accountId, nowMs).first<{ valid: number }>();
+  return row === null;
+}
+
+/** 仅用于日志：吊销检查失败时记录，不包含 jti / 令牌 id / Cookie / IP 等敏感字段。 */
+export function logRevocationCheckFailure(error: unknown, operation?: string): void {
   logObservabilityEvent({
     event: 'session.revoke_check_error',
     level: 'warn',
@@ -37,6 +60,7 @@ export function logRevocationCheckFailure(error: unknown): void {
     errorKind: 'd1_unavailable',
     errorCode: 'revoke_check_error',
     retryable: true,
+    ...(operation ? { operation } : {}),
   }, { enabled: true });
   console.error('[session] 吊销检查失败', error instanceof Error ? error.message : 'unknown');
 }
