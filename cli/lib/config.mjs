@@ -5,6 +5,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { cliError, hasErrorKind, usageError, withErrorKind } from './errors.mjs';
+import { request as httpRequest } from './transport.mjs';
 
 export const AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const AUTH_CACHE_CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -257,7 +258,10 @@ export async function health(origin, signal) {
   const timeout = AbortSignal.timeout(HEALTH_TIMEOUT_MS);
   let response;
   try {
-    response = await fetch(`${origin}/api/health`, {
+    response = await httpRequest(origin, {
+      path: '/api/health',
+      method: 'GET',
+      redirect: 'follow',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   } catch (error) {
@@ -397,10 +401,12 @@ export async function githubBrowserLogin(origin, signal, timeout = 300_000, name
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end('<h1>EdgeSSH CLI 登录完成</h1><p>可以关闭此页面，回到终端继续操作。</p>');
     try {
-      const exchanged = await fetch(`${origin}/api/cli-token`, {
+      const exchanged = await httpRequest(origin, {
+        path: '/api/cli-token',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, verifier }),
+        redirect: 'follow',
         signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15_000)]),
       });
       if (!exchanged.ok) throw cliError('auth', 'CLI 登录换取令牌失败，请在终端重新运行 edgessh login');

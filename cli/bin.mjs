@@ -21,6 +21,7 @@ import { buildScheduledRequest, parseScheduledArgs, scheduledRunFailed } from '.
 import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
 import { parseRecordArgs } from './lib/record.mjs';
 import { CliTiming, timingEnabled } from './lib/timing.mjs';
+import { clearDnsCache } from './lib/transport.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -384,6 +385,7 @@ try {
     if (command === 'logout') {
       await saveConfig({ knownHosts: {} });
       await clearAccessTokenCache();
+      await clearDnsCache();
       process.stdout.write(`${JSON.stringify({ ok: true, message: 'CLI settings removed. cloudflared shared token cache is unchanged.' })}\n`);
     } else if (command === 'completions') {
       process.stdout.write(completionsScript(args[0]));
