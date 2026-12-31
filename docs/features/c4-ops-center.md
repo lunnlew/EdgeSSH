@@ -8,7 +8,7 @@
 
 - **健康总览**：每台主机的 7 天在线率（复用 N-6 `host_health_daily` 按天聚合）、采样数、离线事件/离线时长与健康状态机最近状态；
 - **离线事件**：账号内最近 7 天离线事件列表（主机名、起止时间、时长、采样数、探测原因）；
-- **证书临期**：账号内证书检查计数（检查主机、临期、过期、无效）与临期/过期主机名单；
+- **证书临期**：账号内证书检查计数（检查主机、临期、过期、无效）与临期/过期主机名单；下方「主机证书到期」区展示 KEX 观测到的主机证书（检查/临期/过期计数与有界列表：主机名、状态、到期时间、剩余天数、密钥类型、观测时间）。主机证书观测存于 `host_certificates`（迁移 0026），每账号每主机一行，仅在 KEX 校验通过后采集、按 TTL 节流写入，证书轮换后新到期时间自动覆盖；无主机证书的普通连接不产生记录；
 - **巡检任务**：offline / cert / anomaly / cleanup 四个任务的最近运行时间与状态（正常 / 失败 / 未运行），offline 任务附账号内当前离线主机数与最近探测时间，cert 任务附账号内临期/过期计数；
 - **定时任务**：定时任务派发轮次（`scheduled_exec`）与账号内各定时任务的最近状态（正常 / 失败 / 已拒绝 / 已跳过 / 已删除 / 未运行）与最近运行时间（优先取 `cron_state` 的 `scheduled:<jobId>`，缺失时回退 `scheduled_jobs.last_*`）；CLI 令牌只看到主机全部在令牌范围内的任务。
 
@@ -19,12 +19,12 @@
 - 主机/健康/离线/证书数据全部按 `account_id` 过滤，跨账号数据不出现；
 - 四个任务的 `last_run_at` / `last_status` 取自 `cron_state`（全局运行元数据）；各任务计数由账号内数据重新计算，**不转发** `cron_state.last_summary`，避免跨账号聚合计数泄漏；
 - 响应新增 `scheduledTasks` 数组（`{ task, jobId, name, lastRunAt, lastStatus }`）：`scheduled_exec` 派发轮次 `jobId` 为 `null`；各定时任务行 `task = 'scheduled:<jobId>'`，只查询本账号 `scheduled_jobs` 且不读取 `last_summary`/命令内容，跨账号不泄漏；带主机范围的 CLI 令牌仅保留 `host_ids` 非空且全部在范围内的任务；
-- 证书检查复用 N-1 cert 任务的 `inspectCertificate` 语义与 `CRON_CERT_WARNING_DAYS`（默认 14 天），只扫描当前账号主机与跳板机证书；
+- 证书检查复用 N-1 cert 任务的 `inspectCertificate` 语义与 `CRON_CERT_WARNING_DAYS`（默认 14 天），只扫描当前账号主机与跳板机证书；主机证书区读取同一账号 `host_certificates` 行（最多 100 条，按主机范围过滤并仅展示当前账号主机），复用同一临期窗口语义；
 - 不写 D1、不触发探测、不调用 Durable Object。
 
 ## 敏感信息
 
-页面与接口均不暴露 Webhook URL / 令牌、加密密钥或任何环境变量值；离线事件 `detail` 复用探测结果的安全失败原因（连接超时 / 连接被拒绝等），不含主机地址或凭据。
+页面与接口均不暴露 Webhook URL / 令牌、加密密钥或任何环境变量值；离线事件 `detail` 复用探测结果的安全失败原因（连接超时 / 连接被拒绝等），不含主机地址或凭据。主机证书观测只保存主机/CA 公钥指纹、证书类型、序列号、有效期与观测时间，不保存主机名、地址、principal、key ID 或证书原文，与 S-1 加密元数据索引口径一致；主机删除时同步清理，cleanup 任务按孤儿行兜底回收。
 
 ## 开关提示
 
@@ -33,5 +33,6 @@
 ## 实现位置
 
 - 后端汇总接口：`src/ops/ops-status.ts`（路由注册于 `src/worker.ts`）
+- 主机证书观测落库与查询：`src/accounts/host-certificates.ts`（迁移 `migrations/0026_host_certificates.sql`），KEX 校验返回值见 `src/ssh/host-certificate-verify.ts`
 - 前端页面：`frontend/src/features/ops/`（`page.ts` / `view.ts` / `page.css`），路由与导航：`frontend/src/app/routes.ts`、`shell.ts`、`navigation.ts`、`main.ts`、`frontend/src/features/home/`
 - 测试：`tests/ops-status.test.ts`（单元）、`tests/browser/ops.spec.ts`（桌面 + 移动视口）

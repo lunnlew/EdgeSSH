@@ -54,6 +54,7 @@ const migrationNames = [
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql', '0018_host_health.sql',
   '0018_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
   '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
+  '0026_host_certificates.sql',
 ];
 
 const hostAConfig = {
@@ -1118,7 +1119,10 @@ test('Remote MCP ops/backups：范围汇总、配置摘要、空结果与只读�
   assert.equal(ops.cronTasks.length, 4);
   assert.deepEqual(ops.scheduledTasks, []);
   assert.deepEqual(ops.offlineEvents, []);
-  assert.deepEqual(ops.certificates, { checked: 1, expiring: 0, expired: 0, invalid: 0, flagged: [] });
+  assert.deepEqual(ops.certificates, {
+    checked: 1, expiring: 0, expired: 0, invalid: 0, flagged: [],
+    hostCertificates: { checked: 0, expiring: 0, expired: 0, items: [] },
+  });
   const allOps = JSON.parse((await f.callTool(all.token, 'ops', {})).result.content[0].text);
   assert.deepEqual(allOps.hosts.map((host: any) => host.id).sort(), [hostA, hostB]);
 

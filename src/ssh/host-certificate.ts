@@ -7,7 +7,7 @@ import {
   SSH_RSA_SHA2_256_CERT,
   SSH_RSA_SHA2_512_CERT,
 } from './certificate.ts';
-import { concat, encodeString, readUint32, toBufferSource, toSSHMPInt } from './utils.ts';
+import { base64Bytes, concat, encodeString, readUint32, toBufferSource, toSSHMPInt } from './utils.ts';
 
 /**
  * OpenSSH 主机证书（PROTOCOL.certkeys）解析与 CA 校验。
@@ -331,5 +331,43 @@ export function parseSSHHostCertificateBlob(blob: Uint8Array): HostCertificate {
     signatureKeyBlob: signatureKey.value,
     signatureBlob: signature.value,
     signedData,
+  };
+}
+
+/**
+ * 主机证书观测摘要：KEX 校验通过后落库的最小字段集合。
+ * 只保留主机/CA 公钥指纹与有效期等不透明信息，不包含 principal、key ID、主机名或证书原文，
+ * 与 S-1 加密元数据索引口径一致；validAfter/validBefore 保持 OpenSSH 64 位秒数。
+ */
+export interface HostCertificateObservation {
+  fingerprint: string;
+  caFingerprint: string;
+  keyType: string;
+  certType: string;
+  serial: string;
+  validAfter: bigint;
+  validBefore: bigint;
+}
+
+async function sshSha256Fingerprint(blob: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toBufferSource(blob)));
+  return `SHA256:${base64Bytes(digest)}`;
+}
+
+export async function observeHostCertificate(
+  certificate: HostCertificate, caKey: HostCaKey,
+): Promise<HostCertificateObservation> {
+  const [fingerprint, caFingerprint] = await Promise.all([
+    sshSha256Fingerprint(certificate.publicKeyBlob),
+    sshSha256Fingerprint(caKey.blob),
+  ]);
+  return {
+    fingerprint,
+    caFingerprint,
+    keyType: certificate.keyType,
+    certType: certificate.certType,
+    serial: certificate.serial.toString(),
+    validAfter: certificate.validAfter,
+    validBefore: certificate.validBefore,
   };
 }

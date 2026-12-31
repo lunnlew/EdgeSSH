@@ -29,6 +29,7 @@ import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, sshFailureStage, type ErrorClassification } from '../observability/classify';
 import { connectionStageForError, connectionStageForEvent } from '../shared/connection-diagnostics';
 import { SessionRecorder, type RecordingContext } from '../accounts/recording';
+import type { HostCertificateObservation } from '../ssh/host-certificate';
 
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -45,6 +46,7 @@ export class SSHSession {
   private readonly hostIdInput: string;
   readonly recorder?: SessionRecorder;
   private readonly waitUntil?: (promise: Promise<unknown>) => void;
+  private readonly onHostCertificate?: (observation: HostCertificateObservation) => void | Promise<void>;
   private readonly startedAt = Date.now();
   private failureClassification: ErrorClassification | undefined;
   private readonly ws: WebSocket | null;
@@ -94,7 +96,12 @@ export class SSHSession {
 
   constructor(
     ws: WebSocket | null, socket: SSHByteStream, config: SSHConnectionConfig, hooks?: SSHSessionHooks,
-    options?: { hostId?: string; recording?: RecordingContext; waitUntil?: (promise: Promise<unknown>) => void },
+    options?: {
+      hostId?: string;
+      recording?: RecordingContext;
+      waitUntil?: (promise: Promise<unknown>) => void;
+      onHostCertificate?: (observation: HostCertificateObservation) => void | Promise<void>;
+    },
   ) {
     this.ws = ws;
     this.socket = socket;
@@ -102,6 +109,7 @@ export class SSHSession {
     this.hostIdInput = options?.hostId ?? config.host;
     this.hooks = hooks;
     this.waitUntil = options?.waitUntil;
+    this.onHostCertificate = options?.onHostCertificate;
     this.recorder = config.record && options?.recording ? new SessionRecorder(options.recording) : undefined;
     this.ready = new Promise<void>((resolve, reject) => {
       this.settleReady = resolve;
@@ -137,6 +145,7 @@ export class SSHSession {
       authenticated: () => this.handleAuthenticated(),
       channelMessage: (type, payload) => this.handleChannel(type, payload),
       keepaliveReply: () => { this.keepalivePending = 0; },
+      observeHostCertificate: (observation) => this.handleHostCertificate(observation),
       remoteClosed: (event, message) => {
         this.status(event, message);
         this.close(true, 1000, 'remote_closed');
@@ -206,6 +215,17 @@ export class SSHSession {
       adjustLocalWindow: (channel) => this.adjustLocalWindow(channel),
       handleServerChannelOpen: (payload) => this.handleServerChannelOpen(payload),
     });
+  }
+
+  /** 转发 KEX 观测到的主机证书摘要；任何失败只吞掉，不得影响连接或会话。 */
+  private handleHostCertificate(observation: HostCertificateObservation): void {
+    if (!this.onHostCertificate) return;
+    try {
+      const result = this.onHostCertificate(observation);
+      if (result && typeof result.then === 'function') void result.catch(() => undefined);
+    } catch {
+      // 观测失败不影响 SSH 会话。
+    }
   }
 
   private logContext(): { hostId: string; mode: string; authMethod: string; role: string } {

@@ -18,6 +18,9 @@ import { APIError } from '../accounts/http';
 import { recordingEnabled, type RecordingContext } from '../accounts/recording';
 import type { ForwardChannel } from '../forwarding/channel';
 import { connectionStageForEvent } from '../shared/connection-diagnostics';
+import { logObservabilityEvent } from '../observability/log';
+import { recordHostCertificateObservation } from '../accounts/host-certificates';
+import type { HostCertificateObservation } from '../ssh/host-certificate';
 
 export interface PendingConnection {
   cancelled: boolean;
@@ -183,10 +186,13 @@ export class ConnectionPipeline {
     const waitUntil = (host.state as { waitUntil?: (promise: Promise<unknown>) => void }).waitUntil
       ? (promise: Promise<unknown>) => (host.state as { waitUntil: (promise: Promise<unknown>) => void }).waitUntil(promise)
       : undefined;
+    const certificateAccountId = hostId ? await this.storedAccountId(host) : undefined;
+    const onHostCertificate = this.hostCertificateObserver(host, certificateAccountId, hostId);
     const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined, {
       ...(hostId ? { hostId } : {}),
       ...(recording ? { recording } : {}),
       ...(waitUntil ? { waitUntil } : {}),
+      ...(onHostCertificate ? { onHostCertificate } : {}),
     });
     const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
     if (sftpAttachUrl) ssh.setSFTPAttachUrl(sftpAttachUrl);
@@ -304,7 +310,11 @@ export class ConnectionPipeline {
           hooks.onClose?.(info);
         },
       };
-      const ssh = new SSHSession(null, socket, targetConfig, targetHooks, options.hostId ? { hostId: options.hostId } : undefined);
+      const onHostCertificate = this.hostCertificateObserver(host, accountId, options.hostId);
+      const ssh = new SSHSession(null, socket, targetConfig, targetHooks, {
+        ...(options.hostId ? { hostId: options.hostId } : {}),
+        ...(onHostCertificate ? { onHostCertificate } : {}),
+      });
       pending.socket = undefined;
       try {
         await ssh.start();
@@ -320,6 +330,45 @@ export class ConnectionPipeline {
     } finally {
       options.signal?.removeEventListener('abort', abort);
     }
+  }
+
+  private async storedAccountId(host: ConnectionPipelineHost): Promise<string | undefined> {
+    try {
+      const storage = host.state?.storage as { get?: (key: string) => Promise<unknown> } | undefined;
+      if (!storage || typeof storage.get !== 'function') return undefined;
+      const value = await storage.get('account-id');
+      return typeof value === 'string' && value ? value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 构造主机证书观测落库回调：尽力而为 + waitUntil 保活，任何读取/写入失败只记录
+   * 不含主机的结构化日志，绝不影响连接建立。缺少账号/主机标识时不采集。
+   */
+  private hostCertificateObserver(
+    host: ConnectionPipelineHost, accountId: string | undefined, hostId: string | undefined,
+  ): ((observation: HostCertificateObservation) => Promise<void>) | undefined {
+    if (!accountId || !hostId || !host.env?.DB) return undefined;
+    return (observation) => {
+      const task = recordHostCertificateObservation(host.env, accountId, hostId, observation)
+        .then(() => undefined)
+        .catch(() => {
+          logObservabilityEvent({
+            event: 'host_certificate.observe_failed',
+            level: 'warn',
+            stage: 'host_certificate',
+            errorKind: 'storage',
+            errorCode: 'write_failed',
+            retryable: true,
+            hostId,
+          });
+        });
+      const state = host.state as { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
+      if (state && typeof state.waitUntil === 'function') state.waitUntil(task);
+      return task;
+    };
   }
 
   private jumpChain(jump?: JumpConnectionConfig): JumpConnectionConfig[] {

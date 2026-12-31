@@ -1,6 +1,7 @@
 import './page.css';
 import {
-  getOpsStatus, type OpsCertificateSummary, type OpsCronTaskState, type OpsHostStatus,
+  getOpsStatus, type OpsCertificateSummary, type OpsCronTaskState,
+  type OpsHostCertificateItem, type OpsHostCertificateSummary, type OpsHostStatus,
   type OpsOfflineEvent, type OpsScheduledTaskState, type OpsStatusResponse,
 } from '../../shared/cloud-api';
 import { formatHealthDuration, formatHealthRate, formatHealthTime } from '../hosts/health-chart';
@@ -38,6 +39,9 @@ export class OpsStatusPage {
   private readonly certStats: HTMLElement;
   private readonly certCount: HTMLElement;
   private readonly certFlagged: HTMLElement;
+  private readonly hostCertStats: HTMLElement;
+  private readonly hostCertCount: HTMLElement;
+  private readonly hostCertList: HTMLElement;
   private readonly cronGrid: HTMLElement;
   private readonly cronCount: HTMLElement;
   private readonly scheduledGrid: HTMLElement;
@@ -60,6 +64,9 @@ export class OpsStatusPage {
     this.certStats = this.get('#ops-cert-stats');
     this.certCount = this.get('#ops-cert-count');
     this.certFlagged = this.get('#ops-cert-flagged');
+    this.hostCertStats = this.get('#ops-host-cert-stats');
+    this.hostCertCount = this.get('#ops-host-cert-count');
+    this.hostCertList = this.get('#ops-host-cert-list');
     this.cronGrid = this.get('#ops-cron-tasks');
     this.cronCount = this.get('#ops-cron-count');
     this.scheduledGrid = this.get('#ops-scheduled-tasks');
@@ -258,6 +265,63 @@ export class OpsStatusPage {
     this.certFlagged.textContent = certificates.flagged.length
       ? `临期 / 过期证书主机：${certificates.flagged.map((host) => host.name).join('、')}`
       : '没有临期或过期证书。';
+    this.renderHostCertificates(certificates.hostCertificates);
+  }
+
+  private hostCertStateLabel(state: OpsHostCertificateItem['state']): string {
+    switch (state) {
+      case 'valid': return '有效';
+      case 'expiring': return '临期';
+      case 'expired': return '已过期';
+      case 'not-yet-valid': return '未生效';
+      default: return '无效';
+    }
+  }
+
+  private renderHostCertificates(hostCertificates: OpsHostCertificateSummary | undefined): void {
+    const summary = hostCertificates ?? { checked: 0, expiring: 0, expired: 0, items: [] };
+    const items = summary.items ?? [];
+    this.hostCertCount.textContent = summary.checked === 0
+      ? '尚未观测到主机证书'
+      : `${summary.checked} 项观测 · ${summary.expiring + summary.expired} 项需关注`;
+    const stats: Array<[string, string]> = [
+      ['主机证书检查', String(summary.checked)],
+      ['主机证书临期', String(summary.expiring)],
+      ['主机证书过期', String(summary.expired)],
+    ];
+    this.hostCertStats.replaceChildren(...stats.map(([label, value]) => this.statCell(label, value)));
+    const fragment = document.createDocumentFragment();
+    if (items.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'ops-empty';
+      empty.textContent = '尚未采集到主机证书。主机配置 CA 公钥并成功连接后会在这里显示证书到期信息。';
+      fragment.append(empty);
+    }
+    for (const item of items) fragment.append(this.renderHostCertificateItem(item));
+    this.hostCertList.replaceChildren(fragment);
+  }
+
+  private renderHostCertificateItem(item: OpsHostCertificateItem): HTMLElement {
+    const entry = document.createElement('li');
+    entry.dataset.hostId = item.hostId;
+    if (item.state === 'expired') entry.className = 'is-expired';
+    else if (item.state === 'expiring' || item.state === 'not-yet-valid') entry.className = 'is-flagged';
+    const name = document.createElement('strong');
+    name.textContent = item.hostName ?? `${item.hostId.slice(0, 8)}…`;
+    const state = document.createElement('span');
+    state.className = `ops-cert-state ${item.state}`;
+    state.textContent = this.hostCertStateLabel(item.state);
+    const expiry = document.createElement('span');
+    expiry.className = 'ops-event-time';
+    const expiryText = item.validBeforeMs !== undefined ? formatDate(item.validBeforeMs) : '长期有效';
+    expiry.textContent = item.state === 'expired'
+      ? `已于 ${expiryText} 过期`
+      : `到期 ${expiryText}${item.daysRemaining !== undefined ? `（剩余 ${item.daysRemaining} 天）` : ''}`;
+    const meta = document.createElement('span');
+    meta.className = 'ops-event-duration';
+    meta.textContent = `${item.keyType}${item.group ? ` · ${item.group}` : ''} · 观测 ${formatDate(item.observedAt)}`;
+    entry.append(name, state, expiry, meta);
+    return entry;
   }
 
   private renderCronTasks(tasks: OpsCronTaskState[]): void {
@@ -299,6 +363,9 @@ export class OpsStatusPage {
     }
     if (counts?.certChecked !== undefined) {
       parts.push(`检查 ${counts.certChecked} · 临期 ${counts.certExpiring} · 过期 ${counts.certExpired}`);
+    }
+    if (counts?.hostCertChecked !== undefined && counts.hostCertChecked > 0) {
+      parts.push(`主机证书 临期 ${counts.hostCertExpiring ?? 0} · 过期 ${counts.hostCertExpired ?? 0}`);
     }
     body.textContent = parts.join(' · ');
 

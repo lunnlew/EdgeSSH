@@ -51,6 +51,7 @@ import {
   parseHostCaKey,
   parseSSHHostCertificateBlob,
   type HostCaKey,
+  type HostCertificateObservation,
 } from './host-certificate';
 import { verifyHostCertificate } from './host-certificate-verify';
 import {
@@ -122,6 +123,8 @@ export interface SSHClientHost {
   channelMessage(type: number, payload: Uint8Array): Promise<void>;
   keepaliveReply(): void;
   remoteClosed(event: string, message: string): void;
+  /** KEX 主机证书校验通过后的可选观测回调；实现方须自行容错，不得影响连接。 */
+  observeHostCertificate?(observation: HostCertificateObservation): void;
 }
 
 const MAX_VERSION_BYTES = 8192;
@@ -531,6 +534,7 @@ export class SSHClient {
     const isCertificate = isHostCertificateKeyType(keyType);
     let signedKey = hostKey;
     let verifiedByCertificate = false;
+    let certificateObservation: HostCertificateObservation | undefined;
     let expectedSignatureAlgorithm = this.hostKeyAlgorithm;
     if (isCertificate) {
       if (!this.hostKeyAlgorithm || !isHostCertificateAlgorithmCompatible(this.hostKeyAlgorithm, keyType)) {
@@ -540,7 +544,9 @@ export class SSHClient {
       try {
         this.hostCaKey ??= parseHostCaKey(this.config.hostCaKey);
         const certificate = parseSSHHostCertificateBlob(hostKey);
-        await verifyHostCertificate({ certificate, caKey: this.hostCaKey, hostname: this.config.host });
+        certificateObservation = await verifyHostCertificate({
+          certificate, caKey: this.hostCaKey, hostname: this.config.host,
+        });
         signedKey = certificate.publicKeyBlob;
       } catch (error) {
         throw new SSHAuthDefectError(error instanceof Error ? error.message : String(error));
@@ -576,6 +582,13 @@ export class SSHClient {
       }
       this.host.status('host_key_verified', `Host key verified (${keyType})`);
       this.verifiedHostKeyFingerprint = fingerprint;
+    }
+    if (certificateObservation) {
+      try {
+        this.host.observeHostCertificate?.(certificateObservation);
+      } catch {
+        // 观测失败不影响连接建立。
+      }
     }
 
     this.sessionId ??= hash;

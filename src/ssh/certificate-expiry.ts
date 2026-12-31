@@ -25,29 +25,42 @@ export interface CertificateValidityInfo {
   error?: string;
 }
 
+export interface CertificateValidityWindow {
+  state: CertificateValidityState;
+  validAfterMs?: number;
+  validBeforeMs?: number;
+  /** 剩余天数（向上取整）；已过期时为 0；forever/超长有效期时不提供。 */
+  daysRemaining?: number;
+}
+
 function toSafeMillis(seconds: bigint): number | undefined {
   if (seconds < 0n || seconds >= (1n << 64n)) return undefined;
   const millis = Number(seconds) * 1000;
   return Number.isFinite(millis) && millis <= Number.MAX_SAFE_INTEGER ? millis : undefined;
 }
 
-export function inspectCertificate(
-  certificate: string | undefined | null,
+/** 解析主机证书表或观测数据中的 64 位秒数字符串；越界或格式非法返回 undefined。 */
+export function parseCertificateSeconds(value: string | number | null | undefined): bigint | undefined {
+  let text: string | undefined;
+  if (typeof value === 'string') text = value.trim();
+  else if (typeof value === 'number' && Number.isFinite(value)) text = String(Math.floor(value));
+  if (text === undefined || !/^\d{1,20}$/.test(text)) return undefined;
+  const parsed: bigint = BigInt(text);
+  if (parsed > UINT64_MAX) return undefined;
+  return parsed;
+}
+
+/** 通用有效期窗口判定：用户证书与主机证书观测共用同一临期/过期语义。 */
+export function inspectCertificateValidityWindow(
+  validAfter: bigint,
+  validBefore: bigint,
   nowMs: number = Date.now(),
   warningMs: number = CERTIFICATE_EXPIRY_WARNING_MS,
-): CertificateValidityInfo | undefined {
-  const trimmed = certificate?.trim();
-  if (!trimmed) return undefined;
-  let parsed: ReturnType<typeof parseSSHCertificate>;
-  try {
-    parsed = parseSSHCertificate(trimmed);
-  } catch (error) {
-    return { state: 'invalid', error: error instanceof Error ? error.message : 'Invalid certificate' };
-  }
+): CertificateValidityWindow {
   const nowSec = BigInt(Math.floor(nowMs / 1000));
   const warningSeconds = BigInt(Math.max(0, Math.floor(warningMs / 1000)));
-  const before = parsed.validBefore;
-  const after = parsed.validAfter;
+  const before = validBefore;
+  const after = validAfter;
   const forever = before === UINT64_MAX;
   let state: CertificateValidityState;
   if (nowSec < after) state = 'not-yet-valid';
@@ -72,6 +85,24 @@ export function inspectCertificate(
     ...(validAfterMs !== undefined ? { validAfterMs } : {}),
     ...(validBeforeMs !== undefined ? { validBeforeMs } : {}),
     ...(daysRemaining !== undefined ? { daysRemaining } : {}),
+  };
+}
+
+export function inspectCertificate(
+  certificate: string | undefined | null,
+  nowMs: number = Date.now(),
+  warningMs: number = CERTIFICATE_EXPIRY_WARNING_MS,
+): CertificateValidityInfo | undefined {
+  const trimmed = certificate?.trim();
+  if (!trimmed) return undefined;
+  let parsed: ReturnType<typeof parseSSHCertificate>;
+  try {
+    parsed = parseSSHCertificate(trimmed);
+  } catch (error) {
+    return { state: 'invalid', error: error instanceof Error ? error.message : 'Invalid certificate' };
+  }
+  return {
+    ...inspectCertificateValidityWindow(parsed.validAfter, parsed.validBefore, nowMs, warningMs),
     keyId: parsed.keyId,
     validPrincipals: parsed.validPrincipals,
   };

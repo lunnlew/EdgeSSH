@@ -144,12 +144,29 @@ export interface OpsOfflineEvent {
   scope?: 'target' | 'gateway' | 'mesh';
 }
 export interface OpsFlaggedHost { id: string; name: string; group: string }
+export interface OpsHostCertificateItem {
+  hostId: string;
+  hostName: string | null;
+  group: string | null;
+  keyType: string;
+  state: 'valid' | 'expiring' | 'expired' | 'not-yet-valid' | 'invalid';
+  validBeforeMs?: number;
+  daysRemaining?: number;
+  observedAt: number;
+}
+export interface OpsHostCertificateSummary {
+  checked: number;
+  expiring: number;
+  expired: number;
+  items: OpsHostCertificateItem[];
+}
 export interface OpsCertificateSummary {
   checked: number;
   expiring: number;
   expired: number;
   invalid: number;
   flagged: OpsFlaggedHost[];
+  hostCertificates: OpsHostCertificateSummary;
 }
 export interface OpsCronTaskCounts {
   offline?: number;
@@ -157,6 +174,9 @@ export interface OpsCronTaskCounts {
   certChecked?: number;
   certExpiring?: number;
   certExpired?: number;
+  hostCertChecked?: number;
+  hostCertExpiring?: number;
+  hostCertExpired?: number;
 }
 export interface OpsCronTaskState {
   task: 'offline' | 'cert' | 'anomaly' | 'cleanup';

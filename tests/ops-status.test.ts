@@ -50,7 +50,7 @@ const validCert = generateSSHCertificate('valid-cert', 'ed25519', {}, {
 const MIGRATIONS = [
   '0001_accounts.sql', '0005_keychain.sql', '0010_host_metadata.sql', '0016_metadata_index.sql',
   '0018_cron.sql', '0018_host_health.sql', '0021_batch_jobs.sql', '0023_scheduled_jobs.sql',
-  '0024_scheduled_once_and_batch_scheduled_job.sql',
+  '0024_scheduled_once_and_batch_scheduled_job.sql', '0026_host_certificates.sql',
 ];
 
 interface HostSeed {
@@ -232,6 +232,7 @@ test('运维状态汇总：账号内主机在线率、离线事件、证书临�
   assert.deepEqual(status.certificates, {
     checked: 2, expiring: 0, expired: 1, invalid: 0,
     flagged: [{ id: HOST_A, name: 'web-prod', group: 'prod' }],
+    hostCertificates: { checked: 0, expiring: 0, expired: 0, items: [] },
   });
 
   assert.deepEqual(status.cronTasks.map((task: any) => task.task), ['offline', 'cert', 'anomaly', 'cleanup']);
@@ -240,7 +241,10 @@ test('运维状态汇总：账号内主机在线率、离线事件、证书临�
   assert.equal(offlineTask.lastStatus, 'ok');
   assert.deepEqual(offlineTask.counts, { offline: 1, offlineCheckedAt: now - 60_000 });
   const certTask = status.cronTasks[1];
-  assert.deepEqual(certTask.counts, { certChecked: 2, certExpiring: 0, certExpired: 1 });
+  assert.deepEqual(certTask.counts, {
+    certChecked: 2, certExpiring: 0, certExpired: 1,
+    hostCertChecked: 0, hostCertExpiring: 0, hostCertExpired: 0,
+  });
   const cleanupTask = status.cronTasks[3];
   assert.equal(cleanupTask.lastStatus, 'failed');
   assert.equal(cleanupTask.counts, undefined);
@@ -264,6 +268,7 @@ test('账号隔离：另一账号只看到自己的主机、事件、证书与�
   assert.deepEqual(status.certificates, {
     checked: 1, expiring: 1, expired: 0, invalid: 0,
     flagged: [{ id: HOST_C, name: 'other-host', group: 'test' }],
+    hostCertificates: { checked: 0, expiring: 0, expired: 0, items: [] },
   });
   assert.equal(status.cronTasks.find((task: any) => task.task === 'offline').counts.offline, 1);
 
@@ -280,10 +285,16 @@ test('开关缺省为关闭，空数据返回空汇总且不崩溃', async () =>
     cronEnabled: false,
     hosts: [],
     offlineEvents: [],
-    certificates: { checked: 0, expiring: 0, expired: 0, invalid: 0, flagged: [] },
+    certificates: {
+      checked: 0, expiring: 0, expired: 0, invalid: 0, flagged: [],
+      hostCertificates: { checked: 0, expiring: 0, expired: 0, items: [] },
+    },
     cronTasks: [
       { task: 'offline', lastRunAt: null, lastStatus: null, counts: { offline: 0 } },
-      { task: 'cert', lastRunAt: null, lastStatus: null, counts: { certChecked: 0, certExpiring: 0, certExpired: 0 } },
+      { task: 'cert', lastRunAt: null, lastStatus: null, counts: {
+        certChecked: 0, certExpiring: 0, certExpired: 0,
+        hostCertChecked: 0, hostCertExpiring: 0, hostCertExpired: 0,
+      } },
       { task: 'anomaly', lastRunAt: null, lastStatus: null },
       { task: 'cleanup', lastRunAt: null, lastStatus: null },
     ],
@@ -304,7 +315,7 @@ test('路由：仅 GET、CLI 令牌 read 动作、主机范围收窄且不泄漏
   // 白名单断言：响应只暴露汇总字段；CRON_WEBHOOK_URL 等配置不在其中。
   assert.deepEqual(Object.keys(body).sort(),
     ['certificates', 'cronEnabled', 'cronTasks', 'generatedAt', 'hostHealthEnabled', 'hosts', 'offlineEvents', 'scheduledTasks']);
-  assert.deepEqual(Object.keys(body.certificates).sort(), ['checked', 'expired', 'expiring', 'flagged', 'invalid']);
+  assert.deepEqual(Object.keys(body.certificates).sort(), ['checked', 'expired', 'expiring', 'flagged', 'hostCertificates', 'invalid']);
 
   await assert.rejects(
     opsStatusRoute(new Request('https://ssh.example.com/api/ops/status', { method: 'POST' }), env, ACCOUNT),

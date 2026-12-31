@@ -1,7 +1,7 @@
 import { toBufferSource } from './utils.ts';
 import {
-  SSH_ED25519, SSH_RSA, bytesEqual, decodeUtf8, readSSHString,
-  type HostCaKey, type HostCertificate,
+  SSH_ED25519, SSH_RSA, bytesEqual, decodeUtf8, observeHostCertificate, readSSHString,
+  type HostCaKey, type HostCertificate, type HostCertificateObservation,
 } from './host-certificate.ts';
 
 /** 主机证书校验：有效期、principal、CA 签名匹配与 Ed25519/ECDSA/RSA 签名验证。 */
@@ -108,7 +108,7 @@ export interface VerifyHostCertificateOptions {
   nowMs?: number;
 }
 
-export async function verifyHostCertificate({ certificate, caKey, hostname, nowMs }: VerifyHostCertificateOptions): Promise<void> {
+export async function verifyHostCertificate({ certificate, caKey, hostname, nowMs }: VerifyHostCertificateOptions): Promise<HostCertificateObservation> {
   const now = BigInt(Math.floor((nowMs ?? Date.now()) / 1000));
   if (now < certificate.validAfter) throw new Error('SSH host certificate is not yet valid');
   if (now >= certificate.validBefore) throw new Error('SSH host certificate has expired');
@@ -124,4 +124,5 @@ export async function verifyHostCertificate({ certificate, caKey, hostname, nowM
     throw new Error('SSH host certificate is not signed by the configured CA key');
   }
   await verifyCertificateSignature(certificate, caKey);
+  return observeHostCertificate(certificate, caKey);
 }
