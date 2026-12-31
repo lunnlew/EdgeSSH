@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -74,7 +75,7 @@ function fixture() {
     '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql',
     '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
     '0013_cli_token_last_used.sql', '0015_audit_source.sql', '0016_metadata_index.sql',
-    '0020_audit_chain_and_recordings.sql']) {
+    '0020_audit_chain_and_recordings.sql', '0028_cli_token_credentials.sql']) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
   sqlite.prepare(`UPDATE workspace_state SET account_id = 'owner', auth_provider = 'github',
@@ -204,6 +205,7 @@ test('CLI 令牌创建只存摘要、自动包含 read、列表不泄露明文�
   assert.equal(verified.username, 'administrator');
   assert.equal(cliTokenAllows(verified.token, 'exec'), true);
   assert.equal(cliTokenAllows(verified.token, 'connect'), false);
+  assert.equal(cliTokenAllows(verified.token, 'credentials'), false);
   assert.equal(cliTokenAllowsHost(verified.token, hostA), true);
   assert.equal(cliTokenAllowsHost(verified.token, hostB), false);
   const other = await createCliToken(f.env, {
@@ -251,6 +253,13 @@ test('CLI 令牌管理仅允许 GitHub 浏览器会话并严格校验输入', as
   const manageBody = await manage.json() as any;
   assert.deepEqual(manageBody.actions, ['read', 'manage']);
   assert.equal(manageBody.hostIds, null);
+  const credentialsToken = await f.callRoute('POST', '/api/cli-tokens', {
+    ...valid, name: 'Credentials reader', actions: ['credentials'], hostIds: [hostA],
+  });
+  assert.equal(credentialsToken.status, 201);
+  const credentialsBody = await credentialsToken.json() as any;
+  assert.deepEqual(credentialsBody.actions, ['read', 'credentials']);
+  assert.deepEqual(credentialsBody.hostIds, [hostA]);
 
   const tokenContext = { id: 't1', name: 'CI', actions: ['read'], hostIds: null, expiresAt: Date.now() + 1000, createdAt: Date.now() };
   assert.equal((await f.callRoute('GET', '/api/cli-tokens', undefined, { id: 'owner', username: 'administrator', cliToken: tokenContext })).status, 403);
@@ -301,7 +310,9 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   const readToken = await f.create(['read'], [hostA]);
   const sftpToken = await f.create(['sftp'], [hostA]);
   const connectToken = await f.create(['connect'], [hostA]);
+  const credentialsToken = await f.create(['credentials'], [hostA]);
   const manageToken = await f.create(['manage'], null);
+  const allToken = await f.create([...CLI_TOKEN_ACTIONS], null);
 
   const me = await f.workerCall('GET', '/api/auth/me', { token: execToken.token });
   assert.equal(me.status, 200);
@@ -321,10 +332,29 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   assert.equal((await f.workerCall('GET', `/api/hosts/${hostB}`, { token: execToken.token })).status, 404);
   assert.equal((await f.workerCall('GET', `/api/hosts/${hostA}`, { token: readToken.token })).status, 200);
   assert.equal((await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: readToken.token, body: {} })).status, 403);
-  const credentials = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: execToken.token, body: {} });
+  // 仅拥有 connect/exec/sftp（或 read）的令牌不能读取主机或跳板机凭据。
+  for (const token of [execToken, connectToken, sftpToken]) {
+    const denied = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: token.token, body: {} });
+    assert.equal(denied.status, 403);
+    assert.deepEqual(await denied.json(), { error: 'CLI 令牌没有读取主机凭据的权限。' });
+    assert.equal((await f.workerCall('POST', `/api/hosts/${hostA}/jump-credentials`, { token: token.token, body: {} })).status, 403);
+  }
+  // 显式 credentials（或 manage / 默认全动作令牌）允许读取主机与跳板机凭据，仍受主机范围约束。
+  const credentials = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: credentialsToken.token, body: {} });
   assert.equal(credentials.status, 200);
   assert.deepEqual(await credentials.json(), { password: 'host-a-secret' });
+  const jumpCredentials = await f.workerCall('POST', `/api/hosts/${hostA}/jump-credentials`, { token: credentialsToken.token, body: {} });
+  assert.equal(jumpCredentials.status, 200);
+  assert.deepEqual(await jumpCredentials.json(), { password: hostAConfig.jump.password });
+  assert.equal((await f.workerCall('POST', `/api/hosts/${hostB}/credentials`, { token: credentialsToken.token, body: {} })).status, 404);
+  assert.equal((await f.workerCall('POST', `/api/hosts/${hostB}/jump-credentials`, { token: credentialsToken.token, body: {} })).status, 404);
   assert.equal((await f.workerCall('POST', `/api/hosts/${hostB}/credentials`, { token: execToken.token, body: {} })).status, 404);
+  for (const token of [manageToken, allToken]) {
+    const allowed = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: token.token, body: {} });
+    assert.equal(allowed.status, 200);
+    assert.deepEqual(await allowed.json(), { password: 'host-a-secret' });
+    assert.equal((await f.workerCall('POST', `/api/hosts/${hostA}/jump-credentials`, { token: token.token, body: {} })).status, 200);
+  }
   assert.equal((await f.workerCall('POST', '/api/hosts', { token: execToken.token, body: {} })).status, 403);
   assert.equal((await f.workerCall('PUT', `/api/hosts/${hostA}`, { token: execToken.token, body: {} })).status, 403);
   assert.equal((await f.workerCall('POST', `/api/hosts/${hostA}/location`, { token: readToken.token, body: {} })).status, 403);
@@ -399,6 +429,68 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   assert.equal((await f.workerCall('GET', '/api/sftp?session=abc&token=t', { token: sftpToken.token, headers: upgrade })).status, 200);
   assert.equal((await f.workerCall('GET', '/api/sftp-download?session=abc&token=t', { token: execToken.token })).status, 403);
   assert.equal((await f.workerCall('GET', '/api/processes?session=abc&token=t', { token: execToken.token, headers: upgrade })).status, 403);
+});
+
+test('迁移 0028 为旧令牌回填 credentials，manage/read 与已有 credentials 令牌保持不变', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  const migration = readFileSync(new URL('../migrations/0028_cli_token_credentials.sql', import.meta.url), 'utf8');
+  const now = 1_800_000_000_000;
+  const rawToken = `${['edgessh', 'cli', ''].join('_')}${'A'.repeat(43)}`;
+  const insert = f.sqlite.prepare(`INSERT INTO cli_tokens
+    (token_hash, id, account_id, username, name, actions, host_ids, auth_revision, expires_at, created_at)
+    VALUES (?, ?, 'owner', 'administrator', ?, ?, ?, 1, ?, ?)`);
+  const legacyRows = [
+    { id: 'legacy-connect', name: 'Legacy connect', actions: '["read","connect"]', hostIds: [hostA], tokenHash: createHash('sha256').update(rawToken).digest('base64url') },
+    { id: 'legacy-exec', name: 'Legacy exec', actions: '["read","exec"]', hostIds: null },
+    { id: 'legacy-sftp', name: 'Legacy sftp', actions: '["read","sftp"]', hostIds: [hostA] },
+    { id: 'legacy-manage', name: 'Legacy manage', actions: '["read","manage"]', hostIds: null },
+    { id: 'legacy-connect-manage', name: 'Legacy connect manage', actions: '["read","connect","manage"]', hostIds: null },
+    { id: 'legacy-read', name: 'Legacy read', actions: '["read"]', hostIds: [hostA] },
+    { id: 'legacy-already', name: 'Legacy already credentials', actions: '["read","connect","credentials"]', hostIds: [hostA] },
+    { id: 'legacy-malformed', name: 'Legacy malformed', actions: 'not-json', hostIds: null },
+  ];
+  for (const [index, row] of legacyRows.entries()) {
+    insert.run(
+      row.tokenHash ?? `legacy-hash-${index}`, row.id, row.name, row.actions,
+      row.hostIds === null ? null : JSON.stringify(row.hostIds), now + 86_400_000, now,
+    );
+  }
+  const rawActions = () => Object.fromEntries(
+    (f.sqlite.prepare('SELECT id, actions FROM cli_tokens ORDER BY id').all() as Array<{ id: string; actions: string }>)
+      .map((row) => [row.id, row.actions]),
+  );
+
+  f.sqlite.exec(migration);
+  assert.deepEqual(rawActions(), {
+    'legacy-connect': '["read","connect","credentials"]',
+    'legacy-exec': '["read","exec","credentials"]',
+    'legacy-sftp': '["read","sftp","credentials"]',
+    'legacy-manage': '["read","manage"]',
+    'legacy-connect-manage': '["read","connect","credentials","manage"]',
+    'legacy-read': '["read"]',
+    'legacy-already': '["read","connect","credentials"]',
+    'legacy-malformed': 'not-json',
+  });
+  // 重复执行迁移不改变任何令牌。
+  f.sqlite.exec(migration);
+  assert.deepEqual(rawActions(), {
+    'legacy-connect': '["read","connect","credentials"]',
+    'legacy-exec': '["read","exec","credentials"]',
+    'legacy-sftp': '["read","sftp","credentials"]',
+    'legacy-manage': '["read","manage"]',
+    'legacy-connect-manage': '["read","connect","credentials","manage"]',
+    'legacy-read': '["read"]',
+    'legacy-already': '["read","connect","credentials"]',
+    'legacy-malformed': 'not-json',
+  });
+
+  // 迁移后旧 connect 令牌可直接读取主机凭据，无需重新创建。
+  const verified = await verifyCliToken(f.env, 'owner', 1, rawToken, now + 1000);
+  assert.deepEqual(verified?.token.actions, ['read', 'connect', 'credentials']);
+  const response = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: rawToken, body: {} });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { password: hostAConfig.password });
 });
 
 test('首个 connect 报文必须匹配票据绑定的模式、目标和跳板机链', () => {

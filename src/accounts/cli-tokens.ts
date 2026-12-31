@@ -6,7 +6,7 @@ import { APIError, json, readJSON } from './http.ts';
 import { workspaceState } from './workspace.ts';
 import { logObservabilityEvent } from '../observability/log.ts';
 
-export const CLI_TOKEN_ACTIONS = ['read', 'connect', 'exec', 'sftp', 'manage'] as const;
+export const CLI_TOKEN_ACTIONS = ['read', 'connect', 'exec', 'sftp', 'credentials', 'manage'] as const;
 export type CliTokenAction = typeof CLI_TOKEN_ACTIONS[number];
 
 export const CLI_TOKEN_PATTERN = /^edgessh_cli_[A-Za-z0-9_-]{43}$/;
@@ -75,7 +75,7 @@ export interface CreateCliTokenRequest {
 
 export function cliTokenAllows(token: CliTokenContext | undefined, action: CliTokenAction): boolean {
   if (!token) return true;
-  // manage 是工作区级高权限，仅允许全部主机范围；它同时覆盖连接相关动作。
+  // manage 是工作区级高权限，仅允许全部主机范围；它同时覆盖连接、凭据读取等全部动作。
   return token.actions.includes('manage') || token.actions.includes(action);
 }
 
@@ -88,8 +88,10 @@ export function cliTokenAllowsHost(token: CliTokenContext | undefined, hostId: s
   return token.hostIds.includes(hostId.toLowerCase());
 }
 
-export function assertCliTokenAction(token: CliTokenContext | undefined, action: CliTokenAction): void {
-  if (!cliTokenAllows(token, action)) throw new APIError('CLI 令牌没有执行此操作的权限。', 403);
+export function assertCliTokenAction(
+  token: CliTokenContext | undefined, action: CliTokenAction, message = 'CLI 令牌没有执行此操作的权限。',
+): void {
+  if (!cliTokenAllows(token, action)) throw new APIError(message, 403);
 }
 
 export function assertCliTokenConnection(token: CliTokenContext | undefined): void {

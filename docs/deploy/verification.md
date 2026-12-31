@@ -131,7 +131,7 @@ https://ssh.example.com/api/auth/me
 
 ## 13. CLI 令牌治理与原生 SFTP 适配
 
-- GitHub 模式在网页「安全与审计 → CLI 令牌」创建令牌：验证名称、主机范围、操作（`read`/`connect`/`exec`/`sftp`/`manage`）与 1–365 天有效期；`manage` 仅能选择全部主机；单账号最多 50 个有效令牌。用受限令牌验证允许的主机/操作成功，范围外主机、缺少操作或模式不匹配被拒；CLI bearer 访问 `/api/cli-tokens`、`/api/auth/logout` 与 `DELETE /api/auth/session` 返回 403；撤销后下一次请求立即被拒；网页退出登录后该账号全部 CLI 令牌失效；CLI 0.24.0 及更早的签名 JWT 被拒；`GET /api/cli-token` 不再签发令牌。
+- GitHub 模式在网页「安全与审计 → CLI 令牌」创建令牌：验证名称、主机范围、操作（`read`/`connect`/`exec`/`sftp`/`credentials`/`manage`）与 1–365 天有效期；`manage` 仅能选择全部主机；单账号最多 50 个有效令牌。用受限令牌验证允许的主机/操作成功，范围外主机、缺少操作或模式不匹配被拒；仅含 `connect`/`exec`/`sftp` 的令牌调用 `/api/hosts/:id/credentials` 与 `/jump-credentials` 返回 403，显式 `credentials` 令牌在主机范围内成功、范围外返回 404，`manage` 与浏览器登录默认全动作令牌允许；升级前旧令牌经 `0028_cli_token_credentials.sql` 回填后仍可读取凭据。CLI bearer 访问 `/api/cli-tokens`、`/api/auth/logout` 与 `DELETE /api/auth/session` 返回 403；撤销后下一次请求立即被拒；网页退出登录后该账号全部 CLI 令牌失效；CLI 0.24.0 及更早的签名 JWT 被拒；`GET /api/cli-token` 不再签发令牌。
 - GitHub 模式在两个浏览器会话中登录，于其中一个「安全与审计 → 当前会话 → 退出此设备」（或带同源 `Origin` 的 `DELETE /api/auth/session`）：确认该会话 Cookie 被清除且后续请求返回 401（提示已吊销），另一浏览器会话与 CLI 令牌仍有效，`auth_revision` 未变化；跨站 `Origin` / 无 `Origin` 的 DELETE 被 403 拒绝，`GET /api/auth/session` 返回 405；退出登录仍清除全部浏览器会话并作废 CLI 令牌；旧版无 `jti` 会话可继续访问但单独吊销返回 409。
 - **已建立连接即时断连**：在同一浏览器会话保持一个已连上的 SSH 终端，于另一个已登录会话执行「退出此设备」吊销该会话；确认该终端在 30–60 秒内被服务端主动断开（关闭码 `4401` / `session_revoked`，不触发自动重连），重新发起连接被拒并提示重新登录；另一未吊销会话的连接不受影响。无活跃连接时不产生空转检查；D1 不可用时新连接与辅助通道附着被拒（fail-closed）。
 - **二次验证令牌绑定与单次使用**：启用 TOTP 后，在浏览器会话 A 获取 `X-Step-Up-Token` 并成功完成一次敏感操作（如读取主机凭据）；确认同一令牌第二次用于任一敏感操作返回 403 `step_up_reused`，在会话 B 使用会话 A 签发的令牌返回 403 `step_up_required`（sid 不匹配）；无 `jti` 的旧 Cookie / CLI 令牌路径仍可签发与使用一次。5 分钟过期后令牌失效，重新签发后可用。

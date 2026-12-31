@@ -773,7 +773,7 @@ async function workerFixture() {
   };
   const created = await createCliToken(env, {
     accountId: 'owner', username: 'administrator', authRevision: 1, name: 'restore bot',
-    actions: ['read', 'connect', 'exec', 'sftp', 'manage'], hostIds: null, expiresInDays: 30,
+    actions: ['read', 'connect', 'exec', 'sftp', 'credentials', 'manage'], hostIds: null, expiresInDays: 30,
   });
   const requests: string[] = [];
   const writes: Array<{ method: string; pathname: string; body: any }> = [];
