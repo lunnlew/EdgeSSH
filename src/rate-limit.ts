@@ -17,6 +17,7 @@ export const RATE_LIMIT_RULES = {
   session: { name: 'session', limit: 60, windowMs: 60_000 },
   wsUpgrade: { name: 'ws-upgrade', limit: 60, windowMs: 60_000 },
   securityVerify: { name: 'security-verify', limit: 10, windowMs: 5 * 60_000 },
+  pushSubscribe: { name: 'push-subscribe', limit: 30, windowMs: 5 * 60_000 },
   batchExec: { name: 'batch-exec', limit: 20, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
@@ -307,6 +308,10 @@ export function protectedRateLimit(method: string, pathname: string): ProtectedR
   }
   if (method === 'POST' && SECURITY_VERIFY_PATHS.has(pathname)) {
     return { rule: RATE_LIMIT_RULES.securityVerify, dimensions: ['account'] };
+  }
+  if ((method === 'POST' && pathname === '/api/security/push/subscriptions')
+    || (method === 'DELETE' && pathname.startsWith('/api/security/push/subscriptions/'))) {
+    return { rule: RATE_LIMIT_RULES.pushSubscribe, dimensions: ['account'] };
   }
   return null;
 }

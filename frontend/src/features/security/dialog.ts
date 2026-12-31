@@ -14,6 +14,13 @@ import {
   fetchBackupSnapshot, listBackups, triggerBackup,
   type BackupJobSummary, type BackupListStatus,
 } from './backup-api';
+import {
+  getPushStatus, registerPushSubscription, removePushSubscription,
+  type PushStatus, type PushSubscriptionSummary,
+} from './push-api';
+import {
+  currentPushSubscription, pushEndpointHash, pushSupported, subscribePush, unsubscribePush,
+} from './push-browser';
 import { bilingual } from '../../shared/i18n';
 import { clearStepUpToken } from '../../shared/step-up';
 import { createPasskeyCredential, passkeyErrorMessage } from '../../shared/webauthn';
@@ -64,6 +71,8 @@ export class SecurityDialog {
   private auditNextOffset: number | null = null;
   private auditRequestId = 0;
   private backupJobs: BackupJobSummary[] = [];
+  private pushStatus: PushStatus | null = null;
+  private browserPushHash: string | null = null;
 
   constructor(resolveTarget: TargetResolver, options: SecurityDialogOptions = {}) {
     this.resolveTarget = resolveTarget;
@@ -98,6 +107,7 @@ export class SecurityDialog {
     this.resetTokenDisplay();
     this.resetPasskeyView();
     this.resetRecoveryView();
+    this.resetPushView();
     this.get('#session-revoke-github').hidden = this.provider() !== 'github';
     this.get('#session-revoke-access').hidden = this.provider() === 'github';
     this.resetAuditView();
@@ -110,6 +120,7 @@ export class SecurityDialog {
     void this.loadAudit(generation);
     void this.loadCliTokens(generation);
     void this.loadBackups(generation);
+    void this.loadPush(generation);
   }
 
   close(): void {
@@ -137,6 +148,7 @@ export class SecurityDialog {
       this.resetTokenDisplay();
       this.resetPasskeyView();
       this.resetRecoveryView();
+      this.resetPushView();
       this.resetMessages();
       this.auditRequestId++;
       this.auditEntries = [];
@@ -151,6 +163,13 @@ export class SecurityDialog {
     root.querySelector('#security-recovery-copy')!.addEventListener('click', () => void this.copyRecoveryCodes());
     root.querySelector('#security-recovery-download')!.addEventListener('click', () => this.downloadRecoveryCodes());
     root.querySelector('#session-revoke-button')!.addEventListener('click', () => void this.revokeSession());
+    root.querySelector('#push-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadPush(this.generation); });
+    root.querySelector('#push-subscribe-button')!.addEventListener('click', () => void this.subscribeBrowserPush());
+    root.querySelector('#push-unsubscribe-button')!.addEventListener('click', () => void this.unsubscribeBrowserPush());
+    root.querySelector('#push-list')!.addEventListener('click', (event) => {
+      const target = event.target instanceof HTMLElement ? event.target.closest<HTMLButtonElement>('.push-remove') : null;
+      if (target && !this.actionBusy) void this.removeServerPush(target.dataset.id ?? '');
+    });
     root.querySelector('#audit-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadAudit(this.generation); });
     root.querySelector('#audit-filter-action')!.addEventListener('change', () => this.onAuditFilterChange());
     root.querySelector('#audit-filter-range')!.addEventListener('change', () => this.onAuditFilterChange());
@@ -206,6 +225,10 @@ export class SecurityDialog {
     this.setMessageNode('#backup-jobs-message', message, tone);
   }
 
+  private setPushMessage(message: string, tone?: 'success' | 'error'): void {
+    this.setMessageNode('#push-message', message, tone);
+  }
+
   private setMessageNode(selector: string, message: string, tone?: 'success' | 'error'): void {
     const node = this.get(selector);
     node.textContent = message;
@@ -221,6 +244,7 @@ export class SecurityDialog {
     this.setPasskeyMessage('');
     this.setRecoveryMessage('');
     this.setBackupMessage('');
+    this.setPushMessage('');
     const status = this.get('#security-otp-status');
     status.classList.remove('is-enabled');
     this.get('#security-passkey-status').classList.remove('is-enabled');
@@ -234,7 +258,7 @@ export class SecurityDialog {
   private setActionBusy(disabled: boolean): void {
     this.actionBusy = disabled;
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(
-      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #security-passkey-register-button, #security-recovery-generate-button, #security-recovery-copy, #security-recovery-download, .security-passkey-remove, #session-revoke-button, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, #backup-jobs-refresh, #backup-trigger-button, .backup-download, .cli-token-revoke',
+      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #security-passkey-register-button, #security-recovery-generate-button, #security-recovery-copy, #security-recovery-download, .security-passkey-remove, #session-revoke-button, #push-refresh, #push-subscribe-button, #push-unsubscribe-button, .push-remove, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, #backup-jobs-refresh, #backup-trigger-button, .backup-download, .cli-token-revoke',
     )) button.disabled = disabled;
     for (const input of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
       '#security-otp-enable-code, #security-otp-disable-code, #security-passkey-name, #audit-filter-action, #audit-filter-range, #audit-filter-from, #audit-filter-to, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
@@ -457,6 +481,199 @@ export class SecurityDialog {
     this.get('#security-otp-secret').textContent = '';
     this.get('#security-otp-uri').textContent = '';
     this.input('#security-otp-enable-code').value = '';
+  }
+
+  private resetPushView(): void {
+    this.pushStatus = null;
+    this.browserPushHash = null;
+    this.setStatus('#push-status', '正在读取 Web Push 状态…');
+    this.get('#push-status').classList.remove('is-enabled');
+    this.get('#push-unsupported').hidden = true;
+    this.get('#push-actions').hidden = true;
+    this.get('#push-list').replaceChildren();
+  }
+
+  private async loadPush(generation: number): Promise<void> {
+    try {
+      const status = await getPushStatus();
+      let hash: string | null = null;
+      if (pushSupported()) {
+        try {
+          const subscription = await currentPushSubscription();
+          if (subscription) hash = await pushEndpointHash(subscription.endpoint);
+        } catch {
+          hash = null;
+        }
+      }
+      if (generation !== this.generation || !this.root.open) return;
+      this.browserPushHash = hash;
+      this.renderPush(status, pushSupported());
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.pushStatus = null;
+      this.get('#push-actions').hidden = true;
+      this.get('#push-unsupported').hidden = true;
+      this.setStatus('#push-status', error instanceof Error ? error.message : 'Web Push 状态读取失败。');
+    }
+  }
+
+  private renderPush(status: PushStatus, supported: boolean): void {
+    this.pushStatus = status;
+    const statusNode = this.get('#push-status');
+    const actions = this.get('#push-actions');
+    const unsupported = this.get('#push-unsupported');
+    const subscribe = this.root.querySelector<HTMLButtonElement>('#push-subscribe-button')!;
+    const unsubscribeButton = this.root.querySelector<HTMLButtonElement>('#push-unsubscribe-button')!;
+    const rows = Array.isArray(status.subscriptions) ? status.subscriptions : [];
+    if (!status.enabled) {
+      statusNode.classList.remove('is-enabled');
+      statusNode.textContent = '未启用 · 服务端未配置 VAPID 密钥，不会发送任何推送请求。';
+      unsupported.hidden = true;
+      actions.hidden = true;
+      this.get('#push-list').replaceChildren();
+      return;
+    }
+    unsupported.hidden = supported;
+    if (!supported) {
+      statusNode.classList.remove('is-enabled');
+      statusNode.textContent = '当前浏览器不支持 Web Push 或未在 HTTPS 安全上下文打开。';
+      actions.hidden = true;
+      this.renderPushList(rows);
+      return;
+    }
+    const browserSubscribed = Boolean(this.browserPushHash);
+    const hasServerRow = Boolean(this.browserPushHash && rows.some((row) => row.endpointHash === this.browserPushHash));
+    statusNode.classList.toggle('is-enabled', browserSubscribed && hasServerRow);
+    if (browserSubscribed && hasServerRow) {
+      statusNode.textContent = `本机已订阅并登记 · 已登记 ${rows.length}/${status.maxSubscriptions} 个设备订阅。`;
+    } else if (browserSubscribed) {
+      statusNode.textContent = '本机已有浏览器订阅但尚未登记到服务端，请点击「订阅推送通知」重新登记。';
+    } else {
+      statusNode.textContent = `未订阅 · 已登记 ${rows.length}/${status.maxSubscriptions} 个设备订阅。`;
+    }
+    actions.hidden = false;
+    subscribe.hidden = browserSubscribed && hasServerRow;
+    unsubscribeButton.hidden = !browserSubscribed;
+    this.renderPushList(rows);
+  }
+
+  private renderPushList(rows: PushSubscriptionSummary[]): void {
+    const list = this.get('#push-list');
+    list.replaceChildren();
+    if (!rows.length) {
+      const empty = document.createElement('p');
+      empty.className = 'audit-empty';
+      empty.textContent = '还没有登记任何设备订阅。';
+      list.append(empty);
+      return;
+    }
+    for (const row of rows) {
+      const item = document.createElement('div');
+      item.className = 'cli-token-entry';
+      item.setAttribute('role', 'listitem');
+      item.dataset.id = row.id;
+      const head = document.createElement('div');
+      head.className = 'cli-token-entry-head';
+      const name = document.createElement('strong');
+      name.textContent = `${row.endpointHost}${this.browserPushHash && row.endpointHash === this.browserPushHash ? '（本机）' : ''}`;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'home-text-button push-remove';
+      remove.textContent = '移除';
+      remove.dataset.id = row.id;
+      remove.disabled = this.actionBusy;
+      remove.title = '移除该设备的 Web Push 订阅';
+      head.append(name, remove);
+      const meta = document.createElement('div');
+      meta.className = 'cli-token-entry-created';
+      meta.textContent = `登记于 ${formatAuditTime(row.createdAt)} · 最近上报 ${formatAuditTime(row.lastSeenAt)}`;
+      item.append(head, meta);
+      list.append(item);
+    }
+  }
+
+  private async subscribeBrowserPush(): Promise<void> {
+    if (this.actionBusy) return;
+    const status = this.pushStatus;
+    if (!status?.enabled || !status.publicKey) {
+      this.setPushMessage('服务端未启用 Web Push，请先配置 VAPID 密钥。', 'error');
+      return;
+    }
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setPushMessage('');
+    try {
+      const payload = await subscribePush(status.publicKey);
+      const result = await registerPushSubscription(payload);
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPushMessage(
+        result.created ? '已订阅，关站后也会通过系统通知接收告警。' : '已刷新当前设备的推送订阅。',
+        'success',
+      );
+      await this.loadPush(generation);
+      void this.loadAudit(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPushMessage(error instanceof Error ? error.message : '订阅失败，请检查通知权限后重试。', 'error');
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async unsubscribeBrowserPush(): Promise<void> {
+    if (this.actionBusy) return;
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setPushMessage('');
+    try {
+      const removedBrowser = await unsubscribePush();
+      let removedServer = false;
+      if (this.browserPushHash && this.pushStatus?.subscriptions) {
+        const row = this.pushStatus.subscriptions.find((item) => item.endpointHash === this.browserPushHash);
+        if (row) {
+          await removePushSubscription(row.id);
+          removedServer = true;
+        }
+      }
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPushMessage(
+        removedBrowser || removedServer ? '已取消本机推送订阅，服务端登记已移除。' : '本机没有活动的推送订阅。',
+        'success',
+      );
+      await this.loadPush(generation);
+      void this.loadAudit(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPushMessage(error instanceof Error ? error.message : '取消订阅失败，请重试。', 'error');
+      await this.loadPush(generation);
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
+  }
+
+  private async removeServerPush(id: string): Promise<void> {
+    if (!id || this.actionBusy) return;
+    if (!window.confirm('移除该设备的 Web Push 订阅？移除后该设备不再接收推送告警。')) return;
+    const generation = this.generation;
+    this.setActionBusy(true);
+    this.setPushMessage('');
+    try {
+      const row = this.pushStatus?.subscriptions.find((item) => item.id === id);
+      if (row && this.browserPushHash && row.endpointHash === this.browserPushHash) {
+        await unsubscribePush().catch(() => false);
+      }
+      await removePushSubscription(id);
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPushMessage('推送订阅已移除。', 'success');
+      await this.loadPush(generation);
+      void this.loadAudit(generation);
+    } catch (error) {
+      if (generation !== this.generation || !this.root.open) return;
+      this.setPushMessage(error instanceof Error ? error.message : '移除推送订阅失败，请重试。', 'error');
+      await this.loadPush(generation);
+    } finally {
+      if (generation === this.generation && this.root.open) this.setActionBusy(false);
+    }
   }
 
   private resetBackupView(): void {

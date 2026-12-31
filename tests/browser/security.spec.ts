@@ -213,7 +213,7 @@ test('安全面板按需加载：设置 TOTP、启用后触发二次验证并缓
   await expect(page.locator('#audit-list')).toContainText('修改主机');
   await expect(page.locator('#audit-list')).toContainText('主机 · Alpha host');
   expect(fixture.requests.filter((line) => line.includes('/api/security') || line.includes('/api/audit'))).toEqual([
-    'GET /api/security/otp', 'GET /api/audit',
+    'GET /api/security/otp', 'GET /api/audit', 'GET /api/security/push',
   ]);
 
   await page.locator('#security-otp-setup-button').click();

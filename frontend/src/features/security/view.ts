@@ -48,6 +48,18 @@ export function securityDialogTemplate(): string {
           <div class="security-actions"><button type="button" class="home-button" id="security-recovery-copy">复制</button><button type="button" class="home-button" id="security-recovery-download">下载</button></div>
         </div>
       </section>
+      <section class="security-section" aria-labelledby="push-title">
+        <div class="security-section-head"><h3 id="push-title">Web Push 告警（PWA）</h3><button type="button" class="home-text-button" id="push-refresh">刷新 ↻</button></div>
+        <p id="push-status" class="security-status" role="status">正在读取 Web Push 状态…</p>
+        <p id="push-message" class="backup-status" role="status" hidden></p>
+        <p id="push-unsupported" class="credential-help" hidden>当前浏览器不支持 Web Push，或页面不在安全上下文（HTTPS）中。iOS 需 16.4+ 且先「添加到主屏幕」再从安装的应用打开；桌面 Chrome/Firefox 与 Android 安装态可直接订阅。</p>
+        <div id="push-actions" class="security-actions" hidden>
+          <button type="button" class="home-button primary" id="push-subscribe-button">订阅推送通知</button>
+          <button type="button" class="home-button" id="push-unsubscribe-button" hidden>取消本机订阅</button>
+        </div>
+        <div id="push-list" class="cli-token-list" role="list"></div>
+        <p class="credential-help">订阅需要浏览器通知权限与用户手势授权；服务端未配置 VAPID 密钥时不会发送任何推送。载荷只含计数与主机哈希，不含主机名、地址或凭据；点击系统通知会聚焦或打开 EdgeSSH。每个账号最多保留 5 个订阅，失效端点（404/410）会自动清理。</p>
+      </section>
       <section class="security-section" aria-labelledby="session-revoke-title">
         <div class="security-section-head"><h3 id="session-revoke-title" data-i18n-zh="当前会话" data-i18n-en="Current session">当前会话</h3></div>
         <p id="session-revoke-message" class="backup-status" role="status" hidden></p>

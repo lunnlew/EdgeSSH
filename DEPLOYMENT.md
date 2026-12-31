@@ -278,6 +278,24 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 
 **安全注意**：`CRON_SECRET`、`CRON_WEBHOOK_URL`（可能含 Telegram Bot Token/Slack 密钥）与 `CRON_WEBHOOK_TOKEN` 只放 Worker Secret，不要提交到仓库或写入普通变量；`/__cron` 不是普通 API 路由，不要在前面移除密钥校验或把 `CRON_SECRET` 写进前端。详见 `docs/reference/security.md`「定时任务入口与 Webhook 安全」与 `docs/reference/limits.md`「定时任务与告警」。
 
+### Web Push 告警（可选，PWA）
+
+在现有 Cron 告警与定时任务通知旁挂 Web Push 通道，不新增 Cron Trigger 或 Durable Object。未配置 VAPID 密钥时全链路静默关闭：不访问 D1、不发送任何推送请求，安全面板显示「未启用」。
+
+1. 生成一对 P-256 VAPID 密钥，分别以无填充 base64url 保存：公钥为 65 字节未压缩点（以 `0x04` 开头），私钥为 32 字节标量。可用 `npx web-push generate-vapid-keys` 或任意 P-256 密钥工具导出。
+2. 配置 Worker Secrets（不要写入 `wrangler.toml` 或 Actions Variable；部署脚本不会删除已有 Worker Secret）：
+   ```bash
+   npx wrangler secret put VAPID_PUBLIC_KEY
+   npx wrangler secret put VAPID_PRIVATE_KEY
+   npx wrangler secret put VAPID_SUBJECT   # 可选：mailto: 或 https:// 联系地址；缺省取 APP_ORIGIN 或内置占位地址
+   ```
+3. 用户从 HTTPS 入口安装 PWA 后，在「安全与审计 → Web Push 告警（PWA）」点击「订阅推送通知」并允许通知权限。订阅登记到 D1 `push_subscriptions`（迁移 `0025_push_subscriptions.sql` 由部署脚本自动应用），每账号最多 5 个；每个设备可单独移除。
+4. 订阅接口（需管理员会话或 `manage` CLI 令牌）：`GET /api/security/push` 返回启用状态、公钥与订阅摘要；`POST /api/security/push/subscriptions` 登记/刷新 `{ endpoint, keys: { p256dh, auth } }`；`DELETE /api/security/push/subscriptions/<id>` 移除。端点为 `https://`，变更每账号限流 30 次/5 分钟，写入 `push.subscribe` / `push.unsubscribe` 审计；摘要只含端点哈希与主机名，不回传完整端点或密钥。
+5. 触发条件与 Webhook 一致（离线主机、证书临期/过期、异常汇总、定时任务失败等），载荷仅含计数与截断主机哈希（≤3000 字节）；单轮最多处理 20 条订阅，404/410 失效端点自动清理（单次发送最多 5 条），其它失败输出 `cron.webpush_failed` 日志；不改变 `CRON_ENABLED` 等原有开关。
+6. 浏览器前提：桌面 Chrome / Firefox、Android 安装态直接支持；iOS / iPadOS 需 16.4+ 并先「添加到主屏幕」后从安装应用打开。Web Push 不会把 `/api/*` 放入离线缓存。
+
+**Web Push 安全注意**：`VAPID_PRIVATE_KEY` 只放 Worker Secret，不要提交到仓库、前端或日志；`GET /api/security/push` 仅返回公钥。详见 `docs/usage/pwa.md` 与 `docs/reference/limits.md`「Web Push 告警（PWA）」。
+
 ## Cloudflare Mesh 私有节点（可选）
 
 Mesh 让没有公网 IP 的 Linux 服务器通过 Cloudflare One 私有网络加入 EdgeSSH。Worker 与 Durable Object 使用 `wrangler.toml` 中的 Workers VPC 绑定直连 Mesh 地址：

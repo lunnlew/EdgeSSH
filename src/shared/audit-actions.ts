@@ -26,6 +26,8 @@ export const AUDIT_ACTIONS = [
   'security.passkey.remove',
   'security.recovery.generate',
   'security.recovery.use',
+  'push.subscribe',
+  'push.unsubscribe',
   'cli_token.create',
   'cli_token.revoke',
   'mcp.tool.call',

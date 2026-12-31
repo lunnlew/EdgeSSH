@@ -18,7 +18,11 @@ const BUDGETS = {
   // Q4 定时任务增强与批量历史导出：scheduled 页面（once 表单/运行记录）、batch 页面
   // （导出按钮/定时徽标）与 ops 页面（定时任务段）均为既有懒加载 chunk，实测总 JS
   // 2017.26 KiB（新增约 5.3 KiB，无新增首屏/入口代码），总 JS 上调 8 KiB 至 2020 KiB。
-  totalJs: 2020,
+  // Q6 Web Push 告警通道：Web Push 订阅客户端与状态/订阅管理均位于按需加载的安全面板
+  // chunk（push-browser.ts / push-api.ts / 安全对话框与视图增约 9.7 KiB），已把入口中的
+  // 推送辅助移出到懒加载模块（入口 55.50 → 53.62 KiB，未上调 entryJs）；实测总 JS
+  // 2027.00 KiB，预算按先例上调 12 KiB 至 2032 KiB。
+  totalJs: 2032,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。

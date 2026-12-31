@@ -141,3 +141,12 @@ export function initPwa(options: PwaSetupOptions): void {
     : options.serviceWorker;
   setupServiceWorker(container, options.updateButtons);
 }
+
+// Web Push（Q6）浏览器辅助已移入按需加载的安全面板模块，入口只保留兼容 re-export。
+export type {
+  BrowserPushSubscriptionPayload,
+} from '../features/security/push-browser.ts';
+export {
+  bytesToBase64Url, currentPushSubscription, pushEndpointHash, pushSupported,
+  subscribePush, unsubscribePush, urlBase64ToUint8Array,
+} from '../features/security/push-browser.ts';

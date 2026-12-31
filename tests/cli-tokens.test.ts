@@ -336,6 +336,7 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
     ['GET', '/api/forward-rules', undefined],
     ['GET', '/api/audit', undefined],
     ['GET', '/api/security/otp', undefined],
+    ['GET', '/api/security/push', undefined],
     ['GET', '/api/mesh/config', undefined],
     ['POST', `/api/hosts/${hostA}/system`, {}],
   ] as const) {

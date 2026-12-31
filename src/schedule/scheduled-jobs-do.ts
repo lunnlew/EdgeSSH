@@ -38,6 +38,7 @@ import {
 import { planRunbookForHost, validateRunbookParams, RunbookError } from '../accounts/runbook.ts';
 import { logObservabilityEvent } from '../observability/log.ts';
 import { sendWebhook } from '../observability/cron.ts';
+import { isWebPushEnabled, notifyWebPush } from '../notifications/webpush.ts';
 import { computeNextRunAt, type ScheduleSpec } from './schedule-time.ts';
 import { scheduledCronStateTask, scheduledJobPayloadContext } from './scheduled-context.ts';
 
@@ -119,6 +120,7 @@ export interface ScheduledRunSummary {
   durationMs?: number;
   error?: string;
   webhookSent?: boolean;
+  pushSent?: boolean;
 }
 
 /** 批量执行入口（生产：SSH_SESSIONS DO /batch-exec；测试可注入替身）。 */
@@ -603,10 +605,26 @@ export class ScheduledJobsDO implements DurableObject {
           .includes((this.env.CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS ?? '').trim().toLowerCase());
         if (!notifySuccess) return;
       }
-      if (!this.env.CRON_WEBHOOK_URL?.trim()) return;
+      const webhookConfigured = Boolean(this.env.CRON_WEBHOOK_URL?.trim());
+      const pushConfigured = isWebPushEnabled(this.env);
+      if (!webhookConfigured && !pushConfigured) return;
       const notification = buildScheduledNotification(job, summary, now);
-      const result = await sendWebhook(this.env, notification);
-      summary.webhookSent = result.sent;
+      if (webhookConfigured) {
+        const result = await sendWebhook(this.env, notification);
+        summary.webhookSent = result.sent;
+      }
+      if (pushConfigured) {
+        const result = await notifyWebPush(this.env, {
+          source: 'edgessh',
+          event: 'scheduled.run',
+          title: notification.title,
+          body: notification.text,
+          counts: notification.counts,
+          timestamp: notification.timestamp,
+          url: '/scheduled',
+        }, { accountId: job.accountId, now });
+        if (result.sent > 0) summary.pushSent = true;
+      }
     } catch {
       // 通知失败不影响运行结果。
     }
