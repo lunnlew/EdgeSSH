@@ -9,7 +9,7 @@ Remote MCP 此前只有 8 个工具（`exec`/`ls`/`read`/`get`/`put`/`forward`/`
 - 授权：工具要求 `exec` 令牌操作；主机选择器只在令牌 `hostIds` 范围内解析。范围外的主机 ID 在 MCP 层显式返回 403（与 `hosts` 工具一致），范围外或未知的名称保持 404，不泄露存在性。
 - 危险命令：沿用「显式 `confirmDangerous` 参数 + 审计」策略。默认拒绝——返回 `isError: true` 的工具结果，不静默执行，并写入 `dangerous_command` 审计；`confirmDangerous: true` 放行并同样写审计；账户启用 MFA（TOTP 或 Passkey）时 MCP 无法携带 step-up 令牌，危险命令一律拒绝。
 - 执行与聚合：单次调用进入单个 Durable Object 的 `/batch-exec` 入口并行执行，D1 聚合写入 `batch.exec`、`batch.exec.host_ok`、`batch.exec.host_failed` 审计；响应按主机聚合 `stdout`/`stderr`/`exitCode`/`durationMs` 并附 `summary`。
-- 限流：复用 batch-exec 限流规则（20 次/分钟，ip + account 维度），在写审计与调用 DO 之前检查，超限返回 HTTP 429 + `Retry-After`。
+- 限流：MCP 端点在令牌校验前按 IP 维度限流（`mcp`，120 次/分钟）、鉴权后按账号维度限流（`mcp-token`，60 次/分钟），超限返回 HTTP 429 + `Retry-After`；`runbook` 额外复用 batch-exec 限流规则（20 次/分钟，ip + account 维度），在写审计与调用 DO 之前检查。
 
 `src/mcp/limits.ts` 补充了 runbook 的主机数/并发/输出/超时上限常量（镜像 `backend/batch-exec.ts` 的 `BATCH_*`，强制校验仍以 batchRoute 为准）。
 

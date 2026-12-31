@@ -13,7 +13,7 @@ const bundle = await build({
       export { createCliToken, verifyCliToken } from './src/accounts/cli-tokens.ts';
       export { encryptHost, decryptHost } from './src/accounts/crypto.ts';
       export { recordAudit } from './src/accounts/audit.ts';
-      export { resetRateLimitForTests } from './src/rate-limit.ts';
+      export { resetRateLimitForTests, RATE_LIMIT_RULES, consumeRateLimit, enforceRateLimits } from './src/rate-limit.ts';
       export { driveExec, driveSftp, VirtualWebSocket } from './src/backend/mcp-driver.ts';
       export { SSHSessionDO } from './src/backend/durable-object.ts';
       export { ConnectionPipeline } from './src/backend/connection-pipeline.ts';`,
@@ -37,10 +37,12 @@ const bundle = await build({
 });
 const {
   mcpRoute, worker, createCliToken, encryptHost, decryptHost, recordAudit, resetRateLimitForTests,
+  RATE_LIMIT_RULES, consumeRateLimit, enforceRateLimits,
   driveExec, driveSftp, VirtualWebSocket, SSHSessionDO, ConnectionPipeline,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
+const base = 1_800_000_000_000;
 const hostA = '11111111-1111-4111-8111-111111111111';
 const hostB = '22222222-2222-4222-8222-222222222222';
 const unknownHost = '33333333-3333-4333-8333-333333333333';
@@ -87,6 +89,7 @@ interface SessionCall {
 }
 
 function fixture() {
+  resetRateLimitForTests();
   const sqlite = new DatabaseSync(':memory:');
   for (const name of migrationNames) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   sqlite.prepare(`UPDATE workspace_state SET account_id = 'owner', auth_provider = 'github',
@@ -1575,4 +1578,55 @@ test('DO /mcp-exec 与 /mcp-sftp：校验请求并在虚拟 WebSocket 上驱动�
   const failedResponse = await failed.object.fetch(failed.request);
   assert.equal(failedResponse.status, 502);
   assert.deepEqual(await failedResponse.json(), { error: 'TCP connect failed' });
+});
+
+test('Remote MCP 端点按 IP 维度限流：超限返回 429 + Retry-After，其它 IP 不受影响', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = await f.create(['read'], null, 'MCP IP Agent');
+  const ip = '203.0.113.70';
+  // 预填 IP 额度到上限：模拟同一来源 IP 在窗口内已用满 MCP 配额。
+  for (let i = 0; i < RATE_LIMIT_RULES.mcp.limit; i++) {
+    await consumeRateLimit(f.env, RATE_LIMIT_RULES.mcp, 'ip', ip, base);
+  }
+  const limited = await f.callMcp({ jsonrpc: '2.0', id: 1, method: 'initialize' }, {
+    token: token.token, headers: { 'CF-Connecting-IP': ip },
+  });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) >= 1);
+  assert.equal(limited.headers.get('Cache-Control'), 'no-store');
+  const body = await limited.json();
+  assert.equal(body.error.code, -32000);
+  assert.equal(body.result, undefined);
+  // 不同 IP 使用独立额度，不受影响。
+  const other = await f.callMcp({ jsonrpc: '2.0', id: 2, method: 'initialize' }, {
+    token: token.token, headers: { 'CF-Connecting-IP': '203.0.113.71' },
+  });
+  assert.equal(other.status, 200);
+});
+
+test('Remote MCP 端点鉴权后按账号维度限流：超限 429 + Retry-After，窗口重置后放行', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = await f.create(['read'], null, 'MCP Account Agent');
+  const ip = '203.0.113.72';
+  // 预填账号额度到上限：模拟同一账号（单管理员工作区）在窗口内已用满 MCP 配额。
+  for (let i = 0; i < RATE_LIMIT_RULES.mcpToken.limit; i++) {
+    await consumeRateLimit(f.env, RATE_LIMIT_RULES.mcpToken, 'account', 'owner', base);
+  }
+  const limited = await f.callMcp({ jsonrpc: '2.0', id: 1, method: 'initialize' }, {
+    token: token.token, headers: { 'CF-Connecting-IP': ip },
+  });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) >= 1);
+  const body = await limited.json();
+  assert.equal(body.error.code, -32000);
+  assert.match(body.error.message, /频繁/);
+  // 窗口重置后放行：同账号新窗口重新计数，initialize 正常返回。
+  context.mock.timers.setTime(base + RATE_LIMIT_RULES.mcpToken.windowMs);
+  const reset = await f.callMcp({ jsonrpc: '2.0', id: 2, method: 'initialize' }, {
+    token: token.token, headers: { 'CF-Connecting-IP': '203.0.113.73' },
+  });
+  assert.equal(reset.status, 200);
+  assert.equal((await reset.json()).result.serverInfo.name, 'edgessh');
 });

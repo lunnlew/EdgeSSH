@@ -19,6 +19,16 @@ export const RATE_LIMIT_RULES = {
   securityVerify: { name: 'security-verify', limit: 10, windowMs: 5 * 60_000 },
   pushSubscribe: { name: 'push-subscribe', limit: 30, windowMs: 5 * 60_000 },
   batchExec: { name: 'batch-exec', limit: 20, windowMs: 60_000 },
+  // Remote MCP 端点（/mcp）：独立命名空间，POST + CLI 令牌 Bearer 鉴权。
+  // IP 维度在令牌校验前检查（保护 D1 校验与 DO 调用），账号维度在鉴权后检查。
+  mcp: { name: 'mcp', limit: 120, windowMs: 60_000 },
+  mcpToken: { name: 'mcp-token', limit: 60, windowMs: 60_000 },
+  // 主机凭据读取（/api/hosts/:id/credentials、/jump-credentials）：账号 + IP 双维度。
+  // 额度放行全量备份导出（最多 200 台主机 × 2 次读取/跳板逐跳），避免误伤正常使用。
+  hostCredentialRead: { name: 'host-credential-read', limit: 600, windowMs: 60_000 },
+  // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度。
+  // 额度放行备份恢复的顺序逐台创建（最多 200 台），避免误伤正常使用。
+  hostWrite: { name: 'host-write', limit: 600, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 export type RateLimitRuleName = keyof typeof RATE_LIMIT_RULES;
@@ -294,6 +304,8 @@ const SECURITY_VERIFY_PATHS = new Set([
   '/api/security/step-up', '/api/security/step-up/passkey/options', '/api/security/otp/enable', '/api/security/otp/disable',
   '/api/security/passkeys', '/api/security/recovery-codes/generate',
 ]);
+/** 主机凭据读取（含跳板机逐跳）路由：POST /api/hosts/<uuid>/credentials|jump-credentials。 */
+const HOST_CREDENTIAL_READ_PATH = /^\/api\/hosts\/[a-f0-9-]{36}\/(credentials|jump-credentials)$/;
 
 /** 需要账号建立后继续校验 account 维度的受保护入口。 */
 export function protectedRateLimit(method: string, pathname: string): ProtectedRateLimit | null {
@@ -305,6 +317,14 @@ export function protectedRateLimit(method: string, pathname: string): ProtectedR
   }
   if (method === 'GET' && UPGRADE_PATHS.has(pathname)) {
     return { rule: RATE_LIMIT_RULES.wsUpgrade, dimensions: ['ip', 'account'] };
+  }
+  // 主机凭据读取（含跳板机逐跳）：账号 + IP 双维度，在解密/step-up/审计之前检查。
+  if (method === 'POST' && HOST_CREDENTIAL_READ_PATH.test(pathname)) {
+    return { rule: RATE_LIMIT_RULES.hostCredentialRead, dimensions: ['ip', 'account'] };
+  }
+  // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度，在 D1 写/加密之前检查。
+  if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && pathname.startsWith('/api/hosts')) {
+    return { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] };
   }
   if (method === 'POST' && SECURITY_VERIFY_PATHS.has(pathname)) {
     return { rule: RATE_LIMIT_RULES.securityVerify, dimensions: ['account'] };
