@@ -16,6 +16,8 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
       ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+      SESSION_SIGNING_KEY: ${{ secrets.SESSION_SIGNING_KEY }}
+      SESSION_SIGNING_KEYS: ${{ secrets.SESSION_SIGNING_KEYS }}
       MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
       ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
       CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN }}

@@ -182,7 +182,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 4. 根据 `AUTH_PROVIDER` 仅准备所选认证：Cloudflare 普通重部署核对实际入口仍有 Access 网关，首次启用或从 GitHub 切回时核对应用、策略、Team Domain 与 AUD；GitHub 首次解析并固定管理员数字 ID，后续直接复用。
 5. GitHub 模式不调用 Zero Trust API；Cloudflare 模式不需要 GitHub OAuth 参数。既有 Access 应用不重写人工 IdP 配置。
 6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。查找或创建 R2 录制桶 `edgessh-recordings`（已存在则复用）。
-7. 已有 `ENCRYPTION_KEY` 或 `ENCRYPTION_KEYS` 则保留；显式配置 `ENCRYPTION_KEYS` 时同步写入该 Secret（不覆盖、不删除已有 `ENCRYPTION_KEY`）；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节 `ENCRYPTION_KEY`。
+7. 已有 `ENCRYPTION_KEY` 或 `ENCRYPTION_KEYS` 则保留；显式配置 `ENCRYPTION_KEYS` 时同步写入该 Secret（不覆盖、不删除已有 `ENCRYPTION_KEY`）；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节 `ENCRYPTION_KEY`。会话/step-up 签名密钥与数据加密密钥分离：显式配置 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 时同步到 Worker（未配置时保留原值并回退旧派生行为）；`SESSION_IDLE_TIMEOUT_MINUTES` 作为普通 Variable 写入生成配置。
 8. 执行远程 migration，仅应用增量 schema，不清空数据；单行 `workspace_state` 永久保存资料所有者、当前认证方式和会话代次。
 9. 自动沿用旧库唯一资料所有者 ID，新库使用固定 `admin`。即使主机表后来清空，工作区 ID 也不再重新推断。新增 Secret 通过标准输入交给 Wrangler；若配置了 `MESH_API_TOKEN` 会一并写入 Worker Secret，`CLOUDFLARE_ACCOUNT_ID` 作为运行时变量写入。部署后核对当前模式必需的 Secret，并输出入口和 GitHub 回调地址。
 
@@ -223,6 +223,9 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空为 `<WORKER_NAME>-preview.<账户子域>.workers.dev` |
 | `ENCRYPTION_KEY` | Secret，仅恢复/迁移使用 | 仅 Worker 尚无密钥时使用；已有密钥不会覆盖 |
 | `ENCRYPTION_KEYS` | Secret，仅轮换/多密钥 | `kid:key[,kid:key...]` 或 JSON 数组；第一项为写密钥，其余仅解密；显式配置时同步到 Worker，留空或删除则保留 Worker 现有值 |
+| `SESSION_SIGNING_KEY` | Secret，可选（单签名密钥） | 32 字节 Base64；与资料加密密钥分离，签名带派生 `kid`；仅在未配置 `SESSION_SIGNING_KEYS` 时生效；显式配置时同步到 Worker |
+| `SESSION_SIGNING_KEYS` | Secret，可选（签名轮换/多密钥） | `kid:key[,kid:key...]` 或 JSON 数组（最多 8 把）；第一项签发、其余验签；显式配置时同步到 Worker，留空或删除保留 Worker 现有值；移除旧密钥后旧 `kid` 令牌立即失效 |
+| `SESSION_IDLE_TIMEOUT_MINUTES` | Variable | 浏览器会话空闲超时分钟数 5–43200（默认 `1440` = 24 小时）；绝对上限仍为 30 天；CLI Bearer 与 Cloudflare Access 不受影响 |
 | `AUDIT_LIMIT` | Variable | 每账号审计保留条数 50–1000（默认 200） |
 | `AUDIT_SESSION_CREATE` | Variable | `on`（默认）/`off`/整数 N（每 N 条 `session.create` 记录 1 条） |
 | `RECORDING_ENABLED` | Variable | `off`/`0`/`false` 关闭会话录制；默认开启（仍需客户端显式 `record: true`） |
@@ -415,8 +418,8 @@ CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh
 - 配置 `ENCRYPTION_KEYS`（逗号分隔或 JSON 字符串数组，每项 `kid:base64key` 或仅 `base64key`）时：**第一项是当前写密钥**，其余只用于解密；最多 8 把。
   - 示例（Actions Secret）：`ENCRYPTION_KEYS=k_new:NEW_KEY_BASE64,k_old:OLD_KEY_BASE64`
   - 旧的 `ENCRYPTION_KEY` Secret 在 Worker 中会继续保留，并作为额外的解密密钥（v1 与派生 kid 的 v2）；它不会被新部署删除或覆盖。
-- 会话/二次验证签名密钥通过 HKDF 派生：有 `ENCRYPTION_KEY` 时继续沿用旧密钥（轮换资料密钥不会强制登出）；仅在配置 `ENCRYPTION_KEYS` 时用第一项。移除 `ENCRYPTION_KEY` 或改变第一项签名源会使已有 30 天会话与未过期的 step-up 令牌失效，需重新登录。
-- 部署脚本校验密钥格式、数量、重复密钥/重复 `kid` 与冲突；不合法的 `ENCRYPTION_KEYS` 会在部署前失败。
+- 会话/二次验证签名密钥优先使用独立的 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY`（见下一节「会话 / step-up 签名密钥轮换（S5）」），与资料加密密钥解耦；未配置独立签名密钥时仍回退旧行为：有 `ENCRYPTION_KEY` 时沿用旧密钥（轮换资料密钥不会强制登出），仅在配置 `ENCRYPTION_KEYS` 时用第一项。移除 `ENCRYPTION_KEY` 或改变其内容会使依赖旧派生的无 `kid` 会话与未过期 step-up 令牌失效，需重新登录。
+- 部署脚本校验密钥格式、数量、重复密钥/重复 `kid` 与冲突；不合法的 `ENCRYPTION_KEYS`、`SESSION_SIGNING_KEYS`、`SESSION_SIGNING_KEY` 与 `SESSION_IDLE_TIMEOUT_MINUTES` 会在部署前失败。
 
 ### 轮换操作步骤
 
@@ -437,7 +440,7 @@ CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh
    ENCRYPTION_KEYS='k_new:NEW_KEY_BASE64' npm run rotate:encryption -- --dry-run
    ```
 5. 在 Actions 将 `ENCRYPTION_KEYS` 改为只剩新密钥 `k_new:NEW_KEY_BASE64`，运行 **Deploy**。旧数据已全部用新密钥重加密，可安全移除旧密钥。
-6. 如需彻底从 Worker 删除历史 `ENCRYPTION_KEY` Secret，在 Cloudflare 控制台（Workers → 设置 → 变量和机密）或本地 `wrangler secret delete ENCRYPTION_KEY` 删除；删除前再次确认第 4 步通过。注意删除后若你此前依赖它保持会话签名不变，现有会话会全部失效。
+6. 如需彻底从 Worker 删除历史 `ENCRYPTION_KEY` Secret，在 Cloudflare 控制台（Workers → 设置 → 变量和机密）或本地 `wrangler secret delete ENCRYPTION_KEY` 删除；删除前再次确认第 4 步通过。注意：若尚未配置独立会话签名密钥（`SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY`），删除或改变 `ENCRYPTION_KEY` 会使依赖旧派生的无 `kid` 会话全部失效；配置独立签名密钥后即可在轮换资料密钥时保持现有会话有效（见下一节）。
 7. 若原本在 Actions 保存了旧 `ENCRYPTION_KEY` Secret，完成轮换后一并更新或删除，避免后续误用。
 
 ### 回滚说明
@@ -447,6 +450,19 @@ CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh
 - **不要**在重加密完成前从 `ENCRYPTION_KEYS` 移除旧密钥，否则旧格式/旧 kid 行会因未知 kid 或解密失败而报错（工具会逐行报告失败且不修改该行）。
 - 切勿直接替换 Worker 上的 `ENCRYPTION_KEY` 而不保留旧密钥：那等同于丢弃旧数据密钥。
 
+### 会话 / step-up 签名密钥轮换（S5）
+
+浏览器会话 Cookie 与 step-up JWT 的签名密钥与资料加密密钥分离，可独立轮换，且旧密钥留在验签集合时无需强制全员重新登录：
+
+- **格式**：`SESSION_SIGNING_KEYS` 为逗号分隔或 JSON 数组的 `kid:base64key` 列表，最多 8 把；第一项用于签发，其余旧密钥仅用于验签。单密钥 `SESSION_SIGNING_KEY` 为 32 字节 Base64，`kid` 由密钥内容派生（`SESSION_SIGNING_KEYS` 非空时优先并忽略单密钥）。JWT header 携带 `kid`，验签按 `kid` 精确选密钥；无 `kid` 的旧会话/step-up 令牌始终按 `ENCRYPTION_KEY` 派生密钥回退兼容。
+- **轮换步骤**：
+  1. 生成新的 32 字节 Base64 密钥并安全备份：`node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`。
+  2. 在 GitHub Actions Secrets 配置 `SESSION_SIGNING_KEYS=k_new:NEW_KEY_BASE64,k_old:OLD_KEY_BASE64`（旧密钥保持原 `kid` 与密钥内容），运行 **Deploy**。新签发令牌使用 `k_new`，旧 `k_old` 会话与未过期 step-up 令牌继续有效。
+  3. 等待旧会话自然到期（绝对上限 30 天；超过空闲超时后也会失效），或在维护窗口执行 `/api/auth/logout` 强制全员重新登录。
+  4. 在 Actions 将 `SESSION_SIGNING_KEYS` 改为只剩 `k_new:NEW_KEY_BASE64` 并重新 **Deploy**；旧 `kid` 令牌立即失效。若曾使用单密钥 Secret `SESSION_SIGNING_KEY`，请改用 `SESSION_SIGNING_KEYS` 轮换，并在 Cloudflare 控制台或 `wrangler secret delete SESSION_SIGNING_KEY` 删除旧单密钥，避免以后移除多密钥列表时旧值重新生效。
+  5. 回滚：过渡期把旧密钥放回 `SESSION_SIGNING_KEYS` 第一项、新密钥保留为第二项后重新部署，可恢复旧写密钥并保留过渡期新令牌可验证。
+- **空闲超时**：会话 Cookie 与 JWT 绝对有效期固定 30 天，另由 `SESSION_IDLE_TIMEOUT_MINUTES`（Variable，5–43200，默认 1440 = 24 小时；非法值部署时拒绝、运行时回退 24 小时）控制空闲超时。每次认证请求按 JWT `iat` 判断空闲时间，超过窗口返回 401；活跃使用时按节流阈值（默认 10 分钟，空闲窗口更短时自动收敛为窗口一半）重新签发 Cookie 并通过响应 `Set-Cookie` 写回（`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=<剩余绝对有效期>`），刷新 `iat` 但不延长原始绝对到期。CLI Bearer 令牌与 Cloudflare Access 模式不受影响。
+
 ## 切换登录方式，保留同一管理员资料
 
 1. 修改 `AUTH_PROVIDER`，补齐目标方式的配置，然后运行 Deploy。
@@ -455,7 +471,7 @@ CLI 与网页共用同一套主机、凭据和跳板机链：直连公网、Mesh
 4. 从 Cloudflare 改 GitHub 时，**先解除入口域名原有的 Access 网关保护**，否则浏览器仍会先看到 Access。脚本发现这种情况会停止，不自动删除安全策略。仅解除登录网关，不要删除 Worker、D1 或 Secret。
 5. 反向切换时，Action 会核对或准备有效 Access 应用；只有 Secret 名称但入口配置不完整会明确失败。切换会递增会话代次，旧 provider 的 Cookie 即使切回原方式也不会复活。
 
-GitHub 会话使用 Secure、HttpOnly、SameSite=Lax Cookie，Cookie 与签名令牌有效期均为 30 天；OAuth 临时 state/PKCE Cookie 仍为 10 分钟。退出会先验证当前身份，再让该实例的全部管理员会话失效并清除本浏览器 Cookie，但不注销 GitHub 网站账号。Access 退出同样记录撤销时间并跳转到 Access 注销。会话签名通过 HKDF 从原加密密钥派生独立用途的密钥，无需用户再管理 SESSION_SECRET；撤销不会轮换 `ENCRYPTION_KEY`。无需新增用户表、设备后台或账号绑定流程。
+GitHub 会话使用 Secure、HttpOnly、SameSite=Lax Cookie，Cookie 与签名令牌绝对有效期均为 30 天（活跃使用按 10 分钟节流滑动刷新活动时间，空闲超过 `SESSION_IDLE_TIMEOUT_MINUTES` 默认 24 小时后拒绝）；OAuth 临时 state/PKCE Cookie 仍为 10 分钟。会话与 step-up 签名优先使用独立的 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY`（JWT header 带 `kid`，未配置时回退从原加密密钥经 HKDF 派生，旧无 `kid` 令牌兼容验证）；无需用户再管理 `SESSION_SECRET`，撤销或轮换资料密钥不会强制轮换签名密钥。退出会先验证当前身份，再让该实例的全部管理员会话失效并清除本浏览器 Cookie，但不注销 GitHub 网站账号。Access 退出同样记录撤销时间并跳转到 Access 注销。CLI Bearer 令牌与 Cloudflare Access 模式不受会话空闲超时影响；无需新增用户表、设备后台或账号绑定流程。
 
 新建 Cloudflare Access 应用的默认会话期限为 30 天（`720h`）。已有应用不会被普通部署改写，需在 Zero Trust 的 Access 应用设置中调整 Session Duration，并确认 Allow 策略的期限使用应用默认值或同为 30 天。已签发的 GitHub/Access Cookie 不会自动延长，重新登录后才采用新期限；主动退出和会话撤销仍可提前使其失效。
 

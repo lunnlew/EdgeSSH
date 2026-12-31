@@ -1,11 +1,14 @@
-import { base64url, jwtVerify, SignJWT, type JWTPayload } from 'jose';
+import { base64url, decodeProtectedHeader, jwtVerify, SignJWT, type JWTPayload } from 'jose';
 import type { Env } from '../types.ts';
 import { APIError, apiFailure, json, readJSON } from './http.ts';
 import { secureResponse } from '../http-security.ts';
 import { authProvider } from './auth-provider.ts';
 import { workspaceState, workspaceStateForSession } from './workspace.ts';
-import { deriveSigningKey, signingSecret } from './crypto.ts';
-import { GITHUB_LOGIN_MFA_COOKIE, GITHUB_SESSION_COOKIE, isSessionJti, pruneRevokedSessions } from './sessions.ts';
+import { activeSessionSigningKey, resolveSessionSigningKey, SESSION_SIGNING_INFO } from './crypto.ts';
+import {
+  GITHUB_LOGIN_MFA_COOKIE, GITHUB_SESSION_COOKIE, SESSION_ABSOLUTE_SECONDS, isSessionJti, pruneRevokedSessions,
+  sessionIdleTimeoutSeconds, sessionRefreshIntervalSeconds,
+} from './sessions.ts';
 import { passkeyLoginRequired } from './webauthn-store.ts';
 import { createLoginMfaChallenge, verifyLoginPasskey, verifyLoginRecoveryCode, verifyLoginTotp } from './security.ts';
 import { recordAudit } from './audit.ts';
@@ -19,8 +22,8 @@ const flowCookie = '__Host-edgessh-oauth';
 const loginCookie = GITHUB_LOGIN_MFA_COOKIE;
 
  export { GITHUB_SESSION_COOKIE };
-// Cookie 与签名令牌共用 30 天期限，避免浏览器仍保留 Cookie 时服务端已判定过期。
-const sessionSeconds = 30 * 24 * 60 * 60;
+// Cookie 与签名令牌共享绝对期限（30 天），空闲超时由 verifyBrowserSession 另行校验。
+const sessionSeconds = SESSION_ABSOLUTE_SECONDS;
 const flowSeconds = 10 * 60;
 const loginMfaSeconds = 5 * 60;
 // 回环回调只携带短时授权码，CLI 在本地用 verifier 兑换长效令牌，避免令牌进入浏览器历史与日志。
@@ -44,22 +47,26 @@ function setCookie(name: string, value: string, maxAge: number): string {
   return `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
 }
 
-// 使用 HKDF 做用途隔离，不直接把资料加密密钥用于签名，也不新增用户需要维护的密钥。
-// 派生与导入结果按源密钥内容缓存在 crypto.ts 中，每次请求不再重复 HKDF 派生与 importKey。
-function signingKey(secret: string): Promise<CryptoKey> {
-  // 部署生成的是标准 Base64（可能含 +、/），不是 OAuth/JWT 使用的 Base64URL。
-  // 与资料加密共用解码，保留原始密钥字节，修复登录时无需轮换密钥或重加密数据。
-  return deriveSigningKey(secret, 'github-oauth-cookie');
-}
-
+// 会话与 step-up 使用独立签名密钥（SESSION_SIGNING_KEYS/SESSION_SIGNING_KEY，未配置时回退 ENCRYPTION_KEY）；
+// 仍经 HKDF 按用途隔离密钥，并保留旧的无 kid 令牌的 ENCRYPTION_KEY 派发回退验证。
 function audience(env: GitHubConfig, purpose: string): string {
   return `edgessh:${purpose}:${env.GH_CLIENT_ID}:${env.GH_ADMIN_ID}`;
 }
 
-async function sign(env: GitHubConfig, purpose: string, payload: JWTPayload, seconds: number): Promise<string> {
-  return new SignJWT(payload).setProtectedHeader({ alg: 'HS256' }).setIssuer(env.APP_ORIGIN)
-    .setAudience(audience(env, purpose)).setIssuedAt().setExpirationTime(`${seconds}s`)
-    .sign(await signingKey(signingSecret(env)));
+interface SessionLifetime {
+  issuedAt: number;
+  expiresAt: number;
+}
+
+async function sign(
+  env: GitHubConfig, purpose: string, payload: JWTPayload, lifetime: number | SessionLifetime,
+): Promise<string> {
+  const { kid, key } = await activeSessionSigningKey(env, SESSION_SIGNING_INFO);
+  const jwt = new SignJWT(payload).setProtectedHeader({ alg: 'HS256', kid }).setIssuer(env.APP_ORIGIN)
+    .setAudience(audience(env, purpose));
+  if (typeof lifetime === 'number') jwt.setIssuedAt().setExpirationTime(`${lifetime}s`);
+  else jwt.setIssuedAt(lifetime.issuedAt).setExpirationTime(lifetime.expiresAt);
+  return jwt.sign(key);
 }
 
 async function sha256Base64url(value: string): Promise<string> {
@@ -67,7 +74,12 @@ async function sha256Base64url(value: string): Promise<string> {
 }
 
 async function verify(env: GitHubConfig, purpose: string, token: string): Promise<JWTPayload> {
-  const { payload } = await jwtVerify(token, await signingKey(signingSecret(env)), {
+  let kid: unknown;
+  try { kid = decodeProtectedHeader(token).kid; } catch { throw new Error('Invalid token header'); }
+  if (kid !== undefined && typeof kid !== 'string') throw new Error('Invalid token key id');
+  const key = await resolveSessionSigningKey(env, SESSION_SIGNING_INFO, kid);
+  if (!key) throw new Error('Unknown signing key');
+  const { payload } = await jwtVerify(token, key, {
     issuer: env.APP_ORIGIN, audience: audience(env, purpose), algorithms: ['HS256'], requiredClaims: ['exp', 'iat'],
   });
   return payload;
@@ -163,6 +175,8 @@ interface VerifiedSession {
   username: string;
   revision: number;
   jti: string | null;
+  /** 上次活动时间（秒）；滑动刷新后重签为该时刻。 */
+  issuedAt: number;
   expiresAt: number;
 }
 
@@ -170,17 +184,26 @@ async function verifyBrowserSession(request: Request, env: Env): Promise<Verifie
   const settings = config(env);
   const token = cookie(request, sessionCookie);
   if (!token) throw new APIError('请先使用 GitHub 登录。', 401);
+  let verified: VerifiedSession;
   try {
     const payload = await verify(settings, 'session', token);
     if (payload.sub !== settings.GH_ADMIN_ID || typeof payload.username !== 'string'
-      || typeof payload.revision !== 'number' || typeof payload.exp !== 'number') throw new Error('Invalid identity');
+      || typeof payload.revision !== 'number' || typeof payload.exp !== 'number'
+      || typeof payload.iat !== 'number') throw new Error('Invalid identity');
     // 兼容迁移前签发的旧 Cookie：没有 jti 时仍按 authRevision 校验，但不参与单会话吊销。
     const jti = payload.jti;
     if (jti !== undefined && !isSessionJti(jti)) throw new Error('Invalid session id');
-    return { username: payload.username, revision: payload.revision, jti: jti ?? null, expiresAt: payload.exp };
+    verified = {
+      username: payload.username, revision: payload.revision, jti: jti ?? null,
+      issuedAt: payload.iat, expiresAt: payload.exp,
+    };
   } catch {
     throw new APIError('登录已过期，请重新登录。', 401);
   }
+  if (Math.floor(Date.now() / 1000) - verified.issuedAt > sessionIdleTimeoutSeconds(env)) {
+    throw new APIError('长时间未操作，登录已过期，请重新登录。', 401);
+  }
+  return verified;
 }
 
 export interface GithubAccountContext {
@@ -189,15 +212,17 @@ export interface GithubAccountContext {
   username: string;
   cliToken?: CliTokenContext;
   session?: { jti: string | null; expiresAt: number };
+  /** 活跃使用触发滑动刷新时需写回浏览器的完整 Set-Cookie 值（仅超过节流阈值才生成）。 */
+  sessionCookie?: string;
 }
 
 /**
  * 解析 GitHub 模式的请求身份。浏览器 Cookie 路径把会话 jti 检查合并进 workspace_state 的
  * 同一条 D1 查询（见 workspaceStateForSession），保持每请求一次 D1 SELECT；
- * 吊销表命中时立即返回 401，不缓存吊销状态。
+ * 吊销表命中时立即返回 401，不缓存吊销状态。活跃使用时按节流阈值重签 Cookie（保持原绝对到期）。
  */
 export async function githubAccountForRequest(request: Request, env: Env): Promise<GithubAccountContext> {
-  config(env);
+  const settings = config(env);
   const authorization = request.headers.get('Authorization');
   if (authorization) {
     const match = /^Bearer (edgessh_cli_[A-Za-z0-9_-]{43})$/.exec(authorization);
@@ -212,13 +237,24 @@ export async function githubAccountForRequest(request: Request, env: Env): Promi
     };
   }
   const claims = await verifyBrowserSession(request, env);
-  const workspace = await workspaceStateForSession(env, claims.jti, Math.floor(Date.now() / 1000));
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const workspace = await workspaceStateForSession(env, claims.jti, nowSeconds);
   if (workspace.authProvider !== 'github') throw new APIError('登录方式切换尚未完成，请重新部署。', 503);
   if (workspace.sessionRevoked) throw new APIError('登录会话已被吊销，请重新登录。', 401);
   if (claims.revision !== workspace.authRevision) throw new APIError('登录已过期，请重新登录。', 401);
+  let sessionCookieValue: string | undefined;
+  if (nowSeconds - claims.issuedAt >= sessionRefreshIntervalSeconds(sessionIdleTimeoutSeconds(env))
+    && claims.expiresAt > nowSeconds) {
+    const refreshed = await sign(settings, 'session', {
+      sub: String(settings.GH_ADMIN_ID), username: claims.username, revision: claims.revision,
+      ...(claims.jti ? { jti: claims.jti } : {}),
+    }, { issuedAt: nowSeconds, expiresAt: claims.expiresAt });
+    sessionCookieValue = setCookie(sessionCookie, refreshed, claims.expiresAt - nowSeconds);
+  }
   return {
     accountId: workspace.accountId, authRevision: workspace.authRevision, username: claims.username,
     session: { jti: claims.jti, expiresAt: claims.expiresAt },
+    ...(sessionCookieValue ? { sessionCookie: sessionCookieValue } : {}),
   };
 }
 

@@ -119,6 +119,12 @@ export interface Env {
   ENCRYPTION_KEY: string;
   /** 多密钥配置（逗号分隔或 JSON 数组的 `kid:key` 列表，第一项为写密钥，其余仅解密）。 */
   ENCRYPTION_KEYS?: string;
+  /** 会话/step-up 独立签名密钥（可选，32 字节 Base64；未配置 SESSION_SIGNING_KEYS 时使用，kid 由密钥内容派生）。 */
+  SESSION_SIGNING_KEY?: string;
+  /** 会话/step-up 多签名密钥（`kid:key` 逗号分隔或 JSON 数组；第一项签发、其余验签；优先于单密钥）。 */
+  SESSION_SIGNING_KEYS?: string;
+  /** 浏览器会话空闲超时（分钟，5–43200，默认 1440 = 24 小时）；绝对有效期上限固定为 30 天。 */
+  SESSION_IDLE_TIMEOUT_MINUTES?: string;
   AUTH_PROVIDER?: string;
   APP_ORIGIN?: string;
   PREVIEW_ORIGIN?: string;

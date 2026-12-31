@@ -37,6 +37,26 @@ import { scheduledRoute } from './schedule/scheduled-routes';
 
 export { SSHSessionDO, HostHealthDO, AuditChainDO, ScheduledJobsDO };
 
+interface SessionRefreshState {
+  cookie?: string;
+}
+
+/**
+ * 把滑动刷新后的会话 Cookie 附加到最终响应。不重建普通响应（保留现有 body/缓存头/CORS/Server-Timing），
+ * WebSocket 101 升级响应必须原样透传，不能改写头部。
+ */
+function applySessionRefresh(response: Response, cookie: string | undefined): Response {
+  if (!cookie || response.status === 101 || response.webSocket) return response;
+  try {
+    response.headers.append('Set-Cookie', cookie);
+    return response;
+  } catch {
+    const headers = new Headers(response.headers);
+    headers.append('Set-Cookie', cookie);
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  }
+}
+
 async function sshUpgrade(request: Request, env: Env, accountId: string): Promise<Response> {
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return jsonError('WebSocket upgrade required', 426);
   const url = new URL(request.url);
@@ -152,7 +172,7 @@ async function processUpgrade(request: Request, env: Env, accountId: string): Pr
 }
 
 async function handleRequest(
-  request: Request, env: Env, ctx: ExecutionContext | undefined, timing: ApiTiming,
+  request: Request, env: Env, ctx: ExecutionContext | undefined, timing: ApiTiming, sessionRefresh: SessionRefreshState,
 ): Promise<Response> {
   const url = new URL(request.url);
   const isApiRequest = url.pathname.startsWith('/api/');
@@ -200,6 +220,11 @@ async function handleRequest(
     return secureResponse(authentication);
   }
   const account = isApiRequest || isForwardRequest ? await currentAccount(request, env) : null;
+  if (account?.sessionCookie) {
+    sessionRefresh.cookie = account.sessionCookie;
+    // 刷新 Cookie 只通过响应头写回，不从 /api/auth/me 等 JSON 响应中暴露。
+    delete account.sessionCookie;
+  }
   if ((isApiRequest || isForwardRequest) && !account) return jsonError('请先登录。', 401);
   if (protectedLimit?.dimensions.includes('account') && account) {
     const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'account', value: account.id }], { cors: isApiRequest });
@@ -315,9 +340,11 @@ export default {
     const isMcpRequest = url.pathname === '/mcp';
     const timing = new ApiTiming();
     const requestEnv = isApiRequest ? withD1Timing(env, timing) : env;
+    const sessionRefresh: SessionRefreshState = {};
     try {
-      const response = await handleRequest(request, requestEnv, ctx, timing);
-      return isApiRequest ? attachServerTiming(response, timing.snapshot()) : response;
+      const response = await handleRequest(request, requestEnv, ctx, timing, sessionRefresh);
+      const finalResponse = isApiRequest ? attachServerTiming(response, timing.snapshot()) : response;
+      return applySessionRefresh(finalResponse, sessionRefresh.cookie);
     } catch (error) {
       const failure = classifyWorkerError(error);
       const unexpected = failure.statusCode >= 500;
@@ -335,7 +362,8 @@ export default {
       }, authFailure ? { sampleEvery: OBSERVABILITY_SAMPLE_EVERY.authFailure, sampleKey: 'auth.request_rejected' } : undefined);
       const response = apiFailure(error);
       const finalResponse = isApiRequest ? corsResponse(response) : response;
-      return isApiRequest ? attachServerTiming(finalResponse, timing.snapshot()) : finalResponse;
+      const timedResponse = isApiRequest ? attachServerTiming(finalResponse, timing.snapshot()) : finalResponse;
+      return applySessionRefresh(timedResponse, sessionRefresh.cookie);
     }
   },
 

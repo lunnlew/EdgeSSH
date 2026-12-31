@@ -149,7 +149,8 @@ Token 只选择实际部署账户。默认需要 Account Settings Read 来自动
 ## 会话与退出
 
 - state 与当前浏览器绑定，PKCE 使用 S256，临时 Cookie 有效期 10 分钟。
-- 正式 Cookie 与签名令牌有效期均为 **30 天**，使用 Secure、HttpOnly、SameSite=Lax。
+- 正式 Cookie 与签名令牌绝对有效期均为 **30 天**，使用 Secure、HttpOnly、SameSite=Lax；默认空闲超时 24 小时（`SESSION_IDLE_TIMEOUT_MINUTES` 可配），活跃请求按 10 分钟节流重签 Cookie 并只刷新活动时间，不延长绝对到期。CLI Bearer 令牌与 Cloudflare Access 模式不受该空闲超时影响。
+- 会话与 step-up JWT 优先使用独立签名密钥 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 并在 header 携带 `kid`（未配置时回退从 `ENCRYPTION_KEY` 派生，旧无 `kid` 令牌兼容验证）；轮换时旧密钥留在验签列表即可不强制全员重新登录，移除后旧 `kid` 令牌立即失效。详见[Worker 运行时 Secret](/deploy/runtime-secrets)。
 - 退出会撤销本实例已有管理员会话并清除本浏览器 Cookie，不退出 GitHub 网站账号；同时提升 `authRevision`，该账号全部 CLI 令牌立即失效。`edgessh logout` 只清理本地配置，不撤销服务端令牌。
 - 浏览器会话 Cookie 携带唯一 `jti`。在网页「安全与审计 → 当前会话」点击「退出此设备」或调用 `DELETE /api/auth/session` 只吊销当前浏览器的登录会话并清除本机 Cookie，不提升 `authRevision`，其他设备与 CLI 令牌保持有效；接口仍需已认证且受同源/Origin 校验保护，CLI 令牌不能调用。被吊销的 `jti` 写入 D1 `revoked_sessions` 直到该 Cookie 到期，校验与 `workspace_state` 合并为同一次 D1 查询且不缓存，下一次请求立即生效（不会主动断开已建立的 SSH/WebSocket 会话）。升级前签发、不带 `jti` 的旧 Cookie 继续受 `authRevision` 约束，但不能单独吊销，无法使用该接口（返回 409），重新登录后即可使用；Cloudflare Access 模式由网关管理会话，只支持退出登录。
 - GitHub access token 只用于当前身份验证，不写数据库、Cookie 或日志。

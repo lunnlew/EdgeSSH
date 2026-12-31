@@ -8,7 +8,9 @@ import { createDeploymentConfig, createPreviewDeploymentConfig, readDeploymentSe
 import { CloudflareApi, resolveAccountId } from './cloudflare-api.ts';
 import { resolveWorkerHostname, resolveWorkersDevSubdomain } from './cloudflare-access.ts';
 import { previewOrigin } from '../src/forwarding/security.ts';
-import { maskSecrets, prepareEncryptionSecret, readWorkerSecretNames, readWorkerVariable } from './deployment-secrets.ts';
+import {
+  maskSecrets, prepareEncryptionSecret, prepareSessionSigningSecrets, readWorkerSecretNames, readWorkerVariable,
+} from './deployment-secrets.ts';
 import { prepareAuthentication, requiredAuthSecrets } from './deployment-auth.ts';
 import { readWorkspaceState, updateWorkspaceState } from './workspace-state.ts';
 import { verifyGithubDeployment } from './deployment-health.ts';
@@ -84,6 +86,7 @@ async function main(): Promise<void> {
   const secrets = {
     ...authentication.secrets,
     ...await prepareEncryptionSecret(api, settings, database, existingSecrets),
+    ...prepareSessionSigningSecrets(settings),
     ...(process.env.MESH_API_TOKEN ? { MESH_API_TOKEN: process.env.MESH_API_TOKEN } : {}),
   };
   maskSecrets(secrets);

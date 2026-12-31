@@ -152,6 +152,7 @@ jobs:
       AUTH_PROVIDER: ${{ vars.AUTH_PROVIDER || 'cloudflare' }}
       AUDIT_LIMIT: ${{ vars.AUDIT_LIMIT }}
       AUDIT_SESSION_CREATE: ${{ vars.AUDIT_SESSION_CREATE }}
+      SESSION_IDLE_TIMEOUT_MINUTES: ${{ vars.SESSION_IDLE_TIMEOUT_MINUTES }}
       GH_CLIENT_ID: ${{ vars.GH_CLIENT_ID }}
       GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
       GH_ADMIN: ${{ vars.GH_ADMIN }}
@@ -188,6 +189,8 @@ jobs:
         run: npm run deploy:validate
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          SESSION_SIGNING_KEY: ${{ secrets.SESSION_SIGNING_KEY }}
+          SESSION_SIGNING_KEYS: ${{ secrets.SESSION_SIGNING_KEYS }}
           MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}
 
       - name: Configure selected login, provision D1, migrate and deploy Worker
@@ -195,4 +198,6 @@ jobs:
         run: npm run deploy
         env:
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          SESSION_SIGNING_KEY: ${{ secrets.SESSION_SIGNING_KEY }}
+          SESSION_SIGNING_KEYS: ${{ secrets.SESSION_SIGNING_KEYS }}
           MESH_API_TOKEN: ${{ secrets.MESH_API_TOKEN }}

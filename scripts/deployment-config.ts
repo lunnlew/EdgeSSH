@@ -1,7 +1,11 @@
 import type { TomlTable } from 'smol-toml';
-import { validateEncryptionKeyConfig } from './encryption-keys.ts';
+import { nodeEncryptionKeyId, validateEncryptionKeyConfig } from './encryption-keys.ts';
+import { normalizeSessionSigningKeySecret, parseSessionSigningKeyEntries } from '../src/accounts/crypto.ts';
 
-export const runtimeSecretNames = ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD', 'GH_CLIENT_SECRET'] as const;
+export const runtimeSecretNames = [
+  'ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS',
+  'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD', 'GH_CLIENT_SECRET',
+] as const;
 export type RuntimeSecrets = Record<(typeof runtimeSecretNames)[number], string>;
 
 export interface DeploymentSettings {
@@ -23,6 +27,8 @@ export interface DeploymentSettings {
   auditLimit?: string;
   /** session.create 审计采样：on / off / N（每 N 条记录 1 条）；缺省 on。 */
   auditSessionCreate?: string;
+  /** 浏览器会话空闲超时（分钟，5–43200）；缺省运行期默认 1440（24 小时）。 */
+  sessionIdleTimeoutMinutes?: string;
   secrets: Partial<RuntimeSecrets>;
 }
 
@@ -99,6 +105,11 @@ export function readDeploymentSettings(
     && !(/^\d+$/.test(auditSessionCreate) && Number(auditSessionCreate) >= 1)) {
     throw new Error('AUDIT_SESSION_CREATE 只能是 on、off 或 ≥1 的采样整数（N 表示每 N 条记录 1 条，1 等价于 on）。');
   }
+  const sessionIdleTimeoutMinutes = env.SESSION_IDLE_TIMEOUT_MINUTES?.trim() || undefined;
+  if (sessionIdleTimeoutMinutes && (!/^\d+$/.test(sessionIdleTimeoutMinutes)
+    || Number(sessionIdleTimeoutMinutes) < 5 || Number(sessionIdleTimeoutMinutes) > 43200)) {
+    throw new Error('SESSION_IDLE_TIMEOUT_MINUTES 必须是 5 到 43200 之间的整数（分钟）。');
+  }
   const githubClientId = authProvider === 'github' ? env.GH_CLIENT_ID!.trim() : undefined;
   const githubAdmin = authProvider === 'github' ? env.GH_ADMIN?.trim().toLowerCase() || undefined : undefined;
   if (githubAdmin && !/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/.test(githubAdmin)) {
@@ -109,7 +120,8 @@ export function readDeploymentSettings(
     throw new Error('GH_ADMIN_ID 必须是 GitHub 个人账号的数字用户 ID。');
   }
   const selectedSecrets = authProvider === 'github'
-    ? ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'GH_CLIENT_SECRET'] : ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
+    ? ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS', 'GH_CLIENT_SECRET']
+    : ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
   const secrets = Object.fromEntries(selectedSecrets
     .filter((name) => env[name]?.trim())
     .map((name) => [name, env[name]!.trim()])) as Partial<RuntimeSecrets>;
@@ -131,6 +143,37 @@ export function readDeploymentSettings(
       throw new Error(`ENCRYPTION_KEYS 无效：${(error as Error).message}`);
     }
   }
+  if (secrets.SESSION_SIGNING_KEYS) {
+    try {
+      const entries = parseSessionSigningKeyEntries(secrets.SESSION_SIGNING_KEYS, 'SESSION_SIGNING_KEYS');
+      const encryption = secrets.ENCRYPTION_KEY || secrets.ENCRYPTION_KEYS
+        ? validateEncryptionKeyConfig({
+          ...(secrets.ENCRYPTION_KEY ? { ENCRYPTION_KEY: secrets.ENCRYPTION_KEY } : {}),
+          ...(secrets.ENCRYPTION_KEYS ? { ENCRYPTION_KEYS: secrets.ENCRYPTION_KEYS } : {}),
+        })
+        : undefined;
+      // 与 Worker 运行时一致：无 kid 旧令牌按 ENCRYPTION_KEY（或 ENCRYPTION_KEYS 第一项）派生，
+      // 显式签名 kid 与之冲突（不同密钥）会导致运行时拒绝，部署阶段提前报错。
+      const legacySecret = secrets.ENCRYPTION_KEY ? encryption?.legacySecret : encryption?.keys[0]?.secret;
+      if (legacySecret) {
+        const legacyKid = nodeEncryptionKeyId(legacySecret);
+        for (const entry of entries) {
+          if (entry.kid === legacyKid && entry.secret !== legacySecret) {
+            throw new Error(`key id "${legacyKid}" 与资料加密密钥的旧签名派生 kid 冲突`);
+          }
+        }
+      }
+    } catch (error) {
+      throw new Error(`SESSION_SIGNING_KEYS 无效：${(error as Error).message}`);
+    }
+  }
+  if (secrets.SESSION_SIGNING_KEY) {
+    try {
+      normalizeSessionSigningKeySecret(secrets.SESSION_SIGNING_KEY, 'SESSION_SIGNING_KEY');
+    } catch (error) {
+      throw new Error(`SESSION_SIGNING_KEY 无效：${(error as Error).message}`);
+    }
+  }
   if (secrets.ACCESS_TEAM_DOMAIN && !/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(secrets.ACCESS_TEAM_DOMAIN)) {
     throw new Error('ACCESS_TEAM_DOMAIN 必须形如 team.cloudflareaccess.com，不包含 https://。');
   }
@@ -142,7 +185,7 @@ export function readDeploymentSettings(
     accountId, apiToken: env.CLOUDFLARE_API_TOKEN!.trim(), workerName,
     databaseName, databaseId, customDomain, previewDomain, deployPreview, observabilityEnabled,
     authProvider, githubClientId, githubAdmin, githubAdminId,
-    adminEmail, identityProviderIds, auditLimit, auditSessionCreate, secrets,
+    adminEmail, identityProviderIds, auditLimit, auditSessionCreate, sessionIdleTimeoutMinutes, secrets,
   };
 }
 
@@ -181,6 +224,7 @@ export function createDeploymentConfig(
       CLOUDFLARE_ACCOUNT_ID: settings.accountId,
       ...(settings.auditLimit ? { AUDIT_LIMIT: settings.auditLimit } : {}),
       ...(settings.auditSessionCreate ? { AUDIT_SESSION_CREATE: settings.auditSessionCreate } : {}),
+      ...(settings.sessionIdleTimeoutMinutes ? { SESSION_IDLE_TIMEOUT_MINUTES: settings.sessionIdleTimeoutMinutes } : {}),
       ...(runtime ? { APP_ORIGIN: `https://${runtime.hostname}` } : {}),
       ...(runtime?.previewOrigin ? { PREVIEW_ORIGIN: runtime.previewOrigin } : {}),
       ...(settings.authProvider === 'github' ? {

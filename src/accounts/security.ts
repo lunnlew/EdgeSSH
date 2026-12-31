@@ -1,7 +1,7 @@
-import { base64url, decodeJwt, jwtVerify, SignJWT } from 'jose';
+import { base64url, decodeJwt, decodeProtectedHeader, jwtVerify, SignJWT } from 'jose';
 import type { Env } from '../types.ts';
 import { APIError, json, readJSON } from './http.ts';
-import { decryptHost, deriveSigningKey, encryptHost, signingSecret } from './crypto.ts';
+import { activeSessionSigningKey, decryptHost, encryptHost, resolveSessionSigningKey, STEP_UP_SIGNING_INFO } from './crypto.ts';
 import { recordAudit, requestAuditSource } from './audit.ts';
 import { base32Decode, generateTotpSecret, totpUri, verifyTotpCode } from './totp.ts';
 import { authProvider } from './auth-provider.ts';
@@ -54,10 +54,9 @@ export interface SecurityOverview {
   recoveryCodes: RecoveryCodeStatus;
 }
 
-// 与资料加密共用源密钥，经 HKDF 做用途隔离；派生结果按源密钥内容缓存于 crypto.ts。
-function signingKey(env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>): Promise<CryptoKey> {
-  return deriveSigningKey(signingSecret(env), 'step-up-token');
-}
+type StepUpSigningEnv = Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'SESSION_SIGNING_KEY' | 'SESSION_SIGNING_KEYS'>;
+type StepUpEnv = Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'SESSION_SIGNING_KEY' | 'SESSION_SIGNING_KEYS'>;
+type StepUpAuthEnv = Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'SESSION_SIGNING_KEY' | 'SESSION_SIGNING_KEYS' | 'AUTH_PROVIDER'>;
 
 function stepUpAudience(accountId: string): string {
   return `edgessh:step-up:${accountId}`;
@@ -91,28 +90,33 @@ export function requestStepUpSid(request: Request, env: Pick<Env, 'AUTH_PROVIDER
 }
 
 async function signStepUpToken(
-  env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, epoch: string, now = Date.now(),
+  env: StepUpSigningEnv, accountId: string, epoch: string, now = Date.now(),
   sid: string | null = null,
 ): Promise<string> {
   const issuedAt = Math.floor(now / 1000);
+  const { kid, key } = await activeSessionSigningKey(env, STEP_UP_SIGNING_INFO);
   return new SignJWT({ purpose: 'step-up', epoch, ...(sid ? { sid } : {}) })
-    .setProtectedHeader({ alg: 'HS256' })
+    .setProtectedHeader({ alg: 'HS256', kid })
     .setIssuer('edgessh')
     .setAudience(stepUpAudience(accountId))
     .setSubject(accountId)
     .setJti(crypto.randomUUID())
     .setIssuedAt(issuedAt)
     .setExpirationTime(issuedAt + STEP_UP_SECONDS)
-    .sign(await signingKey(env));
+    .sign(key);
 }
 
 async function verifyStepUpToken(
-  env: Pick<Env, 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, token: string, epoch: string | undefined,
+  env: StepUpSigningEnv, accountId: string, token: string, epoch: string | undefined,
   expectedSid: string | null,
 ): Promise<StepUpClaims | null> {
   if (!epoch) return null;
   try {
-    const { payload } = await jwtVerify(token, await signingKey(env), {
+    const header = decodeProtectedHeader(token);
+    if (header.kid !== undefined && typeof header.kid !== 'string') return null;
+    const key = await resolveSessionSigningKey(env, STEP_UP_SIGNING_INFO, header.kid);
+    if (!key) return null;
+    const { payload } = await jwtVerify(token, key, {
       issuer: 'edgessh', audience: stepUpAudience(accountId), algorithms: ['HS256'],
       requiredClaims: ['exp', 'iat', 'sub', 'jti'],
     });
@@ -315,7 +319,7 @@ export async function disableOtp(
 }
 
 export async function issueStepUpToken(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, code: string, now = Date.now(),
+  env: StepUpEnv, accountId: string, code: string, now = Date.now(),
   sid: string | null = null,
 ): Promise<{ token: string; expiresIn: number }> {
   const payload = await readSecurityPayload(env, accountId);
@@ -330,7 +334,7 @@ export async function issueStepUpToken(
 }
 
 async function finishStepUp(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, payload: SecurityPayload, now: number,
+  env: StepUpEnv, accountId: string, payload: SecurityPayload, now: number,
   sid: string | null,
 ): Promise<{ token: string; expiresIn: number }> {
   const epoch = ensureEpoch(payload);
@@ -341,7 +345,7 @@ async function finishStepUp(
 }
 
 export async function issueStepUpTokenWithRecoveryCode(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, recoveryCode: string, now = Date.now(),
+  env: StepUpEnv, accountId: string, recoveryCode: string, now = Date.now(),
   sid: string | null = null, source?: string | null,
 ): Promise<{ token: string; expiresIn: number }> {
   const payload = await readSecurityPayload(env, accountId);
@@ -359,7 +363,7 @@ export async function issueStepUpTokenWithRecoveryCode(
 }
 
 export async function issueStepUpTokenWithPasskey(
-  env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string, challengeId: unknown, credential: unknown,
+  env: StepUpEnv, accountId: string, challengeId: unknown, credential: unknown,
   origin: string, rpId: string, now = Date.now(), sid: string | null = null,
 ): Promise<{ token: string; expiresIn: number }> {
   const payload = await readSecurityPayload(env, accountId);
@@ -631,7 +635,7 @@ export async function verifyLoginPasskey(
 
 /** 未启用 TOTP / Passkey 时不拦截；启用后敏感操作必须携带有效的短期二次验证令牌。 */
 export async function requireStepUp(
-  request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'AUTH_PROVIDER'>, accountId: string,
+  request: Request, env: StepUpAuthEnv, accountId: string,
 ): Promise<void> {
   const payload = await readSecurityPayload(env, accountId);
   if (!mfaEnabled(payload)) return;
@@ -654,7 +658,7 @@ export async function requireStepUp(
  * disableOtp 已要求当前 TOTP 验证码；关闭后若仍有其它因子，再次启用仍会经过本门槛。
  */
 export async function assertOtpEnrollStepUp(
-  request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'AUTH_PROVIDER'>, accountId: string,
+  request: Request, env: StepUpAuthEnv, accountId: string,
 ): Promise<void> {
   const payload = await readSecurityPayload(env, accountId);
   if (!mfaEnabled(payload) || payload?.otpSecret) return;

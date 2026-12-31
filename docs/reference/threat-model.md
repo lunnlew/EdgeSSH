@@ -8,15 +8,16 @@
 
 | 资产 | 存储位置 | 保护措施 | CIA 影响 |
 | --- | --- | --- | --- |
-| **管理员凭据**（Access 邮箱、GitHub 管理员身份） | D1 `workspace_state`（明文写入，受管理员 ID 固定），GitHub OAuth 流程 | - Access：JWT RS256 + Team Domain/Issuer/Audience/Aexp 校验，管理员邮箱固定写入；- GitHub：PKCE S256，随机 state，管理员数字 ID 校验，`jti` Cookie（30 天，HttpOnly Secure SameSite=Lax） | **机密性** 高；**完整性** 中；**可用性** 高 |
+| **管理员凭据**（Access 邮箱、GitHub 管理员身份） | D1 `workspace_state`（明文写入，受管理员 ID 固定），GitHub OAuth 流程 | - Access：JWT RS256 + Team Domain/Issuer/Audience/Aexp 校验，管理员邮箱固定写入；- GitHub：PKCE S256，随机 state，管理员数字 ID 校验，`jti` Cookie（绝对 30 天 + 默认 24 小时空闲超时，HttpOnly Secure SameSite=Lax，活跃使用节流滑动刷新，JWT header 带 `kid`） | **机密性** 高；**完整性** 中；**可用性** 高 |
 | **主机凭据**（密码、私钥、口令、跳板链） | D1 `hosts`/`keychain`，AES-256-GCM，`v2.<kid>.<iv>.<cipher+tag>` 密文，AAD `edgessh:v2:<kid>:<accountId>:<hostId>` | - 每条记录绑定固定管理员 ID；- 旧库沿用唯一原所有者；- 新写入使用随机 96-bit IV；- 支持多密钥 ENCRYPTION_KEYS，第一项为写密钥，其余仅解密；- 兼容解密历史 `v1.<iv>.<cipher+tag>` 密文 | **机密性** 高；**完整性** 高；**可用性** 中 |
 | **终端输入输出**（SSH/SFTP 会话字节） | Durable Object 内存，仅在活跃会话期间存在 | - 写入 D1 前会先从内存清零凭据；- 不落盘、不写入审计；- 会话关闭即释放 | **机密性** 高；**完整性** 高；**可用性** 中 |
-| **会话 Cookie**（GitHub 模式） | 浏览器 HttpOnly Secure SameSite=Lax Cookie，载荷含唯一 `jti` | - 服务端仅保存被吊销的 `jti`、账号、到期与吊销时间于 D1 `revoked_sessions`；- 点查合并进 `workspace_state` 查询，无缓存，下次请求立即生效 | **机密性** 高；**完整性** 高；**可用性** 高 |
+| **会话 Cookie**（GitHub 模式） | 浏览器 HttpOnly Secure SameSite=Lax Cookie，载荷含唯一 `jti` 与最近活动 `iat` | - 服务端仅保存被吊销的 `jti`、账号、到期与吊销时间于 D1 `revoked_sessions`；- 点查合并进 `workspace_state` 查询，无缓存，下次请求立即生效；- 优先级签名密钥 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 签发并带 `kid`，按 `kid` 验签，旧无 `kid` 令牌回退 `ENCRYPTION_KEY` 派生；- 绝对 30 天 + 默认 24 小时空闲超时，活跃请求按 10 分钟节流重签并 `Set-Cookie`，不延长绝对到期 | **机密性** 高；**完整性** 高；**可用性** 高 |
 | **CLI 令牌**（GitHub 模式） | D1 `cli_tokens`：仅存 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID、`authRevision`、`createdAt`、`expiresAt`、`last_used_at` | - 每请求入口做一次 D1 校验，不在 WebSocket 每帧查库；- 验证成功时仅在 `last_used_at` 为空或超过 60 秒节流窗口条件 UPDATE；- 撤销直接删除 D1 行立即生效；- 签发的会话票据仅绑定令牌行 id（`x-cli-token-id`，不含明文/摘要），DO 在连接建立与 30 秒 alarm 周期点查令牌行、过期时间与 `authRevision`，撤销/过期/退出登录后约 30–60 秒内以 `4401` 关闭已建立会话（D1 故障 fail-closed） | **机密性** 高；**完整性** 高；**可用性** 高 |
 | **主机元数据**（地址、指纹、跳板链） | D1 `account_metadata_index`：每账户一行，AES-256-GCM（`v2.<kid>.<iv>.<cipher+tag>`），AAD `edgessh:v2:<kid>:<accountId>:metadata-index:v1`；迁移 `0016`，回填后 `hosts`/`keychain` 旧明文元数据列置 NULL（保留列结构便于回滚） | - 列表/搜索/过滤/引用扫描只解密这一份索引，不逐条解密凭据载荷；- 索引含公开元数据白名单与 host→keychain 引用，不含密码/私钥/口令/跳板机凭据；- 访问需管理员身份校验；- Worker 入口单读 D1，不缓存 | **机密性** 高；**完整性** 高；**可用性** 高 |
 | **大目录后台导出 ZIP**（B2 / S3） | D1 `folder_exports` 元数据 + `BACKUPS` R2 桶 `exports/<accountId>/<taskId>.zip` 密文对象 | - 新导出（`encryption = 'v1'`）对象为 64 B 魔数/版本头 + 固定 1 MiB 分块 AES-256-GCM 密文；每块 nonce 含 4 B 随机 salt + 块序号，AAD 绑定格式版本、账户、任务、分块参数与块序号；- 每任务随机 32 B 文件密钥，用现有 `v2` 信封（`ENCRYPTION_KEY[S]`）包装后仅存 D1 `encryption_key`，R2 对象/API/审计/日志不出现密钥；- 下载校验头部与密文总长并仅解密 Range 覆盖块，篡改/截断明确失败；- 迁移前旧行默认 `encryption='none'` 为遗留明文 ZIP，仍兼容下载并按原保留期清理 | **机密性** 高；**完整性** 高；**可用性** 中 |
 | **审计日志**（敏感操作记录） | D1 `audit_log`：id/account_id/action/target_type/target_id/source/created_at + 链字段 `seq`/`prev_hash`/`hash`/`key_id`（迁移 0020） | - 单条与批量（批量执行/危险命令/定时批量）写入均进入每账户 HMAC-SHA256 哈希链，由 `AUDIT_CHAIN` DO 单写者串行分配 `seq` 与链头；- 触发器按保留上限条件裁剪；- `source` 仅保存类别（web/access/cli:<令牌名>/cli），不记录 Cookie/令牌/IP；- 支持动作/时间过滤、分页与 JSON/CSV 导出；- `GET /api/audit/verify` 校验断链/篡改/链头，并对 legacy 行明确告警 | **机密性** 中；**完整性** 高；**可用性** 高 |
-| **ENCRYPTION_KEY**（加密密钥） | GitHub Actions Secret / Cloudflare Workers Secret | - 32 字节 Base64 或 ENCRYPTION_KEYS 列表（kid:key）第一项为写密钥；- 已有 Worker 密钥不会被覆盖；- 需运维妥善备份，失陷即密文恢复困难 | **机密性** 极高；**完整性** 极高；**可用性** 中 |
+| **ENCRYPTION_KEY**（资料加密密钥） | GitHub Actions Secret / Cloudflare Workers Secret | - 32 字节 Base64 或 ENCRYPTION_KEYS 列表（kid:key）第一项为写密钥；- 已有 Worker 密钥不会被覆盖；- 需运维妥善备份，失陷即密文恢复困难 | **机密性** 极高；**完整性** 极高；**可用性** 中 |
+| **会话/step-up 签名密钥**（S5，可选） | GitHub Actions Secret / Cloudflare Workers Secret：`SESSION_SIGNING_KEYS`（第一项签发、其余验签）或 `SESSION_SIGNING_KEY` | - 与 `ENCRYPTION_KEY` 分离，可独立轮换；- JWT header 带 `kid`，按 `kid` 选密钥，未知 `kid` 拒绝；- 旧无 `kid` 令牌按 `ENCRYPTION_KEY` 派生回退；- 未配置时沿用旧派生，删除或更换 `ENCRYPTION_KEY` 会使依赖旧派生的会话失效 | **机密性** 极高；**完整性** 极高；**可用性** 中 |
 
 ## 3. 信任边界
 
@@ -45,7 +46,7 @@ Durable Object（隔离每 SSH 会话）
 **信任边界说明**：
 
 - **浏览器**：可被视为受信任的客户端，但仍可能受 XSS 影响；所有敏感操作均经 Worker 身份校验，浏览器 Cookie/令牌由 Worker 校验后使用。
-- **Cloudflare Worker**：代码与 Secret（`ENCRYPTION_KEY`、`ACCESS_*`、`GH_*`）在同一账户下受信任；任何能读取 Worker Secret 者均可解密所有存储密文。
+- **Cloudflare Worker**：代码与 Secret（`ENCRYPTION_KEY`、`SESSION_SIGNING_*`、`ACCESS_*`、`GH_*`）在同一账户下受信任；任何能读取 Worker Secret 者均可解密所有存储密文或伪造会话/step-up 令牌。
 - **Durable Object**：每个 SSH 会话隔离，但单管理员模型意味着所有会话共享同一管理员权限。
 - **D1 数据库**：存储加密密文与元数据；D1 管理面有写入权限的任何人（包括运维）可读写表数据。
 - **Cloudflare Access / GitHub OAuth**：外部身份提供商；EdgeSSH 不信任 Access Cookie 或 GitHub access token，仅验证 JWT 签名、issuer/audience/exp 与管理员固定值。
@@ -57,7 +58,7 @@ Durable Object（隔离每 SSH 会话）
 | 攻击向量 | 已实施控制 | 代码/测试证据 |
 | --- | --- | --- |
 | **身份冒充 / 未授权访问** | Cloudflare Access JWT RS256 校验（签名、issuer、audience、exp、admin email）；GitHub OAuth PKCE S256 + random state + 管理员数字 ID 校验；`jti` Cookie 合并进 `revoked_sessions`/`workspace_state` 查询 | `src/accounts/auth.ts`、 `src/accounts/github-auth.ts`、`src/accounts/access-token.ts`；`tests/auth.test.ts`、`tests/oauth.test.ts` |
-| **会话劫持 / 重放** | `jti` Cookie 为唯一标识；`DELETE /api/auth/session` 单设备吊销；`revoked_sessions` 点查合并；旧版无 `jti` Cookie 受 `authRevision` 约束，需重新登录 | `src/accounts/sessions.ts`、`src/backend/durable-object.ts`；`tests/session-revocation.test.ts`、`tests/cli-session.test.ts` |
+| **会话劫持 / 重放** | `jti` Cookie 为唯一标识；`DELETE /api/auth/session` 单设备吊销；`revoked_sessions` 点查合并；旧版无 `jti` Cookie 受 `authRevision` 约束，需重新登录；会话绝对 30 天且默认 24 小时空闲超时，活跃请求节流滑动刷新并保持原绝对到期；优先独立签名密钥 + `kid` 按版本验签，旧无 `kid` 令牌回退 `ENCRYPTION_KEY` 派生，移除旧 `kid` 即失效 | `src/accounts/sessions.ts`、`src/accounts/github-auth.ts`、`src/accounts/crypto.ts`、`src/backend/durable-object.ts`；`tests/session-revocation.test.ts`、`tests/session-signing.test.ts`、`tests/cli-session.test.ts` |
 | **令牌滥用 / 摘要泄露** | CLI 令牌仅在 D1 中存 SHA-256 摘要；每次请求入口做一次 D1 校验，60秒节流窗口条件更新 `last_used_at`；撤销即行删除；网页创建/撤销写入审计（仅令牌 ID，不含明文/摘要）；已建立会话绑定令牌行 id，通过 30 秒 DO alarm 检查撤销/过期/`authRevision` 并以 `4401` 终止 | `src/accounts/cli-tokens.ts`、`src/accounts/cli-session.ts`、`src/backend/session-ticket.ts`、`src/backend/session-revocation.ts`、`src/backend/durable-object.ts`；`tests/cli-tokens.test.ts`、`tests/cli-session.test.ts`、`tests/cli-token-session-revocation.test.ts` |
 | **凭据泄露** | 主机凭据 AES-256-GCM 加密；Worker 只在认证后从内存清零；`v2 kid` 版本化防止错误密钥使用；私钥口令与私钥一起加密 | `src/accounts/crypto.ts`、`src/accounts/key-generation.ts`；`tests/encryption.test.ts`、`tests/encryption-versioning.test.ts` |
 | **R2 导出对象泄露 / 篡改 / 截断** | 新大目录后台导出不再把明文 ZIP 写入 R2：上传前流式按 1 MiB 分块 AES-256-GCM 加密（随机 per-export 文件密钥经 `v2` 信封包装存 D1，AAD 绑定账户/任务/块号/版本），固定分块使 Range 下载只解密覆盖块；下载前校验头部、密文总长与密钥，块 GCM 校验失败或截断明确报错不输出损坏数据；旧明文行仅按 `encryption='none'` 兼容读取并随保留期清理 | `src/exports/folder-export-crypto.ts`、`src/backend/folder-export-runner.ts`、`src/exports/folder-export.ts`；`tests/folder-export.test.ts` |
@@ -88,7 +89,7 @@ Durable Object（隔离每 SSH 会话）
 | 已建立 SSH/SFTP/WS 连接在单设备吊销、CLI 令牌撤销/过期或全量退出后需等下一次 30 秒周期检查（约 30–60 秒）才断开 | S-3 / S-9 | 已由 DO alarm 吊销检查（`4401` + `session_revoked`）缓解；延迟有界，新请求与新连接仍立即被拒绝 |
 | 限流在 D1 故障时 fail-open、固定窗口约 2× 突发（并行任务 S-2 在优化写放大） | S-2 | 记录于此；S-2 并行优化中 |
 | 隔离预览的多个目标共享同一 origin（互不隔离）；Trusted 模式需用户确认风险 | — | 用户手册已明确风险提示 |
-| 旧无 jti Cookie 最长 30 天内不可单设备吊销 | — | 已接受；`/api/auth/logout` 仍全量吊销并作废全部 CLI 令牌 |
+| 旧无 jti Cookie 最长 30 天内不可单设备吊销 | — | 已接受；`/api/auth/logout` 仍全量吊销并作废全部 CLI 令牌；S5 空闲超时（默认 24 小时）与独立签名密钥轮换可缩短旧凭据窗口 |
 | 迁移前历史审计行（legacy，`seq`/`hash` 为空）无法回填上链、不可校验；持有 D1 管理面与链密钥仍可伪造整链 | S6 | 校验对 legacy 行明确失败/告警（`valid=false` + `reason: legacy_rows:<n>`）直至其被保留窗口裁剪；新写入（单条、批量执行、危险命令、定时批量）全部上链。链密钥来自 `ENCRYPTION_KEY`，D1 管理面+密钥同时失陷属已接受残余风险 |
 | 基础设施元数据（主机地址/用户名/端口/证书/指纹/跳板链）明文列 | — | **已解决**（S-1 加密元数据索引）：迁移 `0016` 后元数据合并为每账户 AES-256-GCM 加密索引，旧明文列回填后置 NULL（保留列结构便于回滚），见「资产清单」主机元数据行 |
 | 无第三方渗透测试/正式审计；无自动依赖/代码安全扫描 | — | **本任务补齐一部分**：Dependabot/CodeQL 工作流将在 PR 中上线 |
@@ -110,25 +111,32 @@ Durable Object（隔离每 SSH 会话）
   3. 更新 GitHub Actions Secret / Cloudflare Workers Secret `ENCRYPTION_KEYS` 为 `newkid:newkey,oldkid:oldkey`（保留旧写密钥兼容历史密文）。
   4. 运行 `npm run rotate:encryption`（或 `npm run rotate:encryption -- --batch-size 50`）进行全库重加密，将旧密文轮换为新 `v2.<newkid>...` 格式。
   5. 如需回滚：保留旧密钥入 `ENCRYPTION_KEYS`，运行再次轮换恢复旧写密钥；旧密文仍可通过旧 `kid` 解密。
-- **文档链接**：`DEPLOYMENT.md#密钥生命周期与旧版升级`、`runtime-secrets.md#多密钥与轮换`、`scripts/rotate-encryption-key.ts`（源码实现）。
+- **文档链接**：`DEPLOYMENT.md#加密密钥版本与轮换`、`runtime-secrets.md#多密钥与轮换`、`scripts/rotate-encryption-key.ts`（源码实现）。
 
-### 6.2 ENCRYPTION_KEY 丢失的处理
+### 6.2 会话/step-up 签名密钥轮换（S5）
+
+- **默认与分离**：未配置独立签名密钥时，会话 Cookie 与 step-up JWT 仍从 `ENCRYPTION_KEY`（或 `ENCRYPTION_KEYS` 第一项）经 HKDF 按用途派生；配置 `SESSION_SIGNING_KEYS` 或 `SESSION_SIGNING_KEY` 后签名密钥与资料加密密钥解耦。
+- **轮换**：生成新 32 字节 Base64 密钥 → Actions Secret 设为 `SESSION_SIGNING_KEYS=newkid:NEW_KEY,oldkid:OLD_KEY`（旧密钥保留原 `kid`）并运行 **Deploy** → 新令牌用 `newkid`、旧会话/未过期 step-up 继续验签 → 等待旧会话自然到期（绝对 30 天或空闲超时）或执行 `/api/auth/logout` → 移除旧密钥再部署。移除旧 `kid` 后对应令牌立即拒绝；无 `kid` 旧令牌依赖 `ENCRYPTION_KEY` 派生兼容，需通过绝对到期、空闲超时或全量退出使其失效。
+- **空闲超时**：`SESSION_IDLE_TIMEOUT_MINUTES`（Variable，5–43200，默认 24 小时）控制浏览器会话空闲拒绝；活跃使用按 10 分钟（或空闲窗口一半）节流重签 Cookie，保持原 30 天 `exp`；CLI Bearer 与 Cloudflare Access 不受影响。
+- **文档链接**：`DEPLOYMENT.md`「会话 / step-up 签名密钥轮换（S5）」、[Worker 运行时 Secret](/deploy/runtime-secrets)、`tests/session-signing.test.ts`。
+
+### 6.3 ENCRYPTION_KEY 丢失的处理
 
 - 若 `ENCRYPTION_KEY` 丢失，**现有密文无法恢复**（所有旧密钥均丢失后密文不可解密）。
 - 若有 **备份文件**（CLI `export` 或网页端备份），可通过备份口令在本地解密并恢复主机/凭据。
 - 若无备份：仅能通过 **重新录入** 所有主机凭据与私钥，或从 Git 历史中恢复旧 `ENCRYPTION_KEY`（若曾提交过而未被 Git 清理）。
 - 建议：定期将 `ENCRYPTION_KEY` 与 `ENCRYPTION_KEYS` 保存至企业密钥管理系统或物理保管（如密码管理器 + 纸质备份），**绝不建议仅依赖单一运维人员的记忆**。
 
-### 6.3 会话吊销与 step-up 配置
+### 6.4 会话吊销与 step-up 配置
 
 - **GitHub 模式**：
   - 单设备吊销：`DELETE /api/auth/session`（浏览器「安全与审计 → 当前会话 → 退出此设备」）仅吊销当前浏览器会话，D1 `revoked_sessions` 仅保存 `jti`、账号、到期与吊销时间；下一次 Worker 请求立即生效。
   - 全量吊销：`/api/auth/logout` 提升 `authRevision`，作废该账号**全部**浏览器会话与 CLI 令牌（由 `auth.logout` 审计覆盖）。
   - CLI 令牌撤销/过期：`DELETE /api/cli-tokens/:id` 直接删除 D1 行，或通过网页「安全与审计 → CLI 令牌」撤销；新请求与新连接立即被拒绝，已建立的 SSH/SFTP/进程/转发/exec 会话在下一轮 30 秒 DO 检查（约 30–60 秒内）以 `4401` + `session_revoked` 断开。令牌自然过期或 `/api/auth/logout` 提升 `authRevision` 同样终止活动会话；D1 故障时安全优先断开活跃连接。
 - **Cloudflare Access 模式**：不支持单独退出此设备；退出登录 `/api/auth/logout` 仍提升 `authRevision` 作废全部浏览器会话与 CLI 令牌。
-- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，由 `ENCRYPTION_KEY` HKDF 派生签名密钥，issuer `edgessh`，audience `edgessh:step-up:<accountId>`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。**TOTP 注册/重设要求 step-up**：账号已启用任一 MFA 因子（例如仅 Passkey）时，`POST /api/security/otp/enable` 必须先通过有效 step-up，防止被盗会话加装攻击者自己的 TOTP 并绕过原有因子；完全没有 MFA 的账号保留首次注册免 step-up 以支持自举，已有 TOTP 仍返回 409 要求先关闭；`disableOtp` 继续校验当前 TOTP 验证码，关闭后若仍有 Passkey 则重新启用仍需 step-up。批量执行与定时任务创建/编辑中的危险命令同样按 MFA 状态门禁：只要启用 TOTP 或 Passkey 任一因子就必须通过 `requireStepUp`，仅完全未启用 MFA 时才允许 `confirmDangerous: true` 路径，关闭仅使用 TOTP 判断跳过 step-up 的缺口。
+- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，优先由独立会话签名密钥 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 经 HKDF 按 `step-up-token` 用途派生、未配置时回退 `ENCRYPTION_KEY`，issuer `edgessh`，audience `edgessh:step-up:<accountId>`，header 带 `kid`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。**TOTP 注册/重设要求 step-up**：账号已启用任一 MFA 因子（例如仅 Passkey）时，`POST /api/security/otp/enable` 必须先通过有效 step-up，防止被盗会话加装攻击者自己的 TOTP 并绕过原有因子；完全没有 MFA 的账号保留首次注册免 step-up 以支持自举，已有 TOTP 仍返回 409 要求先关闭；`disableOtp` 继续校验当前 TOTP 验证码，关闭后若仍有 Passkey 则重新启用仍需 step-up。批量执行与定时任务创建/编辑中的危险命令同样按 MFA 状态门禁：只要启用 TOTP 或 Passkey 任一因子就必须通过 `requireStepUp`，仅完全未启用 MFA 时才允许 `confirmDangerous: true` 路径，关闭仅使用 TOTP 判断跳过 step-up 的缺口。
 
-### 6.4 审计导出与保留
+### 6.5 审计导出与保留
 
 - **查询**：`GET /api/audit?action=host.create&from=2026-01-01T00:00:00.000Z&to=2026-12-31T23:59:59.999Z&limit=50&offset=0`
 - **导出**：`GET /api/audit/export?format=json|csv`，复用相同过滤条件，导出保留窗口内全部匹配记录（不分页）。
@@ -136,7 +144,7 @@ Durable Object（隔离每 SSH 会话）
   - CSV 响应：`text/csv; charset=utf-8`，列为 `id,createdAt,action,targetType,targetId,source`；RFC 4180 双引号转义、`= + - @` 开头单元格前置单引号防公式注入。
 - **保留上限**：默认每账号 200 条（`AUDIT_LIMIT` 环境变量配置 50–1000，非法值部署时拒绝，运行时回退 200）。数据库硬上限 1000。单条审计写入仍为单条 `INSERT`，批量审计 `recordAuditBatch` 在单次 D1 batch 中写入多条带链 `INSERT`；由条件触发器按保留上限裁剪，应用层不附带 DELETE。
 
-### 6.5 Free/Paid 计划安全与 CPU 取舍
+### 6.6 Free/Paid 计划安全与 CPU 取舍
 
 | 项目 | Free | Paid |
 | --- | --- | --- |
@@ -150,13 +158,14 @@ Durable Object（隔离每 SSH 会话）
 - 若需要加密私钥带口令（bcrypt OpenSSH 新格式），请部署在 **Workers Paid** 计划或使用 **无口令私钥**（Ed25519/RSA 明文格式，仍由 `ENCRYPTION_KEY + AES-256-GCM` 存储 D1）。
 - 若必须在 Free 计划运行，请使用 **无口令私钥** 或 **PKCS#8 非 bcrypt 格式**（PBKDF2 迭代 2048 次在配额内）。
 
-### 6.6 部署检查清单（逐项可勾选）
+### 6.7 部署检查清单（逐项可勾选）
 
 - [ ] `AUTH_PROVIDER` 已在 GitHub Actions Variables 中设置（`cloudflare` 或 `github`）。
 - [ ] `CLOUDFLARE_API_TOKEN` 已在 GitHub Secrets 中配置，具备 D1 编辑权限。
 - [ ] `CUSTOM_DOMAIN`（如有）已在 Variables 中配置，推荐 `ssh.example.com`；使用 `workers.dev` 时留空。
 - [ ] `ADMIN_EMAIL` 已在 Variables 中配置（Cloudflare 模式必填），GitHub 模式可留空或配置 `GH_ADMIN`/`GH_ADMIN_ID`。
 - [ ] `ENCRYPTION_KEY`（32 字节 Base64）已在 Secrets 中配置；首次部署会自动生成并写入。
+- [ ] 可选：`SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 与 `SESSION_IDLE_TIMEOUT_MINUTES` 已按需配置（未配置时沿用旧派生与默认 24 小时空闲超时）。
 - [ ] `AUDIT_LIMIT`（可选）已配置为 50–1000 的整数，默认 200。
 - [ ] `MESH_API_TOKEN`（仅启用 Mesh 时）已在 Secrets 中配置，权限 `Cloudflare One Connector: WARP Edit & Zero Trust Read`。
 - [ ] Zero Trust Access / GitHub OAuth App 已创建并配置回调（`/auth/callback`）指向正式入口。
@@ -176,6 +185,7 @@ Durable Object（隔离每 SSH 会话）
 | **检测到可疑会话** | 1. 登录管理员控制台 →「安全与审计 → 当前会话 → 退出此设备」或 `DELETE /api/auth/session`（单设备）<br>2. 若范围扩大，执行 `/api/auth/logout` 提升 `authRevision`，作废全部会话与 CLI 令牌 | 管理员 / 运维 |
 | **检测到 CLI 令牌被滥用** | 1. `DELETE /api/cli-tokens/:id` 删除指定令牌（已建立的活动会话会在约 30–60 秒内由 DO 周期检查自动断开）<br>2. 若全量吊销，执行 `/api/auth/logout` 提升 `authRevision` | 管理员 |
 | **ENCRYPTION_KEY 可能泄露** | 1. 立即轮换 `ENCRYPTION_KEYS`（保留旧写密钥兼容历史密文）<br>2. 运行 `npm run rotate:encryption` 重加密所有密文<br>3. 若旧密钥已被滥用，需人工确认哪些主机密文可能被解密，并重新录入受信任的主机 | 运维 |
+| **会话/step-up 签名密钥可能泄露** | 1. 生成新密钥并更新 `SESSION_SIGNING_KEYS=newkid:NEW,oldkid:OLD` 部署过渡<br>2. 执行 `/api/auth/logout` 作废旧会话与 CLI 令牌，或等待旧会话空闲/绝对到期<br>3. 移除旧密钥重新部署，并检查审计日志中的异常登录/敏感操作 | 管理员 / 运维 |
 | **GitHub OAuth Client Secret / Access 应用被泄露** | 1. 在 GitHub 控制台生成新的 Client Secret / 重新创建 Access 应用<br>2. 更新 GitHub Actions Secret `GH_CLIENT_SECRET` / Cloudflare Workers Secret `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`<br>3. 如有需要，轮换 `ENCRYPTION_KEY` 以防密文被旧 Secret 解密 | 运维 |
 
 ### 7.2 轮换
@@ -183,6 +193,7 @@ Durable Object（隔离每 SSH 会话）
 | 项目 | 频率 | 操作 |
 | --- | --- | --- |
 | `ENCRYPTION_KEYS` 轮换 | 根据风险评估，建议每 90 天或密钥变动时 | `npm run rotate:encryption -- --dry-run` 校验后正式运行 |
+| `SESSION_SIGNING_KEYS` 轮换 | 根据风险评估，建议每 90 天或检测到泄露时 | 新密钥在前、旧密钥保留原 `kid` 在后 → 部署过渡 → 旧会话到期/全量退出后移除旧密钥 |
 | GitHub OAuth Client Secret | 每年一次或检测到泄露时 | 更新 GitHub Actions Secret |
 | Cloudflare Access 应用 | 每年一次或检测到泄露时 | 重新创建应用，更新 Team Domain / Audience |
 
