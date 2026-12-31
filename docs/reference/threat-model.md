@@ -14,7 +14,7 @@
 | **会话 Cookie**（GitHub 模式） | 浏览器 HttpOnly Secure SameSite=Lax Cookie，载荷含唯一 `jti` | - 服务端仅保存被吊销的 `jti`、账号、到期与吊销时间于 D1 `revoked_sessions`；- 点查合并进 `workspace_state` 查询，无缓存，下次请求立即生效 | **机密性** 高；**完整性** 高；**可用性** 高 |
 | **CLI 令牌**（GitHub 模式） | D1 `cli_tokens`：仅存 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID、`authRevision`、`createdAt`、`expiresAt`、`last_used_at` | - 每请求入口做一次 D1 校验，不在 WebSocket 每帧查库；- 验证成功时仅在 `last_used_at` 为空或超过 60 秒节流窗口条件 UPDATE；- 撤销直接删除 D1 行立即生效；- 签发的会话票据仅绑定令牌行 id（`x-cli-token-id`，不含明文/摘要），DO 在连接建立与 30 秒 alarm 周期点查令牌行、过期时间与 `authRevision`，撤销/过期/退出登录后约 30–60 秒内以 `4401` 关闭已建立会话（D1 故障 fail-closed） | **机密性** 高；**完整性** 高；**可用性** 高 |
 | **主机元数据**（地址、指纹、跳板链） | D1 `account_metadata_index`：每账户一行，AES-256-GCM（`v2.<kid>.<iv>.<cipher+tag>`），AAD `edgessh:v2:<kid>:<accountId>:metadata-index:v1`；迁移 `0016`，回填后 `hosts`/`keychain` 旧明文元数据列置 NULL（保留列结构便于回滚） | - 列表/搜索/过滤/引用扫描只解密这一份索引，不逐条解密凭据载荷；- 索引含公开元数据白名单与 host→keychain 引用，不含密码/私钥/口令/跳板机凭据；- 访问需管理员身份校验；- Worker 入口单读 D1，不缓存 | **机密性** 高；**完整性** 高；**可用性** 高 |
-| **审计日志**（敏感操作记录） | D1 `audit_log`：id/account_id/action/target_type/target_id/source/created_at | - 单条 INSERT，由触发器在超过上限时条件裁剪；- `source` 仅保存类别（web/access/cli:<令牌名>/cli），不记录 Cookie/令牌/IP；- 支持动作/时间过滤、分页与 JSON/CSV 导出 | **机密性** 中；**完整性** 高；**可用性** 高 |
+| **审计日志**（敏感操作记录） | D1 `audit_log`：id/account_id/action/target_type/target_id/source/created_at + 链字段 `seq`/`prev_hash`/`hash`/`key_id`（迁移 0020） | - 单条与批量（批量执行/危险命令/定时批量）写入均进入每账户 HMAC-SHA256 哈希链，由 `AUDIT_CHAIN` DO 单写者串行分配 `seq` 与链头；- 触发器按保留上限条件裁剪；- `source` 仅保存类别（web/access/cli:<令牌名>/cli），不记录 Cookie/令牌/IP；- 支持动作/时间过滤、分页与 JSON/CSV 导出；- `GET /api/audit/verify` 校验断链/篡改/链头，并对 legacy 行明确告警 | **机密性** 中；**完整性** 高；**可用性** 高 |
 | **ENCRYPTION_KEY**（加密密钥） | GitHub Actions Secret / Cloudflare Workers Secret | - 32 字节 Base64 或 ENCRYPTION_KEYS 列表（kid:key）第一项为写密钥；- 已有 Worker 密钥不会被覆盖；- 需运维妥善备份，失陷即密文恢复困难 | **机密性** 极高；**完整性** 极高；**可用性** 中 |
 
 ## 3. 信任边界
@@ -62,7 +62,7 @@ Durable Object（隔离每 SSH 会话）
 | **SSRF / 非法目标拨号 / DNS 重绑定** | `assertPublicTarget()` 经 DoH 解析并拒绝私网/回环/链路本地及超量地址；解析结果仅在有界 isolate 内存缓存 60 秒/128 条，且只缓存全部通过公网校验的地址集合（失败/部分失败/含私网不缓存），命中后仍复核并只连接已校验 IP；多地址建连对已校验地址错峰竞速（默认 250ms，受 `CONNECT_TIMEOUT_MS` 约束，胜出关闭其余 socket，取消清理全部在途 socket），不绕过校验；`MESH.connect()` 仅在 Workers VPC 绑定时放行 IPv4 字面量；ProxyJump 首跳公网、后续私网/IP/.local/localhost；CLI 本机转发目标由远端 SSH 服务器决定，不直接拨号 | `src/backend/security.ts`、`src/backend/connection-pipeline.ts`、`src/http-security.ts`、`src/rate-limit.ts`、`src/preview-worker.ts`；`tests/egress-dns-race.test.ts`、`tests/proxy-jump.test.ts`、`tests/host-status.test.ts`、`tests/forwarding-*.test.ts`、`tests/rate-limit.test.ts` |
 | **跨站 / 转发劫持** | Origin/Sec-Fetch-Site 校验，Trusted 模式显示风险确认；Isolated 模式需跨 site（自定义域名或 workers.dev + 主站不跨 site）且启动票据 60 秒一次性；HttpOnly Secure SameSite=Strict 授权 Cookie；转发拒绝 CONNECT/Service Worker/非 WS Upgrade | `src/preview-worker.ts`、`src/backend/forward-bridge.ts`；`tests/forwarding-websocket.test.ts`、`tests/forwarding-http.test.ts` |
 | **D1 故障 / 限流失效** | 固定窗口计数（`src/rate-limit.ts`）；D1 不可用时 fail-open（带外限流不应让整体工作台不可用）；错误记录但不阻断鉴权 | `src/rate-limit.ts` line 126 “D1 不可用或限流状态异常时 fail-open”；`tests/rate-limit.test.ts` |
-| **审计被篡改 / 删除** | 单条 INSERT 写入；触发器仅在超过上限时条件裁剪（`migrations/0012_audit_retention.sql`、`migrations/0015_audit_source.sql`）；`source` 只保存类别，不保存 Cookie/令牌/IP；写入路径不附加 DELETE 子查询 | `migrations/0006_security_audit.sql`、`migrations/0012_audit_retention.sql`、`migrations/0015_audit_source.sql`；`tests/audit.test.ts`、`tests/audit-format.test.ts` |
+| **审计被篡改 / 删除** | 每账户 HMAC-SHA256 哈希链（`seq`/`prev_hash`/`hash`/`key_id`，`ENCRYPTION_KEY` 经 HKDF 派生链密钥）：`AuditChainDO` 单写者串行化单条 `/append` 与原子批量 `/append-batch`（批量执行/危险命令/定时批量均上链，无 D1 直写旁路）；D1 `AFTER INSERT` 触发器同步 `audit_chain_heads`；`GET /api/audit/verify` 校验序号连续、前驱哈希、逐条 HMAC、链头，legacy（`seq IS NULL`）行会使 `valid=false` 且 `reason` 报告 `legacy_rows:<n>`；`source` 只保存类别，不保存 Cookie/令牌/IP；写入路径不附加 DELETE 子查询，仅触发器按保留上限条件裁剪 | `src/accounts/audit-chain.ts`、`src/backend/audit-chain-do.ts`、`src/accounts/audit.ts`、`migrations/0020_audit_chain_and_recordings.sql`；`tests/audit-chain.test.ts`（含批量/并发混写/legacy）、`tests/batch-route.test.ts`、`tests/scheduled-jobs.test.ts`、`tests/audit.test.ts` |
 | **供应链 / 依赖风险** | `package-lock.json` 锁定版本；Dependabot（npm + github-actions）每周扫描更新；CodeQL（javascript-typescript）安全查询；CI 门禁 `npm audit --omit=dev --audit-level=high` | `.github/dependabot.yml`、`.github/workflows/codeql.yml`、`.github/workflows/audit.yml`、`package.json#audit:ci` |
 | **Worker 结构化日志** | 默认关闭 Observability（`OBSERVABILITY_ENABLED`）；开启时仅输出脱敏元数据（事件、阶段、错误分类、主机标识哈希、协商算法、耗时、关闭码），不包含密码/私钥/令牌/命令/文件路径/主机地址/Cookie | `src/observability`、配置 `OBSERVABILITY_ENABLED` 环境变量；`docs/deploy/logs-billing.md` |
 
@@ -87,7 +87,7 @@ Durable Object（隔离每 SSH 会话）
 | 限流在 D1 故障时 fail-open、固定窗口约 2× 突发（并行任务 S-2 在优化写放大） | S-2 | 记录于此；S-2 并行优化中 |
 | 隔离预览的多个目标共享同一 origin（互不隔离）；Trusted 模式需用户确认风险 | — | 用户手册已明确风险提示 |
 | 旧无 jti Cookie 最长 30 天内不可单设备吊销 | — | 已接受；`/api/auth/logout` 仍全量吊销并作废全部 CLI 令牌 |
-| 审计非防篡改（D1 管理面可改）、保留最多 1000 条 | — | 已接受；S-1 加密元数据索引合并后可微调 |
+| 迁移前历史审计行（legacy，`seq`/`hash` 为空）无法回填上链、不可校验；持有 D1 管理面与链密钥仍可伪造整链 | S6 | 校验对 legacy 行明确失败/告警（`valid=false` + `reason: legacy_rows:<n>`）直至其被保留窗口裁剪；新写入（单条、批量执行、危险命令、定时批量）全部上链。链密钥来自 `ENCRYPTION_KEY`，D1 管理面+密钥同时失陷属已接受残余风险 |
 | 基础设施元数据（主机地址/用户名/端口/证书/指纹/跳板链）明文列 | — | **已解决**（S-1 加密元数据索引）：迁移 `0016` 后元数据合并为每账户 AES-256-GCM 加密索引，旧明文列回填后置 NULL（保留列结构便于回滚），见「资产清单」主机元数据行 |
 | 无第三方渗透测试/正式审计；无自动依赖/代码安全扫描 | — | **本任务补齐一部分**：Dependabot/CodeQL 工作流将在 PR 中上线 |
 | CLI 令牌治理：每账号最多 50 个有效令牌，manage 只能配全部主机；`manage` 令牌创建时顺带清理过期与旧 revision 行 | — | 已接受；无短期扩大上限计划 |
@@ -130,7 +130,7 @@ Durable Object（隔离每 SSH 会话）
 - **导出**：`GET /api/audit/export?format=json|csv`，复用相同过滤条件，导出保留窗口内全部匹配记录（不分页）。
   - JSON 响应：`{ exportedAt, retentionLimit, count, entries }` 其中 `entries` 含 `id/action/targetType/targetId/source`（旧记录 `source` 为 `null`）。
   - CSV 响应：`text/csv; charset=utf-8`，列为 `id,createdAt,action,targetType,targetId,source`；RFC 4180 双引号转义、`= + - @` 开头单元格前置单引号防公式注入。
-- **保留上限**：默认每账号 200 条（`AUDIT_LIMIT` 环境变量配置 50–1000，非法值部署时拒绝，运行时回退 200）。数据库硬上限 1000。写入路径仍为单条 INSERT + 条件触发器裁剪。
+- **保留上限**：默认每账号 200 条（`AUDIT_LIMIT` 环境变量配置 50–1000，非法值部署时拒绝，运行时回退 200）。数据库硬上限 1000。单条审计写入仍为单条 `INSERT`，批量审计 `recordAuditBatch` 在单次 D1 batch 中写入多条带链 `INSERT`；由条件触发器按保留上限裁剪，应用层不附带 DELETE。
 
 ### 6.5 Free/Paid 计划安全与 CPU 取舍
 

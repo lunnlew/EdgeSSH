@@ -25,7 +25,7 @@
 | `ACCESS_IDP_IDS` | Variable | 仅 Cloudflare 模式新建应用：逗号分隔的已有 IdP UUID |
 | `GH_ADMIN_ID` | Variable | 仅 GitHub 模式显式更换管理员时填写数字用户 ID；普通重部署留空 |
 | `MESH_API_TOKEN` | Secret | 仅启用 Mesh 节点自动入网时填写；权限仅需 Cloudflare One Connector: WARP Edit 与 Zero Trust Read，不能复用主部署 Token |
-| `AUDIT_LIMIT` | Variable | 可选，每账号保留的审计记录条数，50–1000 的整数，缺省 200；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 200）。数据库硬上限 1000，写入仍为单条 INSERT |
+| `AUDIT_LIMIT` | Variable | 可选，每账号保留的审计记录条数，50–1000 的整数，缺省 200；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 200）。数据库硬上限 1000；单条审计写入仍为单条 INSERT，批量审计（`recordAuditBatch`）在单次 D1 batch 中写入多条带链记录 |
 | `AUDIT_SESSION_CREATE` | Variable | 可选，`session.create` 审计开关/采样：`on`（缺省，逐条记录）、`off`（不记录该动作）或整数 `N ≥ 2`（每 N 条记录 1 条；`1` 等价于 `on`）；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 `on`）。只影响 `session.create`，其它安全敏感审计动作不受影响 |
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`，需与主站跨 site；普通 `Deploy` 不创建预览 Worker |
 | `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |

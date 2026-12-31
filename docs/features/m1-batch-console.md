@@ -35,4 +35,4 @@
 
 ## 审计
 
-每次批量执行会关联展示本次 `jobId` 及各主机对应的审计记录：`batch.exec`（批次）、`batch.exec.host_ok` / `batch.exec.host_failed`（每台主机）与 `dangerous_command`（危险命令确认）。审计面板默认收起，可展开查看动作、目标与时间。
+每次批量执行会关联展示本次 `jobId` 及各主机对应的审计记录：`batch.exec`（批次）、`batch.exec.host_ok` / `batch.exec.host_failed`（每台主机）与 `dangerous_command`（危险命令确认）。审计面板默认收起，可展开查看动作、目标与时间。批量审计条目与单条审计共用同一账号防篡改哈希链（`seq`/`prev_hash`/`hash`），经 `AUDIT_CHAIN` DO 原子批量追加并可由 `edgessh audit verify` 或 `GET /api/audit/verify` 校验；迁移前的 legacy 审计行无法回填，校验会明确报告 `legacy_rows:<n>` 并失败/告警。

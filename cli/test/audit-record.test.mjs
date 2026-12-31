@@ -80,6 +80,49 @@ test('audit verify calls /api/audit/verify, exits 0 on valid chain and 4 with st
   );
 });
 
+test('audit verify exits 4 and reports legacy row count when unchained legacy rows fail verification', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-audit-legacy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const configPath = join(directory, 'config.json');
+  const server = createServer((request, response) => {
+    const json = (value, status = 200) => {
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(value));
+    };
+    if (request.url === '/api/health') return json({ status: 'ok', authProvider: 'github' });
+    if (request.url === '/api/auth/me') return json({ provider: 'github', account: { id: 'admin', username: 'administrator' } });
+    if (request.url === '/api/audit/verify') {
+      assert.equal(request.headers.authorization, `Bearer ${cliToken}`);
+      return json({
+        valid: false, needsAttention: true, reason: 'legacy_rows:2', checked: 2, chained: 2, legacy: 2,
+        trimmed: false, startSeq: 1, endSeq: 2, tampered: [],
+      });
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const env = { ...process.env, EDGESSH_CONFIG: configPath };
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const login = await spawnCli(['--url', origin, 'login', '--token', cliToken], env);
+  assert.equal(login.code, 0, login.stderr);
+
+  const legacy = await spawnCli(['audit', 'verify'], env);
+  assert.equal(legacy.code, 4);
+  assert.match(legacy.stderr, /Audit chain verification failed/);
+  assert.match(legacy.stderr, /legacy_rows:2/);
+  const body = JSON.parse(legacy.stdout);
+  assert.equal(body.valid, false);
+  assert.equal(body.needsAttention, true);
+  assert.equal(body.legacy, 2);
+});
+
 test('audit verify 参数校验在访问网络前失败：缺少/未知子命令与错误选项均退出 2', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-cli-audit-usage-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

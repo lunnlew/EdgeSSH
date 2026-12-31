@@ -1,6 +1,6 @@
 import type { Env } from '../types.ts';
 import {
-  GENESIS_HASH, computeAuditChainFields, insertChainedAudit,
+  GENESIS_HASH, computeAuditChainFields, computeAuditChainFieldsBatch, insertChainedAudit, insertChainedAuditBatch,
   type AuditChainHead, type AuditChainRecordInput,
 } from '../accounts/audit-chain.ts';
 
@@ -9,6 +9,28 @@ interface StoredHead extends AuditChainHead {
 }
 
 const HEAD_KEY = 'head';
+const AUDIT_CHAIN_BATCH_MAX = 100;
+
+function parseAuditRecord(value: unknown): AuditChainRecordInput | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.id !== 'string' || typeof record.accountId !== 'string'
+    || typeof record.action !== 'string' || typeof record.targetType !== 'string'
+    || typeof record.createdAt !== 'number' || !Number.isFinite(record.createdAt)) {
+    return null;
+  }
+  if (record.targetId !== undefined && record.targetId !== null && typeof record.targetId !== 'string') return null;
+  if (record.source !== undefined && record.source !== null && typeof record.source !== 'string') return null;
+  return {
+    id: record.id,
+    accountId: record.accountId,
+    action: record.action,
+    targetType: record.targetType,
+    targetId: typeof record.targetId === 'string' ? record.targetId : null,
+    createdAt: record.createdAt,
+    source: typeof record.source === 'string' ? record.source : null,
+  };
+}
 
 /**
  * 每账户单写者审计链 DO（N-4）：串行化同一账户的链追加，避免并发请求算出相同 seq/prev_hash，
@@ -45,18 +67,18 @@ export class AuditChainDO implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname !== '/append' || request.method !== 'POST') {
+    if (request.method !== 'POST' || (url.pathname !== '/append' && url.pathname !== '/append-batch')) {
       return Response.json({ error: 'Not found' }, { status: 404 });
     }
-    let record: AuditChainRecordInput;
+    if (url.pathname === '/append-batch') return this.appendBatch(request);
+    let payload: unknown;
     try {
-      record = await request.json<AuditChainRecordInput>();
+      payload = await request.json();
     } catch {
       return Response.json({ error: 'Invalid audit record' }, { status: 400 });
     }
-    if (!record || typeof record.id !== 'string' || typeof record.accountId !== 'string'
-      || typeof record.action !== 'string' || typeof record.targetType !== 'string'
-      || typeof record.createdAt !== 'number') {
+    const record = parseAuditRecord(payload);
+    if (!record) {
       return Response.json({ error: 'Invalid audit record' }, { status: 400 });
     }
     try {
@@ -71,6 +93,47 @@ export class AuditChainDO implements DurableObject {
       });
     } catch {
       return Response.json({ error: 'Audit chain append failed' }, { status: 500 });
+    }
+  }
+
+  /** 原子批量追加：同一账号链内一次分配连续 seq 并串联 hash，D1 batch 写入全部成功后才推进链头。 */
+  private async appendBatch(request: Request): Promise<Response> {
+    let body: { accountId?: unknown; records?: unknown };
+    try {
+      body = await request.json() as { accountId?: unknown; records?: unknown };
+    } catch {
+      return Response.json({ error: 'Invalid audit record batch' }, { status: 400 });
+    }
+    if (!body || typeof body.accountId !== 'string' || body.accountId.length === 0
+      || !Array.isArray(body.records) || body.records.length === 0
+      || body.records.length > AUDIT_CHAIN_BATCH_MAX) {
+      return Response.json({ error: 'Invalid audit record batch' }, { status: 400 });
+    }
+    const accountId = body.accountId;
+    const records: AuditChainRecordInput[] = [];
+    for (const item of body.records) {
+      const record = parseAuditRecord(item);
+      if (!record || record.accountId !== accountId) {
+        return Response.json({ error: 'Invalid audit record batch' }, { status: 400 });
+      }
+      records.push(record);
+    }
+    try {
+      return await this.enqueue(async () => {
+        const head = await this.loadHead(accountId);
+        const result = await computeAuditChainFieldsBatch(this.env, records, head);
+        await insertChainedAuditBatch(this.env, records, result.fields);
+        await this.state.storage.put(HEAD_KEY, {
+          accountId, seq: result.head.seq, hash: result.head.hash, keyId: result.head.keyId,
+        } satisfies StoredHead);
+        return Response.json({
+          appended: records.length,
+          fields: result.fields,
+          head: { seq: result.head.seq, hash: result.head.hash, keyId: result.head.keyId },
+        });
+      });
+    } catch {
+      return Response.json({ error: 'Audit chain batch append failed' }, { status: 500 });
     }
   }
 }
