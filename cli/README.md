@@ -18,7 +18,7 @@ Cloudflare Access 模式下，`login` 调用 `cloudflared access login`，自动
 
 这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。
 
-GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名）。服务端仅保存令牌的 SHA-256 摘要，完整令牌只在创建时返回一次并保存在 CLI 配置（0600），不会打印到标准输出。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机与操作（读取、终端/转发、命令执行、文件传输、管理）限制、独立设置 1–365 天有效期的令牌；`manage` 仅允许配合全部主机，每个账号最多 50 个有效令牌。非交互环境可把新令牌交给 `edgessh login --url <site> --token <TOKEN>` 或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌；Cloudflare Access 模式不使用 CLI 令牌。
+GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名）。服务端仅保存令牌的 SHA-256 摘要，完整令牌只在创建时返回一次并保存在 CLI 配置（0600），不会打印到标准输出。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机与操作（读取、终端/转发、命令执行、文件传输、读取主机凭据、管理）限制、独立设置 1–365 天有效期的令牌；`manage` 仅允许配合全部主机，每个账号最多 50 个有效令牌。读取已保存的主机/跳板机凭据（CLI 连接、`--agent` 的跳板机链与本地加密备份导出所需）要求令牌包含 `credentials` 或 `manage` 操作；新令牌需在网页显式勾选 `credentials`，浏览器登录创建的默认令牌自动包含全部操作。迁移 `0028_cli_token_credentials.sql` 会为已存在且含 `connect`/`exec`/`sftp` 之一的旧令牌自动回填 `credentials`，保持升级前行为不变。非交互环境可把新令牌交给 `edgessh login --url <site> --token <TOKEN>` 或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌；Cloudflare Access 模式不使用 CLI 令牌。
 
 令牌在每次 Worker 请求入口只做一次 D1 验证，不在 WebSocket 每帧查询，验证成功时最后使用时间最多每 60 秒条件更新一次；网页创建/撤销令牌写入审计（仅令牌 ID，不含明文或摘要），不新增后台任务；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
 
@@ -204,7 +204,7 @@ edgessh connect HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock
 
 - `--agent` 使用本机 SSH agent 完成 `publickey` 认证，私钥始终留在本机；默认读取 `$SSH_AUTH_SOCK`，Windows 回退到 `\\.\pipe\openssh-ssh-agent`，可用 `--agent-socket <path>` 指定。agent 只有一个受支持原始 key 时自动选择；多个时必须用 `--agent-key <SHA256指纹|comment|base64公钥>` 指定，否则报错并列出指纹（避免误用）。
 - 支持 Ed25519、RSA（请求 `rsa-sha2-256`/`rsa-sha2-512`，拒绝旧 `ssh-rsa` SHA-1 签名）和 ECDSA P-256/P-384/P-521 原始 key；agent 中的证书 key 与其他类型被忽略。Worker 只收到公钥 blob 和签名结果；CLI 会校验待签数据必须是当前用户名、所选公钥、`ssh-connection` 与所选算法构成的 `publickey` 认证请求才调用 agent，避免成为任意签名 oracle。
-- `--agent` 跳过读取目标主机保存的密码/私钥凭据（目标 `/api/hosts/:id/credentials` 不下发也不发送），不修改主机记录；可用于 `exec`、`connect`、文件等命令。ProxyJump 主机链仍按各跳配置读取并使用已保存的 jump 凭据，只有目标主机使用 `--agent`；跳板机 hop 本身暂不支持 agent，网页端不支持 agent。需要 MFA/keyboard-interactive 时用交互式 `connect --agent`；非交互命令会明确失败。
+- `--agent` 跳过读取目标主机保存的密码/私钥凭据（目标 `/api/hosts/:id/credentials` 不下发也不发送），不修改主机记录；可用于 `exec`、`connect`、文件等命令。ProxyJump 主机链仍按各跳配置读取并使用已保存的 jump 凭据，只有目标主机使用 `--agent`；跳板机 hop 本身暂不支持 agent，网页端不支持 agent。需要 MFA/keyboard-interactive 时用交互式 `connect --agent`；非交互命令会明确失败。读取目标主机凭据需要令牌含 `credentials`（或 `manage`）操作；使用 `--agent` 且无跳板机时可跳过目标凭据接口，但跳板机凭据与本地备份导出仍需 `credentials`。
 - Agent 往返仅发生在认证阶段，每次签名请求 60 秒超时、签名数据/响应大小受限；认证完成后 Worker 清除公钥引用。Agent 自身解锁/确认由本机 SSH agent 管理。
 
 ## 文件传输
@@ -351,7 +351,7 @@ edgessh completions zsh > ~/.zfunc/_edgessh
 edgessh completions fish > ~/.config/fish/completions/edgessh.fish
 ```
 
-自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式，使用不透明 CLI 令牌）注入令牌；它们只在进程内使用。CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，网页「安全与审计 → CLI 令牌」可创建受限令牌并在请求入口校验主机范围与模式（`connect`/`exec`/`sftp`/`forward`）；`manage` 允许管理工作区 API，且只能配全部主机，令牌管理接口本身仅限浏览器使用。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
+自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式，使用不透明 CLI 令牌）注入令牌；它们只在进程内使用。CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，网页「安全与审计 → CLI 令牌」可创建受限令牌并在请求入口校验主机范围与模式（`connect`/`exec`/`sftp`/`forward`）；读取主机/跳板机凭据还需要 `credentials`（或 `manage`）操作，仅含 `connect`/`exec`/`sftp` 的令牌会收到 403 并归类为 `auth`（退出码 3）。`manage` 允许管理工作区 API，且只能配全部主机，令牌管理接口本身仅限浏览器使用。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
 
 ## 资源消耗与连接释放
 
@@ -391,7 +391,7 @@ edgessh put HOST_ID ./backup.tar /tmp/backup.tar --timeout 86400
 
 CLI 本身不带 stdio MCP Server，也不内置 AI。Agent 使用它已有的本地命令执行工具调用即可；若客户端支持 Remote MCP（Streamable HTTP），可直接用本 CLI 创建的 CLI 令牌连接服务端 `/mcp`，无需本地 CLI：
 
-- 在网页「安全与审计 → CLI 令牌」创建令牌（或使用 `edgessh login` 创建的令牌），按需选择 `read`/`connect`/`exec`/`sftp`/`manage` 操作与主机范围。`exec` 工具需 `exec`；`ls`/`read`/`get`/`put` 需 `sftp`；`forward`（保存转发规则）需 `connect`；`hosts` 需 `read`；`session` 需 `manage`（仅全部主机令牌）。
+- 在网页「安全与审计 → CLI 令牌」创建令牌（或使用 `edgessh login` 创建的令牌），按需选择 `read`/`connect`/`exec`/`sftp`/`credentials`/`manage` 操作与主机范围（MCP 工具本身不读取主机凭据 API，但 CLI 连接/备份等需要 `credentials`）。`exec` 工具需 `exec`；`ls`/`read`/`get`/`put` 需 `sftp`；`forward`（保存转发规则）需 `connect`；`hosts` 需 `read`；`session` 需 `manage`（仅全部主机令牌）。
 - 客户端配置：URL `https://<站点>/mcp`，请求头 `Authorization: Bearer <CLI 令牌>`，`Content-Type: application/json`（或 `application/jsonrpc`），仅支持 `POST`。可先用 curl 验证：
 
 ```sh

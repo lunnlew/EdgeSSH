@@ -381,7 +381,7 @@ export interface RecordingDetail { recording: RecordingMetadata; events: Recordi
 export const listRecordings = (): Promise<{ recordings: RecordingMetadata[] }> => api('/api/recordings');
 export const getRecording = (id: string): Promise<RecordingDetail> => api(`/api/recording/${encodeURIComponent(id)}`);
 
-export type CliTokenAction = 'read' | 'connect' | 'exec' | 'sftp' | 'manage';
+export type CliTokenAction = 'read' | 'connect' | 'exec' | 'sftp' | 'credentials' | 'manage';
 export interface CliToken {
   id: string;
   name: string;

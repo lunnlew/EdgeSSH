@@ -592,7 +592,7 @@ test('CLI browser authorization only redirects a one-time code to a loopback cal
   const account = await currentAccount(request('/api/auth/me', '', { Authorization: `Bearer ${token}` }), runtime.env);
   assert.equal(account.username, 'administrator');
   assert.equal(account.cliToken?.name, 'Agent CI');
-  assert.deepEqual(account.cliToken?.actions, ['read', 'connect', 'exec', 'sftp', 'manage']);
+  assert.deepEqual(account.cliToken?.actions, ['read', 'connect', 'exec', 'sftp', 'credentials', 'manage']);
   assert.equal(account.cliToken?.hostIds, null);
   assert.equal((await exchange(code))?.status, 401);
   // 授权码与 CLI/浏览器会话用途隔离，不能当作 Bearer 令牌。

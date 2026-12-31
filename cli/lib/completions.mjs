@@ -235,7 +235,7 @@ function fishScript() {
     '--force': 'Allow overwriting files or backup output',
     '--dry-run': 'import: validate without writing',
     '--retries': 'get/put: retry interrupted transfers',
-    '--token': 'GitHub mode: existing CLI token',
+    '--token': 'GitHub mode: existing CLI token (needs credentials for saved hosts)',
     '--passphrase-file': 'export/import: read passphrase from file',
     '--on-conflict': 'import: host name conflict strategy',
     '--agent': 'Use local SSH agent',

@@ -22,9 +22,7 @@ import { parseHostCaKey } from '../ssh/host-certificate';
 import { base64Bytes, toBufferSource } from '../ssh/utils';
 import { requireStepUp } from './security';
 import { recordAudit, requestAuditSource } from './audit';
-import {
-  assertCliTokenAction, assertCliTokenConnection, cliTokenAllowsHost, type CliTokenContext,
-} from './cli-tokens';
+import { assertCliTokenAction, cliTokenAllowsHost, type CliTokenContext } from './cli-tokens';
 import { secureResponse } from '../http-security';
 
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
@@ -272,14 +270,14 @@ export async function hostsRoute(
       return json({ host: hostMetadata(id, previous, previousRow.updated_at) });
     }
     if (action === 'credentials' && request.method === 'POST') {
-      assertCliTokenConnection(cliToken);
+      assertCliTokenAction(cliToken, 'credentials', 'CLI 令牌没有读取主机凭据的权限。');
       await requireStepUp(request, env, accountId);
       await recordAudit(env, accountId, 'host.credentials.read', 'host', id, auditSource);
       return json({ password: previous.password, privateKey: previous.privateKey, certificate: previous.certificate,
         keychainId: previous.keychainId, keyPassphrase: previous.keyPassphrase });
     }
     if (action === 'jump-credentials' && request.method === 'POST') {
-      assertCliTokenConnection(cliToken);
+      assertCliTokenAction(cliToken, 'credentials', 'CLI 令牌没有读取主机凭据的权限。');
       await requireStepUp(request, env, accountId);
       const hopParam = new URL(request.url).searchParams.get('hop');
       let jump = previous.jump;

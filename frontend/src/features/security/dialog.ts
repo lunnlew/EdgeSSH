@@ -40,6 +40,7 @@ const CLI_ACTION_LABELS: Record<CliTokenAction, string> = {
   connect: '终端/转发',
   exec: '命令执行',
   sftp: '文件传输',
+  credentials: '读取主机凭据',
   manage: '全部管理',
 };
 

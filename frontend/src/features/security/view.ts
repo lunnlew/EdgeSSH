@@ -81,7 +81,7 @@ export function securityDialogTemplate(): string {
           <p class="credential-help">当前站点使用 Cloudflare Access 登录，CLI 通过 cloudflared 获取和刷新 Access 令牌，不需要单独创建或管理 CLI 令牌。</p>
         </div>
         <div id="cli-token-github">
-          <p class="credential-help">GitHub 登录模式的 CLI 令牌按名称管理，可限制允许的主机与操作并独立设置到期时间。创建后明文只显示一次；服务端仅保存 SHA-256 摘要，撤销立即生效，退出登录也会作废全部令牌。</p>
+          <p class="credential-help">GitHub 登录模式的 CLI 令牌按名称管理，可限制允许的主机与操作并独立设置到期时间。创建后明文只显示一次；服务端仅保存 SHA-256 摘要，撤销立即生效，退出登录也会作废全部令牌。读取主机/跳板机保存的密码、私钥与口令需要显式勾选 credentials（manage 覆盖全部操作；浏览器登录创建的默认令牌自动包含全部操作）。</p>
           <form id="cli-token-form" class="cli-token-form">
             <div class="host-form-grid">
               <label>令牌名称<input id="cli-token-name" maxlength="80" autocomplete="off" placeholder="例如：Agent CI" required></label>
@@ -93,6 +93,7 @@ export function securityDialogTemplate(): string {
               <label class="cli-token-check"><input type="checkbox" data-cli-action="connect"> connect：打开终端与本地转发</label>
               <label class="cli-token-check"><input type="checkbox" data-cli-action="exec"> exec：执行远程命令与 git-ssh</label>
               <label class="cli-token-check"><input type="checkbox" data-cli-action="sftp"> sftp：列举、上传、下载与修改文件</label>
+              <label class="cli-token-check"><input type="checkbox" data-cli-action="credentials"> credentials：读取主机密钥/密码（CLI 连接需要，需显式勾选）</label>
               <label class="cli-token-check"><input type="checkbox" data-cli-action="manage"> manage：管理工作区（TOTP、审计、密钥链、主机与转发配置，仅限全部主机）</label>
             </fieldset>
             <fieldset class="cli-token-fieldset">

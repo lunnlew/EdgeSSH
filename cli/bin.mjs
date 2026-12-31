@@ -86,7 +86,7 @@ Options:
   --dry-run                import: validate backup without creating hosts/keys
   --on-conflict <mode>     import: create (default, always new hosts) | skip | overwrite | rename
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
-  --token <token>          GitHub mode: use an existing CLI token (non-interactive)
+  --token <token>          GitHub mode: use an existing CLI token (non-interactive; needs credentials action for saved host credentials)
   --name <label>           GitHub login: name the issued CLI token (1-80 chars, default "CLI 登录")
   --passphrase-file <file> export/import: read backup passphrase from file (or EDGESSH_BACKUP_PASSPHRASE env; 12+ bytes)
   --agent                  Authenticate with the local SSH agent (private key stays local)
@@ -148,6 +148,9 @@ or a final {"type":"error","error","kind"} with the usual CLI error kind/exit co
 --agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
 ProxyJump hops keep using their saved credentials while the target host can use --agent. Pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
+GitHub CLI tokens read saved host/jump credentials only with the credentials action (or manage);
+connect/exec/sftp alone authorize SSH/SFTP sessions but not the credentials endpoint. Tokens issued by
+browser login include every action; tokens created in the web UI need credentials selected explicitly.
 runbook --file reads the local file (max 64 KiB) and sends it as inline runbook text; YAML/JSON syntax and
 runbook limits are validated by the server, so its RunbookError message is passed through unchanged.
 scheduled and history print JSON on stdout and use the same CLI token as the web UI (audit source cli:<token name>);
