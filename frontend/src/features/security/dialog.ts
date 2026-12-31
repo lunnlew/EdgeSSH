@@ -852,7 +852,10 @@ export class SecurityDialog {
       this.setupSecret = setup.secret;
       this.get('#security-otp-secret').textContent = setup.secret;
       this.get('#security-otp-uri').textContent = setup.uri;
-      this.setStatus('#security-otp-status', '等待验证：请将密钥添加到身份验证器，并输入当前的 6 位验证码。');
+      const stepUpHint = this.passkeys.length > 0
+        ? '已注册 Passkey：提交时会先要求完成二次验证（可使用 Passkey 或恢复码），通过后才会启用 TOTP。'
+        : '';
+      this.setStatus('#security-otp-status', `等待验证：请将密钥添加到身份验证器，并输入当前的 6 位验证码。${stepUpHint}`);
       this.get('#security-otp-disabled').hidden = true;
       this.get('#security-otp-setup').hidden = false;
       this.setActionBusy(false);
@@ -883,7 +886,13 @@ export class SecurityDialog {
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setMessage(error instanceof Error ? error.message : '启用二次验证失败，请重试。', 'error');
+      const message = error instanceof Error ? error.message : '启用二次验证失败，请重试。';
+      // 已有 Passkey（或其它 MFA 因子）时，enableSecurityOtp 会先触发 step-up 对话框；
+      // 用户取消或验证失败时明确提示 TOTP 尚未启用，并说明可用的验证方式。
+      const stepUpHint = this.passkeys.length > 0 && /二次验证/.test(message)
+        ? 'TOTP 尚未启用：已注册 Passkey 的账号添加 TOTP 前需完成二次验证（Passkey 或恢复码）。'
+        : '';
+      this.setMessage(stepUpHint ? `${message} ${stepUpHint}` : message, 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }

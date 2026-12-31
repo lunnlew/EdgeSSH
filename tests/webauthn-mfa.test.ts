@@ -390,6 +390,55 @@ test('Passkey 注册、列表、step-up 与 counter 防重放', async (context) 
   assert.equal((f.sqlite.prepare('SELECT counter FROM webauthn_credentials WHERE id = ?').get(auth.credentialId) as any).counter, 3);
 });
 
+test('Passkey-only 账号注册与重设 TOTP 需要 step-up', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const auth = await createEs256Authenticator();
+  await registerViaRoute(f.env, auth);
+
+  // 未携带 step-up：被盗会话不能给已有 Passkey 的账号加装攻击者 TOTP。
+  const firstSecret = generateTotpSecret();
+  const denied = await securityCall(f.env, 'POST', '/api/security/otp/enable', {
+    secret: firstSecret, code: await totpCode(firstSecret, Date.now()),
+  });
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json() as any).code, 'step_up_required');
+  const afterDenied = await (await securityCall(f.env, 'GET', '/api/security/otp?full=1')).json() as any;
+  assert.equal(afterDenied.enabled, false);
+  assert.equal(afterDenied.passkeys.length, 1);
+
+  // 使用 Passkey 完成 step-up 后允许注册，且保留 Passkey 因子。
+  const stepUpToken = await passkeyStepUpToken(f.env, auth, 1);
+  const enabled = await securityCall(f.env, 'POST', '/api/security/otp/enable', {
+    secret: firstSecret, code: await totpCode(firstSecret, Date.now()),
+  }, { 'X-Step-Up-Token': stepUpToken });
+  assert.equal(enabled.status, 200);
+  assert.equal((await enabled.json() as any).enabled, true);
+  const afterEnabled = await (await securityCall(f.env, 'GET', '/api/security/otp?full=1')).json() as any;
+  assert.equal(afterEnabled.enabled, true);
+  assert.equal(afterEnabled.passkeys.length, 1);
+
+  // 已有 TOTP 时替换请求仍按既有语义返回 409，而不是 403。
+  const replacementSecret = generateTotpSecret();
+  const conflict = await securityCall(f.env, 'POST', '/api/security/otp/enable', {
+    secret: replacementSecret, code: await totpCode(replacementSecret, Date.now()),
+  });
+  assert.equal(conflict.status, 409);
+
+  // 关闭 TOTP（需当前 TOTP 验证码）后仍有 Passkey：重设 TOTP 仍需新的 step-up，旧令牌已随 epoch 失效。
+  const disableAt = Date.now() + 30_000;
+  await disableOtp(f.env, 'owner', await totpCode(firstSecret, disableAt), disableAt);
+  const reset = async (token?: string) => securityCall(f.env, 'POST', '/api/security/otp/enable', {
+    secret: replacementSecret, code: await totpCode(replacementSecret, Date.now()),
+  }, token ? { 'X-Step-Up-Token': token } : {});
+  assert.equal((await reset()).status, 403);
+  assert.equal((await reset(stepUpToken)).status, 403);
+  const freshStepUp = await passkeyStepUpToken(f.env, auth, 2);
+  assert.equal((await reset(freshStepUp)).status, 200);
+  const finalOverview = await (await securityCall(f.env, 'GET', '/api/security/otp?full=1')).json() as any;
+  assert.equal(finalOverview.enabled, true);
+  assert.equal(finalOverview.passkeys.length, 1);
+});
+
 test('WebAuthn 校验拒绝错误 challenge、origin、RP ID、用户验证标志与伪造签名', async () => {
   const auth = await createEs256Authenticator();
   const challenge = base64url.encode(crypto.getRandomValues(new Uint8Array(32)));

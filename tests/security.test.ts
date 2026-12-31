@@ -109,6 +109,23 @@ test('安全接口支持启用、二次验证签发、敏感路由拦截与关�
   assert.deepEqual(actions, ['security.otp.disable', 'security.otp.enable']);
 });
 
+test('无 MFA 账号首次注册 TOTP 无需 step-up，已有 TOTP 时路由仍返回 409', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const call = (path: string, body: unknown) => securityRoute(
+    jsonRequest(`https://example.com${path}`, 'POST', body), f.env, 'owner', path, 'web',
+  ).catch(apiFailure);
+  const secret = generateTotpSecret();
+  const enabled = await call('/api/security/otp/enable', { secret, code: await totpCode(secret, Date.now()) });
+  assert.equal(enabled.status, 200);
+  const replacement = generateTotpSecret();
+  const conflict = await call('/api/security/otp/enable', {
+    secret: replacement, code: await totpCode(replacement, Date.now()),
+  });
+  assert.equal(conflict.status, 409);
+  assert.match((await conflict.json() as { error: string }).error, /请先关闭/);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM workspace_security').get().count, 1);
+});
+
 test('同一 TOTP 验证码不能重复使用，重放不会增加失败锁定计数', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
   const base = Date.now() - 150_000;

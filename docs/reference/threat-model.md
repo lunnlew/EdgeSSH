@@ -122,7 +122,7 @@ Durable Object（隔离每 SSH 会话）
   - 全量吊销：`/api/auth/logout` 提升 `authRevision`，作废该账号**全部**浏览器会话与 CLI 令牌（由 `auth.logout` 审计覆盖）。
   - CLI 令牌撤销：`DELETE /api/cli-tokens/:id` 直接删除 D1 行，立即生效；或通过网页「安全与审计 → CLI 令牌」撤销。
 - **Cloudflare Access 模式**：不支持单独退出此设备；退出登录 `/api/auth/logout` 仍提升 `authRevision` 作废全部浏览器会话与 CLI 令牌。
-- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，由 `ENCRYPTION_KEY` HKDF 派生签名密钥，issuer `edgessh`，audience `edgessh:step-up:<accountId>`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。
+- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，由 `ENCRYPTION_KEY` HKDF 派生签名密钥，issuer `edgessh`，audience `edgessh:step-up:<accountId>`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。**TOTP 注册/重设要求 step-up**：账号已启用任一 MFA 因子（例如仅 Passkey）时，`POST /api/security/otp/enable` 必须先通过有效 step-up，防止被盗会话加装攻击者自己的 TOTP 并绕过原有因子；完全没有 MFA 的账号保留首次注册免 step-up 以支持自举，已有 TOTP 仍返回 409 要求先关闭；`disableOtp` 继续校验当前 TOTP 验证码，关闭后若仍有 Passkey 则重新启用仍需 step-up。
 
 ### 6.4 审计导出与保留
 
