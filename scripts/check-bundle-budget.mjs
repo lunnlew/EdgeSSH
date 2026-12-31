@@ -22,12 +22,15 @@ const BUDGETS = {
   // chunk（push-browser.ts / push-api.ts / 安全对话框与视图增约 9.7 KiB），已把入口中的
   // 推送辅助移出到懒加载模块（入口 55.50 → 53.62 KiB，未上调 entryJs）；实测总 JS
   // 2027.00 KiB，预算按先例上调 12 KiB 至 2032 KiB。
-  totalJs: 2032,
+  // B3 存储水位：新增展示位于既有 /ops 懒加载页面 chunk（无新增首屏/入口代码），
+  // 实测总 JS 2035.63 KiB（+3.63 KiB），按先例上调 8 KiB 至 2040 KiB。
+  totalJs: 2040,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
   // C3 定时任务页新增约 2.5 KiB 总 CSS，预算上调 3 KiB。
-  totalCss: 161,
+  // B3 存储水位新增约 0.26 KiB 总 CSS（实测 161.26 KiB），预算按先例上调 2 KiB 至 163 KiB。
+  totalCss: 163,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
   // C3 定时任务路由/壳层接线再增加约 0.7 KiB。
   entryJs: 54.5,

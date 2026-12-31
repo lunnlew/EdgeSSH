@@ -47,6 +47,15 @@ export function opsStatusPageTemplate(): string {
       </div>
       <div class="ops-cron-grid" id="ops-cron-tasks"></div>
     </section>
+    <section class="ops-section" aria-labelledby="ops-storage-heading">
+      <div class="ops-section-heading">
+        <h2 id="ops-storage-heading">存储水位</h2>
+        <span class="ops-count" id="ops-storage-count"></span>
+      </div>
+      <div class="ops-stat-grid" id="ops-storage-stats"></div>
+      <div class="ops-cron-grid ops-storage-grid" id="ops-storage-buckets"></div>
+      <p class="ops-flagged" id="ops-storage-note"></p>
+    </section>
     <section class="ops-section" aria-labelledby="ops-scheduled-heading">
       <div class="ops-section-heading">
         <h2 id="ops-scheduled-heading">定时任务</h2>

@@ -96,6 +96,12 @@
 - CLI 二次验证：启用 TOTP 后，涉及读取主机/跳板机凭据或导出私钥的 CLI 请求收到 `403 step_up_required` 时，CLI 读取环境变量 `EDGESSH_STEP_UP_CODE`（当前 6 位验证码，不进入 argv/配置/日志）调用 `POST /api/security/step-up`，将得到的 5 分钟令牌仅缓存在当前 CLI 进程内存并重试一次。缺少或非 6 位数字时以 `auth`（退出码 3）失败；验证码错误或被锁定直接返回服务端错误，不重试敏感请求。CLI 请求无浏览器会话 Cookie，故 token `sid` 为空，与签发时一致，仍可正常使用；令牌单次使用，重试失败后需重新签发。
 - SFTP 权限修改：网页文件管理器通过 SFTP 控制消息 `sftp_chmod` 修改单个文件或目录权限，权限位只接受整数 0..07777（网页要求 3–4 位八进制数）；网页递归上传/下载/删除始终跳过符号链接；网页权限对话框只对文件/目录条目启用，是否生效取决于远端 SFTP 服务器语义、SSH 账号权限与文件系统，不绕过文件的权限检查；操作复用当前 SFTP 会话，但仍计入 DO 请求与相应会话超时。
 
+## 存储水位（B3，只读展示）
+
+- **口径与近似性**：`GET /api/ops/status` 的 `storage` 段与 `/ops` 页面展示当前账号的存储用量估算。D1 无按账号容量接口且物理库为全部署共享，因此按当前账号关键表逐表有界计数（每表最多 1000 行）再乘每行保守字节数估算，非 SQLite `page_count × page_size` 物理大小；达到单表上限时 `truncated: true`，显示为下界。R2 对 `RECORDINGS`（`recordings/<accountId>/`）与 `BACKUPS`（`backups/<accountId>/`）两个桶按当前账号前缀分页列举统计对象数与字节数，每桶最多 4 页 × 500 对象（2000 个），达到上限时 `truncated: true`（页面以「至少 / ≥」标注）。
+- **配额提示**：对比 Free 套餐参考配额 D1 5 GiB / R2 10 GiB 计算占比，达到 80% 时告警标黄；配额常量仅用于水位展示提示，不改变 Cloudflare 实际计费或配额。R2 两桶共享账号 R2 配额，页面同时展示分桶与合计。
+- **节流与边界**：结果在 Worker 实例进程内按账号缓存 60 秒（`cached`/`measuredAt` 标识），多实例不保证强一致；不新增 Cron Trigger、Durable Object 或 D1 写入，不返回对象键名，账号隔离（仅当前账号行与前缀），CLI 令牌主机范围不缩小账号级存储统计。R2 分页查询失败时该桶标记 `unavailable: true` 并计 0，不影响其余数据。
+
 ## 定时任务与告警（可选，N-1）
 
 - **默认关闭**：`wrangler.toml` 默认 `[vars] CRON_ENABLED = "false"`；只有显式设为 `true`/`1`/`on`/`yes` 才会执行。关闭时 `scheduled` handler 直接返回，不访问 D1、不发起网络请求、不发送通知；`/__cron` 路由仍会校验密钥但只返回关闭状态。
