@@ -7,6 +7,7 @@ export const AUDIT_ACTIONS = [
   'host.update',
   'host.delete',
   'host.import',
+  'host.bulk_update',
   'host.credentials.read',
   'host.jump_credentials.read',
   'keychain.create',

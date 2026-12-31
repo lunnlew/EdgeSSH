@@ -260,6 +260,14 @@ function parseJumpInput(value: unknown): JumpConnectionConfig | undefined {
 export const MAX_HOST_TAGS = 20;
 export const MAX_HOST_TAG_LENGTH = 32;
 
+/** 规范化主机分组：与 validate 的分组规则一致（最长 40、裁剪空白、缺省「个人」）；批量修改复用同一规则。 */
+export function normalizeHostGroup(value: unknown): string {
+  const raw = value ?? '个人';
+  if (typeof raw !== 'string' || raw.length > 40) throw new APIError('group 格式无效。');
+  const group = raw.trim();
+  return group || '个人';
+}
+
 /** 规范化主机标签：数组或逗号分隔字符串；去重、去空白，空值表示清除。 */
 export function normalizeHostTags(value: unknown, fallback?: string[]): string[] | undefined {
   if (value === undefined) return fallback;
@@ -346,7 +354,7 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
   const tags = normalizeHostTags(body.tags, previous?.tags);
   return {
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
-    group: text(body, 'group', 40, '个人').trim() || '个人',
+    group: normalizeHostGroup(body.group),
     host: connection.host, port: connection.port, username: connection.username,
     authMethod: connection.authMethod as 'password' | 'publickey', password: connection.password, privateKey: connection.privateKey,
     certificate: connection.certificate,

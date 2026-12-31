@@ -109,6 +109,9 @@ export class HomePage {
     this.get('#open-backup').addEventListener('click', () => { void this.openBackup(); });
     this.get('#open-import-hosts').addEventListener('click', () => { void this.openImportWizard(); });
     this.get('#open-known-hosts').addEventListener('click', () => { void this.openKnownHosts(); });
+    this.get('#toggle-host-bulk').addEventListener('click', () => { void this.list.toggleSelectionMode(); });
+    this.get('#export-hosts-csv').addEventListener('click', () => { void this.exportHosts('csv'); });
+    this.get('#export-hosts-ssh').addEventListener('click', () => { void this.exportHosts('ssh-config'); });
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
       event.preventDefault();
@@ -291,7 +294,7 @@ export class HomePage {
     action.href = '/auth/login'; action.textContent = '登录'; action.title = '管理员登录';
     this.setHosts([]);
     this.get('#host-list').textContent = '请点击右上角「登录」验证管理员身份。';
-    this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-scheduled, #rail-ops, #open-import-hosts').forEach((button) => { button.disabled = true; });
+    this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-scheduled, #rail-ops, #open-import-hosts, #toggle-host-bulk, #export-hosts-csv, #export-hosts-ssh').forEach((button) => { button.disabled = true; });
   }
 
   private updateHostStatusElement(hostId: string): void {
@@ -336,6 +339,24 @@ export class HomePage {
     const backup = new BackupDialog(this.root, { refresh: () => this.refresh() });
     this.backup = backup;
     return backup;
+  }
+
+  /** 导出主机库（CSV / SSH config）：按需加载导出模块，均不含任何凭据。 */
+  private async exportHosts(format: 'csv' | 'ssh-config'): Promise<void> {
+    if (!this.authenticated || this.editor.isBusy) return;
+    const button = this.get<HTMLButtonElement>(format === 'csv' ? '#export-hosts-csv' : '#export-hosts-ssh');
+    button.disabled = true;
+    try {
+      const { downloadHostsExport } = await import('../hosts/bulk/panel');
+      await downloadHostsExport(format);
+      this.notice(format === 'csv'
+        ? '已导出主机清单 CSV（仅元数据，不含任何凭据）。'
+        : '已导出 SSH config（仅连接元数据，不含凭据与 IdentityFile）。');
+    } catch (error) {
+      this.notice(error instanceof Error ? error.message : '导出主机清单失败，请重试。');
+    } finally {
+      button.disabled = false;
+    }
   }
 
   private async openImportWizard(): Promise<void> {

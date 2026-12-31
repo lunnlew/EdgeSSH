@@ -13,7 +13,9 @@ const BUDGETS = {
   // C3 定时任务页新增页面 chunk 与入口装配（路由/壳层/导航），总 JS 上调约 18 KiB。
   // Q1 云端备份覆盖面扩展：恢复端新增片段/转发规则/定时任务三段的白名单校验与重建
   // （备份懒加载 chunk 约 +7.0 KiB、备份与安全对话框约 +0.8 KiB），总 JS 上调约 8 KiB。
-  totalJs: 2006,
+  // Q3 主机库导出与批量运维：批量面板/导出 API 懒加载 chunk 约 +4.3 KiB、首页批量入口
+  // 与选中态约 +2.3 KiB，总 JS 上调约 6 KiB。
+  totalJs: 2012,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
@@ -25,16 +27,19 @@ const BUDGETS = {
   entryCss: 65,
   // C9 入口 CSS +0.7 KiB 连带 precache 同步上调 4 KiB。
   // C3 入口 JS 上调 1.5 KiB 连带 precache 同步上调 2 KiB。
-  precacheTotal: 241,
+  // Q3 首页 chunk 增加约 2.3 KiB 连带 precache 同步上调 3 KiB（批量面板本身不预缓存）。
+  precacheTotal: 244,
   // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
   defaultJsChunk: 104,
   defaultCssChunk: 40,
   // 按 chunk 基础名匹配（Vite 文件名形如 name-HASH.js），每个规则约束匹配项中最大的 chunk。
+  // Q3 首页列表新增批量模式开关、选中态与导出入口（约 +2.4 KiB；批量面板与导出 API 按需加载不在此 chunk），
+  // 首页 chunk 预算 53 → 57 KiB。
   namedChunks: [
     { label: 'xterm terminal chunk (xterm-*.js)', pattern: /^xterm-.*\.js$/, budgetKb: 372 },
     { label: 'code editor chunk (editor-*.js)', pattern: /^editor-.*\.js$/, budgetKb: 412 },
     { label: 'app runtime chunk (runtime-*.js)', pattern: /^runtime-.*\.js$/, budgetKb: 144 },
-    { label: 'home page chunk (home-page-*.js)', pattern: /^home-page-.*\.js$/, budgetKb: 53 },
+    { label: 'home page chunk (home-page-*.js)', pattern: /^home-page-.*\.js$/, budgetKb: 57 },
     { label: 'globe chunk (globe-*.js)', pattern: /^globe-.*\.js$/, budgetKb: 66 },
     { label: 'markdown chunk (marked.esm-*.js)', pattern: /^marked\.esm-.*\.js$/, budgetKb: 53 },
     { label: 'sanitizer chunk (purify.es-*.js)', pattern: /^purify\.es-.*\.js$/, budgetKb: 38 },

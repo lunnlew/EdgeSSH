@@ -10,6 +10,7 @@ import { countryFlag } from '../../shared/country-flag';
 import { hasSystemIcons, loadSystemIcons, systemIcon } from './os-icons';
 import { inspectCertificate } from './certificate-expiry';
 import { certificateExpiryBadge } from './certificate-expiry-labels';
+import type { HostBulkPanel } from './bulk/panel';
 
 export interface HostListDependencies {
   root: HTMLElement;
@@ -24,13 +25,17 @@ export interface HostListDependencies {
   connect(host: CloudHost): void;
 }
 
-/** 首页主机列表：分组筛选、标签筛选（多标签 AND/OR）、收藏、行操作与在线状态 DOM 展示。 */
+/** 首页主机列表：分组筛选、标签筛选（多标签 AND/OR）、收藏、行操作、批量操作与在线状态 DOM 展示。 */
 export class HostListView {
   private group = '';
   private readonly tags = new Set<string>();
   private tagMode: 'or' | 'and' = 'or';
   private systemIconsLoading = false;
   private systemIconsUnavailable = false;
+  /** 批量操作（Q3）：选中态复用批量执行页的 Set 语义，逐台 checkbox 切换；面板按需加载。 */
+  private selectionMode = false;
+  private readonly selected = new Set<string>();
+  private bulkPanel: HostBulkPanel | null = null;
 
   constructor(private readonly deps: HostListDependencies) {}
 
@@ -39,8 +44,12 @@ export class HostListView {
     for (const tag of [...this.tags]) {
       if (!this.deps.hosts().some((host) => host.tags?.includes(tag))) this.tags.delete(tag);
     }
+    for (const id of [...this.selected]) {
+      if (!this.deps.hosts().some((host) => host.id === id)) this.selected.delete(id);
+    }
     this.renderFilters();
     this.renderList();
+    this.bulkPanel?.renderCount();
   }
 
   updateStatusElement(hostId: string): void {
@@ -122,19 +131,27 @@ export class HostListView {
       : [...this.tags].every((tag) => hostTags.includes(tag));
   }
 
-  renderList(): void {
+  /** 当前筛选视图（分组 + 标签 + 搜索）内的主机；批量「全选当前筛选」复用同一过滤逻辑。 */
+  private filteredHosts(): CloudHost[] {
     const hosts = this.deps.hosts();
     const query = this.get<HTMLInputElement>('#host-search').value.trim().toLowerCase();
-    const filtered = hosts.filter((host) => (!this.group || host.group === this.group)
+    return hosts.filter((host) => (!this.group || host.group === this.group)
       && this.matchesTags(host)
       && [host.name, host.host, host.username, host.group, host.location?.city ?? '',
         ...jumpChainHops(host.jump).map((hop) => `${hop.username}@${hop.host}:${hop.port}`)].join(' ').toLowerCase().includes(query));
+  }
+
+  renderList(): void {
+    const filtered = this.filteredHosts();
     const list = this.get('#host-list'); list.replaceChildren();
+    if (this.selectionMode) list.classList.add('selection-mode');
+    else list.classList.remove('selection-mode');
     if (!filtered.length) {
+      const total = this.deps.hosts().length;
       const empty = document.createElement('div'); empty.className = 'home-empty';
       empty.innerHTML = `${icon('server')}<strong></strong><p></p>`;
-      empty.querySelector('strong')!.textContent = hosts.length ? '没有匹配的主机' : '从你的第一台服务器开始';
-      empty.querySelector('p')!.textContent = hosts.length ? '试试其他名称、分组、标签或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
+      empty.querySelector('strong')!.textContent = total ? '没有匹配的主机' : '从你的第一台服务器开始';
+      empty.querySelector('p')!.textContent = total ? '试试其他名称、分组、标签或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
       list.append(empty); return;
     }
     const favoriteHosts = filtered.filter((host) => this.deps.preferences.isFavorite(host.id));
@@ -171,6 +188,21 @@ export class HostListView {
 
   private createHostRow(host: CloudHost): HTMLElement {
     const row = document.createElement('article'); row.className = 'host-row'; row.dataset.hostId = host.id;
+    if (this.selectionMode) {
+      const select = document.createElement('input'); select.type = 'checkbox';
+      select.className = 'host-select';
+      select.dataset.hostSelect = host.id;
+      select.checked = this.selected.has(host.id);
+      select.setAttribute('aria-label', `选择 ${host.name}`);
+      row.classList.toggle('selected', select.checked);
+      select.addEventListener('change', () => {
+        if (select.checked) this.selected.add(host.id);
+        else this.selected.delete(host.id);
+        row.classList.toggle('selected', select.checked);
+        this.bulkPanel?.renderCount();
+      });
+      row.append(select);
+    }
     const symbol = document.createElement('span'); symbol.className = 'host-symbol';
     symbol.innerHTML = systemIcon(host.system, icon('server'));
     const systemLabel = host.system
@@ -304,5 +336,51 @@ export class HostListView {
       this.deps.notice(error instanceof Error ? error.message : '重新定位失败，请稍后重试。');
       button.disabled = false;
     }
+  }
+
+  /** 批量模式开关（Q3）：面板按需加载，不占首屏体积；关闭时清空选中态。 */
+  async toggleSelectionMode(): Promise<void> {
+    if (this.selectionMode) {
+      this.exitSelectionMode();
+      return;
+    }
+    this.selectionMode = true;
+    this.setBulkToggleState();
+    if (!this.bulkPanel) {
+      const { HostBulkPanel } = await import('./bulk/panel');
+      if (!this.selectionMode) return; // 加载期间用户已退出批量模式
+      this.bulkPanel = new HostBulkPanel(this.deps.root, {
+        root: this.deps.root,
+        hosts: () => this.deps.hosts(),
+        selected: () => [...this.selected],
+        setSelected: (ids) => {
+          this.selected.clear();
+          for (const id of ids) this.selected.add(id);
+        },
+        visibleHostIds: () => this.filteredHosts().map((host) => host.id),
+        refresh: () => this.deps.refresh(),
+        notice: (message) => this.deps.notice(message),
+        onSelectionChange: () => this.renderList(),
+        exit: () => this.exitSelectionMode(),
+      });
+    }
+    this.bulkPanel.mount();
+    this.renderList();
+  }
+
+  private exitSelectionMode(): void {
+    this.selectionMode = false;
+    this.selected.clear();
+    this.bulkPanel?.unmount();
+    this.setBulkToggleState();
+    this.renderList();
+  }
+
+  private setBulkToggleState(): void {
+    const button = this.deps.root.querySelector<HTMLButtonElement>('#toggle-host-bulk');
+    if (!button) return;
+    button.setAttribute('aria-pressed', String(this.selectionMode));
+    button.classList.toggle('active', this.selectionMode);
+    button.textContent = this.selectionMode ? '退出批量' : '批量操作';
   }
 }

@@ -1,0 +1,27 @@
+/* 主机批量操作面板（Q3）：样式随面板按需加载，不占首屏体积。 */
+#dashboard .host-bulk-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  padding: 10px 12px; margin-bottom: 12px;
+  border: 1px solid var(--home-line); border-radius: 8px;
+  background: var(--home-surface); font-size: 12px; color: var(--home-muted);
+}
+#dashboard .host-bulk-bar[hidden] { display: none; }
+#dashboard .host-bulk-count strong { color: var(--home-ink); }
+#dashboard .host-bulk-field { display: inline-flex; align-items: center; gap: 6px; }
+#dashboard .host-bulk-field input {
+  width: 150px; padding: 5px 8px;
+  border: 1px solid var(--home-line); border-radius: 6px;
+  background: var(--home-surface); color: var(--home-ink); font-size: 12px;
+}
+#dashboard .host-bulk-field input:focus { outline: 2px solid var(--home-accent); outline-offset: 1px; }
+#dashboard .host-bulk-bar button {
+  padding: 5px 10px; border: 1px solid var(--home-line); border-radius: 6px;
+  background: var(--home-surface); color: var(--home-ink); font-size: 12px; cursor: pointer;
+}
+#dashboard .host-bulk-bar button:hover:not(:disabled) { border-color: var(--home-accent); color: var(--home-accent-hover); }
+#dashboard .host-bulk-bar button.delete { color: var(--home-danger); }
+#dashboard .host-bulk-bar button:disabled { opacity: 0.45; cursor: default; }
+/* 批量模式下第一列让位给复选框；主机符号隐藏，避免网格列数变化导致布局漂移。 */
+#host-list.selection-mode .host-symbol { display: none; }
+#dashboard .host-select { width: 16px; min-width: 16px; height: 16px; margin: 0; justify-self: center; accent-color: var(--home-accent); }
+#host-list.selection-mode .host-row.selected { border-color: var(--home-accent); background: var(--home-accent-soft); }

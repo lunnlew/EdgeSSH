@@ -5,6 +5,7 @@ import { APIError, json, readJSON } from './http';
 import { locateHost } from './location';
 import {
   hostMetadata, validate, systemInfo, connectionTrustSnapshot, publicHostMetadata, validateHostTrustUpdate,
+  normalizeHostGroup, normalizeHostTags,
   type HostPayload,
 } from './host-payload';
 import type { StoredHostMetadata } from './host-metadata';
@@ -12,7 +13,10 @@ import {
   ensureMetadataIndex, hostIndexEntry, readMetadataIndex, removeHostIndexEntry, syncHostIndexEntry, updateMetadataIndex,
   type AccountMetadataIndex,
 } from './metadata-index';
-import { hostCsvIdentityKey, parseHostCsv, type HostCsvRow } from '../shared/host-csv';
+import {
+  hostCsvIdentityKey, parseHostCsv, serializeHostCsv, serializeSshConfig, HostExportSerializeError,
+  type HostCsvRow,
+} from '../shared/host-csv';
 import { readKeychainKey } from './keychain';
 import { parseHostCaKey } from '../ssh/host-certificate';
 import { base64Bytes, toBufferSource } from '../ssh/utils';
@@ -21,6 +25,7 @@ import { recordAudit, requestAuditSource } from './audit';
 import {
   assertCliTokenAction, assertCliTokenConnection, cliTokenAllowsHost, type CliTokenContext,
 } from './cli-tokens';
+import { secureResponse } from '../http-security';
 
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
 interface HostListRow { id: string; updated_at: number }
@@ -184,6 +189,15 @@ export async function hostsRoute(
     assertCliTokenAction(cliToken, 'manage');
     return await importHosts(request, env, accountId, auditSource);
   }
+  if (pathname === '/api/hosts/export') {
+    if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
+    return await exportHosts(request, env, accountId, cliToken);
+  }
+  if (pathname === '/api/hosts/bulk') {
+    if (request.method === 'PATCH') return await bulkUpdateHosts(request, env, accountId, cliToken, auditSource);
+    if (request.method === 'DELETE') return await bulkDeleteHosts(request, env, accountId, cliToken, auditSource);
+    throw new APIError('不支持的请求方法。', 405);
+  }
   const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status|host-key))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
@@ -215,7 +229,7 @@ export async function hostsRoute(
     if (request.method === 'DELETE' && !action) {
       assertCliTokenAction(cliToken, 'manage');
       await requireStepUp(request, env, accountId);
-      await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
+      if (!(await deleteHostRow(env, accountId, id))) throw new APIError('主机不存在。', 404);
       await removeHostIndexEntry(env, accountId, id);
       await recordAudit(env, accountId, 'host.delete', 'host', id, auditSource);
       return json({ ok: true });
@@ -450,4 +464,217 @@ export async function importHosts(request: Request, env: Env, accountId: string,
       ...failed,
     ],
   });
+}
+
+/** 删除单台主机记录（凭据随加密载荷一并清除）：单主机删除与批量删除共用同一清理路径。 */
+async function deleteHostRow(env: Env, accountId: string, id: string): Promise<boolean> {
+  const result = await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
+  return result.meta.changes > 0;
+}
+
+/** 主机库导出格式：CSV（元数据清单）与 SSH config（连接配置）。 */
+const HOST_EXPORT_FORMATS = ['csv', 'ssh-config'] as const;
+
+function compareExportHosts(a: StoredHostMetadata, b: StoredHostMetadata): number {
+  return a.group.localeCompare(b.group) || a.name.localeCompare(b.name)
+    || a.host.localeCompare(b.host) || a.port - b.port || a.username.localeCompare(b.username);
+}
+
+/**
+ * GET /api/hosts/export?format=csv|ssh-config：导出主机库元数据（不含任何凭据）。
+ * 浏览器会话或 read 令牌均可调用；CLI 令牌按令牌主机范围过滤。只读加密元数据索引，
+ * 不逐条解密凭据载荷。响应带 Cache-Control: no-store 与 Content-Disposition 附件头。
+ */
+export async function exportHosts(
+  request: Request, env: Env, accountId: string, cliToken?: CliTokenContext,
+): Promise<Response> {
+  assertCliTokenAction(cliToken, 'read');
+  const format = new URL(request.url).searchParams.get('format') ?? 'csv';
+  if (!(HOST_EXPORT_FORMATS as readonly string[]).includes(format)) {
+    throw new APIError('导出格式仅支持 csv 或 ssh-config。', 400);
+  }
+  const hosts = await listHostMetadata(env, accountId, cliToken?.hostIds ?? null);
+  const ordered = [...hosts].sort(compareExportHosts);
+  try {
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    if (format === 'csv') {
+      headers.set('Content-Type', 'text/csv; charset=utf-8');
+      headers.set('Content-Disposition', 'attachment; filename="edgessh-hosts.csv"');
+      const body = serializeHostCsv(ordered.map((host) => ({
+        name: host.name, host: host.host, port: host.port, username: host.username,
+        group: host.group, tags: host.tags,
+      })));
+      return secureResponse(new Response(body, { headers }));
+    }
+    headers.set('Content-Type', 'text/plain; charset=utf-8');
+    headers.set('Content-Disposition', 'attachment; filename="edgessh-hosts.sshconfig"');
+    const body = serializeSshConfig(ordered.map((host) => ({
+      name: host.name, host: host.host, port: host.port, username: host.username, jump: host.jump,
+    })));
+    return secureResponse(new Response(body, { headers }));
+  } catch (error) {
+    if (error instanceof HostExportSerializeError) throw new APIError(error.message, 409);
+    throw error;
+  }
+}
+
+/** 单次批量操作主机数上限（删除与修改共用）。 */
+const HOST_BULK_MAX = 50;
+const BULK_HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+/** 解析并规范化批量主机 ID 列表：UUID 格式、去重、1–50 台。 */
+function parseBulkHostIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > HOST_BULK_MAX) {
+    throw new APIError(`单次最多操作 ${HOST_BULK_MAX} 台主机。`);
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string' || !BULK_HOST_ID_PATTERN.test(item)) throw new APIError('主机 ID 格式无效。');
+    const id = item.toLowerCase();
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+interface BulkHostFailure { id: string; status: number; reason: string }
+
+function bulkFailure(id: string, status: number, reason: string): BulkHostFailure {
+  return { id, status, reason };
+}
+
+/**
+ * PATCH /api/hosts/bulk：批量修改主机展示字段（打标签为合并语义、改分组为替换）。
+ * 逐台解密载荷、走既有标签/分组校验后重新加密落库（乐观并发，行被并发修改时该台失败不阻塞其余）；
+ * 索引一次写回全部条目。审计记录聚合动作 host.bulk_update 与计数、来源，不含主机明细。
+ */
+export async function bulkUpdateHosts(
+  request: Request, env: Env, accountId: string, cliToken: CliTokenContext | undefined, auditSource: string | null,
+): Promise<Response> {
+  assertCliTokenAction(cliToken, 'manage');
+  const body = await readJSON(request, 16 * 1024);
+  for (const key of Object.keys(body)) {
+    if (key !== 'ids' && key !== 'tags' && key !== 'group') throw new APIError('请求包含不支持的字段。');
+  }
+  const ids = parseBulkHostIds(body.ids);
+  const hasTags = body.tags !== undefined;
+  const hasGroup = body.group !== undefined;
+  if (!hasTags && !hasGroup) throw new APIError('请提供要批量修改的标签或分组。');
+  // 合并语义：tags 与既有标签取并集（去重），group 为单值直接替换；两者都未提供则无事可做。
+  const addTags = hasTags ? normalizeHostTags(body.tags) ?? [] : [];
+  if (hasTags && addTags.length === 0) throw new APIError('请提供至少一个标签。');
+  const group = hasGroup ? normalizeHostGroup(body.group) : undefined;
+
+  const now = Date.now();
+  const failed: BulkHostFailure[] = [];
+  const updated: Array<{ id: string; payload: HostPayload; updatedAt: number }> = [];
+  for (const id of ids) {
+    if (cliToken && !cliTokenAllowsHost(cliToken, id)) {
+      failed.push(bulkFailure(id, 403, 'CLI 令牌没有此主机的权限。'));
+      continue;
+    }
+    const row = await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM hosts WHERE id = ? AND account_id = ?')
+      .bind(id, accountId).first<HostRow>();
+    if (!row) {
+      failed.push(bulkFailure(id, 404, '主机不存在。'));
+      continue;
+    }
+    let payload: HostPayload;
+    try {
+      payload = await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, id);
+    } catch {
+      failed.push(bulkFailure(id, 500, '主机数据无法解密，无法批量修改。'));
+      continue;
+    }
+    const next = { ...payload };
+    if (group !== undefined) next.group = group;
+    if (addTags.length > 0) {
+      const merged = [...(payload.tags ?? [])];
+      for (const tag of addTags) {
+        if (!merged.includes(tag)) merged.push(tag);
+      }
+      try {
+        const tags = normalizeHostTags(merged);
+        if (tags) next.tags = tags;
+        else delete next.tags;
+      } catch (error) {
+        failed.push(bulkFailure(id, 400, error instanceof APIError ? error.message : '标签格式无效。'));
+        continue;
+      }
+    }
+    let encrypted: string;
+    try {
+      encrypted = await encryptHost(next, env, accountId, id);
+    } catch {
+      failed.push(bulkFailure(id, 500, '主机数据加密失败。'));
+      continue;
+    }
+    // 乐观并发：行在本次读取后被并发修改（updated_at 变化）时该台按失败回执，不覆盖并发写入。
+    const result = await env.DB.prepare(
+      'UPDATE hosts SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ? AND updated_at = ?',
+    ).bind(encrypted, now, id, accountId, row.updated_at).run();
+    if (!result.meta.changes) {
+      failed.push(bulkFailure(id, 409, '主机已被并发修改，请刷新列表后重试。'));
+      continue;
+    }
+    updated.push({ id, payload: next, updatedAt: now });
+  }
+  if (updated.length > 0) {
+    // 索引是派生数据：一次写回全部条目（每台主机的索引条目各自更新），失败由读取路径按 updated_at 自愈。
+    try {
+      await updateMetadataIndex(env, accountId, (index) => {
+        for (const item of updated) index.hosts[item.id] = hostIndexEntry(item.payload, item.updatedAt);
+      });
+    } catch {
+      // 忽略：列表读取会自愈。
+    }
+    await recordAudit(env, accountId, 'host.bulk_update', 'host', String(updated.length), auditSource);
+  }
+  return json({ updated: updated.length, total: ids.length, failed });
+}
+
+/**
+ * DELETE /api/hosts/bulk：批量删除主机（凭据随加密载荷一并清除）。
+ * 需要显式确认参数 confirm: true，且与单主机删除一致要求二次验证；逐台删除并记录逐台 host.delete 审计。
+ */
+export async function bulkDeleteHosts(
+  request: Request, env: Env, accountId: string, cliToken: CliTokenContext | undefined, auditSource: string | null,
+): Promise<Response> {
+  assertCliTokenAction(cliToken, 'manage');
+  const body = await readJSON(request, 16 * 1024);
+  for (const key of Object.keys(body)) {
+    if (key !== 'ids' && key !== 'confirm') throw new APIError('请求包含不支持的字段。');
+  }
+  const ids = parseBulkHostIds(body.ids);
+  if (body.confirm !== true) throw new APIError('批量删除需要显式确认（confirm: true）。');
+  // 删除走既有凭据清理路径，与单主机删除一致要求二次验证；验证通过后才开始逐台删除。
+  await requireStepUp(request, env, accountId);
+  const failed: BulkHostFailure[] = [];
+  const deleted: string[] = [];
+  for (const id of ids) {
+    if (cliToken && !cliTokenAllowsHost(cliToken, id)) {
+      failed.push(bulkFailure(id, 403, 'CLI 令牌没有此主机的权限。'));
+      continue;
+    }
+    if (!(await deleteHostRow(env, accountId, id))) {
+      failed.push(bulkFailure(id, 404, '主机不存在。'));
+      continue;
+    }
+    deleted.push(id);
+  }
+  if (deleted.length > 0) {
+    try {
+      await updateMetadataIndex(env, accountId, (index) => {
+        for (const id of deleted) delete index.hosts[id];
+      });
+    } catch {
+      // 读取路径只按数据库现存行展示，残留条目会被忽略并清理。
+    }
+    // 逐台可追溯：与单主机删除同一动作与来源，保留审计哈希链完整性。
+    for (const id of deleted) await recordAudit(env, accountId, 'host.delete', 'host', id, auditSource);
+  }
+  return json({ deleted: deleted.length, total: ids.length, failed });
 }

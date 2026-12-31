@@ -127,6 +127,185 @@ export function hostCsvIdentityKey(host: string, port: string, username: string)
 }
 
 /**
+ * ===== 导出（与导入互逆）=====
+ * 导出只含主机元数据（名称/地址/端口/用户/分组/标签），与导入 CSV 的列别名/转义规则互逆；
+ * SSH config 导出只含连接元数据（Host/HostName/Port/User/ProxyJump），明确不含凭据与 IdentityFile。
+ * 本模块保持纯函数、无运行时依赖，可被 Worker 与浏览器 bundle 直接打包。
+ */
+
+/** 导出 CSV 表头（与导入表头的必需/可选列一致，可被 parseHostCsv 直接识别）。 */
+export const HOST_CSV_EXPORT_COLUMNS = ['name', 'host', 'port', 'username', 'group', 'tags'] as const;
+
+/** 导出 CSV 的一行（与 HostCsvRow 对应，tags 为数组）。 */
+export interface HostCsvExportRow {
+  name: string;
+  host: string;
+  port: number | string;
+  username: string;
+  group?: string;
+  tags?: readonly string[];
+}
+
+/** SSH config 导出的一行跳板机（顺序即连接顺序：第一跳公网，后续私网）。 */
+export interface HostSshConfigJumpRow {
+  host: string;
+  port: number;
+  username: string;
+  jump?: HostSshConfigJumpRow;
+}
+
+/** SSH config 导出的一行主机（jump 链可选，最多 4 跳）。 */
+export interface HostSshConfigExportRow {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  jump?: HostSshConfigJumpRow;
+}
+
+/**
+ * 导出序列化失败：某个字段无法被 C9 导入解析器 / ssh_config 原样还原时抛出，
+ * 调用方应中止导出并给出明确错误，而不是静默改写数据。
+ */
+export class HostExportSerializeError extends Error {}
+
+/** 导入解析器是逐行的，字段内换行必然破坏回环；CSV 各字段在导入时会被 trim，首尾空白同样无法还原。 */
+function assertCsvValueRoundTrippable(value: string, field: string, label: string): void {
+  if (/[\r\n]/.test(value)) {
+    throw new HostExportSerializeError(`主机「${label}」的 ${field} 包含换行，导入解析器按行读取无法还原，请修改后重试。`);
+  }
+  if (value !== value.trim()) {
+    throw new HostExportSerializeError(`主机「${label}」的 ${field} 首尾包含空白，导入时会先裁剪，无法原样还原，请修改后重试。`);
+  }
+}
+
+/** CSV 字段转义（RFC 4180）：含逗号/引号/换行的值用双引号包裹并把引号加倍；不做公式注入转义（保证与导入互逆）。 */
+function csvExportField(value: string): string {
+  return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
+/**
+ * 序列化主机 CSV：表头 + 数据行，CRLF 换行（与 auditCsv 一致），以换行结尾。
+ * 与 parseHostCsv 的列别名与转义规则互逆：导出的文件可直接再次导入且字段完全一致。
+ */
+export function serializeHostCsv(rows: readonly HostCsvExportRow[]): string {
+  const lines = [HOST_CSV_EXPORT_COLUMNS.join(',')];
+  for (const row of rows) {
+    const label = row.name || row.host || '(未命名主机)';
+    assertCsvValueRoundTrippable(row.name, '名称', label);
+    assertCsvValueRoundTrippable(row.host, '地址', label);
+    assertCsvValueRoundTrippable(row.username, '用户名', label);
+    const port = String(row.port);
+    if (!/^\d+$/.test(port)) throw new HostExportSerializeError(`主机「${label}」的端口无效，无法导出。`);
+    const group = row.group ?? '';
+    assertCsvValueRoundTrippable(group, '分组', label);
+    const tags = (row.tags ?? []).filter((tag) => tag !== '');
+    for (const tag of tags) {
+      // 标签以逗号分隔，含逗号的标签导入时会被拆成多个，无法还原。
+      if (tag.includes(',') || /[\r\n]/.test(tag)) {
+        throw new HostExportSerializeError(`主机「${label}」的标签「${tag}」包含逗号或换行，CSV 无法表达，请修改后重试。`);
+      }
+      if (tag !== tag.trim()) {
+        throw new HostExportSerializeError(`主机「${label}」的标签「${tag}」首尾包含空白，导入时会先裁剪，请修改后重试。`);
+      }
+    }
+    lines.push([
+      csvExportField(row.name),
+      csvExportField(row.host),
+      csvExportField(port),
+      csvExportField(row.username),
+      csvExportField(group),
+      csvExportField(tags.join(',')),
+    ].join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+/** SSH config Host 别名：不能含空白、引号、注释符、通配符与逗号，统一替换为连字符并收紧。 */
+const SSH_ALIAS_UNSAFE = /[\u0000-\u0020\u007f"'#\\*?!,=]/g;
+
+function sshConfigAlias(name: string, fallbackHost: string): string {
+  const clean = (value: string): string => value
+    .replace(SSH_ALIAS_UNSAFE, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '');
+  return clean(name) || clean(fallbackHost) || 'host';
+}
+
+/** ssh_config 单值指令：含空白/引号/反斜杠或以 # 开头的值用双引号包裹并按 OpenSSH 规则转义。 */
+function sshConfigValue(value: string): string {
+  if (/^#/.test(value) || /[\s"'\\]/.test(value)) {
+    return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+  return value;
+}
+
+/** ProxyJump 单跳 token：user@host:port；IPv6 地址加方括号。含特殊字符的用户名无法在 ProxyJump 中表达，直接失败。 */
+function sshConfigJumpToken(hop: HostSshConfigJumpRow, label: string, index: number): string {
+  if (/[\s"'\\@,:]/.test(hop.username)) {
+    throw new HostExportSerializeError(`主机「${label}」第 ${index + 1} 跳跳板机用户名含空格或特殊字符，SSH config 无法表达，请修改后重试。`);
+  }
+  if (/[\s"'\\@,]/.test(hop.host)) {
+    throw new HostExportSerializeError(`主机「${label}」第 ${index + 1} 跳跳板机地址含特殊字符，SSH config 无法表达，请修改后重试。`);
+  }
+  if (!Number.isInteger(hop.port) || hop.port < 1 || hop.port > 65535) {
+    throw new HostExportSerializeError(`主机「${label}」第 ${index + 1} 跳跳板机端口无效，无法导出。`);
+  }
+  const host = hop.host.includes(':') ? `[${hop.host}]` : hop.host;
+  return `${hop.username}@${host}:${hop.port}`;
+}
+
+/** 收集跳板机链 token（按连接顺序展开：第一跳公网，后续私网）；最多 4 跳，防御循环引用。 */
+function sshConfigProxyJump(row: HostSshConfigExportRow): string | null {
+  const tokens: string[] = [];
+  let hop = row.jump;
+  let depth = 0;
+  while (hop && depth < 8) {
+    tokens.push(sshConfigJumpToken(hop, row.name || row.host, depth));
+    hop = hop.jump;
+    depth += 1;
+  }
+  return tokens.length ? tokens.join(',') : null;
+}
+
+/** 序列化 SSH config：每个主机一个 Host 块（HostName/Port/User，跳板机链展开为 ProxyJump）。
+ *  明确不含凭据、证书、指纹与 IdentityFile；名称无法用作别名的会生成安全别名并在注释中保留原名。 */
+export function serializeSshConfig(hosts: readonly HostSshConfigExportRow[]): string {
+  const lines: string[] = [
+    '# EdgeSSH 主机库导出 · 仅含连接元数据（HostName/Port/User/ProxyJump）',
+    '# 不含密码、私钥、口令、SSH 证书、主机指纹与 IdentityFile；如需凭据请使用备份功能或现场输入。',
+  ];
+  const usedAliases = new Set<string>();
+  for (const row of hosts) {
+    if (!Number.isInteger(row.port) || row.port < 1 || row.port > 65535) {
+      throw new HostExportSerializeError(`主机「${row.name || row.host}」的端口无效，无法导出。`);
+    }
+    const baseAlias = sshConfigAlias(row.name, row.host);
+    // 别名冲突（含大小写不敏感与规范化后同名）时追加 -2、-3… 后缀，并登记实际使用的别名，
+    // 避免后续重名主机再次分配到同一 Host 别名。
+    let alias = baseAlias;
+    let suffix = 2;
+    while (usedAliases.has(alias.toLowerCase())) {
+      alias = `${baseAlias}-${suffix}`;
+      suffix += 1;
+    }
+    usedAliases.add(alias.toLowerCase());
+    lines.push('');
+    lines.push(`Host ${alias}`);
+    if (alias !== row.name) {
+      // 别名与原名称不同（名称含空格等无法作别名的字符）时，用注释保留原名，便于找回。
+      lines.push(`  # 名称：${row.name.replace(/[\r\n]+/g, ' ')}`);
+    }
+    lines.push(`  HostName ${sshConfigValue(row.host)}`);
+    lines.push(`  Port ${row.port}`);
+    lines.push(`  User ${sshConfigValue(row.username)}`);
+    const proxyJump = sshConfigProxyJump(row);
+    if (proxyJump) lines.push(`  ProxyJump ${proxyJump}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
  * 解析主机 CSV 文本：
  * - 首行必须是表头，必需列缺失、出现凭据列或整行无法识别时返回 headerErrors；
  * - 数据行按行给出结构错误（引号未闭合、列数超表头、缺少必需字段值）；

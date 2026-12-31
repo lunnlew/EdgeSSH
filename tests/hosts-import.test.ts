@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import type { Env } from '../src/types.ts';
 import {
-  HOST_CSV_MAX_ROWS, hostCsvIdentityKey, parseHostCsv,
+  HOST_CSV_MAX_ROWS, HostExportSerializeError, hostCsvIdentityKey, parseHostCsv,
+  serializeHostCsv, serializeSshConfig,
 } from '../src/shared/host-csv.ts';
 
 const bundle = await build({
   stdin: {
     contents: `export { hostsRoute } from './src/accounts/hosts.ts';
-      export { encryptHost, decryptHost } from './src/accounts/crypto.ts';`,
+      export { encryptHost, decryptHost } from './src/accounts/crypto.ts';
+      export { loadMetadataIndex } from './src/accounts/metadata-index.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts',
   },
   plugins: [{
@@ -26,7 +31,7 @@ const bundle = await build({
   }],
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
-const { hostsRoute, encryptHost, decryptHost } =
+const { hostsRoute, encryptHost, decryptHost, loadMetadataIndex } =
   await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const encryptionKey = Buffer.alloc(32, 13).toString('base64');
@@ -65,9 +70,31 @@ async function fixture() {
     new Request('https://example.com/api/hosts', { method: 'GET' }),
     env, 'owner', '/api/hosts', undefined, backgroundContext(),
   )).json() as Promise<{ hosts: Array<Record<string, unknown>> }>;
-  const auditRows = () => sqlite.prepare('SELECT action, target_type, target_id, source FROM audit_log ORDER BY created_at').all() as Array<Record<string, unknown>>;
+  const auditRows = () => sqlite.prepare('SELECT action, target_type, target_id, source FROM audit_log ORDER BY created_at, rowid').all() as Array<Record<string, unknown>>;
   const hostRows = () => sqlite.prepare('SELECT id, encrypted_payload, updated_at FROM hosts ORDER BY updated_at').all() as Array<{ id: string; encrypted_payload: string }>;
-  return { sqlite, env, importCsv, listHosts, auditRows, hostRows };
+  const route = (method: string, path: string, body?: unknown, options: { cliToken?: any; accountId?: string } = {}) => {
+    const url = new URL(`https://example.com${path}`);
+    return hostsRoute(new Request(url, {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }), env, options.accountId ?? 'owner', url.pathname, options.cliToken, backgroundContext());
+  };
+  const insertHost = async (id: string, payload: Record<string, unknown>, updatedAt = 100) => {
+    const encrypted = await encryptHost(payload, encryptionKey, 'owner', id);
+    sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
+      .run(id, 'owner', encrypted, updatedAt);
+    return encrypted;
+  };
+  return { sqlite, env, importCsv, listHosts, auditRows, hostRows, route, insertHost };
+}
+
+function hostUuid(n: number): string {
+  return `11111111-1111-4111-8111-${String(n).padStart(12, '0')}`;
+}
+
+function tokenContext(name: string, actions: string[], hostIds: string[] | null) {
+  return { id: `tok-${name}`, name, actions, hostIds, expiresAt: Date.now() + 60_000, createdAt: Date.now() };
 }
 
 function basePayload(host: string, port = 22, username = 'root'): Record<string, unknown> {
@@ -267,4 +294,290 @@ test('导入：空 CSV 与非法请求体返回 400/415', async (context) => {
     new Request('https://example.com/api/hosts/import', { method: 'POST', body: 'nope' }),
     f.env, 'owner', '/api/hosts/import', undefined, backgroundContext(),
   ), (error: any) => error.status === 415);
+});
+
+test('导出 CSV：与 C9 导入互逆（逗号/引号转义），响应 no-store 且可直接再次导入', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const sourceCsv = [
+    'name,host,port,username,group,tags',
+    '"Tokyo, ""VPS""",203.0.113.10,2222,deploy,生产环境,"prod,web"',
+    'NAS,10.0.0.5,2200,admin,内部网络,nas',
+  ].join('\n');
+  const imported = await f.importCsv(sourceCsv);
+  assert.equal((await imported.json() as any).imported, 2);
+
+  const response = await f.route('GET', '/api/hosts/export?format=csv');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.match(response.headers.get('Content-Type') ?? '', /^text\/csv/);
+  assert.match(response.headers.get('Content-Disposition') ?? '', /attachment; filename="edgessh-hosts\.csv"/);
+  const exported = await response.text();
+
+  const parsed = parseHostCsv(exported);
+  assert.deepEqual(parsed.headerErrors, []);
+  assert.deepEqual(parsed.rowErrors, []);
+  assert.equal(parsed.rows.length, 2);
+  const parsedByName = new Map(parsed.rows.map((row) => [row.name, row]));
+  assert.equal(parsedByName.get('Tokyo, "VPS"')?.host, '203.0.113.10');
+  assert.equal(parsedByName.get('Tokyo, "VPS"')?.port, '2222');
+  assert.equal(parsedByName.get('Tokyo, "VPS"')?.username, 'deploy');
+  assert.equal(parsedByName.get('Tokyo, "VPS"')?.group, '生产环境');
+  assert.equal(parsedByName.get('Tokyo, "VPS"')?.tags, 'prod,web');
+  assert.equal(parsedByName.get('NAS')?.host, '10.0.0.5');
+  assert.equal(parsedByName.get('NAS')?.tags, 'nas');
+
+  // 回环：导入到全新账户后 名称/地址/端口/用户/分组/标签 完全一致。
+  const g = await fixture();
+  context.after(() => g.sqlite.close());
+  const reimport = await g.importCsv(exported);
+  assert.equal(reimport.status, 200);
+  assert.deepEqual(await reimport.json(), { imported: 2, total: 2, failed: [] });
+  const pick = (host: Record<string, unknown>) => ({
+    name: host.name, host: host.host, port: host.port, username: host.username,
+    group: host.group, tags: Array.isArray(host.tags) ? host.tags : [],
+  });
+  const byName = (a: { name?: unknown }, b: { name?: unknown }) => String(a.name).localeCompare(String(b.name));
+  const original = (await f.listHosts()).hosts.map(pick).sort(byName);
+  const roundtrip = (await g.listHosts()).hosts.map(pick).sort(byName);
+  assert.deepEqual(roundtrip, original);
+  assert.deepEqual(roundtrip, [
+    { name: 'NAS', host: '10.0.0.5', port: 2200, username: 'admin', group: '内部网络', tags: ['nas'] },
+    { name: 'Tokyo, "VPS"', host: '203.0.113.10', port: 2222, username: 'deploy', group: '生产环境', tags: ['prod', 'web'] },
+  ]);
+});
+
+test('导出序列化边界：不可回环字段显式报错、SSH Host 别名去重', () => {
+  const base = { name: 'ok', host: '203.0.113.1', port: 22, username: 'root' };
+  assert.throws(() => serializeHostCsv([{ ...base, name: 'a\nb' }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, name: ' padded ' }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, tags: ['a,b'] }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, tags: [' pad'] }]), HostExportSerializeError);
+  assert.throws(() => serializeSshConfig([{ ...base, port: 70000 }]), HostExportSerializeError);
+
+  const config = serializeSshConfig([
+    { name: 'a b', host: '203.0.113.1', port: 22, username: 'root' },
+    { name: 'a-b', host: '203.0.113.2', port: 22, username: 'root' },
+    { name: 'a-b', host: '203.0.113.3', port: 22, username: 'root' },
+  ]);
+  const aliases = [...config.matchAll(/^Host (.+)$/gm)].map((match) => match[1]!);
+  assert.equal(aliases.length, 3);
+  assert.equal(new Set(aliases.map((alias) => alias.toLowerCase())).size, 3);
+  assert.ok(aliases.every((alias) => /^[A-Za-z0-9._-]+$/.test(alias)));
+});
+
+test('导出 SSH config：ProxyJump 链完整、不含凭据与 IdentityFile，ssh -G 可解析', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const id = hostUuid(1);
+  const jump = {
+    host: '203.0.113.5', port: 2201, username: 'bastion', authMethod: 'password',
+    password: 'jump-secret-1', fingerprint: 'SHA256:jump1',
+    jump: {
+      host: '10.0.0.8', port: 2222, username: 'inner', authMethod: 'password',
+      password: 'jump-secret-2', fingerprint: '',
+    },
+  };
+  await f.insertHost(id, {
+    ...basePayload('203.0.113.10', 2222, 'deploy'),
+    name: 'Tokyo VPS', group: '生产环境', tags: ['prod', 'web'],
+    authMethod: 'publickey', privateKey: 'PRIVATE-KEY-MATERIAL', fingerprint: 'SHA256:target',
+    jump,
+  });
+
+  const response = await f.route('GET', '/api/hosts/export?format=ssh-config');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.match(response.headers.get('Content-Type') ?? '', /^text\/plain/);
+  assert.match(response.headers.get('Content-Disposition') ?? '', /attachment; filename="edgessh-hosts\.sshconfig"/);
+  const config = await response.text();
+
+  assert.match(config, /^Host Tokyo-VPS$/m);
+  assert.match(config, /^ {2}HostName 203\.0\.113\.10$/m);
+  assert.match(config, /^ {2}Port 2222$/m);
+  assert.match(config, /^ {2}User deploy$/m);
+  assert.match(config, /^ {2}ProxyJump bastion@203\.0\.113\.5:2201,inner@10\.0\.0\.8:2222$/m);
+  assert.doesNotMatch(config, /saved-password|jump-secret|PRIVATE-KEY-MATERIAL/);
+  assert.doesNotMatch(config, /^\s*(?:IdentityFile|CertificateFile|Password|Passphrase)\b/im);
+
+  const dir = mkdtempSync(join(tmpdir(), 'edgessh-sshconfig-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'config');
+  writeFileSync(file, config, 'utf8');
+  const result = spawnSync('ssh', ['-F', file, '-G', 'Tokyo-VPS'], { encoding: 'utf8' });
+  if (result.error && (result.error as NodeJS.ErrnoException).code === 'ENOENT') {
+    context.diagnostic('ssh 不可用，跳过 ssh -G 实际解析断言');
+  } else {
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^hostname 203\.0\.113\.10$/m);
+    assert.match(result.stdout, /^port 2222$/m);
+    assert.match(result.stdout, /^user deploy$/m);
+    // OpenSSH 会按自身规则规范化带端口的跳板机 token（例如给私网地址补方括号）。
+    assert.match(result.stdout, /^proxyjump bastion@203\.0\.113\.5:2201,inner@\[?10\.0\.0\.8\]?:2222$/m);
+  }
+});
+
+test('导出按令牌主机范围过滤并要求 read 权限、拒绝未知格式', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const a = hostUuid(21);
+  const b = hostUuid(22);
+  await f.insertHost(a, { ...basePayload('203.0.113.21'), name: 'Scoped A', group: '范围' });
+  await f.insertHost(b, { ...basePayload('203.0.113.22'), name: 'Scoped B', group: '范围' });
+
+  const scopedToken = tokenContext('reader', ['read'], [a]);
+  const scoped = await f.route('GET', '/api/hosts/export?format=csv', undefined, { cliToken: scopedToken });
+  assert.equal(scoped.status, 200);
+  const parsed = parseHostCsv(await scoped.text());
+  assert.deepEqual(parsed.rows.map((row) => row.name), ['Scoped A']);
+
+  const connectOnly = tokenContext('connector', ['connect'], null);
+  await assert.rejects(
+    f.route('GET', '/api/hosts/export?format=csv', undefined, { cliToken: connectOnly }),
+    (error: any) => error?.status === 403,
+  );
+  await assert.rejects(f.route('GET', '/api/hosts/export?format=pdf'), (error: any) => error?.status === 400);
+});
+
+test('批量打标签：20 台单次请求、逐台加密载荷与索引更新，审计含计数与来源', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const ids: string[] = [];
+  const before = new Map<string, string>();
+  for (let i = 0; i < 20; i++) {
+    const id = hostUuid(100 + i);
+    ids.push(id);
+    before.set(id, await f.insertHost(id, {
+      ...basePayload(`10.0.2.${i + 1}`, 22, 'deploy'),
+      group: '旧分组', tags: i === 0 ? ['prod'] : [`old-${i}`],
+    }));
+  }
+
+  const response = await f.route('PATCH', '/api/hosts/bulk', { ids, tags: ['prod', 'web'] });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { updated: 20, total: 20, failed: [] });
+
+  for (let i = 0; i < 20; i++) {
+    const id = ids[i]!;
+    const row = f.sqlite.prepare('SELECT encrypted_payload, updated_at FROM hosts WHERE id = ?').get(id) as { encrypted_payload: string; updated_at: number };
+    assert.notEqual(row.encrypted_payload, before.get(id));
+    assert.ok(row.updated_at > 100);
+    const payload = await decryptHost(row.encrypted_payload, encryptionKey, 'owner', id) as Record<string, unknown>;
+    assert.deepEqual(payload.tags, i === 0 ? ['prod', 'web'] : [`old-${i}`, 'prod', 'web']);
+    assert.equal(payload.group, '旧分组');
+    assert.equal(payload.password, 'saved-password');
+  }
+  const state = await loadMetadataIndex(f.env, 'owner');
+  assert.equal(Object.keys(state.index.hosts).length, 20);
+  for (const id of ids) {
+    const entry = state.index.hosts[id] as any;
+    assert.ok(entry?.metadata.tags?.includes('prod'));
+    assert.ok(entry?.metadata.tags?.includes('web'));
+  }
+  const list = await f.listHosts();
+  assert.ok(list.hosts.every((host) => Array.isArray(host.tags) && host.tags.includes('web')));
+
+  const audits = f.auditRows().filter((row) => row.action === 'host.bulk_update');
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0]!.target_type, 'host');
+  assert.equal(audits[0]!.target_id, '20');
+  assert.equal(audits[0]!.source, 'access');
+});
+
+test('批量改分组与越权 id：替换分组、越权 id 403 且不影响其余，令牌来源入审计', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const allowed = hostUuid(31);
+  const denied = hostUuid(32);
+  await f.insertHost(allowed, { ...basePayload('203.0.113.31'), name: 'Allowed', group: '旧', tags: ['keep'] });
+  const deniedBefore = await f.insertHost(denied, { ...basePayload('203.0.113.32'), name: 'Denied', group: '旧', tags: ['keep'] });
+
+  const scopedManage = tokenContext('ops-token', ['manage'], [allowed]);
+  const response = await f.route('PATCH', '/api/hosts/bulk', { ids: [allowed, denied], group: '新分组' }, { cliToken: scopedManage });
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.updated, 1);
+  assert.equal(body.total, 2);
+  assert.equal(body.failed.length, 1);
+  assert.equal(body.failed[0].id, denied);
+  assert.equal(body.failed[0].status, 403);
+
+  const allowedRow = f.sqlite.prepare('SELECT encrypted_payload FROM hosts WHERE id = ?').get(allowed) as { encrypted_payload: string };
+  const allowedPayload = await decryptHost(allowedRow.encrypted_payload, encryptionKey, 'owner', allowed) as any;
+  assert.equal(allowedPayload.group, '新分组');
+  assert.deepEqual(allowedPayload.tags, ['keep']);
+  const deniedRow = f.sqlite.prepare('SELECT encrypted_payload FROM hosts WHERE id = ?').get(denied) as { encrypted_payload: string };
+  assert.equal(deniedRow.encrypted_payload, deniedBefore);
+  const deniedPayload = await decryptHost(deniedRow.encrypted_payload, encryptionKey, 'owner', denied) as any;
+  assert.equal(deniedPayload.group, '旧');
+
+  const audits = f.auditRows().filter((row) => row.action === 'host.bulk_update');
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0]!.target_id, '1');
+  assert.equal(audits[0]!.source, 'cli:ops-token');
+
+  const readOnly = tokenContext('reader', ['read'], null);
+  await assert.rejects(
+    f.route('PATCH', '/api/hosts/bulk', { ids: [allowed], tags: ['x'] }, { cliToken: readOnly }),
+    (error: any) => error?.status === 403,
+  );
+  await assert.rejects(f.route('PATCH', '/api/hosts/bulk', { ids: [allowed] }), (error: any) => error?.status === 400);
+  const tooMany = Array.from({ length: 51 }, (_, i) => hostUuid(500 + i));
+  await assert.rejects(f.route('PATCH', '/api/hosts/bulk', { ids: tooMany, tags: ['x'] }), (error: any) => error?.status === 400);
+});
+
+test('批量打标签逐台校验：已有 20 个标签的主机单独失败且不影响其余主机', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const full = hostUuid(41);
+  const room = hostUuid(42);
+  await f.insertHost(full, { ...basePayload('203.0.113.41'), name: 'Full', tags: Array.from({ length: 20 }, (_, i) => `t${i}`) });
+  await f.insertHost(room, { ...basePayload('203.0.113.42'), name: 'Room', tags: ['t0'] });
+
+  const response = await f.route('PATCH', '/api/hosts/bulk', { ids: [full, room], tags: ['overflow'] });
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.updated, 1);
+  assert.equal(body.total, 2);
+  assert.equal(body.failed.length, 1);
+  assert.equal(body.failed[0].id, full);
+  assert.equal(body.failed[0].status, 400);
+  assert.match(body.failed[0].reason, /标签/);
+  const row = f.sqlite.prepare('SELECT encrypted_payload FROM hosts WHERE id = ?').get(room) as { encrypted_payload: string };
+  const payload = await decryptHost(row.encrypted_payload, encryptionKey, 'owner', room) as any;
+  assert.deepEqual(payload.tags, ['t0', 'overflow']);
+  assert.equal(f.auditRows().filter((item) => item.action === 'host.bulk_update')[0]!.target_id, '1');
+});
+
+test('批量删除：必须显式确认，逐台删除并逐台审计，索引条目同步清理', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const ids = [hostUuid(201), hostUuid(202), hostUuid(203)];
+  for (let i = 0; i < 3; i++) {
+    await f.insertHost(ids[i]!, { ...basePayload(`10.0.3.${i + 1}`), name: `del-${i}`, group: '待删' });
+  }
+
+  await assert.rejects(
+    f.route('DELETE', '/api/hosts/bulk', { ids: [ids[0], ids[1]] }),
+    (error: any) => error?.status === 400 && /confirm/.test(error.message),
+  );
+  assert.equal(f.hostRows().length, 3);
+
+  const missing = hostUuid(299);
+  const response = await f.route('DELETE', '/api/hosts/bulk', { ids: [ids[0], ids[1], missing], confirm: true });
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.deleted, 2);
+  assert.equal(body.total, 3);
+  assert.deepEqual(body.failed.map((item: any) => ({ id: item.id, status: item.status })), [{ id: missing, status: 404 }]);
+
+  assert.deepEqual(f.hostRows().map((row) => row.id), [ids[2]]);
+  const list = await f.listHosts();
+  assert.deepEqual(list.hosts.map((host) => host.id), [ids[2]]);
+  const state = await loadMetadataIndex(f.env, 'owner');
+  assert.deepEqual(Object.keys(state.index.hosts), [ids[2]]);
+
+  const audits = f.auditRows().filter((row) => row.action === 'host.delete');
+  assert.deepEqual(audits.map((row) => row.target_id).sort(), [ids[0], ids[1]].sort());
+  assert.ok(audits.every((row) => row.target_type === 'host' && row.source === 'access'));
 });
