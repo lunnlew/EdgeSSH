@@ -77,6 +77,9 @@ body[data-route='files'] #host-key-dialog .primary-button { color: var(--home-su
 .files-page .file-symlink-target { color: var(--home-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files-page .file-manager-state { font-size: 14px; line-height: 1.8; }
 .files-page .file-statusbar { min-height: 42px; padding: 8px 16px; font-size: 11px; flex-wrap: wrap; }
+.files-page .file-export-queue-row { grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto; }
+.files-page .file-export-actions { display: flex; gap: 4px; }
+.files-page .file-export-actions .file-download-queue-cancel { min-width: 38px; }
 .files-page .file-progress { max-width: 100%; }
 .files-page .file-manager:fullscreen .file-toolbar { gap: 8px; padding: 8px 12px; }
 .files-page .file-manager:fullscreen .file-path-field { flex-basis: 260px; }

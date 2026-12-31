@@ -16,6 +16,7 @@ import {
 import { SSHChannel } from '../ssh/channel';
 import { SftpController } from './sftp-controller';
 import type { DownloadStreamResult } from './sftp-download';
+import type { FolderExportOptions, FolderExportStream } from './sftp-download-read';
 import { ProcessController } from './process-controller';
 import { base64Bytes } from '../ssh/utils';
 import { SystemProbeController } from './system-probe-controller';
@@ -672,6 +673,11 @@ export class SSHSession {
     expectedMtime?: number | null,
   ): Promise<DownloadStreamResult> {
     return this.sftp.openDownloadStream(requestId, kind, path, startOffset, expectedSize, expectedMtime);
+  }
+
+  /** 后台大目录导出：使用已初始化的 SFTP 通道扫描目录并产出 ZIP 数据流。 */
+  openFolderExport(path: string, options: FolderExportOptions): Promise<FolderExportStream> {
+    return this.sftp.openFolderExport(path, options);
   }
 
   private async resize(cols: unknown, rows: unknown): Promise<void> {

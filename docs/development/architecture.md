@@ -14,7 +14,7 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ├─ features/hosts/：主机集合、直达读取、列表、编辑视图模板、状态探测、提醒、命令面板、SSH 配置、连接测试与 backup/ 加密备份及对话框模板
   ├─ features/workspace/：会话状态机、连接表单、终端装配、页签、连接链接、工作台模板、运行时装配、元素索引、UI 状态与 WebSocket 重连
   ├─ features/terminal/：终端剪贴板、搜索、高亮规则与内容、工具条、字号偏好、连接重置
-  ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页与模板、目录树、共享列表、文件操作、传输控制器、在线编辑器、编辑器会话与按需装配器 workspace.ts
+  ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页与模板、目录树、共享列表、文件操作、传输控制器、大目录后台导出控制器与懒加载 API（folder-export-controller.ts / folder-export-api.ts）、在线编辑器、编辑器会话与按需装配器 workspace.ts
   ├─ features/forward/：端口转发页面与模板（page.ts / view.ts）、云端规则面板（rules-controller.ts：加载、卡片渲染、新建/编辑/删除与选择持久化）、预览连接与短期会话恢复
   ├─ features/snippets/：代码片段页面、视图模板、编辑器、列表、终端浮窗与存储
   ├─ features/keychain/：密钥链管理页、视图模板与密钥下拉选择工具
@@ -32,6 +32,7 @@ Worker（src/worker.ts）
   ├─ accounts/batch.ts：批量执行授权、runbook 解析/规划、危险命令确认与聚合审计
   ├─ accounts/runbook.ts + dangerous-command.ts：YAML/JSON runbook、参数替换、条件跳过与危险命令检测
   ├─ accounts/recording.ts：录制加密分片（R2/D1）、脱敏、配额/保留清理与回放路由
+  ├─ exports/folder-export.ts：大目录异步导出任务表、配额/并发限流、过期有界清理与 /api/folder-exports 路由
   ├─ accounts/audit-chain.ts + backend/audit-chain-do.ts：审计 HMAC 哈希链与单写者 AuditChainDO
   ├─ observability/cron.ts：Cron Trigger scheduled handler、受密钥保护的 /__cron、周期任务与 Webhook 通知
   ▼ RPC
@@ -40,6 +41,7 @@ Durable Object（src/backend/durable-object.ts）
   ├─ attachment-routes.ts：附着入口、下载响应与附着 URL/角色校验
   ├─ mcp-driver.ts：虚拟 WebSocket 驱动 /mcp-exec 与 /mcp-sftp 一次性会话
   ├─ POST /batch-exec：单 DO 内批量无头 exec 编排（src/backend/batch-exec.ts + headless-exec.ts）
+  ├─ POST /folder-export：大目录后台导出执行器（src/backend/folder-export-runner.ts，state.waitUntil 内运行）
   ▼
 SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
@@ -139,6 +141,10 @@ Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable
 ### `src/accounts/recording.ts`：会话录制与回放
 
 `SessionRecorder` 是挂在 `SSHSession` 上的旁路输出录制器，仅在 `connect` 消息显式 `record: true` 且 `RECORDING_ENABLED` 未关闭时创建（`ConnectionPipeline` 根据 DO 存储的 `account-id` 与 `hostId` 构造 `RecordingContext`）。它只接收终端输出与 `exec` stdout/stderr，不接触输入、凭据、MFA、命令或环境变量；文本先经 `redactRecordingText` 尽力脱敏，再按 UTF-8 ≤4 KiB 事件切分，按约 8 KiB 批量在队列中串行 flush（单次大输出也会在 flush 内分批），逐片以 `encryptBytes`（AES-256-GCM `v2` 格式，AAD context `recording:<id>:<index>`）加密后写入 R2 `RECORDINGS` 或回退 D1 `recording_chunks`。元数据只在 `finalize()` 时单条写入 `recordings`；会话关闭时通过 `state.waitUntil` 异步收尾，录制失败不影响 SSH 会话。单会话/账户配额与保留期由 `recordingLimits()` 解析环境变量并在首次 flush 时读取一次账户已用总量；`purgeExpiredRecordings()` 在列表/读取时惰性删除过期 R2 对象、D1 分片与元数据行。`recordingRoute()` 实现 `GET /api/recordings`、`GET /api/recording/<id>` 与 `GET /api/recording/<id>/export`：要求会话或 CLI `read` 操作，按账户隔离，并对受限主机范围的 CLI 令牌按录制 `hostId` 过滤；`getRecording()` 逐片解密并校验事件结构，跨账户/过期返回 404。导出端点复用同样的存在性/主机范围校验，额外在 MFA 启用时调用 `requireStepUp()` 并写 `recording.export` 审计，随后由 `createRecordingAsciicastStream()` 逐分片解密并经约 16 KiB 批次流式输出 asciicast v2（序列化纯函数位于 `src/accounts/recording-asciicast.ts`：header `version:2`/80×24/时间戳/通用标题，事件 `[time,"o",data]`、毫秒→秒换算、JSON 单行转义、安全文件名），响应 `Cache-Control: no-store` 与 `Content-Disposition: attachment`，空事件仅输出 header，不新增 Cron/DO 且内存只保留单个分片与批次。前端 `features/recordings/page.ts` 的 `RecordingsPage` 懒加载列表并复用 xterm 按事件时间戳回放（播放/暂停/重播、1×/2×/4×），`show()` 加载、`hide()` 暂停；`features/recordings/export.ts` 调用导出接口（403 `step_up_required` 时自动二次验证并重试，随后清除单次令牌）并触发 `.cast` 下载。CLI `record export` 复用 `Client.download()` 与 `EDGESSH_STEP_UP_CODE` step-up。迁移 `0020` 创建 `recordings` 与 `recording_chunks` 表。
+
+### `src/exports/folder-export.ts` 与 `src/backend/folder-export-runner.ts`：大目录后台导出（B2）
+
+同步目录 ZIP（`/api/sftp-download` 的 `kind=folder`）保持 64 MiB 上限；更大的目录由 `folderExportRoute()` 提供 `POST /api/folder-exports`（创建，202）、`GET /api/folder-exports[?hostId=]`（列表）、`GET /api/folder-exports/<id>`（状态/进度）、`GET /api/folder-exports/<id>/download`（Range/ETag 下载）、`POST /api/folder-exports/<id>/cancel` 与 `POST /api/folder-exports/<id>/retry`。任务元数据在 D1 `folder_exports`（迁移 `0027`），状态 `pending → running → ready / failed / cancelled / expired`；ZIP 对象写入现有 `BACKUPS` R2 桶的 `exports/<accountId>/<taskId>.zip`，与 `backups/` 前缀及 `RECORDINGS` 桶隔离。`folderExportLimits()` 解析 `FOLDER_EXPORT_MAX_BYTES`/`FOLDER_EXPORT_MAX_FILES`/`FOLDER_EXPORT_QUOTA_BYTES`/`FOLDER_EXPORT_CONCURRENCY`/`FOLDER_EXPORT_RETENTION_HOURS` 并收敛到硬上限；`assertExportCapacity()` 对进行中任务按 `max_bytes` 预留、就绪任务按 `size_bytes` 计入账户配额，超限返回 429。`purgeExpiredFolderExports()` 不依赖新 Cron，在每个路由入口按账户有界清理（每次 ≤200 条）：先删除 R2 对象，再按状态转为 `expired`/`failed` 或删除终态行。创建/重试/下载在启用 MFA 时调用 `requireStepUp()`，CLI 令牌按 `read`/`sftp` 与 `hostIds` 过滤，写 `folder_export.create`/`download`/`cancel`/`retry` 审计。Worker 通过 `SSH_SESSIONS.newUniqueId()` 新建一次性 DO 并 `POST /folder-export` 派发（携带 `x-account-id`/`x-host-id` 与连接配置）；`SSHSessionDO.handleFolderExport()` 校验任务归属与 `pending` 状态后，用 `state.waitUntil()` 运行 `runFolderExportTask()`，立即返回 202。执行器复用 `ConnectionPipeline.establishHeadless()` 建立无头 SSH 会话，经 `attachSftpChannel()`（`VirtualWebSocket`）附着 SFTP，调用 `ssh.openFolderExport()` 按任务上限扫描并产出 store 模式 ZIP 分块；`ReadableStream` 每次 `pull` 拉取一块、按节流间隔把 `processed_bytes`/`processed_files` 写回 D1 并查询任务是否被取消，运行时支持 `FixedLengthStream` 时用固定长度包装后交给 `BACKUPS.put()`；成功后校验写入字节数与声明大小一致并写 `ready`/`etag`/`expires_at`，任何失败或取消都会删除半成品对象并写 `failed`/`cancelled`。前端 `folder-export-controller.ts` 懒加载 `folder-export-api.ts` 管理任务列表、1.5 秒轮询、取消/重试与 step-up 感知下载（优先 File System Access API 流式写盘，否则 Blob 下载）。
 
 ### `src/accounts/audit-chain.ts` 与 `src/backend/audit-chain-do.ts`：审计哈希链
 

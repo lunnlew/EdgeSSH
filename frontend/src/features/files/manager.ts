@@ -11,6 +11,7 @@ import type { FileManagerElements } from './elements';
 import { FileRequestTracker } from './request-tracker';
 import { FileMessageRouter } from './message-router';
 import { FileConnectionController, type FileConnectionData } from './connection-controller';
+import { FolderExportController } from './folder-export-controller';
 import {
   entryPath, normalizePath,
   type LocalizedText, type SFTPEntry, type JsonRecord,
@@ -42,9 +43,11 @@ export class FileManager {
   private readonly transfer: FileTransferController;
   private readonly actions: FileActionController;
   private readonly directory: FileDirectoryController;
+  private readonly folderExport: FolderExportController;
 
   private readonly requests = new FileRequestTracker();
   private ready = false;
+  private hostId: string | null = null;
 
   constructor(options: FileManagerOptions) {
     this.elements = options.elements;
@@ -220,6 +223,16 @@ export class FileManager {
       actions: this.actions,
       onReady: (message) => this.handleReady(message),
     });
+    this.folderExport = new FolderExportController({
+      elements: { queue: this.elements.exportQueue },
+      getLanguage: () => this.getLanguage(),
+      localize: (copy) => this.feedback.localize(copy),
+      setStatus: (copy) => this.feedback.setStatus(copy),
+      showError: (message) => this.feedback.showError(message),
+      cwd: () => this.directory.cwd,
+      selectedEntry: () => this.browser.selectedEntry(),
+      selectedEntries: () => this.browser.selectedEntries(),
+    });
     this.controls = new FileControlsController({
       elements: this.elements,
       isReady: () => this.ready,
@@ -246,6 +259,8 @@ export class FileManager {
       upload: (file) => { void this.transfer.upload(file); },
       uploadFolder: (files) => { void this.transfer.uploadFolder(files); },
       downloadSelected: () => this.transfer.downloadSelected(),
+      exportSelected: () => { void this.folderExport.exportSelected(); },
+      canExportSelected: () => this.folderExport.canExportSelected(),
       editSelected: () => this.editorSession.editSelected(),
       cancelTransfer: () => {
         if (this.browser.searchActive) this.browser.cancelRemoteSearch();
@@ -317,6 +332,7 @@ export class FileManager {
 
   destroy(): void {
     this.reset();
+    this.folderExport.destroy();
     this.directory.clearListeners();
     this.bindings.abort();
   }
@@ -329,6 +345,7 @@ export class FileManager {
   setLanguage(): void {
     this.feedback.updateLanguage();
     this.transfer.setLanguage();
+    this.folderExport.setLanguage();
     this.browser.refreshLanguage();
     this.editorSession.setLanguage();
     this.controls.update();
@@ -347,9 +364,11 @@ export class FileManager {
     this.browser.sortBy(key);
   }
 
-  /** 由连接层告知当前主机 id；只有带 id 的连接才会记住路径。 */
+  /** 由连接层告知当前主机 id；只有带 id 的连接才会记住路径并允许后台导出。 */
   setHostId(hostId: string | null): void {
+    this.hostId = hostId;
     this.directory.pathMemory.setHostId(hostId);
+    this.folderExport.setHostId(hostId);
   }
 
   selectEntry(index: number, modifiers?: { toggle?: boolean; range?: boolean }): void {
@@ -381,6 +400,7 @@ export class FileManager {
     this.ready = true;
     this.directory.initializeConnection(cwd);
     this.controls.update();
+    this.folderExport.refresh();
     this.transfer.resume();
     void this.directory.restoreRememberedDirectory(cwd);
   }

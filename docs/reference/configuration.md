@@ -31,6 +31,11 @@
 | `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |
 | `ENCRYPTION_KEY` | Secret，仅高级恢复/首次自备 | 32 字节 Base64；已有 Worker 密钥不会被覆盖 |
 | `ENCRYPTION_KEYS` | Secret，仅轮换/多密钥 | `kid:base64key` 逗号分隔或 JSON 数组，第一项为写密钥、其余仅解密；配置后协同 `npm run rotate:encryption` 轮换；详见「加密密钥版本与轮换」 |
+| `FOLDER_EXPORT_MAX_BYTES` | Variable | 可选，大目录后台导出单任务 ZIP 合计上限，默认 `1073741824`（1 GiB），硬上限 `4293918720`（4 GiB - 1 MiB）；非法值回退默认并收敛到硬上限 |
+| `FOLDER_EXPORT_MAX_FILES` | Variable | 可选，单任务文件与目录条目上限，默认 `10000`，硬上限 `50000` |
+| `FOLDER_EXPORT_QUOTA_BYTES` | Variable | 可选，每账户后台导出配额，默认 `2147483648`（2 GiB），硬上限 `10737418240`（10 GiB）；`0` 表示禁用，进行中任务按 `max_bytes` 预留、就绪任务按实际大小计入 |
+| `FOLDER_EXPORT_CONCURRENCY` | Variable | 可选，每账户同时进行中的后台导出任务数，默认 `1`，硬上限 `4` |
+| `FOLDER_EXPORT_RETENTION_HOURS` | Variable | 可选，就绪 ZIP 保留小时数，默认 `24`，范围 1–168；过期对象由路由入口有界清理 |
 
 ## 自动生成的 Worker 配置
 

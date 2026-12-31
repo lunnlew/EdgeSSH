@@ -296,6 +296,226 @@ test('openFolderDownloadStream 拒绝非目录、符号链接根和超限目录'
   assert.equal((handler as any).downloads.current, null);
 });
 
+function crc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** 按 ZIP 规范解析并校验 store 模式归档：局部头、数据描述符、CRC32、中央目录与 EOCD。 */
+function readZip(buf: Buffer) {
+  const eocd = buf.length - 22;
+  assert.equal(buf.readUInt32LE(eocd), 0x06054b50);
+  const count = buf.readUInt16LE(eocd + 8);
+  assert.equal(buf.readUInt16LE(eocd + 10), count);
+  const centralSize = buf.readUInt32LE(eocd + 12);
+  const centralOffset = buf.readUInt32LE(eocd + 16);
+  assert.equal(centralOffset + centralSize, eocd);
+  const entries = new Map<string, { content: Buffer; directory: boolean; flags: number }>();
+  let offset = centralOffset;
+  for (let index = 0; index < count; index++) {
+    assert.equal(buf.readUInt32LE(offset), 0x02014b50);
+    const flags = buf.readUInt16LE(offset + 8);
+    const method = buf.readUInt16LE(offset + 10);
+    const crc = buf.readUInt32LE(offset + 16);
+    const compressed = buf.readUInt32LE(offset + 20);
+    const size = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8');
+    assert.equal(method, 0);
+    assert.equal(compressed, size);
+    assert.equal(buf.readUInt32LE(localOffset), 0x04034b50);
+    const localFlags = buf.readUInt16LE(localOffset + 6);
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    assert.equal(buf.subarray(localOffset + 30, localOffset + 30 + localNameLen).toString('utf8'), name);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const directory = name.endsWith('/');
+    let content = Buffer.alloc(0);
+    if (directory) {
+      assert.equal(size, 0);
+      assert.equal(crc, 0);
+      assert.equal(flags & 0x0800, 0x0800);
+    } else {
+      assert.equal(localFlags & 0x08, 0x08);
+      assert.equal(flags & 0x0808, 0x0808);
+      content = buf.subarray(dataStart, dataStart + size);
+      assert.equal(content.length, size);
+      assert.equal(crc32(content), crc);
+      assert.equal(buf.readUInt32LE(dataStart + size), 0x08074b50);
+      assert.equal(buf.readUInt32LE(dataStart + size + 4), crc);
+      assert.equal(buf.readUInt32LE(dataStart + size + 8), size);
+      assert.equal(buf.readUInt32LE(dataStart + size + 12), size);
+    }
+    entries.set(name, { content, directory, flags });
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  assert.equal(offset, centralOffset + centralSize);
+  return entries;
+}
+
+test('openFolderExport 流式生成可解压的 store 模式 ZIP 并回报进度', async () => {
+  const { client, messages, binary, handler } = setup();
+  addFile(client, '/root/dir/b.txt', 'bbb', 1_790_100_000);
+  addFile(client, '/root/dir/sub/a.bin', Buffer.from([0, 1, 2, 3]), 1_790_100_000);
+  addFile(client, '/root/dir/中文.txt', Buffer.from('你好', 'utf8'), 1_790_100_000);
+  addDir(client, '/root/dir/sub', [
+    { filename: '.', attrs: { size: 0, mtime: 1, permissions: 0o040755 } },
+    { filename: '..', attrs: { size: 0, mtime: 1, permissions: 0o040755 } },
+    { filename: 'a.bin', attrs: client.attrs.get('/root/dir/sub/a.bin')! },
+    { filename: 'link', attrs: { size: 3, mtime: 1, permissions: 0o120777 } },
+  ]);
+  addDir(client, '/root/dir/empty', []);
+  addDir(client, '/root/dir', [
+    { filename: 'sub', attrs: client.attrs.get('/root/dir/sub')! },
+    { filename: 'b.txt', attrs: client.attrs.get('/root/dir/b.txt')! },
+    { filename: 'empty', attrs: client.attrs.get('/root/dir/empty')! },
+    { filename: '中文.txt', attrs: client.attrs.get('/root/dir/中文.txt')! },
+    { filename: 'link', attrs: { size: 3, mtime: 1, permissions: 0o120777 } },
+  ]);
+
+  const progress: Array<{ bytes: number; files: number }> = [];
+  const stream = await handler.openFolderExport('/root/dir/', {
+    maxBytes: 1024 * 1024,
+    maxFiles: 100,
+    onProgress: (bytes, files) => progress.push({ bytes, files }),
+  });
+  assert.equal(stream.filename, 'dir.zip');
+  assert.equal(stream.rootName, 'dir');
+  assert.equal(stream.fileCount, 3);
+  assert.equal(stream.totalBytes, 3 + 4 + 6);
+  const data = await (async () => {
+    const parts: Uint8Array[] = [];
+    for await (const chunk of stream.chunks) parts.push(chunk);
+    return Buffer.concat(parts.map((chunk) => Buffer.from(chunk)));
+  })();
+  assert.equal(data.length, stream.size);
+  const entries = readZip(data);
+  assert.deepEqual([...entries.keys()], [
+    'dir/', 'dir/empty/', 'dir/sub/', 'dir/b.txt', 'dir/sub/a.bin', 'dir/中文.txt',
+  ]);
+  assert.equal(entries.get('dir/')!.directory, true);
+  assert.equal(entries.get('dir/empty/')!.directory, true);
+  assert.equal(entries.get('dir/sub/')!.directory, true);
+  assert.equal(entries.get('dir/b.txt')!.content.toString('utf8'), 'bbb');
+  assert.deepEqual([...entries.get('dir/sub/a.bin')!.content], [0, 1, 2, 3]);
+  assert.equal(entries.get('dir/中文.txt')!.content.toString('utf8'), '你好');
+  assert.equal(entries.get('dir/中文.txt')!.flags & 0x0800, 0x0800);
+  assert.equal(messages.length, 0);
+  assert.equal(binary.length, 0);
+  assert.equal(client.closed.length, 3);
+  assert.equal(client.dirClosed.length, 3);
+  assert.ok(progress.length > 0);
+  assert.equal(progress.at(-1)!.bytes, stream.size);
+  assert.equal(progress.at(-1)!.files, 3);
+});
+
+test('openFolderExport 支持超过 64 MiB 的目录流式导出且总长度精确', async () => {
+  const { client, handler } = setup();
+  const size = 64 * 1024 * 1024 + 123;
+  addFile(client, '/root/big/huge.bin', Buffer.alloc(0));
+  client.attrs.set('/root/big/huge.bin', { size, mtime: 1_790_100_000, permissions: 0o100644 });
+  client.readFile = async (handle: Uint8Array, offset: number, length: number) => {
+    const path = new TextDecoder().decode(handle);
+    if (path !== '/root/big/huge.bin') return null;
+    if (offset >= size) return null;
+    const remaining = Math.min(length, size - offset);
+    const chunk = new Uint8Array(remaining);
+    chunk.fill(0x5a, 0, Math.min(remaining, 4));
+    return chunk;
+  };
+  addDir(client, '/root/big', [
+    { filename: 'huge.bin', attrs: client.attrs.get('/root/big/huge.bin')! },
+  ]);
+  const progress: number[] = [];
+  const stream = await handler.openFolderExport('/root/big', {
+    maxBytes: 128 * 1024 * 1024,
+    maxFiles: 10,
+    onProgress: (bytes) => progress.push(bytes),
+  });
+  assert.equal(stream.rootName, 'big');
+  assert.equal(stream.fileCount, 1);
+  assert.equal(stream.totalBytes, size);
+  assert.ok(stream.size > 64 * 1024 * 1024);
+  let total = 0;
+  let chunks = 0;
+  let tail = Buffer.alloc(0);
+  for await (const chunk of stream.chunks) {
+    total += chunk.length;
+    chunks++;
+    tail = Buffer.concat([tail, Buffer.from(chunk)]);
+    if (tail.length > 256) tail = tail.subarray(tail.length - 256);
+  }
+  assert.equal(total, stream.size);
+  assert.ok(chunks > 1000);
+  assert.equal(progress.at(-1), stream.size);
+  assert.equal(tail.readUInt32LE(tail.length - 22), 0x06054b50);
+  assert.ok(tail.includes(Buffer.from('big/huge.bin')));
+});
+
+test('openFolderExport 按任务上限拒绝超限目录、非目录与取消信号', async () => {
+  const { client, handler } = setup();
+  addFile(client, '/root/dir/a.bin', Buffer.alloc(2048, 1));
+  addFile(client, '/root/dir/b.bin', Buffer.alloc(2048, 2));
+  addDir(client, '/root/dir/deep', []);
+  const seedDirs = () => {
+    addDir(client, '/root/dir/deep', []);
+    addDir(client, '/root/dir', [
+      { filename: 'a.bin', attrs: client.attrs.get('/root/dir/a.bin')! },
+      { filename: 'b.bin', attrs: client.attrs.get('/root/dir/b.bin')! },
+      { filename: 'deep', attrs: client.attrs.get('/root/dir/deep')! },
+    ]);
+  };
+  seedDirs();
+  addFile(client, '/root/single.txt', 'x');
+
+  await assert.rejects(
+    handler.openFolderExport('/root/dir', { maxBytes: 1024, maxFiles: 10 }),
+    /larger than 1 KiB; it cannot be exported as a ZIP/,
+  );
+  seedDirs();
+  await assert.rejects(
+    handler.openFolderExport('/root/dir', { maxBytes: 3072, maxFiles: 10 }),
+    /exceeds the 3 KiB export limit/,
+  );
+  seedDirs();
+  await assert.rejects(
+    handler.openFolderExport('/root/dir', { maxBytes: 1024 * 1024, maxFiles: 2 }),
+    /more than 2 entries/,
+  );
+  seedDirs();
+  await assert.rejects(
+    handler.openFolderExport('/root/dir', { maxBytes: 1024 * 1024, maxFiles: 10, maxDepth: 0 }),
+    /deeper than 0 levels/,
+  );
+  await assert.rejects(
+    handler.openFolderExport('/root/single.txt', { maxBytes: 1024 * 1024, maxFiles: 10 }),
+    /requires a directory/,
+  );
+
+  seedDirs();
+  let active = true;
+  const stream = await handler.openFolderExport('/root/dir', {
+    maxBytes: 1024 * 1024,
+    maxFiles: 10,
+    assertActive: () => { if (!active) throw new Error('export cancelled'); },
+  });
+  await stream.chunks.next();
+  active = false;
+  await assert.rejects(async () => {
+    for await (const _chunk of stream.chunks) { /* drain */ }
+  }, /export cancelled/);
+
+  (handler as any).ready = false;
+  await assert.rejects(handler.openFolderExport('/root/dir', { maxBytes: 1024, maxFiles: 10 }));
+});
+
 test('openFolderDownloadStream 取消后停止遍历并通知取消', async () => {
   const { client, messages, handler } = setup();
   addFile(client, '/root/dir/a.txt', 'aaaa');

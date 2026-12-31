@@ -10,8 +10,10 @@ import {
 import { TextFileError } from './text-file';
 import { SFTPConflictError, SearchCancelledError } from './sftp-errors';
 import { SftpDownloadManager, type DownloadStreamResult } from './sftp-download';
+import { readRemoteFile, scanFolderZip, type FolderExportOptions, type FolderExportStream } from './sftp-download-read';
 import { SftpUploadManager, type UploadResumeOptions } from './sftp-upload';
 import { SftpDirectoryOperations, parseSymlinkTargetFromLongname } from './sftp-directory-ops';
+import { zipArchiveChunks, zipArchiveSize, type ZipStreamEntry } from './zip-stream';
 import {
   MAX_DIRECTORY_ENTRIES,
   MAX_DIRECTORY_RESPONSE_BYTES,
@@ -194,6 +196,72 @@ export class SFTPHandler {
 
   openFolderDownloadStream(requestId: string, path: string): Promise<DownloadStreamResult> {
     return this.downloads.openFolderDownloadStream(requestId, path);
+  }
+
+  /**
+   * 后台大目录导出：按调用方给定的上限扫描目录并产出 store 模式 ZIP 块。
+   * 不占用同步下载队列，也不向 WebSocket 发送下载事件；进度与取消由调用方通过回调/assertActive 驱动。
+   */
+  async openFolderExport(path: string, options: FolderExportOptions): Promise<FolderExportStream> {
+    this.assertReady();
+    this.validatePath(path);
+    const client = this.client;
+    const assertActive = (): void => { options.assertActive?.(); };
+    const folder = await scanFolderZip(
+      client,
+      path,
+      (childPath) => this.validatePath(childPath),
+      (attrs) => this.safeSize(attrs),
+      assertActive,
+      { maxFileBytes: options.maxBytes, maxTotalBytes: options.maxBytes, maxEntries: options.maxFiles, maxDepth: options.maxDepth },
+    );
+    let filesDone = 0;
+    let lastWritten = 0;
+    const entries: ZipStreamEntry[] = [
+      { name: `${folder.rootName}/`, size: 0, directory: true },
+      ...folder.directories.map((relative): ZipStreamEntry => ({
+        name: `${folder.rootName}/${relative}/`, size: 0, directory: true,
+      })),
+      ...folder.files.map((file): ZipStreamEntry => ({
+        name: `${folder.rootName}/${file.relative}`,
+        mtime: file.mtime,
+        size: file.size,
+        open: () => {
+          const source = readRemoteFile(
+            client,
+            file.remotePath,
+            file.size,
+            (remotePath) => this.validatePath(remotePath),
+            assertActive,
+          );
+          return (async function* () {
+            try {
+              yield* source;
+            } finally {
+              filesDone++;
+              options.onProgress?.(lastWritten, filesDone);
+            }
+          })();
+        },
+      })),
+    ];
+    const size = zipArchiveSize(entries);
+    const totalBytes = folder.files.reduce((sum, file) => sum + file.size, 0);
+    const chunks = zipArchiveChunks(entries, {
+      assertActive,
+      onProgress: (written) => {
+        lastWritten = written;
+        options.onProgress?.(written, filesDone);
+      },
+    });
+    return {
+      filename: `${folder.rootName}.zip`,
+      rootName: folder.rootName,
+      size,
+      fileCount: folder.files.length,
+      totalBytes,
+      chunks,
+    };
   }
 
   cancelDownload(requestId: string): void {

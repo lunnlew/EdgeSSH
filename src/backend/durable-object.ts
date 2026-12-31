@@ -13,6 +13,8 @@ import { ConnectionPipeline, closePendingSocket, type PendingConnection } from '
 import { driveExec, driveSftp, VirtualWebSocket, type SftpOperation } from './mcp-driver';
 import { runBatchExec, validateBatchExecRequest, type BatchRunner } from './batch-exec';
 import { HeadlessBatchRunner } from './headless-exec';
+import { runFolderExportTask } from './folder-export-runner';
+import { folderExportLimits, FOLDER_EXPORT_ID_PATTERN } from '../exports/folder-export';
 import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 import { logObservabilityEvent } from '../observability/log';
@@ -172,6 +174,11 @@ export class SSHSessionDO implements DurableObject {
     // 这里复用现有 ConnectionPipeline/SSHSession/SFTP 控制器，用虚拟 WebSocket 收集结果。
     if (url.pathname === '/mcp-exec' || url.pathname === '/mcp-sftp') {
       return await this.handleMcpSession(request, url.pathname === '/mcp-exec' ? 'exec' : 'sftp');
+    }
+    // 大目录后台导出（B2）：Worker 已创建 D1 任务并完成鉴权/配额校验，
+    // 这里在 waitUntil 中无头建立 SFTP、流式打包 ZIP 到 BACKUPS R2 并回写任务状态。
+    if (url.pathname === '/folder-export') {
+      return await this.handleFolderExport(request);
     }
     // 主通道和辅助通道均绑定签发票据的账户，持有别人的 URL 也不能附着会话。
     if (await this.state.storage.get('account-id') !== accountId) {
@@ -604,6 +611,74 @@ export class SSHSessionDO implements DurableObject {
         try { await this.state.storage.delete('account-id'); } catch { /* 闲置对象稍后回收 */ }
       }
     }
+  }
+
+  /**
+   * 大目录后台导出任务：校验任务归属与 pending 状态后，把实际打包放到 state.waitUntil 中执行，
+   * 立即返回 202，避免 Worker 请求长时间挂起；进度与终态由执行器写回 D1。
+   */
+  private async handleFolderExport(request: Request): Promise<Response> {
+    if (request.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405 });
+    const accountId = request.headers.get('x-account-id');
+    if (!accountId) return Response.json({ error: 'Authentication required' }, { status: 401 });
+    const storedAccount = await this.state.storage.get<string>('account-id');
+    if (storedAccount !== undefined && storedAccount !== accountId) {
+      return Response.json({ error: 'Session owner mismatch' }, { status: 403 });
+    }
+    let body: Record<string, unknown>;
+    try {
+      const parsed = await request.json<unknown>();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid body');
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const taskId = typeof body.taskId === 'string' ? body.taskId : '';
+    if (!FOLDER_EXPORT_ID_PATTERN.test(taskId)) {
+      return Response.json({ error: 'Invalid export task' }, { status: 400 });
+    }
+    let config;
+    try {
+      config = parseConnectMessage(body.config);
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : 'Invalid connection configuration' }, { status: 400 });
+    }
+    if (config.mode !== 'sftp') return Response.json({ error: 'Connection mode mismatch' }, { status: 400 });
+    const row = await this.env.DB.prepare(
+      `SELECT id, account_id, host_id, path, object_key, status, max_bytes, max_files
+       FROM folder_exports WHERE id = ? AND account_id = ?`,
+    ).bind(taskId, accountId).first<{
+      id: string; account_id: string; host_id: string; path: string; object_key: string; status: string;
+      max_bytes: number; max_files: number;
+    }>();
+    if (!row) return Response.json({ error: 'Export task not found' }, { status: 404 });
+    if (row.status !== 'pending') return Response.json({ error: 'Export task is not pending' }, { status: 409 });
+    if (storedAccount === undefined) await this.state.storage.put('account-id', accountId);
+    const retentionMs = folderExportLimits(this.env).retentionHours * 60 * 60 * 1000;
+    const task = {
+      id: row.id,
+      accountId,
+      hostId: row.host_id,
+      path: row.path,
+      objectKey: row.object_key,
+      maxBytes: Number(row.max_bytes),
+      maxFiles: Number(row.max_files),
+      retentionMs,
+    };
+    const taskPromise = runFolderExportTask(this.env, this.connectionPipeline, config, task)
+      .catch(() => undefined)
+      .finally(async () => {
+        if (storedAccount === undefined) {
+          try { await this.state.storage.delete('account-id'); } catch { /* 闲置对象稍后回收 */ }
+        }
+      });
+    const state = this.state as DurableObjectState & { waitUntil?: (promise: Promise<unknown>) => void };
+    if (typeof state.waitUntil === 'function') {
+      state.waitUntil(taskPromise);
+      return Response.json({ accepted: true }, { status: 202, headers: { 'Cache-Control': 'no-store' } });
+    }
+    await taskPromise;
+    return Response.json({ accepted: true }, { status: 202, headers: { 'Cache-Control': 'no-store' } });
   }
 
   private async consumeTicket(ticket: string, ip: string): Promise<TicketAuthorization | null> {

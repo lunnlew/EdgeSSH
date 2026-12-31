@@ -37,5 +37,9 @@ export const AUDIT_ACTIONS = [
   'scheduled_job.update',
   'scheduled_job.delete',
   'recording.export',
+  'folder_export.create',
+  'folder_export.download',
+  'folder_export.cancel',
+  'folder_export.retry',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];

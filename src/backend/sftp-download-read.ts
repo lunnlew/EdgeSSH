@@ -16,13 +16,54 @@ export interface FolderZipScan {
   files: FolderZipFile[];
 }
 
+/** 目录扫描上限；缺省沿用同步目录下载的 64 MiB / 10000 项 / 64 层限制。 */
+export interface FolderZipScanLimits {
+  maxFileBytes?: number;
+  maxTotalBytes?: number;
+  maxEntries?: number;
+  maxDepth?: number;
+}
+
+/** 后台目录导出的扫描/打包参数；上限由 Worker 任务配置下发，不再受同步 64 MiB 限制。 */
+export interface FolderExportOptions {
+  maxBytes: number;
+  maxFiles: number;
+  maxDepth?: number;
+  assertActive?: () => void;
+  /** 已写入 ZIP 字节数（含头/中央目录）与已完成文件数；用于任务进度落库。 */
+  onProgress?: (writtenBytes: number, filesDone: number) => void;
+}
+
+export interface FolderExportStream {
+  filename: string;
+  rootName: string;
+  /** 与 zipArchiveChunks 输出严格一致的 ZIP 总字节数。 */
+  size: number;
+  fileCount: number;
+  totalBytes: number;
+  chunks: AsyncGenerator<Uint8Array, void, void>;
+}
+
+function formatLimitBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024 && bytes % (1024 * 1024 * 1024) === 0) return `${bytes / (1024 * 1024 * 1024)} GiB`;
+  if (bytes >= 1024 * 1024 && bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)} MiB`;
+  if (bytes >= 1024 && bytes % 1024 === 0) return `${bytes / 1024} KiB`;
+  return `${bytes} bytes`;
+}
+
+/** 异步后台导出可覆盖扫描上限（如 1 GiB 单包上限）；同步路径不传 limits 时行为与文案保持原样。 */
 export async function scanFolderZip(
   client: SFTPClient,
   path: string,
   validatePath: (path: string) => void,
   safeSize: (attrs: SFTPAttrs) => number | null,
   assertActive: () => void,
+  limits: FolderZipScanLimits = {},
 ): Promise<FolderZipScan> {
+  const maxFileBytes = limits.maxFileBytes ?? MAX_FOLDER_DOWNLOAD_SIZE;
+  const maxTotalBytes = limits.maxTotalBytes ?? MAX_FOLDER_DOWNLOAD_SIZE;
+  const maxEntries = limits.maxEntries ?? MAX_RMTREE_ENTRIES;
+  const maxDepth = limits.maxDepth ?? MAX_RMTREE_DEPTH;
   const target = path.replace(/\/+$/, '') || '/';
   const segments = target.split('/').filter(Boolean);
   if (segments.some((segment) => segment === '.' || segment === '..')) throw new Error('Invalid remote folder path');
@@ -51,8 +92,10 @@ export async function scanFolderZip(
             || entry.filename.includes('/') || entry.filename.includes('\\')) {
             throw new Error('The remote directory contains an invalid filename; it cannot be downloaded as a ZIP.');
           }
-          if (++entryCount > MAX_RMTREE_ENTRIES) {
-            throw new Error('The remote folder contains more than 10000 entries; refusing to build the ZIP.');
+          if (++entryCount > maxEntries) {
+            throw new Error(maxEntries === MAX_RMTREE_ENTRIES
+              ? 'The remote folder contains more than 10000 entries; refusing to build the ZIP.'
+              : `The remote folder contains more than ${maxEntries} entries; refusing to build the ZIP.`);
           }
           const childRelative = relative ? `${relative}/${entry.filename}` : entry.filename;
           const childPath = directoryPath.endsWith('/') ? `${directoryPath}${entry.filename}` : `${directoryPath}/${entry.filename}`;
@@ -60,20 +103,26 @@ export async function scanFolderZip(
           const kind = getSFTPFileKind(entry.attrs);
           if (kind === 'directory') {
             const childDepth = depth + 1;
-            if (childDepth > MAX_RMTREE_DEPTH) {
-              throw new Error('The remote folder tree is deeper than 64 levels and cannot be downloaded as a ZIP.');
+            if (childDepth > maxDepth) {
+              throw new Error(maxDepth === MAX_RMTREE_DEPTH
+                ? 'The remote folder tree is deeper than 64 levels and cannot be downloaded as a ZIP.'
+                : `The remote folder tree is deeper than ${maxDepth} levels and cannot be downloaded as a ZIP.`);
             }
             directories.push(childRelative);
             await walk(childPath, childRelative, childDepth);
           } else if (kind === 'file') {
             const size = safeSize(entry.attrs);
             if (size === null) throw new Error('The remote file size is invalid; it cannot be downloaded as a ZIP.');
-            if (size > MAX_FOLDER_DOWNLOAD_SIZE) {
-              throw new Error('The folder contains a file larger than 64 MiB; it cannot be downloaded as a ZIP.');
+            if (size > maxFileBytes) {
+              throw new Error(maxFileBytes === MAX_FOLDER_DOWNLOAD_SIZE
+                ? 'The folder contains a file larger than 64 MiB; it cannot be downloaded as a ZIP.'
+                : `The folder contains a file larger than ${formatLimitBytes(maxFileBytes)}; it cannot be exported as a ZIP.`);
             }
             totalSize += size;
-            if (totalSize > MAX_FOLDER_DOWNLOAD_SIZE) {
-              throw new Error('The folder exceeds the 64 MiB download limit and cannot be downloaded as a ZIP.');
+            if (totalSize > maxTotalBytes) {
+              throw new Error(maxTotalBytes === MAX_FOLDER_DOWNLOAD_SIZE
+                ? 'The folder exceeds the 64 MiB download limit and cannot be downloaded as a ZIP.'
+                : `The folder exceeds the ${formatLimitBytes(maxTotalBytes)} export limit and cannot be exported as a ZIP.`);
             }
             files.push({
               relative: childRelative,

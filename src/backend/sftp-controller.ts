@@ -2,6 +2,7 @@ import { SSH_MSG_CHANNEL_SUCCESS } from '../types';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
 import type { DownloadStreamResult } from './sftp-download';
+import type { FolderExportOptions, FolderExportStream } from './sftp-download-read';
 import type { SftpServerMessage } from '../shared/protocol';
 import {
   parseDownloadRequest, parsePermissionMode, parseSearchRequest, parseSftpPath,
@@ -208,6 +209,13 @@ export class SftpController {
     return kind === 'folder'
       ? handler.openFolderDownloadStream(requestId, path)
       : handler.openDownloadStream(requestId, path, startOffset, expectedSize, expectedMtime);
+  }
+
+  /** 无头后台目录导出：直接使用已初始化的 SFTP handler 扫描并流式生成 ZIP。 */
+  async openFolderExport(path: string, options: FolderExportOptions): Promise<FolderExportStream> {
+    const handler = this.handler;
+    if (!handler || !handler.isReady()) throw new Error('SFTP is not ready');
+    return handler.openFolderExport(path, options);
   }
 
   async handleControl(value: Record<string, unknown>): Promise<void> {
