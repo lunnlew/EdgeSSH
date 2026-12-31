@@ -22,6 +22,16 @@ import type { SessionPlacementRegion } from '../shared/host-contracts.ts';
 import { hostConnectConfig } from '../accounts/batch.ts';
 import type { HostPayload } from '../accounts/host-payload.ts';
 import { downloadContentDisposition } from '../backend/download-response.ts';
+import {
+  FOLDER_EXPORT_ENCRYPTION_V1,
+  FOLDER_EXPORT_HEADER_SIZE,
+  createFolderExportDecryptStream,
+  folderExportCipherRange,
+  folderExportEncryptedSize,
+  importFolderExportKey,
+  parseFolderExportHeader,
+  unwrapFolderExportKey,
+} from './folder-export-crypto.ts';
 
 export const FOLDER_EXPORT_DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 /** ZIP 总大小上限为 4 GiB（zipArchiveSize 校验），预留 1 MiB 给条目头与中央目录。 */
@@ -82,6 +92,9 @@ export interface FolderExportRow {
   processed_files: number;
   error: string | null;
   etag: string | null;
+  encryption: string;
+  encryption_key: string | null;
+  encrypted_size_bytes: number;
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
@@ -104,8 +117,8 @@ type FolderExportLimitsEnv = Partial<Pick<Env,
 export type FolderExportStoreEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'BACKUPS'>>;
 
 const ROW_COLUMNS = `id, account_id, host_id, path, root_name, object_key, status, max_bytes, max_files,
-  size_bytes, processed_bytes, file_count, processed_files, error, etag, created_at, started_at, finished_at,
-  expires_at, updated_at`;
+  size_bytes, processed_bytes, file_count, processed_files, error, etag, encryption, encryption_key,
+  encrypted_size_bytes, created_at, started_at, finished_at, expires_at, updated_at`;
 
 function envInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   const value = raw?.trim();
@@ -486,8 +499,8 @@ async function retryExport(
   const expiresAt = now + FOLDER_EXPORT_ACTIVE_MAX_MS;
   const updated = await env.DB.prepare(
     `UPDATE folder_exports SET status = 'pending', max_bytes = ?, max_files = ?, size_bytes = 0, processed_bytes = 0,
-      file_count = 0, processed_files = 0, error = NULL, etag = NULL, started_at = NULL, finished_at = NULL,
-      expires_at = ?, updated_at = ?
+      file_count = 0, processed_files = 0, error = NULL, etag = NULL, encryption = 'none', encryption_key = NULL,
+      encrypted_size_bytes = 0, started_at = NULL, finished_at = NULL, expires_at = ?, updated_at = ?
      WHERE id = ? AND account_id = ? AND status = ?`,
   ).bind(maxBytes, limits.maxFiles, expiresAt, now, id, accountId, row.status).run();
   if (!updated.meta?.changes) {
@@ -533,6 +546,116 @@ function parseExportRange(value: string | null, total: number): ByteRange | 'uns
   return { start, end };
 }
 
+async function readBodyBytes(body: ReadableStream<Uint8Array> | null, limit: number): Promise<Uint8Array> {
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+      total += value.length;
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error('body too large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* 已释放 */ }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
+}
+
+/**
+ * 解密型导出对象的下载准备：先校验密文对象总长与头部（魔数/版本/分块参数/明文总长），
+ * 再用 D1 中包装的文件密钥解开密钥，按明文 Range 只读取覆盖所需密文块。
+ */
+async function prepareEncryptedDownload(
+  env: Env, accountId: string, row: FolderExportRow, total: number, range: ByteRange | null,
+): Promise<{ body: ReadableStream<Uint8Array> | null; etag: string }> {
+  const bucket = env.BACKUPS;
+  if (!bucket) throw new APIError('后台导出未配置：需要绑定 BACKUPS R2 桶。', 409, 'folder_export_not_configured');
+  const storedCipherSize = Number(row.encrypted_size_bytes);
+  if (!Number.isSafeInteger(storedCipherSize) || storedCipherSize <= 0) {
+    throw new APIError('导出文件元数据缺少密文长度，对象可能已损坏。', 500, 'folder_export_corrupted');
+  }
+  let etag = row.etag ?? '';
+  if (typeof bucket.head === 'function') {
+    const head = await bucket.head(row.object_key);
+    if (!head) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
+    if (Number(head.size) !== storedCipherSize) {
+      throw new APIError('导出文件已截断或大小异常，无法下载。', 500, 'folder_export_corrupted');
+    }
+    if (!etag && head.etag) etag = head.etag;
+  }
+  const headerObject = await bucket.get(row.object_key, {
+    range: { offset: 0, length: FOLDER_EXPORT_HEADER_SIZE },
+  });
+  if (!headerObject) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
+  if (!etag && headerObject.etag) etag = headerObject.etag;
+  let headerBytes: Uint8Array;
+  try {
+    headerBytes = await readBodyBytes(headerObject.body, FOLDER_EXPORT_HEADER_SIZE);
+  } catch {
+    throw new APIError('导出文件头部读取失败或对象已损坏。', 500, 'folder_export_corrupted');
+  }
+  let header;
+  try {
+    header = parseFolderExportHeader(headerBytes);
+  } catch (error) {
+    throw new APIError(
+      error instanceof Error ? error.message : '导出文件格式不受支持或已损坏。',
+      500,
+      'folder_export_corrupted',
+    );
+  }
+  if (header.plaintextSize !== total) {
+    throw new APIError('导出文件大小与任务记录不一致，对象可能已损坏。', 500, 'folder_export_corrupted');
+  }
+  let expectedCipherSize: number;
+  try {
+    expectedCipherSize = folderExportEncryptedSize(header.plaintextSize, header.chunkSize);
+  } catch {
+    throw new APIError('导出文件头部无效，无法下载。', 500, 'folder_export_corrupted');
+  }
+  if (expectedCipherSize !== storedCipherSize) {
+    throw new APIError('导出文件元数据不一致，对象可能已损坏。', 500, 'folder_export_corrupted');
+  }
+  if (!row.encryption_key) {
+    throw new APIError('导出文件缺少解密密钥。', 500, 'folder_export_decrypt_failed');
+  }
+  let key: CryptoKey;
+  try {
+    const raw = await unwrapFolderExportKey(row.encryption_key, env, accountId, row.id);
+    try {
+      key = await importFolderExportKey(raw);
+    } finally {
+      raw.fill(0);
+    }
+  } catch {
+    throw new APIError('导出文件解密失败：密钥不匹配或对象已损坏。', 500, 'folder_export_decrypt_failed');
+  }
+  if (total === 0) return { body: null, etag };
+  const start = range ? range.start : 0;
+  const end = range ? range.end : total - 1;
+  const cipherRange = folderExportCipherRange(header, start, end);
+  const cipherObject = await bucket.get(row.object_key, {
+    range: { offset: cipherRange.offset, length: cipherRange.length },
+  });
+  if (!cipherObject) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
+  if (!etag && cipherObject.etag) etag = cipherObject.etag;
+  const body = createFolderExportDecryptStream(cipherObject.body, {
+    key, header, accountId, taskId: row.id, start, end,
+  });
+  return { body, etag };
+}
+
 async function downloadExport(
   request: Request, env: Env, accountId: string, id: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
@@ -566,12 +689,20 @@ async function downloadExport(
     ));
   }
   const partial = range !== null;
-  const object = await env.BACKUPS.get(
-    row.object_key,
-    partial ? { range: { offset: range.start, length: range.end - range.start + 1 } } : undefined,
-  );
-  if (!object) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
-  const etag = row.etag || object.etag || '';
+  let body: ReadableStream<Uint8Array> | null;
+  let etag: string;
+  if (row.encryption === FOLDER_EXPORT_ENCRYPTION_V1) {
+    ({ body, etag } = await prepareEncryptedDownload(env, accountId, row, total, range));
+  } else {
+    // 迁移前创建的旧任务行 encryption = 'none'：R2 中为明文 ZIP，保持原有直读与 Range 语义。
+    const object = await env.BACKUPS.get(
+      row.object_key,
+      partial ? { range: { offset: range.start, length: range.end - range.start + 1 } } : undefined,
+    );
+    if (!object) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
+    etag = row.etag || object.etag || '';
+    body = object.body;
+  }
   const headers = new Headers({
     'Content-Type': 'application/zip',
     'Content-Disposition': downloadContentDisposition(folderExportFilename(row.root_name, row.id)),
@@ -588,7 +719,7 @@ async function downloadExport(
     headers.set('Content-Length', String(total));
   }
   await recordAudit(env, accountId, 'folder_export.download', 'folder_export', id, requestAuditSource(env, cliToken));
-  return secureResponse(new Response(object.body, { status: httpStatus, headers }));
+  return secureResponse(new Response(body, { status: httpStatus, headers }));
 }
 
 /**

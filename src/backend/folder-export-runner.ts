@@ -3,7 +3,9 @@
  * 复用 ConnectionPipeline 建立无头 SSH 会话与 SFTP 通道，按任务配置的上限扫描目录，
  * 用 store 模式 ZIP 流式写入 BACKUPS R2 桶的 exports/ 前缀，并把进度/终态写回 D1。
  *
- * - 内存有界：扫描只保留目录树元数据；文件正文按 64 KiB 分块边读边写入 R2 流，不在内存聚合。
+ * - 内存有界：扫描只保留目录树元数据；文件正文按 64 KiB 分块边读边写入；
+ *   上传前经固定 1 MiB 分块的 AES-256-GCM 流式加密（随机 per-export 文件密钥用 ENCRYPTION_KEY[S]
+ *   包装后存入 D1），R2 中只保存密文，不落盘明文 ZIP。
  * - 取消：流式 pull 定期查询 D1 任务状态；取消路由把状态改为 cancelled 后，这里抛出取消错误、
  *   中止读取并删除可能写入的半成品对象。
  * - 失败清理：任何错误都会删除 R2 对象并把任务标记为 failed（保留可读错误信息）。
@@ -12,6 +14,15 @@ import type { Env, SSHConnectionConfig, SSHSessionHooks } from '../types.ts';
 import type { ConnectionPipeline } from './connection-pipeline.ts';
 import type { SSHSession } from './session.ts';
 import { VirtualWebSocket, attachSftpChannel } from './mcp-driver.ts';
+import {
+  FOLDER_EXPORT_ENCRYPTION_V1,
+  FOLDER_EXPORT_KEY_SIZE,
+  FOLDER_EXPORT_SALT_SIZE,
+  createFolderExportEncryptStream,
+  folderExportEncryptedSize,
+  importFolderExportKey,
+  wrapFolderExportKey,
+} from '../exports/folder-export-crypto.ts';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
 const DEFAULT_SFTP_READY_TIMEOUT_MS = 60_000;
@@ -196,28 +207,51 @@ export async function runFolderExportTask(
       },
     });
 
-    // R2 对未知长度的 ReadableStream 可能拒绝；ZIP 总长度在扫描后已精确可知，
-    // 运行时支持 FixedLengthStream 时用固定长度包装，测试环境无该全局时直接传入流。
-    let uploadBody: ReadableStream<Uint8Array> = source;
+    // 每个导出任务使用独立随机文件密钥：明文仅存在于内存；包装后的密钥随任务行写入 D1，
+    // R2 对象只保存密文。生成/包装失败会让任务进入 failed（不降级为明文上传）。
+    const fileKeyBytes = crypto.getRandomValues(new Uint8Array(FOLDER_EXPORT_KEY_SIZE));
+    let fileKey: CryptoKey;
+    let wrappedKey: string;
+    try {
+      wrappedKey = await wrapFolderExportKey(fileKeyBytes, env, task.accountId, task.id);
+      fileKey = await importFolderExportKey(fileKeyBytes);
+    } finally {
+      fileKeyBytes.fill(0);
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(FOLDER_EXPORT_SALT_SIZE));
+    const encryptedSize = folderExportEncryptedSize(stream.size);
+    const encrypted = createFolderExportEncryptStream(source, {
+      key: fileKey,
+      salt,
+      accountId: task.accountId,
+      taskId: task.id,
+      plaintextSize: stream.size,
+    });
+
+    // R2 对未知长度的 ReadableStream 可能拒绝；密文总长度由 ZIP 明文长度与固定分块精确计算，
+    // 运行时支持 FixedLengthStream 时用密文总长度包装，测试环境无该全局时直接传入流。
+    let uploadBody: ReadableStream<Uint8Array> = encrypted;
     if (typeof FixedLengthStream !== 'undefined') {
-      const fixed = new FixedLengthStream(stream.size);
-      void source.pipeTo(fixed.writable).catch(() => undefined);
+      const fixed = new FixedLengthStream(encryptedSize);
+      void encrypted.pipeTo(fixed.writable).catch(() => undefined);
       uploadBody = fixed.readable;
     }
 
     const object = await bucket.put(task.objectKey, uploadBody, {
-      httpMetadata: { contentType: 'application/zip' },
+      httpMetadata: { contentType: 'application/octet-stream' },
       customMetadata: { accountId: task.accountId, taskId: task.id },
     });
     if (written !== stream.size) throw new Error('ZIP 输出大小与声明不一致。');
     const finishedAt = now();
     const expiresAt = finishedAt + task.retentionMs;
     const readyResult = await env.DB.prepare(
-      `UPDATE folder_exports SET status = 'ready', size_bytes = ?, processed_bytes = ?, processed_files = ?,
+      `UPDATE folder_exports SET status = 'ready', size_bytes = ?, encryption = ?, encryption_key = ?,
+        encrypted_size_bytes = ?, processed_bytes = ?, processed_files = ?,
         file_count = ?, root_name = ?, etag = ?, error = NULL, finished_at = ?, expires_at = ?, updated_at = ?
        WHERE id = ? AND account_id = ? AND status = 'running'`,
     ).bind(
-      stream.size, written, stream.fileCount, stream.fileCount, stream.rootName, object?.etag ?? null,
+      stream.size, FOLDER_EXPORT_ENCRYPTION_V1, wrappedKey, encryptedSize,
+      written, stream.fileCount, stream.fileCount, stream.rootName, object?.etag ?? null,
       finishedAt, expiresAt, finishedAt, task.id, task.accountId,
     ).run();
     if (!readyResult.meta?.changes) {

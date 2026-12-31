@@ -74,6 +74,15 @@ Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建
 
 所有旧密钥均丢失后，现有密文无法恢复。直接替换 `ENCRYPTION_KEY` 不会自动重加密数据，应按轮换流程保留旧密钥并使用 `npm run rotate:encryption`。
 
+### 大目录后台导出加密（B2 / S3）
+
+大目录后台导出（`folder_exports` / `BACKUPS` 桶 `exports/` 前缀）的 ZIP 对象不再以明文写入 R2，而是由后台执行器在上传前流式分块加密：
+
+- **密钥与信封**：每个导出任务生成随机 32 字节文件密钥，使用现有 `encryptBytes`（`v2.<kid>.<iv>.<ciphertext>`，支持 `ENCRYPTION_KEY` / `ENCRYPTION_KEYS` 多密钥）包装，AAD 绑定账户与用途 `folder-export:key:v1:<taskId>`；包装后的密文仅存 D1 `folder_exports.encryption_key`（迁移 `0029_folder_export_encryption.sql`），`encryption` 标记格式（新导出 `v1`，迁移前旧行默认 `none`）。R2 对象、任务 API、审计、结构化日志与错误信息均不包含文件密钥或包装密钥；缺少加密配置或包装失败时任务失败，不回退明文上传。
+- **对象格式**：64 字节头部含魔数 `EDGEXPRT`、版本 `1`、算法 `1`（AES-256-GCM）、固定 1 MiB 分块明文长度、uint64 明文总长与 4 字节随机 salt；其后每块为明文块 + 16 字节 GCM tag（除最后一块外明文块固定 1 MiB）。每块独立 AES-256-GCM，nonce = `salt`（4 B）|| 块序号（uint64 大端），AAD 为 `JSON.stringify(["edgessh:folder-export:v1", accountId, taskId, chunkSize, plaintextSize, chunkIndex])`，绑定格式版本、账户、任务、头部参数与块号。密文总长精确为 `64 + 明文长度 + ceil(明文长度 / 1 MiB) * 16`，上传流使用固定长度并在内存中只保留单块缓冲（约 1 MiB），不整包缓存。
+- **下载与 Range**：`size_bytes`、配额、进度、`Content-Length` 与 `Content-Range` 均按明文 ZIP 字节计，`encrypted_size_bytes` 单独记录密文总长。下载加密对象前先校验头部、R2 对象总长（`head`）与 D1 元数据一致并解开包装密钥（故障返回 500 `folder_export_corrupted` / `folder_export_decrypt_failed`）；固定分块使明文 Range 可直接映射到密文块，只读取并解密覆盖 `[start, end]` 的块后按首尾切片返回 200/206，保持断点续传语义。每块读取时校验 GCM tag、AAD、块号与长度，篡改或截断以明确错误中止下载流，不静默输出损坏数据。
+- **兼容**：迁移前创建的旧行 `encryption = 'none'` 仍按原明文直读路径（含 Range）下载，并按既有保留期与路由入口有界清理删除；新导出一律为密文。与云端备份快照（C5）同一信任模型：持有 `ENCRYPTION_KEY` / Worker Secret 者可解密未过期导出，不等同端到端加密。
+
 ## 不是端到端加密
 
 Worker 是 SSH 客户端，需要在内存中处理明文连接凭据。以下主体属于信任边界：

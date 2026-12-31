@@ -13,6 +13,8 @@ const bundle = await build({
     contents: `export { default as worker } from './src/worker.ts';
       export { folderExportRoute, purgeExpiredFolderExports, folderExportLimits, folderExportObjectKey } from './src/exports/folder-export.ts';
       export { runFolderExportTask, FolderExportCancelledError } from './src/backend/folder-export-runner.ts';
+      export { FOLDER_EXPORT_HEADER_SIZE, FOLDER_EXPORT_CHUNK_SIZE, FOLDER_EXPORT_TAG_SIZE, FOLDER_EXPORT_MAGIC,
+        folderExportEncryptedSize, parseFolderExportHeader, unwrapFolderExportKey } from './src/exports/folder-export-crypto.ts';
       export { enableOtp, issueStepUpToken } from './src/accounts/security.ts';
       export { generateTotpSecret, totpCode } from './src/accounts/totp.ts';
       export { apiFailure } from './src/accounts/http.ts';`,
@@ -33,6 +35,8 @@ const bundle = await build({
 const {
   worker, folderExportRoute, purgeExpiredFolderExports, folderExportLimits, folderExportObjectKey,
   runFolderExportTask, FolderExportCancelledError, enableOtp, issueStepUpToken, generateTotpSecret, totpCode, apiFailure,
+  FOLDER_EXPORT_HEADER_SIZE, FOLDER_EXPORT_CHUNK_SIZE, FOLDER_EXPORT_TAG_SIZE, FOLDER_EXPORT_MAGIC,
+  folderExportEncryptedSize, parseFolderExportHeader, unwrapFolderExportKey,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -104,6 +108,12 @@ class FakeR2 {
         start(controller) { controller.enqueue(new Uint8Array(copy)); controller.close(); },
       }),
     };
+  }
+
+  async head(key: string) {
+    const stored = this.objects.get(key);
+    if (!stored) return null;
+    return { etag: stored.etag, size: stored.bytes.length };
   }
 
   async delete(keys: string | string[]) {
@@ -728,6 +738,12 @@ test('取消与重试：状态校验、清理对象、重新派发与审计', as
   assert.equal(retried.etag, null);
   assert.equal(retried.startedAt, null);
   assert.equal(retried.finishedAt, null);
+  const retriedEncryption = f.sqlite.prepare(
+    'SELECT encryption, encryption_key, encrypted_size_bytes FROM folder_exports WHERE id = ?',
+  ).get(failed) as any;
+  assert.equal(retriedEncryption.encryption, 'none');
+  assert.equal(retriedEncryption.encryption_key, null);
+  assert.equal(retriedEncryption.encrypted_size_bytes, 0);
   assert.equal(f.bucket.objects.has(`exports/owner/${failed}.zip`), false);
   assert.equal(f.dispatchCalls.length, 1);
   assert.equal(f.dispatchCalls[0].body.taskId, failed);
@@ -1010,7 +1026,7 @@ test('runFolderExportTask 流式写入 R2、持续落库进度并标记就绪', 
       };
     },
   });
-  let clock = 1_000_000;
+  let clock = Date.now();
   await runFolderExportTask(f.env, pipeline as any, {} as any, task as any, {
     cancelCheckMs: 0, progressIntervalMs: 0, now: () => (clock += 10),
   });
@@ -1028,10 +1044,20 @@ test('runFolderExportTask 流式写入 R2、持续落库进度并标记就绪', 
   assert.equal(row.expires_at, row.finished_at + task.retentionMs);
   assert.equal(row.etag, 'etag-1');
   assert.ok(progressCalls === 3);
+  assert.equal(row.encryption, 'v1');
+  assert.match(row.encryption_key, /^v2\.[^.]+\.[^.]+\.[^.]+$/);
+  const expectedCipherSize = FOLDER_EXPORT_HEADER_SIZE + chunks.size + FOLDER_EXPORT_TAG_SIZE;
+  assert.equal(row.encrypted_size_bytes, expectedCipherSize);
   const stored = f.bucket.objects.get(task.objectKey)!;
-  assert.equal(stored.bytes.toString('utf8'), 'hello streamed zip');
-  assert.deepEqual(stored.httpMetadata, { contentType: 'application/zip' });
+  assert.equal(stored.bytes.length, expectedCipherSize);
+  assert.equal(stored.bytes.subarray(0, 8).toString('utf8'), FOLDER_EXPORT_MAGIC);
+  assert.notEqual(stored.bytes.toString('utf8'), 'hello streamed zip');
+  assert.deepEqual(stored.httpMetadata, { contentType: 'application/octet-stream' });
   assert.deepEqual(stored.customMetadata, { accountId: 'owner', taskId: id });
+  // 解密下载得到原始 ZIP 明文。
+  const download = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(download.status, 200);
+  assert.equal(await download.text(), 'hello streamed zip');
   assert.equal(calls.established, 1);
   assert.equal(calls.closed, 1);
 });
@@ -1230,4 +1256,254 @@ test('runFolderExportTask 处理未配置桶、非 pending 任务、连接断开
   });
   assert.equal(f.row(id4).status, 'cancelled');
   assert.equal(f.row(id4).error, '已取消。');
+});
+
+class FakeFixedLengthStream {
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<Uint8Array>;
+
+  constructor(length: number) {
+    let total = 0;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    this.readable = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+    this.writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        total += chunk.length;
+        if (total > length) throw new Error('FixedLengthStream overflow');
+        controller.enqueue(chunk);
+      },
+      close() {
+        if (total !== length) controller.error(new Error('FixedLengthStream length mismatch'));
+        else controller.close();
+      },
+      abort(reason) {
+        try { controller.error(reason); } catch { /* 已关闭 */ }
+      },
+    });
+  }
+}
+
+test('runFolderExportTask 经 FixedLengthStream 按密文总长上传并传播加密流错误', async (context) => {
+  const scope = globalThis as any;
+  const original = scope.FixedLengthStream;
+  scope.FixedLengthStream = FakeFixedLengthStream;
+  context.after(() => {
+    if (original === undefined) delete scope.FixedLengthStream;
+    else scope.FixedLengthStream = original;
+  });
+  const f = runnerFixture();
+  context.after(() => f.sqlite.close());
+
+  const id = f.insertTask();
+  const chunks = makeChunks(['fixed-', 'length-', 'path']);
+  const { pipeline } = fakePipeline({
+    async open() {
+      return {
+        filename: 'data.zip', rootName: 'data', size: chunks.size, fileCount: 3, totalBytes: chunks.size,
+        chunks: chunks.generator(),
+      };
+    },
+  });
+  await runFolderExportTask(f.env, pipeline as any, {} as any, f.taskFor(id) as any, {
+    cancelCheckMs: 0, progressIntervalMs: 0,
+  });
+  const row = f.row(id);
+  assert.equal(row.status, 'ready');
+  assert.equal(row.encrypted_size_bytes, folderExportEncryptedSize(chunks.size));
+  const stored = f.bucket.objects.get(`exports/owner/${id}.zip`)!;
+  assert.equal(stored.bytes.length, row.encrypted_size_bytes);
+  const download = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(download.status, 200);
+  assert.equal(await download.text(), 'fixed-length-path');
+
+  // 流中途失败时 FixedLengthStream 可读端收到错误，任务清理半成品对象。
+  const id2 = f.insertTask();
+  const p2 = fakePipeline({
+    async open() {
+      return {
+        filename: 'data.zip', rootName: 'data', size: 100, fileCount: 1, totalBytes: 100,
+        chunks: (async function* () {
+          yield new Uint8Array(Buffer.from('partial'));
+          throw new Error('SFTP read failed');
+        })(),
+      };
+    },
+  });
+  await runFolderExportTask(f.env, p2.pipeline as any, {} as any, f.taskFor(id2) as any, {
+    cancelCheckMs: 0, progressIntervalMs: 0,
+  });
+  assert.equal(f.row(id2).status, 'failed');
+  assert.equal(f.row(id2).error, 'SFTP read failed');
+  assert.equal(f.bucket.objects.has(`exports/owner/${id2}.zip`), false);
+});
+
+test('旧明文导出行（migration 默认 encryption=none）仍可完整与 Range 下载', async (context) => {  const f = fixture();
+  context.after(() => f.sqlite.close());
+  const plaintext = Buffer.from('legacy-plain-zip-bytes-0123456789');
+  const legacy = insertExportRow(f.sqlite, { status: 'ready', sizeBytes: plaintext.length, etag: 'legacy-etag' });
+  const storedRow = f.sqlite.prepare('SELECT encryption, encryption_key, encrypted_size_bytes FROM folder_exports WHERE id = ?')
+    .get(legacy) as any;
+  assert.equal(storedRow.encryption, 'none');
+  assert.equal(storedRow.encryption_key, null);
+  assert.equal(storedRow.encrypted_size_bytes, 0);
+  f.bucket.objects.set(`exports/owner/${legacy}.zip`, { bytes: plaintext, etag: 'legacy-etag' });
+
+  const full = await f.route('owner', `/api/folder-exports/${legacy}/download`);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-length'), String(plaintext.length));
+  assert.equal(await full.text(), plaintext.toString('utf8'));
+
+  const range = await f.route('owner', `/api/folder-exports/${legacy}/download`, {
+    headers: { Range: 'bytes=7-15' },
+  });
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get('content-range'), `bytes 7-15/${plaintext.length}`);
+  assert.equal(range.headers.get('content-length'), '9');
+  assert.equal(await range.text(), plaintext.subarray(7, 16).toString('utf8'));
+});
+
+test('S3 流式分块加密导出：多块往返、Range 首/中/尾/单字节、完整性与密钥不泄露', async (context) => {
+  const f = runnerFixture();
+  context.after(() => f.sqlite.close());
+  const total = FOLDER_EXPORT_CHUNK_SIZE * 2 + 7777;
+  const plaintext = new Uint8Array(total);
+  for (let i = 0; i < total; i++) plaintext[i] = (i * 31 + 17) & 0xff;
+  const id = f.insertTask({ maxBytes: total + 1024, maxFiles: 10 });
+  const task = f.taskFor(id, { maxBytes: total + 1024 });
+  const sourceChunkSize = 64 * 1024;
+  const { pipeline } = fakePipeline({
+    async open() {
+      return {
+        filename: 'data.zip', rootName: 'data', size: total, fileCount: 5, totalBytes: total,
+        chunks: (async function* () {
+          for (let offset = 0; offset < total; offset += sourceChunkSize) {
+            yield plaintext.slice(offset, Math.min(total, offset + sourceChunkSize));
+          }
+        })(),
+      };
+    },
+  });
+  await runFolderExportTask(f.env, pipeline as any, {} as any, task as any, {
+    cancelCheckMs: 0, progressIntervalMs: 0,
+  });
+
+  const row = f.row(id);
+  assert.equal(row.status, 'ready');
+  assert.equal(row.encryption, 'v1');
+  assert.equal(row.size_bytes, total);
+  assert.equal(row.processed_bytes, total);
+  const chunkCount = Math.ceil(total / FOLDER_EXPORT_CHUNK_SIZE);
+  assert.ok(chunkCount > 2);
+  const expectedCipherSize = FOLDER_EXPORT_HEADER_SIZE + total + chunkCount * FOLDER_EXPORT_TAG_SIZE;
+  assert.equal(row.encrypted_size_bytes, expectedCipherSize);
+  const stored = f.bucket.objects.get(task.objectKey)!;
+  assert.equal(stored.bytes.length, expectedCipherSize);
+  const header = parseFolderExportHeader(new Uint8Array(stored.bytes.subarray(0, FOLDER_EXPORT_HEADER_SIZE)));
+  assert.equal(header.plaintextSize, total);
+  assert.equal(header.chunkSize, FOLDER_EXPORT_CHUNK_SIZE);
+
+  // 对象为密文：不包含明文前缀，也不包含包装密钥或原始文件密钥；任务 API 同样不返回密钥。
+  assert.equal(stored.bytes.includes(Buffer.from(plaintext.subarray(0, 128))), false);
+  assert.equal(JSON.stringify(stored.customMetadata).includes(row.encryption_key), false);
+  const statusResponse = await f.route('owner', `/api/folder-exports/${id}`);
+  const statusText = await statusResponse.text();
+  assert.equal(statusText.includes(row.encryption_key), false);
+  assert.equal(statusText.includes('encryption_key'), false);
+  assert.equal(statusText.includes('v2.'), false);
+  const rawKey = await unwrapFolderExportKey(row.encryption_key, f.env, 'owner', id);
+  assert.equal(rawKey.length, 32);
+  assert.equal(stored.bytes.includes(Buffer.from(rawKey)), false);
+  assert.equal(statusText.includes(Buffer.from(rawKey).toString('base64')), false);
+  rawKey.fill(0);
+
+  // 完整下载流式解密后与明文完全一致。
+  const full = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-type'), 'application/zip');
+  assert.equal(full.headers.get('content-length'), String(total));
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  const fullBytes = new Uint8Array(await full.arrayBuffer());
+  assert.equal(fullBytes.length, total);
+  assert.equal(Buffer.compare(Buffer.from(fullBytes), Buffer.from(plaintext)), 0);
+
+  // Range：首部 / 跨块中部 / 尾部 / 单字节（块首与末尾）/ 后缀，均与整包切片一致。
+  const ranges = [
+    { header: 'bytes=0-1023', start: 0, end: 1023 },
+    {
+      header: `bytes=${FOLDER_EXPORT_CHUNK_SIZE - 100}-${FOLDER_EXPORT_CHUNK_SIZE + 5000}`,
+      start: FOLDER_EXPORT_CHUNK_SIZE - 100,
+      end: FOLDER_EXPORT_CHUNK_SIZE + 5000,
+    },
+    { header: `bytes=${total - 500}-`, start: total - 500, end: total - 1 },
+    { header: `bytes=${FOLDER_EXPORT_CHUNK_SIZE}-${FOLDER_EXPORT_CHUNK_SIZE}`, start: FOLDER_EXPORT_CHUNK_SIZE, end: FOLDER_EXPORT_CHUNK_SIZE },
+    { header: `bytes=${total - 1}-${total - 1}`, start: total - 1, end: total - 1 },
+    { header: 'bytes=-777', start: total - 777, end: total - 1 },
+  ];
+  for (const { header: rangeHeader, start, end } of ranges) {
+    const response = await f.route('owner', `/api/folder-exports/${id}/download`, {
+      headers: { Range: rangeHeader },
+    });
+    assert.equal(response.status, 206, rangeHeader);
+    assert.equal(response.headers.get('content-range'), `bytes ${start}-${end}/${total}`, rangeHeader);
+    assert.equal(response.headers.get('content-length'), String(end - start + 1), rangeHeader);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    assert.equal(bytes.length, end - start + 1, rangeHeader);
+    assert.equal(
+      Buffer.compare(Buffer.from(bytes), Buffer.from(plaintext.subarray(start, end + 1))),
+      0,
+      rangeHeader,
+    );
+  }
+  const unsatisfiable = await f.route('owner', `/api/folder-exports/${id}/download`, {
+    headers: { Range: `bytes=${total}-` },
+  });
+  assert.equal(unsatisfiable.status, 416);
+  assert.equal(unsatisfiable.headers.get('content-range'), `bytes */${total}`);
+
+  // 错误密钥下载明确失败且错误响应不回显密文/包装密钥。
+  const originalKey = (f.env as any).ENCRYPTION_KEY;
+  (f.env as any).ENCRYPTION_KEY = Buffer.alloc(32, 99).toString('base64');
+  const wrongKey = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(wrongKey.status, 500);
+  const wrongKeyText = await wrongKey.text();
+  assert.match(wrongKeyText, /解密失败/);
+  assert.equal(wrongKeyText.includes(row.encryption_key), false);
+  (f.env as any).ENCRYPTION_KEY = originalKey;
+
+  // 篡改块 1：完整下载与覆盖该块的 Range 都失败并给出明确错误，不静默输出损坏数据。
+  const chunk1Start = FOLDER_EXPORT_HEADER_SIZE + FOLDER_EXPORT_CHUNK_SIZE + FOLDER_EXPORT_TAG_SIZE;
+  const tampered = Buffer.from(stored.bytes);
+  tampered[chunk1Start + 10] ^= 0xff;
+  f.bucket.objects.set(task.objectKey, { bytes: tampered, etag: stored.etag });
+  const tamperedFull = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(tamperedFull.status, 200);
+  await assert.rejects(async () => { await tamperedFull.arrayBuffer(); }, /数据块 #1|篡改/);
+  const tamperedRange = await f.route('owner', `/api/folder-exports/${id}/download`, {
+    headers: { Range: `bytes=${FOLDER_EXPORT_CHUNK_SIZE + 100}-${FOLDER_EXPORT_CHUNK_SIZE + 200}` },
+  });
+  assert.equal(tamperedRange.status, 206);
+  await assert.rejects(async () => { await tamperedRange.arrayBuffer(); }, /数据块 #1|篡改/);
+  // 未覆盖篡改块的 Range 仍可正常解密。
+  const untouchedRange = await f.route('owner', `/api/folder-exports/${id}/download`, {
+    headers: { Range: 'bytes=0-15' },
+  });
+  assert.equal(untouchedRange.status, 206);
+  assert.equal(
+    Buffer.compare(Buffer.from(new Uint8Array(await untouchedRange.arrayBuffer())), Buffer.from(plaintext.subarray(0, 16))),
+    0,
+  );
+
+  // 截断对象在响应前被拒绝（头部/总长校验）。
+  f.bucket.objects.set(task.objectKey, { bytes: stored.bytes.subarray(0, stored.bytes.length - 20), etag: stored.etag });
+  const truncated = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(truncated.status, 500);
+  assert.equal((await truncated.json() as any).code, 'folder_export_corrupted');
+
+  // 篡改对象头部魔数同样在响应前明确拒绝。
+  const badHeader = Buffer.from(stored.bytes);
+  badHeader[0] = 0x00;
+  f.bucket.objects.set(task.objectKey, { bytes: badHeader, etag: stored.etag });
+  const badHeaderResponse = await f.route('owner', `/api/folder-exports/${id}/download`);
+  assert.equal(badHeaderResponse.status, 500);
+  assert.equal((await badHeaderResponse.json() as any).code, 'folder_export_corrupted');
 });
