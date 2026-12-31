@@ -132,7 +132,7 @@ export class FolderExportController {
       const api = await this.loadApi();
       const result = await api.listFolderExports(hostId);
       if (this.destroyed || this.hostId !== hostId) return;
-      this.tasks = result.exports;
+      this.tasks = Array.isArray(result?.exports) ? result.exports : [];
       this.render();
     } catch {
       // 后台轮询失败不弹出错误横幅，保留已有任务列表并稍后重试。
