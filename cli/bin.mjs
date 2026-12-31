@@ -13,10 +13,12 @@ import {
 import { createBackup, IMPORT_CONFLICT_STRATEGIES, resolveBackupPassphrase, restoreBackup } from './lib/backup.mjs';
 import { completionsScript } from './lib/completions.mjs';
 import {
-  buildRunbookRequest, parseRunbookHosts, parseRunbookInteger, parseRunbookParams, runbookBatchFailed,
+  buildRunbookRequest, parseRunbookHosts, parseRunbookInteger, parseRunbookParams, readRunbookFile, runbookBatchFailed,
   RUNBOOK_DEFAULT_CONCURRENCY, RUNBOOK_DEFAULT_OUTPUT_BYTES, RUNBOOK_DEFAULT_TASK_TIMEOUT_SECONDS,
   RUNBOOK_DEFAULT_TIMEOUT_SECONDS, RUNBOOK_MAX_CONCURRENCY, RUNBOOK_MAX_OUTPUT_BYTES, RUNBOOK_MAX_TASK_TIMEOUT_SECONDS,
 } from './lib/runbook.mjs';
+import { buildScheduledRequest, parseScheduledArgs, scheduledRunFailed } from './lib/scheduled.mjs';
+import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -34,6 +36,15 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
                                              Run a parameterized runbook across hosts in parallel
   edgessh runbook --command '<command>' --hosts h1,h2
                                              Run one command across hosts in parallel
+  edgessh runbook --file runbook.yaml --hosts h1,h2 [--param KEY=VALUE]
+                                             Run a local YAML/JSON runbook file across hosts in parallel
+  edgessh scheduled list                     List scheduled batch jobs (JSON)
+  edgessh scheduled show <jobId>             Show one scheduled job with decrypted source and params (JSON)
+  edgessh scheduled toggle <jobId> --enable|--disable
+                                             Enable or disable one scheduled job (JSON)
+  edgessh scheduled run <jobId>              Run one scheduled job now and print its run summary (JSON)
+  edgessh history list [--limit N]           List batch execution history (JSON, limit 1..50)
+  edgessh history show <jobId>               Show one batch job with per-host truncated output (JSON)
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080] [--remote 8080:127.0.0.1:80]
                                               Local TCP/SOCKS5 loopback forwarding and remote (-R) reverse tunnel (Ctrl+C exits)
@@ -84,9 +95,13 @@ Options:
   --hosts <list>           runbook: comma-separated host IDs/names (repeatable, max 20)
   --param <KEY=VALUE>      runbook: parameter value (repeatable)
   --command <command>      runbook: inline command instead of a saved runbook
+  --file <path>            runbook: local YAML/JSON runbook file sent as inline runbook text (max 64 KiB)
   --concurrency <n>        runbook: max concurrent commands 1..5 (default 4)
   --task-timeout <seconds> runbook: per-command timeout 1..300 (default 30)
   --confirm-dangerous      runbook: explicitly confirm commands detected as dangerous (OTP disabled mode)
+  --limit <n>              history list: page size 1..50 (default 20)
+  --enable                 scheduled toggle: enable the job
+  --disable                scheduled toggle: disable the job
   --bind <address>         forward: loopback listener address 127.0.0.1|::1|localhost (default 127.0.0.1)
   --local <port:host:port> forward: local TCP listener to remote target (repeatable; IPv6 host in brackets; port 0 = ephemeral)
   --socks <port>           forward: loopback SOCKS5 listener (CONNECT only; repeatable; port 0 = ephemeral)
@@ -130,6 +145,10 @@ or a final {"type":"error","error","kind"} with the usual CLI error kind/exit co
 --agent uses your local SSH agent for public-key authentication; the private key never leaves this machine.
 ProxyJump hops keep using their saved credentials while the target host can use --agent. Pass --agent-key when the agent has multiple identities.
 logout forgets CLI settings; cloudflared's shared token cache is separate.
+runbook --file reads the local file (max 64 KiB) and sends it as inline runbook text; YAML/JSON syntax and
+runbook limits are validated by the server, so its RunbookError message is passed through unchanged.
+scheduled and history print JSON on stdout and use the same CLI token as the web UI (audit source cli:<token name>);
+scheduled endpoints are manage-scoped server-side, and scheduled run exits 4 unless the run summary status is ok.
 CLI errors: exit 2 usage, 3 auth, 4 remote, 5 transfer (stderr has [kind]); --json adds {"error","kind"}. exec preserves remote 0..255.
 `;
 function parseEnvOptions(values) {
@@ -189,8 +208,9 @@ try {
       'on-conflict': { type: 'string' },
       retries: { type: 'string' },
       hosts: { type: 'string', multiple: true }, param: { type: 'string', multiple: true },
-      command: { type: 'string' }, concurrency: { type: 'string' }, 'task-timeout': { type: 'string' },
+      command: { type: 'string' }, file: { type: 'string' }, concurrency: { type: 'string' }, 'task-timeout': { type: 'string' },
       'confirm-dangerous': { type: 'boolean' },
+      limit: { type: 'string' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
   const options = parsed.values;
@@ -205,7 +225,7 @@ try {
     const auditSub = command === 'audit' && args.length > 0 && args[0] === 'verify' ? 'verify' : null;
     const arity = {
       login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], audit: [1, 1], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
-      runbook: [0, 1],
+      runbook: [0, 1], scheduled: [0, 2], history: [0, 2],
       connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], completions: [1, 1],
     }[command] ?? (command === 'forward'
       ? (forwardSub === 'save' ? [3, 3] : forwardSub === 'list' ? [1, 1] : forwardSub === null ? [1, 1] : [2, 2])
@@ -244,10 +264,20 @@ try {
     }
     if (options.host !== undefined && !gitSsh) throw usageError('--host is only valid with git-ssh');
     const runbookCommand = command === 'runbook';
-    const runbookOnlyOptions = ['hosts', 'param', 'command', 'concurrency', 'task-timeout', 'confirm-dangerous'];
+    const scheduledCommand = command === 'scheduled';
+    const historyCommand = command === 'history';
+    const runbookOnlyOptions = ['hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'confirm-dangerous'];
     if (!runbookCommand && runbookOnlyOptions.some(key => options[key] !== undefined)) {
-      throw usageError('--hosts, --param, --command, --concurrency, --task-timeout and --confirm-dangerous are only valid with runbook');
+      throw usageError('--hosts, --param, --command, --file, --concurrency, --task-timeout and --confirm-dangerous are only valid with runbook');
     }
+    if (options.limit !== undefined && !(historyCommand && args[0] === 'list')) {
+      throw usageError('--limit is only valid with history list');
+    }
+    if ((options.enable !== undefined || options.disable !== undefined) && !(scheduledCommand && args[0] === 'toggle')) {
+      throw usageError('--enable and --disable are only valid with scheduled toggle');
+    }
+    if (options.enable !== undefined && options.disable !== undefined) throw usageError('Use either --enable or --disable, not both');
+    if ((scheduledCommand || historyCommand) && options.force) throw usageError('--force is not valid with scheduled or history');
     if (runbookCommand && options.agent) throw usageError('--agent is not supported with runbook');
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
     if (gitSsh && options.force) throw usageError('--force is not valid with git-ssh');
@@ -268,7 +298,7 @@ try {
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import'].includes(command)) throw usageError('--agent is only valid for host connection commands');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
@@ -285,7 +315,7 @@ try {
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest;
+    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest;
     if (runbookCommand) {
       let selector;
       if (args.length === 1) {
@@ -294,7 +324,12 @@ try {
           throw usageError('Runbook selector must be 1..255 characters without control characters');
         }
       }
-      runbookRequest = buildRunbookRequest({
+      // --file 与名称/--command 互斥：先拒绝组合再读文件，避免无谓的本地读取。
+      if (options.file !== undefined && (selector !== undefined || options.command !== undefined)) {
+        throw usageError('Use either a runbook name/id, --command or --file, not both');
+      }
+      // 先完成全部参数校验，再读取本地文件，保证参数错误优先于文件读取错误。
+      const runbookInput = {
         selector,
         command: options.command,
         hosts: parseRunbookHosts(options.hosts),
@@ -304,8 +339,18 @@ try {
         taskTimeoutSeconds: parseRunbookInteger(options['task-timeout'], '--task-timeout', 1, RUNBOOK_MAX_TASK_TIMEOUT_SECONDS, RUNBOOK_DEFAULT_TASK_TIMEOUT_SECONDS),
         maxOutputBytes: options['max-output'],
         confirmDangerous: options['confirm-dangerous'] === true,
+      };
+      runbookRequest = buildRunbookRequest({
+        ...runbookInput,
+        runbook: options.file === undefined ? undefined : await readRunbookFile(options.file),
       });
     }
+    if (scheduledCommand) {
+      scheduledRequest = buildScheduledRequest(parseScheduledArgs(args), {
+        enabled: options.enable !== undefined ? true : options.disable !== undefined ? false : undefined,
+      });
+    }
+    if (historyCommand) historyRequest = buildHistoryRequest(parseHistoryArgs(args), { limit: options.limit });
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -349,7 +394,9 @@ try {
         forwardConfig = { bind: forwardProfile.bind, listeners: forwardProfile.listeners };
       }
       const origin = siteOrigin(options.url || config.origin || (() => { throw cliError('auth', 'Run edgessh login --url https://ssh.example.com first'); })());
-      timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), (command === 'runbook' ? options.timeout + 5 : options.timeout) * 1000);
+      // 手动执行定时任务在调度 DO 内同步跑完整批量执行，时限与 runbook 一致放宽 5 秒。
+      const longRunning = command === 'runbook' || (scheduledCommand && scheduledRequest.sub === 'run');
+      timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), (longRunning ? options.timeout + 5 : options.timeout) * 1000);
       const { authProvider } = await health(origin, controller.signal);
       if (command === 'login') {
         if (loginName !== undefined && authProvider !== 'github') throw usageError('--name is only valid with GitHub login');
@@ -377,6 +424,21 @@ try {
             process.stderr.write('edgessh: [remote] Runbook finished with one or more failed commands\n');
             process.exitCode ||= exitCodeForKind('remote');
           }
+        } else if (command === 'scheduled') {
+          const result = await client.request(
+            scheduledRequest.path, scheduledRequest.body,
+            scheduledRequest.sub === 'run' ? (options.timeout + 5) * 1000 : undefined,
+          );
+          process.stdout.write(`${JSON.stringify(result)}\n`);
+          if (scheduledRequest.sub === 'run' && scheduledRunFailed(result)) {
+            const message = `Scheduled run finished with status ${typeof result?.status === 'string' ? result.status : 'unknown'}`;
+            if (json) process.stderr.write(`${JSON.stringify({ error: message, kind: 'remote' })}\n`);
+            else process.stderr.write(`edgessh: [remote] ${message}\n`);
+            process.exitCode ||= exitCodeForKind('remote');
+          }
+        } else if (command === 'history') {
+          const result = await client.request(historyRequest.path, historyRequest.body);
+          process.stdout.write(`${JSON.stringify(result)}\n`);
         } else if (command === 'status') {
           const identity = await client.request('/api/auth/me');
           process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);

@@ -1,3 +1,4 @@
+import { open } from 'node:fs/promises';
 import { usageError } from './errors.mjs';
 
 export const RUNBOOK_MAX_HOSTS = 20;
@@ -8,6 +9,8 @@ export const RUNBOOK_DEFAULT_OUTPUT_BYTES = 64 * 1024;
 export const RUNBOOK_DEFAULT_TIMEOUT_SECONDS = 120;
 export const RUNBOOK_DEFAULT_TASK_TIMEOUT_SECONDS = 30;
 export const RUNBOOK_MAX_TASK_TIMEOUT_SECONDS = 300;
+/** --file 本地预检上限：超出即在联网前以 usage 拒绝（服务端仍按自身 runbook 文本上限校验）。 */
+export const RUNBOOK_FILE_MAX_BYTES = 64 * 1024;
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 export function parseRunbookHosts(values) {
@@ -60,24 +63,64 @@ export function parseRunbookInteger(value, label, min, max, fallback) {
 }
 
 /**
+ * 读取 --file 指定的本地 runbook 文本（UTF-8），只做路径与大小预检，不在本地解析：
+ * YAML/JSON 语法与结构错误交由服务端 parseRunbook 返回 RunbookError 消息（CLI 零新依赖）。
+ * 只打开一次文件描述符并按上限有界读取，不先按文件名 stat 再读取，避免检查后文件被替换的竞态。
+ */
+export async function readRunbookFile(file) {
+  if (typeof file !== 'string' || !file.trim() || file.includes('\0')) {
+    throw usageError('--file requires a path to a local runbook file');
+  }
+  const reason = (error) => (error?.code === 'EISDIR' ? 'not a regular file' : error?.code ?? 'unknown error');
+  const fail = (detail) => usageError(`Cannot read runbook file: ${file} (${detail})`);
+  let handle;
+  try { handle = await open(file, 'r'); }
+  catch (error) { throw fail(reason(error)); }
+  // 多读 1 字节用于判定是否超限：内存占用恒定为上限 + 1，不会因超大文件而膨胀。
+  const buffer = Buffer.alloc(RUNBOOK_FILE_MAX_BYTES + 1);
+  let offset = 0;
+  let readError = null;
+  try {
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+  } catch (error) { readError = error; }
+  finally { await handle.close().catch(() => {}); }
+  if (readError) throw fail(reason(readError));
+  if (offset > RUNBOOK_FILE_MAX_BYTES) throw fail(`exceeds ${RUNBOOK_FILE_MAX_BYTES} bytes`);
+  return buffer.subarray(0, offset).toString('utf8');
+}
+
+/**
  * 构造 POST /api/batch/exec 请求体。
- * selector 为 runbook 名称或 UUID；inlineCommand 对应 --command（与 selector 互斥）。
+ * selector 为 runbook 名称或 UUID；command 对应 --command；runbook 对应 --file 的内联文本（三者互斥）。
  */
 export function buildRunbookRequest(input) {
   const {
-    selector, command, hosts, params, concurrency, timeoutSeconds, taskTimeoutSeconds,
+    selector, command, runbook, hosts, params, concurrency, timeoutSeconds, taskTimeoutSeconds,
     maxOutputBytes, confirmDangerous,
   } = input;
-  if (command !== undefined && selector !== undefined) {
-    throw usageError('Use either a runbook name/id or --command, not both');
+  const sources = [selector, command, runbook].filter(value => value !== undefined);
+  if (sources.length > 1) {
+    throw usageError('Use either a runbook name/id, --command or --file, not both');
   }
-  if (command === undefined && (typeof selector !== 'string' || !selector.trim())) {
-    throw usageError('Provide a runbook name/id or --command');
+  if (sources.length === 0) {
+    throw usageError('Provide a runbook name/id, --command or --file');
+  }
+  if (selector !== undefined && (typeof selector !== 'string' || !selector.trim())) {
+    throw usageError('Provide a runbook name/id, --command or --file');
   }
   if (command !== undefined) {
     if (typeof command !== 'string' || !command.trim()) throw usageError('--command cannot be empty');
     if (command.includes('\0')) throw usageError('--command cannot contain NUL');
     if (Buffer.byteLength(command) > 4096) throw usageError('--command exceeds 4096 bytes');
+  }
+  if (runbook !== undefined) {
+    if (typeof runbook !== 'string') throw usageError('--file runbook must be text');
+    if (runbook.includes('\0')) throw usageError('--file runbook cannot contain NUL');
+    if (Buffer.byteLength(runbook) > RUNBOOK_FILE_MAX_BYTES) throw usageError(`--file runbook exceeds ${RUNBOOK_FILE_MAX_BYTES} bytes`);
   }
   const body = {
     hosts,
@@ -88,7 +131,8 @@ export function buildRunbookRequest(input) {
   };
   if (Object.keys(params).length > 0) body.params = params;
   if (confirmDangerous) body.confirmDangerous = true;
-  if (command !== undefined) body.command = command;
+  if (runbook !== undefined) body.runbook = runbook;
+  else if (command !== undefined) body.command = command;
   else if (HOST_ID_PATTERN.test(selector.trim())) body.runbookId = selector.trim();
   else body.runbookName = selector.trim();
   return body;

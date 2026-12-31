@@ -4,7 +4,7 @@ export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 
 export const CLI_COMMANDS = [
   'login', 'status', 'logout', 'hosts', 'audit', 'export', 'import', 'exec', 'git-ssh',
-  'runbook', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
+  'runbook', 'scheduled', 'history', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
   'completions', 'help',
 ];
 
@@ -13,11 +13,13 @@ export const CLI_OPTIONS = [
   '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
   '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
-  '--local', '--socks', '--hosts', '--param', '--command', '--concurrency',
-  '--task-timeout', '--confirm-dangerous', '--help',
+  '--local', '--socks', '--hosts', '--param', '--command', '--file', '--concurrency',
+  '--task-timeout', '--confirm-dangerous', '--limit', '--enable', '--disable', '--help',
 ];
 
 const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove', 'export', 'import'];
+const SCHEDULED_SUBCOMMANDS = ['list', 'show', 'toggle', 'run'];
+const HISTORY_SUBCOMMANDS = ['list', 'show'];
 const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
 
 function bashScript() {
@@ -51,6 +53,18 @@ _edgessh_completions() {
     audit)
       if [[ $COMP_CWORD -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "verify" -- "$cur") )
+        return 0
+      fi
+      ;;
+    scheduled)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${SCHEDULED_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    history)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${HISTORY_SUBCOMMANDS.join(' ')}" -- "$cur") )
         return 0
       fi
       ;;
@@ -106,9 +120,13 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '*--hosts[runbook: host IDs or names (comma-separated, repeatable)]:hosts:' \\
     '*--param[runbook: parameter KEY=VALUE]:param:' \\
     '--command[runbook: inline command instead of saved runbook]:command:' \\
+    '--file[runbook: local YAML/JSON runbook file]:file:_files' \\
     '--concurrency[runbook: max concurrent commands 1..5]:count:' \\
     '--task-timeout[runbook: per-command timeout in seconds]:seconds:' \\
     '--confirm-dangerous[runbook: explicitly confirm dangerous commands]' \\
+    '--limit[history list: page size 1..50]:count:' \\
+    '--enable[scheduled toggle: enable the job]' \\
+    '--disable[scheduled toggle: disable the job]' \\
     '--bind[forward: loopback listener address]:address:(127.0.0.1 ::1 localhost)' \\
     '*--local[forward: local TCP listener LOCAL_PORT:REMOTE_HOST:REMOTE_PORT]:mapping:' \\
     '*--socks[forward: loopback SOCKS5 listener]:port:' \\
@@ -136,6 +154,16 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
             _values 'audit command' verify
           fi
           ;;
+        scheduled)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'scheduled command' ${SCHEDULED_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
+        history)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'history command' ${HISTORY_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
         export|import)
           _files
           ;;
@@ -160,6 +188,8 @@ function fishScript() {
     exec: 'Run once, preserve SSH exit code',
     'git-ssh': 'Git SSH transport adapter',
     runbook: 'Run a parameterized runbook across multiple hosts',
+    scheduled: 'List, show, toggle or run scheduled batch jobs',
+    history: 'List batch execution history or show one job',
     forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
     connect: 'Interactive terminal',
     ls: 'List remote directory',
@@ -201,9 +231,13 @@ function fishScript() {
     '--hosts': 'runbook: host IDs or names',
     '--param': 'runbook: parameter KEY=VALUE',
     '--command': 'runbook: inline command',
+    '--file': 'runbook: local YAML/JSON runbook file',
     '--concurrency': 'runbook: max concurrent commands 1..5',
     '--task-timeout': 'runbook: per-command timeout in seconds',
     '--confirm-dangerous': 'runbook: confirm dangerous commands',
+    '--limit': 'history list: page size 1..50',
+    '--enable': 'scheduled toggle: enable the job',
+    '--disable': 'scheduled toggle: disable the job',
     '--bind': 'forward: loopback bind address',
     '--local': 'forward: LOCAL_PORT:REMOTE_HOST:REMOTE_PORT',
     '--socks': 'forward: loopback SOCKS5 port',
@@ -214,7 +248,7 @@ function fishScript() {
     const flags = option === '--help' ? '-s h -l help' : `-l ${long}`;
     const needsArg = ['url', 'stdin-file', 'env', 'timeout', 'max-output', 'max-stdin', 'fingerprint', 'jump-fingerprint',
       'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks',
-      'hosts', 'param', 'command', 'concurrency', 'task-timeout']
+      'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit']
       .includes(long) ? ' -r' : '';
     const description = optionDescriptions[option] ?? 'Show help';
     const values = option === '--on-conflict' ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'` : '';
@@ -223,6 +257,8 @@ function fishScript() {
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from completions' -a '${COMPLETION_SHELLS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from forward' -n 'not __fish_seen_subcommand_from ${FORWARD_SUBCOMMANDS.join(' ')}' -a '${FORWARD_SUBCOMMANDS.join(' ')}'`);
   lines.push("complete -c edgessh -n '__fish_seen_subcommand_from audit' -a 'verify'");
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from scheduled' -n 'not __fish_seen_subcommand_from ${SCHEDULED_SUBCOMMANDS.join(' ')}' -a '${SCHEDULED_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from history' -n 'not __fish_seen_subcommand_from ${HISTORY_SUBCOMMANDS.join(' ')}' -a '${HISTORY_SUBCOMMANDS.join(' ')}'`);
   return `${lines.join('\n')}\n`;
 }
 

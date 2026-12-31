@@ -26,7 +26,7 @@ CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌�
 
 ### 1. 安装 npm 包
 
-官方包为 [@karoy/edgessh](https://www.npmjs.com/package/@karoy/edgessh)，安装后提供 `edgessh` 与供 OpenSSH `-S` 使用的 `edgessh-sftp` 两个命令。当前功能基线为 CLI 0.27.0，服务端与 CLI 应成对更新；0.22.0 的 `exec` 协议与旧版不兼容，0.25.0+ 改用不透明 CLI 令牌、不再接受旧签名 JWT。
+官方包为 [@karoy/edgessh](https://www.npmjs.com/package/@karoy/edgessh)，安装后提供 `edgessh` 与供 OpenSSH `-S` 使用的 `edgessh-sftp` 两个命令。当前功能基线为 CLI 0.28.0，服务端与 CLI 应成对更新；0.22.0 的 `exec` 协议与旧版不兼容，0.25.0+ 改用不透明 CLI 令牌、不再接受旧签名 JWT。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -58,6 +58,7 @@ edgessh hosts
 通过 EdgeSSH CLI 访问 https://ssh.example.com 的工作区。
 先执行 edgessh hosts 获取主机 ID；使用 edgessh exec HOST_ID --json -- 'command' 执行远端命令。
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
+需要跨多台主机执行同一任务时用 edgessh runbook：本地 YAML/JSON Runbook 用 edgessh runbook --file ./runbook.yaml --hosts HOST_ID_1,HOST_ID_2（--file 与已保存名称/--command 互斥，文件 ≤64 KiB，语法错误以服务端返回的消息为准）；管理定时任务用 edgessh scheduled list|show|toggle <JOB_ID> --enable|--disable|run，查询批量历史用 edgessh history list [--limit N]|show <JOB_ID>。
 需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；需要把内网端口暴露给远端时可用 --remote 远端端口:本机回环/内网目标:端口（反向隧道，受远端 sshd AllowTcpForwarding/GatewayPorts/PermitListen 约束）。forward 只监听回环地址、SOCKS5 仅 CONNECT、--remote 目标仅限回环/内网、最多 24 个并发连接且最长 600 秒，不支持 UDP，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
 已安装 OpenSSH 且必须使用原生客户端时，可用 sftp -S edgessh-sftp HOST_ID 或 OpenSSH 9+ 的 scp -S edgessh-sftp 传输（目标主机不是 EdgeSSH 主机名时用 EDGESSH_HOST=HOST_ID 指定）；仅支持 SFTP 子系统，单次最长 600 秒、不续传/不重试，不支持旧式 scp 协议或 -i。
 只访问当前 CLI 令牌允许的主机和操作。
@@ -124,6 +125,9 @@ edgessh runbook --command 'systemctl is-active {{params.service}}' \
 # 运行已保存的 runbook（名称或 UUID；runbook 名称不唯一时使用 UUID）
 edgessh runbook deploy-check --hosts HOST_ID_1,HOST_ID_2 --param release=2026.12 --json
 
+# 直接运行本地 Runbook 文件（CLI 0.28.0+；无需先在网页保存）
+edgessh runbook --file ./runbook.yaml --hosts HOST_ID_1,HOST_ID_2 --param service=nginx
+
 # 危险命令需要显式二次确认（未启用 TOTP 时）
 edgessh runbook cleanup --hosts HOST_ID_1 --confirm-dangerous
 
@@ -138,6 +142,7 @@ edgessh runbook --command 'uptime' --hosts HOST_ID_1,HOST_ID_2,HOST_ID_3 \
 - 所有主机通过**一个**新 Durable Object 的内存执行，不按主机新建 DO；每台主机按计划建立独立 SSH 连接（不保留上次状态）。D1 只批量写入聚合审计（`batch.exec` 与每主机 `batch.exec.host_ok` / `batch.exec.host_failed`），不存储每主机输出。
 - 响应包含 `jobId`、`results`（每台主机 `hostId`/`name`/`ok`/`exitCode`/`stdout`/`stderr`/`durationMs`/`steps`/`skipped`/`timedOut`/`error`）、`timedOut`、`durationMs` 与 `summary`（`total`/`ok`/`failed`/`skipped`）。每个步骤结果含 `id`、`kind`、`command`、`dangerous`、`ok`、`exitCode`、`stdout`、`stderr`、`durationMs`、`truncated`，并行步骤在 `children` 中保留各子命令结果。
 - 除 `--command` 内联命令外，可从代码片段库的 runbook（通过 `POST/PUT /api/runbooks` 或兼容的片段 API 保存，需 `manage` 权限）按名称或 ID 运行；未定义 `runbook` 字段的旧片段按单条 `command` 运行。
+- `--file <path>`（CLI **0.28.0+**）把本地 YAML/JSON Runbook 文件内容作为内联 runbook 文本随请求的 `runbook` 字段提交，无需先在网页保存；与已保存 runbook 名称/ID、`--command` 三者互斥。CLI 只做本地预检（路径有效、必须是普通文件、UTF-8 文本 ≤ 64 KiB），**不在本地解析**：语法与结构错误由服务端 `parseRunbook` 返回 `runbook 格式无效：…` 消息并原样透传（`[remote]`，退出码 4），不引入新依赖；文件读取失败、路径不是普通文件或超过 64 KiB 时在联网前以 `usage`（退出码 2）拒绝。步骤、并行、变量、占位符、`when` 条件跳过与危险命令门禁与同内容的已保存 Runbook 完全一致（同一服务端解析与执行路径），历史来源记为内联 Runbook（`source: "runbook"`）。
 
 Runbook 使用 YAML（常用子集）或 JSON 定义，最大 32 KiB、最多 100 个步骤、嵌套深度 6、32 个参数、64 个变量：
 
@@ -177,6 +182,37 @@ steps:
 - `when` 条件字段：`tags`、`hostType`（匹配 `family`/`distribution`/`systemName` 任一）、`family`、`distribution`、`group`、`name`、`host`、`id`、`username`；不同字段之间为 AND，同一字段多个值为 OR，大小写不敏感，`tags` 为任一命中。条件不满足的步骤记入该主机的 `skipped`（`reason` 为 `condition` 或 `all_children_skipped`），不建立连接也不执行。主机标签可通过主机 API/前端在主机资料中设置（最多 20 个、每个最长 32 字符）。
 - 危险命令二次确认：替换后的任一计划命令命中 `rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、文件重定向 `>`/`>>`/`&>`（排除 `>&` 文件描述符复制与 `/dev/null`）时默认拒绝。启用 TOTP 的账号必须提供 step-up 令牌（CLI 在设置 `EDGESSH_STEP_UP_CODE` 时自动兑换并重试一次）；未启用 TOTP 时必须显式传入 `--confirm-dangerous`（API 为 `confirmDangerous: true`）。拒绝与确认都会写入 `dangerous_command` 审计。被条件跳过的危险步骤不触发确认。
 - 批量接口 `POST /api/batch/exec` 受每 IP + 账号 20 次/分钟的限流保护；请求体字段仅允许 `hosts`/`hostIds`、`command`、`runbook`、`runbookId`、`runbookName`、`params`、`concurrency`、`timeoutMs`、`taskTimeoutMs`、`maxOutputBytes`、`confirmDangerous`。
+
+### 定时批量任务（scheduled）
+
+CLI **0.28.0+** 提供 `scheduled` 子命令，复用网页「定时任务」同一组 `/api/scheduled/jobs` 接口与同一套 CLI 令牌，因此审计来源与网页操作一致（`cli:<令牌名>`）；CLI 不在本地判定令牌范围，权限、危险命令门禁与审计都由服务端处理。
+
+```sh
+edgessh scheduled list                       # 任务列表（JSON）
+edgessh scheduled show JOB_ID                # 单任务详情（含解密后的来源与参数）
+edgessh scheduled toggle JOB_ID --disable    # 停用；--enable 启用
+edgessh scheduled run JOB_ID                 # 立即手动执行一次
+```
+
+- `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset }`，每项含 `id`、`name`、`commandName`、`schedule`（`{ type: "interval", minutes }` 或 `{ type: "cron", expr }`）、`scheduleLabel`、`enabled`、`hostCount`、`dangerousConfirmed`、`lastRunAt`、`lastJobId`、`lastStatus`、`lastError`、`nextRunAt` 与并发/超时/输出上限；`show` 额外返回解密后的 `command`/`runbookId`、`params` 与 `hostIds`（不含任何凭据）。stdout 始终是 JSON。
+- `toggle` 必须显式给出目标状态 `--enable` 或 `--disable`（二者互斥且不可省略），请求体与网页开关一致为 `{ enabled: true|false }`；CLI 不做「先读取再翻转」，避免竞态与误操作。任务 ID 必须是 UUID，`list` 不接受额外参数；参数与组合错误在联网前以 `usage`（退出码 2）拒绝。
+- `run` 立即手动执行一次（服务端在调度 Durable Object 内同步跑完整批量执行），返回摘要 `{ status, runJobId?, total?, ok?, failed?, skipped?, durationMs?, error? }`。`status` 为 `ok` 时退出码 0；`failed`（执行失败）、`refused`（危险命令未确认）、`skipped`（任务已停用或已被其他运行占用）、`missing` 都表示本次运行没有按计划完成：stdout 仍输出完整摘要，stderr 写 `edgessh: [remote] Scheduled run finished with status <status>`（`--json` 时为 `{"error":"...","kind":"remote"}`）并以 4 退出。等待时限由 `--timeout`（默认 600 秒）约束。
+- 权限：服务端对 `/api/scheduled/jobs*` 统一要求 `manage` 令牌（`list`/`show` 同样如此）。只读令牌调用 `toggle`/`run` 会收到服务端 403「CLI 令牌没有执行此操作的权限。」，CLI 归为 `auth` 并以退出码 3 结束。
+- 任务的创建、编辑与删除仍只在网页「定时任务」页面完成（涉及主机集、调度表达式与危险命令确认）；CLI 只覆盖查询、启停与手动执行。
+
+### 批量执行历史（history）
+
+CLI **0.28.0+** 提供只读的 `history` 子命令，读取现有 `GET /api/batch/history` 与 `GET /api/batch/history/<id>`（需 `read` 令牌；按主机范围限制的令牌只能看到全部主机都在范围内的任务，越权任务返回 403）。
+
+```sh
+edgessh history list                # 最近 20 条任务摘要
+edgessh history list --limit 50     # 1..50，默认 20
+edgessh history show JOB_ID         # 单任务详情 + 每主机结果
+```
+
+- `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset, retentionDays }`，每项为任务摘要：`jobId`、`source`（`command`/`runbook`/`runbookId`/`runbookName`）、`commandName`、`hostCount`、`okCount`、`failedCount`、`skippedCount`、`timedOut`、`durationMs`、`createdAt`、`expiresAt`。`--limit` 必须是 1..50 的整数，超出范围在联网前以 `usage`（退出码 2）拒绝。
+- `show` 输出与接口字段完全一致的 `{ job, hosts }`：每台主机含 `hostId`、`name`、`ok`、`exitCode`、`durationMs`、`error`、`stdout`、`stderr`、`truncated`、`skipped`、`timedOut`。其中 `stdout`/`stderr` 是服务端按保留策略**截断后的摘要**（单流 ≤ 32 KiB，截断时 `truncated: true` 并带 `…[输出已截断]` 标记），完整输出只在执行当次响应中返回；超过保留期（默认 30 天）的任务已被清理。
+- 退出码遵循统一分类：参数错误 `2`；令牌权限不足或任务超出令牌主机范围（403）`3`；任务不存在/已过期（404）等服务端错误 `4`。stdout 始终是 JSON，`--json` 只影响 CLI 自身错误的 stderr 格式。
 
 ### Git 智能传输（git-ssh）
 
@@ -391,7 +427,9 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
-| 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入 |
+| 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；`--file` 本地预检 ≤64 KiB 且不在本地解析（服务端仍按 32 KiB 文本上限校验）；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入 |
+| 定时批量任务（`scheduled`） | CLI 0.28.0+；`list`/`show`/`toggle`/`run` 复用 `/api/scheduled/jobs`，服务端统一要求 `manage` 令牌（只读令牌 403 → `auth` 3）；`toggle` 需显式 `--enable`/`--disable`；`run` 同步执行并返回摘要，非 `ok` 状态退出码 4；创建/编辑/删除仅网页；审计来源 `cli:<令牌名>` |
+| 批量执行历史（`history`） | CLI 0.28.0+；只读 `GET /api/batch/history`（`--limit` 1..50，默认 20）与 `GET /api/batch/history/<id>`；需 `read` 令牌，范围令牌越权任务 403 → `auth` 3、未知/过期 404 → `remote` 4；每主机输出为截断摘要（单流 ≤32 KiB，`truncated` 标记）；保留期默认 30 天 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
 | 本地转发与反向隧道（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local`、SOCKS5 CONNECT-only `--socks` 与反向隧道 `--remote`（CLI 0.28.0+）均可重复；`--remote` 目标仅限回环/内网（localhost、127/8、::1、10/8、172.16/12、192.168/16、fc00::/7），远端绑定地址默认 `127.0.0.1`；最多 24 并发通道（本地+反向合计），每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接与反向绑定；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 查主机解析、本地端口占用并校验 `--remote` 配置、不建 SSH 会话 |

@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  buildRunbookRequest, parseRunbookHosts, parseRunbookInteger, parseRunbookParams, runbookBatchFailed,
+  buildRunbookRequest, parseRunbookHosts, parseRunbookInteger, parseRunbookParams, readRunbookFile,
+  runbookBatchFailed, RUNBOOK_FILE_MAX_BYTES,
 } from '../lib/runbook.mjs';
 
 const bin = fileURLToPath(new URL('../bin.mjs', import.meta.url));
@@ -237,10 +238,179 @@ test('edgessh runbook 选项校验在联网前拒绝非法组合', async () => {
     [['runbook', 'deploy', '--hosts', 'a', '--timeout', '601', ...base], /--timeout/],
     [['exec', 'host', 'uptime', '--hosts', 'a', ...base], /only valid with runbook/],
     [['hosts', '--param', 'x=1', ...base], /only valid with runbook/],
+    [['hosts', '--file', 'runbook.yaml', ...base], /only valid with runbook/],
   ];
   for (const [args, pattern] of cases) {
     const result = await runCli(args, { EDGESSH_CONFIG: join(tmpdir(), 'edgessh-missing-config.json') });
     assert.equal(result.code, 2, `${args.join(' ')} => ${result.stderr}`);
     assert.match(result.stderr, pattern);
   }
+});
+
+test('readRunbookFile 只做路径、类型与 64 KiB 预检，不在本地解析内容', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-runbook-read-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const yaml = 'name: deploy-check\nsteps:\n  - id: check\n    command: "uptime"\n';
+  const file = join(directory, 'runbook.yaml');
+  await writeFile(file, yaml, 'utf8');
+  assert.equal(await readRunbookFile(file), yaml);
+
+  const boundary = join(directory, 'boundary.yaml');
+  await writeFile(boundary, 'x'.repeat(RUNBOOK_FILE_MAX_BYTES), 'utf8');
+  assert.equal(Buffer.byteLength(await readRunbookFile(boundary), 'utf8'), RUNBOOK_FILE_MAX_BYTES);
+
+  const oversized = join(directory, 'oversized.yaml');
+  await writeFile(oversized, 'x'.repeat(RUNBOOK_FILE_MAX_BYTES + 1), 'utf8');
+  // 本地不解析：语法错误的文本原样返回，由服务端 parseRunbook 给出 RunbookError。
+  const broken = join(directory, 'broken.yaml');
+  await writeFile(broken, 'steps:\n  - command: "unterminated\n', 'utf8');
+  assert.equal(await readRunbookFile(broken), 'steps:\n  - command: "unterminated\n');
+
+  for (const [target, pattern] of [
+    [join(directory, 'missing.yaml'), /Cannot read runbook file/],
+    [directory, /not a regular file/],
+    [oversized, /exceeds 65536 bytes/],
+    ['', /--file requires a path/],
+    ['   ', /--file requires a path/],
+    ['a\0b', /--file requires a path/],
+    [undefined, /--file requires a path/],
+  ]) {
+    await assert.rejects(() => readRunbookFile(target), error => error.kind === 'usage' && pattern.test(error.message));
+  }
+});
+
+test('runbook --file 请求体、互斥与内联文本上限', () => {
+  const base = {
+    hosts: ['a'], params: {}, concurrency: 1, timeoutSeconds: 1, taskTimeoutSeconds: 1,
+    maxOutputBytes: 1, confirmDangerous: false,
+  };
+  assert.deepEqual(buildRunbookRequest({ ...base, runbook: 'steps: []' }), {
+    hosts: ['a'], concurrency: 1, timeoutMs: 1000, taskTimeoutMs: 1000, maxOutputBytes: 1, runbook: 'steps: []',
+  });
+  assert.deepEqual(buildRunbookRequest({
+    ...base, runbook: 'steps: []', params: { x: '1' }, confirmDangerous: true,
+  }), {
+    hosts: ['a'], concurrency: 1, timeoutMs: 1000, taskTimeoutMs: 1000, maxOutputBytes: 1,
+    params: { x: '1' }, confirmDangerous: true, runbook: 'steps: []',
+  });
+  // 内联文本不做本地解析：空内容与语法错误都交给服务端返回 RunbookError。
+  assert.equal(buildRunbookRequest({ ...base, runbook: '' }).runbook, '');
+  assert.throws(() => buildRunbookRequest({ ...base, selector: 'deploy', runbook: 'steps: []' }), /not both/);
+  assert.throws(() => buildRunbookRequest({ ...base, command: 'uptime', runbook: 'steps: []' }), /not both/);
+  assert.throws(() => buildRunbookRequest({ ...base, runbook: 'a\0b' }), /NUL/);
+  assert.throws(() => buildRunbookRequest({ ...base, runbook: 'x'.repeat(RUNBOOK_FILE_MAX_BYTES + 1) }), /exceeds 65536 bytes/);
+  assert.throws(() => buildRunbookRequest({ ...base, runbook: 42 }), /must be text/);
+});
+
+test('edgessh runbook --file 提交内联 runbook 文本并透传服务端 RunbookError 与危险命令门禁', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-runbook-file-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = join(directory, 'missing-config.json');
+  const file = join(directory, 'runbook.yaml');
+  const yaml = 'name: deploy-check\nsteps:\n  - id: check\n    command: "systemctl is-active {{params.service}}"\n';
+  await writeFile(file, yaml, 'utf8');
+  const requests = [];
+  await server((request, response) => {
+    if (request.url === '/api/health') {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ authProvider: 'github' }));
+      return;
+    }
+    if (request.url === '/api/batch/exec') {
+      let body = '';
+      request.on('data', (chunk) => { body += chunk; });
+      request.on('end', () => {
+        const parsed = JSON.parse(body);
+        requests.push(parsed);
+        if (parsed.runbook.includes('unterminated')) {
+          response.writeHead(400, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: 'runbook 格式无效：YAML 字符串未闭合。' }));
+          return;
+        }
+        if (/rm -rf/.test(parsed.runbook) && parsed.confirmDangerous !== true) {
+          response.writeHead(403, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({
+            error: '检测到危险命令（rm -rf），需要二次确认：启用 TOTP 后使用 step-up 验证，或显式传入 confirmDangerous: true。',
+            code: 'dangerous_command_confirmation_required',
+          }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({
+          jobId: 'job-file',
+          results: [{ hostId: 'h1', name: 'a', ok: true, exitCode: 0, stdout: 'active\n', stderr: '', durationMs: 5, steps: [], skipped: [] }],
+          timedOut: false, durationMs: 5, summary: { total: 1, ok: 1, failed: 0, skipped: 0 },
+        }));
+      });
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  }, async (origin) => {
+    const success = await runCli([
+      'runbook', '--file', file, '--hosts', 'a,b', '--param', 'service=nginx', '--url', origin,
+    ], { EDGESSH_CONFIG: config });
+    assert.equal(success.code, 0, success.stderr);
+    assert.equal(success.stderr, '');
+    assert.equal(JSON.parse(success.stdout).jobId, 'job-file');
+    assert.deepEqual(requests[0], {
+      hosts: ['a', 'b'], concurrency: 4, timeoutMs: 120_000, taskTimeoutMs: 30_000,
+      maxOutputBytes: 65_536, params: { service: 'nginx' }, runbook: yaml,
+    });
+
+    // 服务端 RunbookError 消息原样透传（本地不解析、不静默），退出码按 remote 分类。
+    const broken = join(directory, 'broken.yaml');
+    await writeFile(broken, 'steps:\n  - command: "unterminated\n', 'utf8');
+    const invalid = await runCli(['runbook', '--file', broken, '--hosts', 'a', '--url', origin], { EDGESSH_CONFIG: config });
+    assert.equal(invalid.code, 4);
+    assert.equal(invalid.stdout, '');
+    assert.equal(invalid.stderr, 'edgessh: [remote] runbook 格式无效：YAML 字符串未闭合。\n');
+
+    const invalidJson = await runCli(['runbook', '--file', broken, '--hosts', 'a', '--url', origin, '--json'], { EDGESSH_CONFIG: config });
+    assert.equal(invalidJson.code, 4);
+    assert.deepEqual(JSON.parse(invalidJson.stderr), { error: 'runbook 格式无效：YAML 字符串未闭合。', kind: 'remote' });
+
+    // 危险命令：默认拒绝（服务端 403 归为 auth），--confirm-dangerous 放行并随请求体提交。
+    const dangerous = join(directory, 'dangerous.yaml');
+    await writeFile(dangerous, 'steps:\n  - id: clean\n    command: "rm -rf /tmp/x"\n', 'utf8');
+    const denied = await runCli(['runbook', '--file', dangerous, '--hosts', 'a', '--url', origin], { EDGESSH_CONFIG: config });
+    assert.equal(denied.code, 3);
+    assert.match(denied.stderr, /检测到危险命令（rm -rf）/);
+    const confirmed = await runCli([
+      'runbook', '--file', dangerous, '--hosts', 'a', '--url', origin, '--confirm-dangerous',
+    ], { EDGESSH_CONFIG: config });
+    assert.equal(confirmed.code, 0, confirmed.stderr);
+    assert.equal(requests.at(-1).confirmDangerous, true);
+  });
+});
+
+test('edgessh runbook --file 读取失败与互斥组合在联网前以 usage 拒绝', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-runbook-file-local-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = join(directory, 'missing-config.json');
+  const oversized = join(directory, 'oversized.yaml');
+  await writeFile(oversized, 'x'.repeat(RUNBOOK_FILE_MAX_BYTES + 1), 'utf8');
+  const valid = join(directory, 'runbook.yaml');
+  await writeFile(valid, 'steps:\n  - command: uptime\n', 'utf8');
+  // 指向不可达站点：退出码仍为 2 说明在联网前就已完成本地校验。
+  const base = ['--hosts', 'a', '--url', 'http://127.0.0.1:1'];
+  const cases = [
+    [['runbook', '--file', join(directory, 'missing.yaml'), ...base], /Cannot read runbook file/],
+    [['runbook', '--file', directory, ...base], /not a regular file/],
+    [['runbook', '--file', oversized, ...base], /exceeds 65536 bytes/],
+    [['runbook', 'deploy', '--file', valid, ...base], /not both/],
+    [['runbook', '--command', 'uptime', '--file', valid, ...base], /not both/],
+    [['runbook', '--file', valid, '--hosts', 'a', '--concurrency', '6', '--url', 'http://127.0.0.1:1'], /--concurrency/],
+    [['runbook', '--file', join(directory, 'missing.yaml'), '--url', 'http://127.0.0.1:1'], /--hosts is required/],
+  ];
+  for (const [args, pattern] of cases) {
+    const result = await runCli(args, { EDGESSH_CONFIG: config });
+    assert.equal(result.code, 2, `${args.join(' ')} => ${result.stderr}`);
+    assert.match(result.stderr, pattern);
+  }
+  const missingJson = await runCli(['runbook', '--file', join(directory, 'missing.yaml'), ...base, '--json'], { EDGESSH_CONFIG: config });
+  assert.equal(missingJson.code, 2);
+  const parsed = JSON.parse(missingJson.stderr);
+  assert.equal(parsed.kind, 'usage');
+  assert.match(parsed.error, /Cannot read runbook file/);
 });
