@@ -10,8 +10,8 @@ import { CLI_COMMANDS, CLI_OPTIONS, COMPLETION_SHELLS, completionsScript } from 
 const bin = fileURLToPath(new URL('../bin.mjs', import.meta.url));
 
 test('completionsScript renders non-empty scripts covering commands and options for all shells', () => {
-  const requiredCommands = ['login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh', 'runbook', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'completions'];
-  const requiredOptions = ['--json', '--json-stream', '--local', '--socks', '--bind', '--on-conflict', '--passphrase-file', '--agent', '--timeout', '--stdin', '--hosts', '--param', '--command', '--concurrency', '--task-timeout', '--confirm-dangerous'];
+  const requiredCommands = ['login', 'status', 'logout', 'hosts', 'export', 'import', 'exec', 'git-ssh', 'runbook', 'scheduled', 'history', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'completions'];
+  const requiredOptions = ['--json', '--json-stream', '--local', '--socks', '--bind', '--on-conflict', '--passphrase-file', '--agent', '--timeout', '--stdin', '--hosts', '--param', '--command', '--file', '--concurrency', '--task-timeout', '--confirm-dangerous', '--limit', '--enable', '--disable'];
   for (const command of requiredCommands) assert.ok(CLI_COMMANDS.includes(command), `missing command ${command}`);
   for (const option of requiredOptions) assert.ok(CLI_OPTIONS.includes(option), `missing option ${option}`);
   for (const shell of COMPLETION_SHELLS) {
@@ -24,6 +24,7 @@ test('completionsScript renders non-empty scripts covering commands and options 
     }
     for (const word of ['bash', 'zsh', 'fish']) assert.ok(script.includes(word), `${shell} script missing completions shell ${word}`);
     for (const subcommand of ['save', 'list', 'run', 'check', 'remove', 'export', 'import']) assert.ok(script.includes(subcommand), `${shell} script missing forward subcommand ${subcommand}`);
+    for (const subcommand of ['list', 'show', 'toggle', 'run']) assert.ok(script.includes(subcommand), `${shell} script missing scheduled/history subcommand ${subcommand}`);
     for (const strategy of ['create', 'skip', 'overwrite', 'rename']) assert.ok(script.includes(strategy), `${shell} script missing on-conflict strategy ${strategy}`);
   }
   assert.match(completionsScript('bash'), /complete -F _edgessh_completions edgessh/);
