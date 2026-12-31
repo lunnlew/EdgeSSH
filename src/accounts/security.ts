@@ -268,10 +268,12 @@ export async function enableOtp(
   const matched = await verifyTotpCode(normalized, code, now);
   if (!matched) throw new APIError('二次验证码无效，请检查身份验证器时间与密钥。', 400);
   const enabledAt = now;
+  // 保留可能存在的其它 MFA 因子（如 passkeyMfa），避免启用 TOTP 时被静默丢弃；
+  // 已启用任意因子时，路由层会先通过 assertOtpEnrollStepUp 要求 step-up。
   const payload: SecurityPayload = {
+    ...(existing ?? {}),
     otpSecret: normalized,
     otpEnabledAt: enabledAt, lastUsedStep: matched.step, otpEpoch: crypto.randomUUID(), failedAttempts: 0, lockedUntil: 0,
-    ...(existing?.passkeyMfa ? { passkeyMfa: true } : {}),
   };
   await writeSecurityPayload(env, accountId, payload, now);
   await recordAudit(env, accountId, 'security.otp.enable', 'security', 'otp', source);
@@ -286,10 +288,14 @@ export async function disableOtp(
   if (!payload?.otpSecret) throw new APIError('二次验证未启用。', 409);
   await verifyOtpOrRecordFailure(env, accountId, payload, code, now);
   if (payload.passkeyMfa) {
-    // 仍有 Passkey 作为第二因子：保留加密状态并轮换 epoch，使旧 step-up 令牌失效。
-    await writeSecurityPayload(env, accountId, {
-      passkeyMfa: true, otpEpoch: crypto.randomUUID(), failedAttempts: 0, lockedUntil: 0,
-    }, now);
+    // 仍有 Passkey 作为第二因子：保留加密状态与其它因子，清理 TOTP 字段并轮换 epoch，使旧 step-up 令牌失效。
+    const retained: SecurityPayload = {
+      ...payload, otpEpoch: crypto.randomUUID(), failedAttempts: 0, lockedUntil: 0,
+    };
+    delete retained.otpSecret;
+    delete retained.otpEnabledAt;
+    delete retained.lastUsedStep;
+    await writeSecurityPayload(env, accountId, retained, now);
   } else {
     await deleteSecurityPayload(env, accountId);
     await clearRecoveryCodes(env, accountId);
@@ -629,6 +635,22 @@ export async function requireStepUp(
   await consumeStepUpJti(env, accountId, claims);
 }
 
+/**
+ * TOTP 注册/替换的 step-up 门槛：
+ * - 账号完全没有 MFA 因子时允许首次注册（自举），否则用户名下的新 TOTP 无法启用；
+ * - 已启用 Passkey 或将来其它 MFA 因子时，必须携带有效的 step-up 令牌（支持 TOTP/Passkey/恢复码），
+ *   防止被盗会话在原有因子之外加装攻击者的 TOTP 并绕过原因子；
+ * - 已有 TOTP 时交给 enableOtp 按既有语义返回 409（要求先关闭再重设），不改变既有错误行为。
+ * disableOtp 已要求当前 TOTP 验证码；关闭后若仍有其它因子，再次启用仍会经过本门槛。
+ */
+export async function assertOtpEnrollStepUp(
+  request: Request, env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS' | 'AUTH_PROVIDER'>, accountId: string,
+): Promise<void> {
+  const payload = await readSecurityPayload(env, accountId);
+  if (!mfaEnabled(payload) || payload?.otpSecret) return;
+  await requireStepUp(request, env, accountId);
+}
+
 function requestOrigin(request: Request, env: Pick<Env, 'APP_ORIGIN'>): string {
   const configured = env.APP_ORIGIN?.trim();
   if (configured) {
@@ -662,6 +684,7 @@ export async function securityRoute(
     if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
     const body = await readJSON(request, 2048);
     if (typeof body.secret !== 'string' || typeof body.code !== 'string') throw new APIError('请提供密钥与验证码。', 400);
+    await assertOtpEnrollStepUp(request, env, accountId);
     return json(await enableOtp(env, accountId, body.secret, body.code.trim(), now, auditSource));
   }
   if (pathname === '/api/security/otp/disable') {
