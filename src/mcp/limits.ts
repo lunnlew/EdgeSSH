@@ -39,3 +39,17 @@ export const MCP_HISTORY_MAX_OFFSET = 10_000;
  */
 export const MCP_HISTORY_HOST_OUTPUT_BYTES = 8 * 1024;
 export const MCP_HISTORY_DETAIL_MAX_BYTES = 256 * 1024;
+
+/**
+ * snippets / keychain 只读工具上限：
+ * 列表分页避免一次返回整个账户数据；详情内容与证书/公钥按字节截断并显式标记。
+ */
+export const MCP_SNIPPETS_DEFAULT_LIMIT = 20;
+export const MCP_SNIPPETS_MAX_LIMIT = 50;
+export const MCP_SNIPPETS_MAX_OFFSET = 10_000;
+export const MCP_SNIPPET_CONTENT_MAX_BYTES = 16 * 1024;
+export const MCP_KEYCHAIN_DEFAULT_LIMIT = 50;
+export const MCP_KEYCHAIN_MAX_LIMIT = 100;
+export const MCP_KEYCHAIN_MAX_OFFSET = 10_000;
+export const MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES = 4 * 1024;
+export const MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES = 8 * 1024;

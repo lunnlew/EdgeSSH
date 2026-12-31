@@ -10,6 +10,9 @@ import {
 } from '../accounts/cli-tokens';
 import { hostSessionContext } from '../accounts/session-placement';
 import { listHostMetadata } from '../accounts/hosts';
+import { decryptHost } from '../accounts/crypto';
+import { listSnippetsReadOnly } from '../accounts/snippets';
+import { readMetadataIndex } from '../accounts/metadata-index';
 import { batchRoute } from '../accounts/batch';
 import {
   BATCH_HISTORY_TRUNCATION_MARKER, truncateHistoryOutput, type BatchJobDetail,
@@ -34,21 +37,28 @@ import {
   MCP_AUDIT_DEFAULT_LIMIT, MCP_AUDIT_MAX_ACTIONS, MCP_AUDIT_MAX_LIMIT, MCP_AUDIT_MAX_OFFSET,
   MCP_DEFAULT_EXEC_TIMEOUT_MS, MCP_DEFAULT_SFTP_TIMEOUT_MS, MCP_EXEC_MAX_OUTPUT_BYTES, MCP_EXEC_MAX_STDIN_BYTES,
   MCP_HISTORY_DEFAULT_LIMIT, MCP_HISTORY_DETAIL_MAX_BYTES, MCP_HISTORY_HOST_OUTPUT_BYTES, MCP_HISTORY_MAX_LIMIT,
-  MCP_HISTORY_MAX_OFFSET, MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS,
+  MCP_HISTORY_MAX_OFFSET,
+  MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES, MCP_KEYCHAIN_DEFAULT_LIMIT, MCP_KEYCHAIN_MAX_LIMIT, MCP_KEYCHAIN_MAX_OFFSET,
+  MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES, MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT,
+  MCP_MAX_TIMEOUT_MS,
   MCP_RUNBOOK_DEFAULT_CONCURRENCY, MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS,
   MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS, MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS,
   MCP_RUNBOOK_MAX_OUTPUT_BYTES, MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS, MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS,
-  MCP_SFTP_MAX_FILE_BYTES,
+  MCP_SFTP_MAX_FILE_BYTES, MCP_SNIPPETS_DEFAULT_LIMIT, MCP_SNIPPETS_MAX_LIMIT, MCP_SNIPPETS_MAX_OFFSET,
+  MCP_SNIPPET_CONTENT_MAX_BYTES,
 } from './limits';
 import {
   MCP_JSONRPC_ERRORS, MCP_PROTOCOL_VERSIONS, MCP_SERVER_INFO, MCP_TOOLS, MCP_TOOL_NAMES, rpcError, rpcResult,
   selectProtocolVersion, type JsonRpcId, type McpContent, type McpToolResult,
 } from './protocol';
+import { mcpWwwAuthenticate } from './discovery';
 
 const encoder = new TextEncoder();
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const ALLOWED_CONTENT_TYPES = new Set(['application/json', 'application/jsonrpc']);
 const MCP_PATH = '/mcp';
+const MCP_PROTOCOL_VERSION_SET: ReadonlySet<string> = new Set(MCP_PROTOCOL_VERSIONS);
+const SSE_CONTENT_TYPE = 'text/event-stream';
 
 const TOOL_ACTIONS: Record<string, CliTokenAction> = {
   exec: 'exec',
@@ -67,6 +77,8 @@ const TOOL_ACTIONS: Record<string, CliTokenAction> = {
   scheduled_run: 'manage',
   ops: 'read',
   backups: 'read',
+  snippets: 'read',
+  keychain: 'read',
   session: 'manage',
 };
 
@@ -97,7 +109,9 @@ type ToolArguments =
   | { tool: 'scheduled'; jobId?: string; limit: number; offset: number }
   | { tool: 'scheduled_run'; jobId: string }
   | { tool: 'ops' }
-  | { tool: 'backups' };
+  | { tool: 'backups' }
+  | { tool: 'snippets'; id?: string; limit: number; offset: number }
+  | { tool: 'keychain'; keyId?: string; limit: number; offset: number };
 
 interface AuditRow {
   id: string;
@@ -108,6 +122,8 @@ interface AuditRow {
   source: string | null;
 }
 
+type RpcSender = (status: number, payload: unknown, headers?: Record<string, string>) => Response;
+
 function rpcHttp(status: number, payload: unknown, headers?: Record<string, string>): Response {
   return secureResponse(Response.json(payload, {
     status,
@@ -115,33 +131,124 @@ function rpcHttp(status: number, payload: unknown, headers?: Record<string, stri
   }));
 }
 
-function authFailure(message: string): Response {
+/** SSE 事件流响应：单条 JSON-RPC 消息以 `event: message` + `data:` 输出后正常结束连接。 */
+function sseHttp(payload: unknown, protocolVersion: string, headers?: Record<string, string>): Response {
+  const frame = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+  return secureResponse(new Response(encoder.encode(frame), {
+    status: 200,
+    headers: {
+      'Content-Type': SSE_CONTENT_TYPE,
+      'Cache-Control': 'no-store',
+      'MCP-Protocol-Version': protocolVersion,
+      ...headers,
+    },
+  }));
+}
+
+function authFailure(request: Request, env: Env, message: string, protocolVersion?: string): Response {
   return rpcHttp(401, rpcError(null, MCP_JSONRPC_ERRORS.unauthorized, message), {
-    'WWW-Authenticate': 'Bearer realm="edgessh-mcp"',
+    'WWW-Authenticate': mcpWwwAuthenticate(request, env),
+    ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
   });
 }
 
-function mapApiError(id: JsonRpcId | null, error: APIError): Response {
-  if (error.status === 401) return rpcHttp(401, rpcError(id, MCP_JSONRPC_ERRORS.unauthorized, error.message));
-  if (error.status === 403) return rpcHttp(403, rpcError(id, MCP_JSONRPC_ERRORS.forbidden, error.message));
-  if (error.status === 404) return rpcHttp(404, rpcError(id, MCP_JSONRPC_ERRORS.notFound, error.message));
+function mapApiError(id: JsonRpcId | null, error: APIError, send: RpcSender): Response {
+  if (error.status === 401) return send(401, rpcError(id, MCP_JSONRPC_ERRORS.unauthorized, error.message));
+  if (error.status === 403) return send(403, rpcError(id, MCP_JSONRPC_ERRORS.forbidden, error.message));
+  if (error.status === 404) return send(404, rpcError(id, MCP_JSONRPC_ERRORS.notFound, error.message));
   if (error.status === 429) {
-    return rpcHttp(429, rpcError(id, -32000, error.message), { 'Retry-After': '60' });
+    return send(429, rpcError(id, -32000, error.message), { 'Retry-After': '60' });
   }
   if (error.status === 400 || error.status === 413 || error.status === 415) {
-    return rpcHttp(200, rpcError(id, MCP_JSONRPC_ERRORS.invalidParams, error.message));
+    return send(200, rpcError(id, MCP_JSONRPC_ERRORS.invalidParams, error.message));
   }
-  if (error.status === 503) return rpcHttp(503, rpcError(id, MCP_JSONRPC_ERRORS.internalError, error.message));
-  return rpcHttp(200, rpcError(id, -32000, error.message));
+  if (error.status === 503) return send(503, rpcError(id, MCP_JSONRPC_ERRORS.internalError, error.message));
+  return send(200, rpcError(id, -32000, error.message));
 }
 
 /** MCP 端点级限流 429：按 HTTP/MCP 约定返回 JSON-RPC error + Retry-After。 */
-function rateLimitResponse(retryAfter: number): Response {
-  return rpcHttp(429, rpcError(null, -32000, '请求过于频繁，请稍后再试。'), { 'Retry-After': String(retryAfter) });
+function rateLimitResponse(retryAfter: number, protocolVersion?: string): Response {
+  return rpcHttp(429, rpcError(null, -32000, '请求过于频繁，请稍后再试。'), {
+    'Retry-After': String(retryAfter),
+    ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
+  });
 }
 
 function mediaType(request: Request): string {
   return (request.headers.get('Content-Type') ?? '').split(';')[0]!.trim().toLowerCase();
+}
+
+interface MediaRange { type: string; subtype: string; q: number }
+
+/** 解析 Accept 头（逗号分隔、忽略参数、支持 q 权重），畸形片段按 q=0 忽略。 */
+function parseMediaRanges(header: string): MediaRange[] {
+  const ranges: MediaRange[] = [];
+  for (const part of header.split(',')) {
+    const segments = part.split(';').map((segment) => segment.trim());
+    const media = segments.shift() ?? '';
+    const slash = media.indexOf('/');
+    if (slash <= 0 || slash === media.length - 1) continue;
+    const type = media.slice(0, slash).trim().toLowerCase();
+    const subtype = media.slice(slash + 1).trim().toLowerCase();
+    if (!type || !subtype || type === '*' && subtype !== '*') continue;
+    let q = 1;
+    for (const segment of segments) {
+      const eq = segment.indexOf('=');
+      if (eq <= 0) continue;
+      if (segment.slice(0, eq).trim().toLowerCase() !== 'q') continue;
+      const parsed = Number.parseFloat(segment.slice(eq + 1).trim());
+      q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+    }
+    ranges.push({ type, subtype, q });
+  }
+  return ranges;
+}
+
+function acceptedQuality(ranges: readonly MediaRange[], type: string, subtype: string): number {
+  let best = 0;
+  for (const range of ranges) {
+    const matches = (range.type === type && range.subtype === subtype)
+      || (range.type === type && range.subtype === '*')
+      || (range.type === '*' && range.subtype === '*');
+    if (matches) best = Math.max(best, range.q);
+  }
+  return best;
+}
+
+/**
+ * Streamable HTTP 响应协商：
+ * - Accept 含 text/event-stream（且 q 不低于 JSON）时返回 SSE；
+ * - 仅接受/未指定 Accept 或含 application/json( rpc ) 时返回 JSON；
+ * - 两者都不接受时返回 null（调用方返回 406）。
+ */
+function negotiateResponseMode(request: Request): 'json' | 'sse' | null {
+  const header = request.headers.get('Accept');
+  if (header === null || header.trim() === '') return 'json';
+  const ranges = parseMediaRanges(header);
+  if (ranges.length === 0) return null;
+  const sseQuality = acceptedQuality(ranges, 'text', 'event-stream');
+  const jsonQuality = Math.max(
+    acceptedQuality(ranges, 'application', 'json'),
+    acceptedQuality(ranges, 'application', 'jsonrpc'),
+  );
+  const explicitSse = ranges.some((range) =>
+    range.type === 'text' && range.subtype === 'event-stream' && range.q > 0);
+  if (sseQuality <= 0 && jsonQuality <= 0) return null;
+  if (sseQuality > 0 && explicitSse && sseQuality >= jsonQuality) return 'sse';
+  if (jsonQuality > 0) return 'json';
+  return 'sse';
+}
+
+function resolveProtocolHeader(request: Request): { version?: string; error?: string } {
+  const header = request.headers.get('MCP-Protocol-Version');
+  if (header === null) return {};
+  const value = header.trim();
+  if (!MCP_PROTOCOL_VERSION_SET.has(value)) {
+    return {
+      error: `不支持的 MCP-Protocol-Version：${value || '(空)'}；支持 ${MCP_PROTOCOL_VERSIONS.join(', ')}。`,
+    };
+  }
+  return { version: value };
 }
 
 function extractBearer(request: Request): string | null {
@@ -242,6 +349,15 @@ function readJobId(record: Record<string, unknown>, required: boolean): string |
   }
   if (typeof value !== 'string' || !HOST_ID_PATTERN.test(value)) {
     throw new McpInvalidParams('jobId 必须是任务 UUID。');
+  }
+  return value.toLowerCase();
+}
+
+function readOptionalUuid(record: Record<string, unknown>, key: string, label: string): string | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !HOST_ID_PATTERN.test(value)) {
+    throw new McpInvalidParams(`${label} 必须是 UUID。`);
   }
   return value.toLowerCase();
 }
@@ -464,6 +580,26 @@ function parseToolArguments(name: string, raw: Record<string, unknown>): ToolArg
   if (name === 'scheduled_run') {
     ensureAllowed(raw, ['jobId']);
     return { tool: 'scheduled_run', jobId: readJobId(raw, true)! };
+  }
+  if (name === 'snippets') {
+    ensureAllowed(raw, ['id', 'limit', 'offset']);
+    const id = readOptionalUuid(raw, 'id', 'id');
+    const limit = readInteger(raw, 'limit', 1, MCP_SNIPPETS_MAX_LIMIT) ?? MCP_SNIPPETS_DEFAULT_LIMIT;
+    const offset = readInteger(raw, 'offset', 0, MCP_SNIPPETS_MAX_OFFSET) ?? 0;
+    if (id !== undefined && (raw.limit !== undefined || raw.offset !== undefined)) {
+      throw new McpInvalidParams('提供 id 读取片段时不能同时传入 limit 或 offset。');
+    }
+    return { tool: 'snippets', limit, offset, ...(id !== undefined ? { id } : {}) };
+  }
+  if (name === 'keychain') {
+    ensureAllowed(raw, ['keyId', 'limit', 'offset']);
+    const keyId = readOptionalUuid(raw, 'keyId', 'keyId');
+    const limit = readInteger(raw, 'limit', 1, MCP_KEYCHAIN_MAX_LIMIT) ?? MCP_KEYCHAIN_DEFAULT_LIMIT;
+    const offset = readInteger(raw, 'offset', 0, MCP_KEYCHAIN_MAX_OFFSET) ?? 0;
+    if (keyId !== undefined && (raw.limit !== undefined || raw.offset !== undefined)) {
+      throw new McpInvalidParams('提供 keyId 读取密钥时不能同时传入 limit 或 offset。');
+    }
+    return { tool: 'keychain', limit, offset, ...(keyId !== undefined ? { keyId } : {}) };
   }
   if (name === 'ops' || name === 'backups') {
     ensureAllowed(raw, []);
@@ -874,6 +1010,200 @@ async function runBackupsTool(
   return textResult(await response.json());
 }
 
+/** 按 UTF-8 字节上限截断文本（不切断多字节字符），返回原文大小用于显式声明限幅。 */
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean; originalBytes: number } {
+  const originalBytes = encoder.encode(text).byteLength;
+  if (originalBytes <= maxBytes) return { text, truncated: false, originalBytes };
+  let low = 0;
+  let high = Math.min(text.length, maxBytes);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (encoder.encode(text.slice(0, mid)).byteLength <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  if (low > 0 && low < text.length) {
+    const previous = text.charCodeAt(low - 1);
+    if (previous >= 0xd800 && previous <= 0xdbff) low -= 1;
+  }
+  return { text: text.slice(0, low), truncated: true, originalBytes };
+}
+
+/**
+ * snippets 工具：纯只读列出/读取当前账户片段（不初始化默认库、不写 D1）。
+ * 列表只返回元数据摘要，按 id 读取时 command/runbook 各按 16 KiB 字节上限截断并显式标记。
+ */
+async function runSnippetsTool(
+  env: Env, accountId: string, args: Extract<ToolArguments, { tool: 'snippets' }>,
+): Promise<McpToolResult> {
+  const { snippets, unreadable } = await listSnippetsReadOnly(env, accountId);
+  if (args.id !== undefined) {
+    const snippet = snippets.find((item) => item.id === args.id);
+    if (!snippet) throw new APIError('片段不存在。', 404);
+    const command = truncateUtf8(snippet.command ?? '', MCP_SNIPPET_CONTENT_MAX_BYTES);
+    const runbook = snippet.runbook === undefined
+      ? undefined
+      : truncateUtf8(snippet.runbook, MCP_SNIPPET_CONTENT_MAX_BYTES);
+    const truncated = command.truncated || runbook?.truncated === true;
+    return textResult({
+      snippet: {
+        id: snippet.id,
+        name: snippet.name,
+        command: command.text,
+        ...(runbook !== undefined ? { runbook: runbook.text } : {}),
+        updatedAt: snippet.updatedAt,
+      },
+      maxContentBytes: MCP_SNIPPET_CONTENT_MAX_BYTES,
+      truncated,
+      commandTruncated: command.truncated,
+      ...(command.truncated ? { commandOriginalBytes: command.originalBytes } : {}),
+      ...(runbook !== undefined ? { runbookTruncated: runbook.truncated } : {}),
+      ...(runbook?.truncated ? { runbookOriginalBytes: runbook.originalBytes } : {}),
+    });
+  }
+  const total = snippets.length;
+  const page = snippets.slice(args.offset, args.offset + args.limit);
+  const items = page.map((item) => {
+    const commandText = item.command ?? '';
+    const runbookText = item.runbook;
+    return {
+      id: item.id,
+      name: item.name,
+      hasCommand: commandText.length > 0,
+      hasRunbook: runbookText !== undefined && runbookText.length > 0,
+      commandBytes: encoder.encode(commandText).byteLength,
+      runbookBytes: runbookText === undefined ? 0 : encoder.encode(runbookText).byteLength,
+      updatedAt: item.updatedAt,
+    };
+  });
+  const hasMore = args.offset + items.length < total;
+  return textResult({
+    snippets: items,
+    total,
+    limit: args.limit,
+    offset: args.offset,
+    hasMore,
+    ...(hasMore ? { nextOffset: args.offset + items.length } : {}),
+    ...(unreadable > 0 ? { unreadable } : {}),
+  });
+}
+
+interface KeychainMetadata {
+  name: string;
+  publicKey: string;
+  fingerprint: string;
+  certificate?: string;
+}
+
+function keychainMetadataFromPayload(payload: Record<string, unknown>): KeychainMetadata {
+  return {
+    name: typeof payload.name === 'string' && payload.name ? payload.name : '未知密钥',
+    publicKey: typeof payload.publicKey === 'string' ? payload.publicKey : '',
+    fingerprint: typeof payload.fingerprint === 'string' ? payload.fingerprint : '',
+    ...(typeof payload.certificate === 'string' && payload.certificate ? { certificate: payload.certificate } : {}),
+  };
+}
+
+/**
+ * keychain 工具：只读元数据概览。优先读取账户级加密元数据索引（不持久化回填），
+ * 仅在索引缺失/过期时解密对应密钥行并只提取公开字段，绝不返回 privateKey 或 passphrase。
+ */
+async function runKeychainTool(
+  env: Env, accountId: string, args: Extract<ToolArguments, { tool: 'keychain' }>,
+): Promise<McpToolResult> {
+  const rows = (await env.DB.prepare(
+    'SELECT id, updated_at FROM keychain WHERE account_id = ? ORDER BY updated_at DESC, id',
+  ).bind(accountId).all<{ id: string; updated_at: number }>()).results;
+  let index: Awaited<ReturnType<typeof readMetadataIndex>> | null = null;
+  try {
+    index = await readMetadataIndex(env, accountId);
+  } catch {
+    index = null;
+  }
+  const resolved = new Map<string, KeychainMetadata>();
+  const stale = rows.filter((row) => {
+    const entry = index?.keychain[row.id];
+    return !(entry && entry.updatedAt === row.updated_at);
+  });
+  for (const row of stale) {
+    try {
+      const payloadRow = await env.DB.prepare(
+        'SELECT encrypted_payload FROM keychain WHERE id = ? AND account_id = ?',
+      ).bind(row.id, accountId).first<{ encrypted_payload: string }>();
+      if (!payloadRow) continue;
+      const payload = await decryptHost<Record<string, unknown>>(
+        payloadRow.encrypted_payload, env, accountId, `keychain:${row.id}`,
+      );
+      resolved.set(row.id, keychainMetadataFromPayload(payload));
+    } catch {
+      // 单条密文不可解密时跳过该密钥，不影响其他条目。
+    }
+  }
+  const entries = rows.flatMap((row) => {
+    const entry = index?.keychain[row.id];
+    const metadata = entry && entry.updatedAt === row.updated_at ? entry.metadata : resolved.get(row.id);
+    if (!metadata) return [];
+    return [{
+      id: row.id,
+      name: metadata.name,
+      publicKey: metadata.publicKey,
+      fingerprint: metadata.fingerprint,
+      certificate: metadata.certificate,
+      updatedAt: row.updated_at,
+    }];
+  });
+  if (args.keyId !== undefined) {
+    const entry = entries.find((item) => item.id === args.keyId);
+    if (!entry) throw new APIError('密钥不存在，请重新选择密钥链。', 404);
+    const publicKey = truncateUtf8(entry.publicKey, MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES);
+    const certificate = entry.certificate === undefined
+      ? undefined
+      : truncateUtf8(entry.certificate, MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES);
+    const truncated = publicKey.truncated || certificate?.truncated === true;
+    return textResult({
+      key: {
+        id: entry.id,
+        name: entry.name,
+        publicKey: publicKey.text,
+        fingerprint: entry.fingerprint,
+        hasCertificate: entry.certificate !== undefined,
+        ...(certificate !== undefined ? { certificate: certificate.text } : {}),
+        updatedAt: entry.updatedAt,
+      },
+      maxPublicKeyBytes: MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES,
+      maxCertificateBytes: MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES,
+      truncated,
+      ...(publicKey.truncated ? { publicKeyTruncated: true, publicKeyOriginalBytes: publicKey.originalBytes } : {}),
+      ...(certificate?.truncated
+        ? { certificateTruncated: true, certificateOriginalBytes: certificate.originalBytes }
+        : {}),
+    });
+  }
+  const total = entries.length;
+  const page = entries.slice(args.offset, args.offset + args.limit);
+  const keys = page.map((entry) => {
+    const publicKey = truncateUtf8(entry.publicKey, MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES);
+    return {
+      id: entry.id,
+      name: entry.name,
+      publicKey: publicKey.text,
+      fingerprint: entry.fingerprint,
+      hasCertificate: entry.certificate !== undefined,
+      updatedAt: entry.updatedAt,
+      ...(publicKey.truncated ? { publicKeyTruncated: true, publicKeyOriginalBytes: publicKey.originalBytes } : {}),
+    };
+  });
+  const hasMore = args.offset + keys.length < total;
+  return textResult({
+    keys,
+    total,
+    limit: args.limit,
+    offset: args.offset,
+    hasMore,
+    ...(hasMore ? { nextOffset: args.offset + keys.length } : {}),
+    ...(rows.length > entries.length ? { unreadable: rows.length - entries.length } : {}),
+  });
+}
+
 async function runTool(
   args: ToolArguments, env: Env, accountId: string, token: CliTokenContext,
 ): Promise<McpToolResult> {
@@ -888,6 +1218,8 @@ async function runTool(
   if (args.tool === 'scheduled_run') return await runScheduledRunTool(env, accountId, token, args);
   if (args.tool === 'ops') return await runOpsTool(env, accountId, token);
   if (args.tool === 'backups') return await runBackupsTool(env, accountId, token);
+  if (args.tool === 'snippets') return await runSnippetsTool(env, accountId, args);
+  if (args.tool === 'keychain') return await runKeychainTool(env, accountId, args);
 
   assertHostScope(token, args.hostId);
 
@@ -1014,13 +1346,18 @@ function initializeResult(params: unknown): Record<string, unknown> {
     protocolVersion: selectProtocolVersion(record.protocolVersion),
     capabilities: { tools: { listChanged: false } },
     serverInfo: MCP_SERVER_INFO,
-    instructions: 'EdgeSSH Remote MCP：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、history、scheduled、ops、backups、session；scheduled_run 需要 manage。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认），history/scheduled/ops/backups 为只读查询，history 详情额外受 MCP 响应限幅；每次调用写入 mcp.tool.call 审计。',
+    instructions: 'EdgeSSH Remote MCP（Streamable HTTP：POST /mcp 按 Accept 返回 application/json 或 text/event-stream）：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、history、scheduled、ops、backups、snippets、keychain、session；scheduled_run 需要 manage。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认）；history/scheduled/ops/backups/snippets/keychain 为只读查询（snippets 不初始化默认库、keychain 仅元数据），history 详情与 snippets/keychain 内容受 MCP 响应限幅；每次调用写入 mcp.tool.call 审计。',
   };
 }
 
 export async function mcpRoute(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') {
-    return rpcHttp(405, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, 'MCP 端点只接受 POST 请求。'), {
+    const message = request.method === 'GET'
+      ? 'MCP 端点不提供 GET SSE 流（服务端无主动推送）；请使用 POST 发送 JSON-RPC 请求。'
+      : request.method === 'DELETE'
+        ? 'Remote MCP 为无状态模式，不维护 MCP 会话，不支持 DELETE；请使用 POST。'
+        : 'MCP 端点只接受 POST 请求。';
+    return rpcHttp(405, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, message), {
       Allow: 'POST',
     });
   }
@@ -1029,84 +1366,117 @@ export async function mcpRoute(request: Request, env: Env): Promise<Response> {
       null, MCP_JSONRPC_ERRORS.invalidRequest, 'Content-Type 必须为 application/json 或 application/jsonrpc。',
     ));
   }
+  const responseMode = negotiateResponseMode(request);
+  if (responseMode === null) {
+    return rpcHttp(406, rpcError(
+      null, MCP_JSONRPC_ERRORS.invalidRequest,
+      'Accept 必须包含 application/json（或 application/jsonrpc）或 text/event-stream。',
+    ), { Vary: 'Accept' });
+  }
+  const protocolHeader = resolveProtocolHeader(request);
+  if (protocolHeader.error) {
+    return rpcHttp(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, protocolHeader.error));
+  }
+  // 后续响应统一带上 MCP-Protocol-Version；initialize 成功后再按协商结果覆盖。
+  let responseProtocol = protocolHeader.version ?? MCP_PROTOCOL_VERSIONS[0];
+  const send: RpcSender = (status, payload, headers = {}) => {
+    if (responseMode === 'sse' && status === 200) return sseHttp(payload, responseProtocol, headers);
+    return rpcHttp(status, payload, {
+      'MCP-Protocol-Version': responseProtocol,
+      Vary: 'Accept',
+      ...headers,
+    });
+  };
   // IP 维度限流：在令牌校验与 JSON-RPC 处理之前，保护 D1 令牌校验与后续 DO 调用。
   const ipOutcome = await enforceRateLimits(env, [
     { rule: RATE_LIMIT_RULES.mcp, dimension: 'ip', value: clientAddress(request) },
   ]);
-  if (!ipOutcome.allowed) return rateLimitResponse(ipOutcome.retryAfter);
+  if (!ipOutcome.allowed) return rateLimitResponse(ipOutcome.retryAfter, responseProtocol);
   const rawToken = extractBearer(request);
-  if (!rawToken) return authFailure('缺少 Authorization: Bearer CLI 令牌。');
+  if (!rawToken) return authFailure(request, env, '缺少 Authorization: Bearer CLI 令牌。', responseProtocol);
   let provider: 'cloudflare' | 'github';
   try {
     provider = authProvider(env);
   } catch (error) {
     const message = error instanceof APIError ? error.message : '登录方式配置无效。';
-    return rpcHttp(503, rpcError(null, MCP_JSONRPC_ERRORS.internalError, message));
+    return send(503, rpcError(null, MCP_JSONRPC_ERRORS.internalError, message));
   }
-  if (provider !== 'github') return authFailure('Remote MCP 仅在 GitHub 登录模式下可用。');
+  if (provider !== 'github') {
+    return authFailure(request, env, 'Remote MCP 仅在 GitHub 登录模式下可用。', responseProtocol);
+  }
   let workspace: Awaited<ReturnType<typeof workspaceState>>;
   try {
     workspace = await workspaceState(env);
   } catch (error) {
     const message = error instanceof APIError ? error.message : '工作区状态不可用。';
-    return rpcHttp(error instanceof APIError ? error.status : 500, rpcError(null, MCP_JSONRPC_ERRORS.internalError, message));
+    return send(
+      error instanceof APIError ? error.status : 500,
+      rpcError(null, MCP_JSONRPC_ERRORS.internalError, message),
+    );
   }
   let verified: Awaited<ReturnType<typeof verifyCliToken>>;
   try {
     verified = await verifyCliToken(env, workspace.accountId, workspace.authRevision, rawToken);
   } catch {
-    return rpcHttp(500, rpcError(null, MCP_JSONRPC_ERRORS.internalError, 'CLI 令牌校验失败。'));
+    return send(500, rpcError(null, MCP_JSONRPC_ERRORS.internalError, 'CLI 令牌校验失败。'));
   }
-  if (!verified) return authFailure('CLI 令牌无效、已过期或已撤销。');
+  if (!verified) {
+    return authFailure(request, env, 'CLI 令牌无效、已过期或已撤销。', responseProtocol);
+  }
 
   // 鉴权后的令牌/账号维度限流：不存明文令牌，按账号（单管理员工作区）维度计数，
   // 在 JSON-RPC 处理（含请求体读取）之前检查，超限返回 429 + Retry-After。
   const accountOutcome = await enforceRateLimits(env, [
     { rule: RATE_LIMIT_RULES.mcpToken, dimension: 'account', value: workspace.accountId },
   ]);
-  if (!accountOutcome.allowed) return rateLimitResponse(accountOutcome.retryAfter);
+  if (!accountOutcome.allowed) return rateLimitResponse(accountOutcome.retryAfter, responseProtocol);
 
   let body: unknown;
   try {
     body = await readMcpBody(request);
   } catch (error) {
     if (error instanceof McpBodyTooLarge) {
-      return rpcHttp(413, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '请求内容过大。'));
+      return send(413, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '请求内容过大。'));
     }
     if (error instanceof McpParseError) {
-      return rpcHttp(400, rpcError(null, MCP_JSONRPC_ERRORS.parseError, 'JSON 格式无效。'));
+      return send(400, rpcError(null, MCP_JSONRPC_ERRORS.parseError, 'JSON 格式无效。'));
     }
-    return rpcHttp(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无法读取请求内容。'));
+    return send(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无法读取请求内容。'));
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return rpcHttp(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无效的 JSON-RPC 请求。'));
+    return send(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无效的 JSON-RPC 请求。'));
   }
   const record = body as Record<string, unknown>;
   if (record.jsonrpc !== '2.0' || typeof record.method !== 'string' || record.method.length === 0) {
-    return rpcHttp(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无效的 JSON-RPC 请求。'));
+    return send(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无效的 JSON-RPC 请求。'));
   }
   const hasId = Object.prototype.hasOwnProperty.call(record, 'id') && record.id !== undefined;
   let id: JsonRpcId | null = null;
   if (hasId) {
     if (typeof record.id !== 'string' && typeof record.id !== 'number') {
-      return rpcHttp(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无效的 JSON-RPC id。'));
+      return send(400, rpcError(null, MCP_JSONRPC_ERRORS.invalidRequest, '无效的 JSON-RPC id。'));
     }
     id = record.id;
   }
-  // JSON-RPC 通知（例如 notifications/initialized）不返回响应体。
+  // JSON-RPC 通知（例如 notifications/initialized）不返回响应体；Streamable HTTP 约定 202 空响应（与 Accept 无关）。
   if (!hasId) {
-    return secureResponse(new Response(null, { status: 202, headers: { 'Cache-Control': 'no-store' } }));
+    return secureResponse(new Response(null, {
+      status: 202,
+      headers: { 'Cache-Control': 'no-store', 'MCP-Protocol-Version': responseProtocol },
+    }));
   }
 
   try {
     if (record.method === 'initialize') {
-      return rpcHttp(200, rpcResult(id, initializeResult(record.params)));
+      const result = initializeResult(record.params);
+      if (typeof result.protocolVersion === 'string') responseProtocol = result.protocolVersion;
+      return send(200, rpcResult(id, result));
     }
     if (record.method === 'ping') {
-      return rpcHttp(200, rpcResult(id, {}));
+      return send(200, rpcResult(id, {}));
     }
     if (record.method === 'tools/list') {
-      return rpcHttp(200, rpcResult(id, { tools: MCP_TOOLS }));
+      return send(200, rpcResult(id, { tools: MCP_TOOLS }));
     }
     if (record.method === 'tools/call') {
       const params = asRecord(record.params, 'params');
@@ -1133,15 +1503,15 @@ export async function mcpRoute(request: Request, env: Env): Promise<Response> {
         throw new APIError('CLI 令牌没有执行此操作的权限。', 403);
       }
       const result = await executeTool(args, env, workspace.accountId, verified.token);
-      return rpcHttp(200, rpcResult(id, result));
+      return send(200, rpcResult(id, result));
     }
-    return rpcHttp(200, rpcError(id, MCP_JSONRPC_ERRORS.methodNotFound, `不支持的方法：${record.method}`));
+    return send(200, rpcError(id, MCP_JSONRPC_ERRORS.methodNotFound, `不支持的方法：${record.method}`));
   } catch (error) {
     if (error instanceof McpInvalidParams) {
-      return rpcHttp(200, rpcError(id, MCP_JSONRPC_ERRORS.invalidParams, error.message));
+      return send(200, rpcError(id, MCP_JSONRPC_ERRORS.invalidParams, error.message));
     }
-    if (error instanceof APIError) return mapApiError(id, error);
-    return rpcHttp(200, rpcError(id, MCP_JSONRPC_ERRORS.internalError, 'MCP 工具执行失败。'));
+    if (error instanceof APIError) return mapApiError(id, error, send);
+    return send(200, rpcError(id, MCP_JSONRPC_ERRORS.internalError, 'MCP 工具执行失败。'));
   }
 }
 

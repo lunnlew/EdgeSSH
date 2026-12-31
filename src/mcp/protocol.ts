@@ -3,10 +3,12 @@ import {
   MCP_DEFAULT_EXEC_TIMEOUT_MS, MCP_DEFAULT_SFTP_TIMEOUT_MS, MCP_EXEC_MAX_STDIN_BYTES, MCP_MAX_HOSTS_PROBE,
   MCP_HISTORY_DEFAULT_LIMIT, MCP_HISTORY_DETAIL_MAX_BYTES, MCP_HISTORY_HOST_OUTPUT_BYTES, MCP_HISTORY_MAX_LIMIT,
   MCP_HISTORY_MAX_OFFSET,
-  MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_CONCURRENCY,
+  MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES, MCP_KEYCHAIN_DEFAULT_LIMIT, MCP_KEYCHAIN_MAX_LIMIT, MCP_KEYCHAIN_MAX_OFFSET,
+  MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_CONCURRENCY,
   MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS,
   MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS, MCP_RUNBOOK_MAX_OUTPUT_BYTES,
   MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS, MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS, MCP_SFTP_MAX_FILE_BYTES,
+  MCP_SNIPPET_CONTENT_MAX_BYTES, MCP_SNIPPETS_DEFAULT_LIMIT, MCP_SNIPPETS_MAX_LIMIT, MCP_SNIPPETS_MAX_OFFSET,
 } from './limits';
 
 export const MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
@@ -308,9 +310,40 @@ const backupsTool: McpToolDefinition = {
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
 };
 
+const UUID_PATTERN = '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$';
+
+const snippetsTool: McpToolDefinition = {
+  name: 'snippets',
+  description: `Read-only access to the account's saved snippets (same records as GET /api/runbooks and /api/snippets; account-isolated). Without id, list paginated metadata summaries (id, name, hasCommand/hasRunbook, byte sizes, updatedAt); with id, return one snippet's command/runbook text, each field capped at ${MCP_SNIPPET_CONTENT_MAX_BYTES} bytes with explicit truncation flags. Never returns credentials and never creates, updates or deletes snippets; unlike the web first-load seeding it does not write default snippets. Requires the read token action.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', pattern: UUID_PATTERN, description: 'Optional snippet UUID to read; omit to list snippets.' },
+      limit: { type: 'integer', minimum: 1, maximum: MCP_SNIPPETS_MAX_LIMIT, description: `List page size, 1-${MCP_SNIPPETS_MAX_LIMIT} (default ${MCP_SNIPPETS_DEFAULT_LIMIT}).` },
+      offset: { type: 'integer', minimum: 0, maximum: MCP_SNIPPETS_MAX_OFFSET, description: 'List pagination offset (default 0).' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const keychainTool: McpToolDefinition = {
+  name: 'keychain',
+  description: `Read-only keychain metadata overview: key id, name, public key, fingerprint, certificate presence and updatedAt, with optional pagination or a single keyId. Never returns private keys, passphrases or exported key material; creating, editing, deleting and exporting private keys remain in REST/web with manage/step-up. Public keys are capped at ${MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES} bytes and certificate detail at ${MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES} bytes with explicit truncation flags; account-isolated and never writes D1. Requires the read token action.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      keyId: { type: 'string', pattern: UUID_PATTERN, description: 'Optional keychain key UUID to inspect; omit to list keys.' },
+      limit: { type: 'integer', minimum: 1, maximum: MCP_KEYCHAIN_MAX_LIMIT, description: `List page size, 1-${MCP_KEYCHAIN_MAX_LIMIT} (default ${MCP_KEYCHAIN_DEFAULT_LIMIT}).` },
+      offset: { type: 'integer', minimum: 0, maximum: MCP_KEYCHAIN_MAX_OFFSET, description: 'List pagination offset (default 0).' },
+    },
+    additionalProperties: false,
+  },
+};
+
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   execTool, lsTool, readTool, getTool, putTool, forwardTool, hostsTool, sessionTool,
   runbookTool, healthTool, recordingsTool, auditTool, historyTool, scheduledTool, scheduledRunTool, opsTool, backupsTool,
+  snippetsTool, keychainTool,
 ];
 
 export const MCP_TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
@@ -332,6 +365,13 @@ export const MCP_TOOL_LIMITS = {
   historyMaxOffset: MCP_HISTORY_MAX_OFFSET,
   historyHostOutputBytes: MCP_HISTORY_HOST_OUTPUT_BYTES,
   historyDetailMaxBytes: MCP_HISTORY_DETAIL_MAX_BYTES,
+  snippetsDefaultLimit: MCP_SNIPPETS_DEFAULT_LIMIT,
+  snippetsMaxLimit: MCP_SNIPPETS_MAX_LIMIT,
+  snippetContentMaxBytes: MCP_SNIPPET_CONTENT_MAX_BYTES,
+  keychainDefaultLimit: MCP_KEYCHAIN_DEFAULT_LIMIT,
+  keychainMaxLimit: MCP_KEYCHAIN_MAX_LIMIT,
+  keychainPublicKeyMaxBytes: MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES,
+  keychainCertificateMaxBytes: MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES,
 } as const;
 
 export function rpcResult(id: JsonRpcId | null, result: unknown): Record<string, unknown> {

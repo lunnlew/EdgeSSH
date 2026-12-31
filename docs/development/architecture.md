@@ -123,16 +123,19 @@ SSHSession（src/backend/session.ts）
 
 ### `src/mcp/` 与 Remote MCP
 
-Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable HTTP，JSON-RPC 2.0），不经过 Cookie / CORS / `/api/*` 路由；`src/worker.ts` 在健康检查后直接交给 `mcpRoute()`，请求体、方法、Content-Type 与协议错误均在 MCP 层处理，未知错误仍走现有 Worker 可观测性分类（`route: 'mcp'`）。
+Worker 在独立命名空间 `/mcp` 提供无状态 Remote MCP（Streamable HTTP，JSON-RPC 2.0），不经过 Cookie / CORS / `/api/*` 路由；`src/worker.ts` 在健康检查后把 `/mcp` 交给 `mcpRoute()`，把 `/.well-known/oauth-protected-resource`（及 `/mcp` 变体）交给 `mcpDiscoveryRoute()`，请求体、方法、Content-Type、Accept 与协议版本错误均在 MCP 层处理，未知错误仍走现有 Worker 可观测性分类（`route: 'mcp'`）。
 
-- `src/mcp/protocol.ts`：声明 8 个工具（`exec`、`ls`、`read`、`get`、`put`、`forward`、`hosts`、`session`）的 JSON Schema `inputSchema`、协议版本（`2025-06-18`/`2025-03-26`/`2024-11-05`）与 JSON-RPC 结果/错误辅助函数。工具定义不包含任何凭据或主机信息。
-- `src/mcp/limits.ts` / `src/mcp/encoding.ts`：集中定义 MCP 输出（2 MiB）、stdin（512 KiB）、SFTP 单文件（4 MiB）、请求体（8 MiB）、超时（600 秒）、探测主机数（10）与审计条数（50）上限，以及分块 base64/UTF-8 编解码。
-- `src/mcp/server.ts`：`mcpRoute()` 只接受 POST 与 `application/json`/`application/jsonrpc`；用 `Authorization: Bearer <CLI 令牌>`（或 `X-MCP-Authorization`）经 `workspaceState` + `verifyCliToken` 鉴权（2 次 D1 读，复用 60 秒 `last_used_at` 节流）。`initialize`/`ping`/`tools/list` 直接返回协议结果，通知返回 202；`tools/call` 做参数校验、按 `TOOL_ACTIONS` 检查令牌操作与主机范围、写 `mcp.tool.call` 审计（`target_type=mcp`、`target_id=<工具名>`、来源 `requestAuditSource` 即 `cli:<名称>`），再执行工具。
+- `src/mcp/protocol.ts`：声明 19 个工具（`exec`、`ls`、`read`、`get`、`put`、`forward`、`hosts`、`session`、`runbook`、`health`、`recordings`、`audit`、`history`、`scheduled`、`scheduled_run`、`ops`、`backups`、`snippets`、`keychain`）的 JSON Schema `inputSchema`、协议版本（`2025-06-18`/`2025-03-26`/`2024-11-05`）与 JSON-RPC 结果/错误辅助函数。工具定义不包含任何凭据或主机信息。
+- `src/mcp/limits.ts` / `src/mcp/encoding.ts`：集中定义 MCP 输出（2 MiB）、stdin（512 KiB）、SFTP 单文件（4 MiB）、请求体（8 MiB）、超时（600 秒）、探测主机数（10）、审计条数（50）、snippets 内容截断（16 KiB/字段，列表 1–50/页）与 keychain 公钥/证书截断（4 KiB/8 KiB，列表 1–100/页）上限，以及分块 base64/UTF-8 编解码。
+- `src/mcp/discovery.ts`：RFC 9728 公开发现元数据（`resource` 为 `<origin>/mcp`，origin 优先 `APP_ORIGIN`、缺省回退请求 URL origin；`bearer_methods_supported: ["header"]`、`scopes_supported` 为实际 CLI 令牌操作名、`authorization_servers: []` 如实声明无 OAuth 授权服务器/DCR 端点），以及 401 的 `WWW-Authenticate: Bearer realm="edgessh-mcp", resource_metadata="<origin>/.well-known/oauth-protected-resource"` 指引；两个 well-known 路径公开、无需账号认证，套用安全响应头与 no-store。
+- `src/mcp/server.ts`：`mcpRoute()` 只接受 POST（GET/DELETE 等明确 405 + `Allow: POST`；GET 不提供主动推送 SSE，DELETE 不维护会话）、`Content-Type` 仅 `application/json`/`application/jsonrpc`（否则 415）；按 `Accept` 协商：含 `text/event-stream`（q 不低于 JSON）时返回单条 `event: message` + `data: {...}` SSE 事件后结束，含 JSON 或未指定/通配时返回 JSON，两者都不支持返回 406；通知返回 202 空响应体；验证 `MCP-Protocol-Version`（支持列表内回显、未知/空 400），响应头带 `MCP-Protocol-Version`、`Vary: Accept` 与 `Cache-Control: no-store`。用 `Authorization: Bearer <CLI 令牌>`（或 `X-MCP-Authorization`）经 `workspaceState` + `verifyCliToken` 鉴权（2 次 D1 读，复用 60 秒 `last_used_at` 节流），401 附发现元数据指引；S10 IP/账号限流与原有错误映射保持。`initialize`/`ping`/`tools/list` 直接返回协议结果；`tools/call` 做参数校验、按 `TOOL_ACTIONS` 检查令牌操作与主机范围、写 `mcp.tool.call` 审计（`target_type=mcp`、`target_id=<工具名>`、来源 `requestAuditSource` 即 `cli:<名称>`），再执行工具。
   - `exec`/`ls`/`read`/`get`/`put`：通过 `hostSessionContext()` 读取目标主机密文并在 Worker 内组装 `SSHConnectionConfig`（含跳板机链与信任元数据，不信任客户端目标），用 `newUniqueId()` + `locationHint` 调 DO 内部路由 `/mcp-exec` 或 `/mcp-sftp`（`x-account-id`/`x-host-id`）。
-  - `hosts`：复用 `listHostMetadata()`（只解密账户级元数据索引）并按令牌 `hostIds` 过滤，可选 `probeHostTarget()` 探测前 10 台。
+  - `hosts`：复用 `listHostMetadata()`（只解密账户级元数据索引）并按令牌 `hostIds` 过滤，可选 `probeHostTarget()` 探测前 10 台；`health`/`recordings`/`audit`/`history`/`scheduled`/`scheduled_run`/`ops`/`backups` 复用既有只读或 `batchRoute`/`scheduledRoute`/`opsStatusRoute`/`backupsRoute` 路径，关闭只读路径中的维护写入与过期清理。
   - `forward`：复用 `forwardRulesRoute()` 保存一条规则（Remote MCP 无状态，不保持活隧道）。
+  - `snippets`：调用 `listSnippetsReadOnly()`（`src/accounts/snippets.ts`）只读查询当前账户片段，不初始化默认库、不写 D1；列表返回摘要与分页，按 `id` 读取时 `command`/`runbook` 各按 16 KiB 字节上限截断并标记。
+  - `keychain`：只读 `readMetadataIndex()`（`src/accounts/metadata-index.ts`，不回填）并仅在索引缺失/过期时解密对应密钥行，只提取名称/公钥/指纹/证书元数据，永不返回私钥或口令；公钥/证书按 4 KiB/8 KiB 截断并标记。
   - `session`：要求 `manage` 操作，单条 SELECT 读取 `audit_log` 最近记录并派生 `session.create` 会话列表。
-  - 工具执行错误以 MCP 结果 `isError: true` 返回（HTTP 200）；认证/越权/主机不存在分别映射 401/403/404 JSON-RPC 错误。
+  - 工具执行错误以 MCP 结果 `isError: true` 返回（HTTP 200）；认证/越权/主机不存在分别映射 401/403/404 JSON-RPC 错误；SSE 模式下 HTTP 200 的 JSON-RPC 结果/错误均以单条事件输出。
 - `src/backend/mcp-driver.ts`：`VirtualWebSocket` 实现 `send`/`close`/`serializeAttachment` 与带超时的异步帧队列；`driveExec()` 与 `driveSftp()` 实现 exec 的 stdin 分块/EOF/输出确认（每 256 KiB ack）与 SFTP `ls`/`read`/`get`/`put` 的请求/二进制分块/上传进度握手，并拒绝未受信任的 `host_key`、处理 `error`/`sftp_error`/`sftp_closed` 与超时/超限。
 - `src/backend/durable-object.ts` 的 `handleMcpSession()`：`/mcp-exec` 与 `/mcp-sftp` 校验方法、账号归属、连接模式与 SFTP 操作结构后，使用虚拟 WebSocket 调用现有 `ConnectionPipeline.establish()`（复用密钥链解析、跳板机链、SSRF 校验与 `SSHSession`/SFTP 控制器），驱动完成即 `cleanup()` 并清理临时 `account-id`。每次工具调用都是一次性会话，不保持交互终端或长连接，不新增持久化状态、D1 表或后台任务；测试见 `tests/mcp.test.ts`。
 

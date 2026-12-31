@@ -124,6 +124,11 @@ function fixture() {
       ), Date.now());
     return id;
   };
+  const insertKeychain = async (payload: Record<string, unknown>, id = crypto.randomUUID()) => {
+    sqlite.prepare('INSERT INTO keychain(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
+      .run(id, 'owner', await encryptHost(payload, encryptionKey, 'owner', `keychain:${id}`), Date.now());
+    return id;
+  };
   const sessionCalls: SessionCall[] = [];
   const placements: unknown[] = [];
   let sessionHandler: (path: string, body: any) => Promise<Response> = async () => Response.json({ ok: true });
@@ -167,17 +172,17 @@ function fixture() {
     payload: unknown,
     options: {
       token?: string | null; contentType?: string; method?: string; rawBody?: string;
-      headers?: Record<string, string>;
+      headers?: Record<string, string>; path?: string; body?: string;
     } = {},
   ) => {
     const headers: Record<string, string> = {
       'Content-Type': options.contentType ?? 'application/json', ...(options.headers ?? {}),
     };
     if (options.token) headers.Authorization = `Bearer ${options.token}`;
-    return await worker.fetch(new Request(`${origin}/mcp`, {
+    return await worker.fetch(new Request(`${origin}${options.path ?? '/mcp'}`, {
       method: options.method ?? 'POST',
       headers,
-      body: options.rawBody ?? (payload === undefined ? undefined : JSON.stringify(payload)),
+      body: options.body ?? options.rawBody ?? (payload === undefined ? undefined : JSON.stringify(payload)),
     }), env);
   };
   let requestId = 0;
@@ -190,7 +195,7 @@ function fixture() {
     return { response, body, result: body.result };
   };
   return {
-    sqlite, env, insertHost, insertSnippet, sessionCalls, placements, writes, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
+    sqlite, env, insertHost, insertSnippet, insertKeychain, sessionCalls, placements, writes, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
     create, callMcp, callTool,
   };
 }
@@ -248,8 +253,8 @@ test('Remote MCP：端点协议约束、initialize/tools/list、令牌校验与 
   assert.equal(listed.status, 200);
   const tools = (await listed.json() as any).result.tools as any[];
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
-    'audit', 'backups', 'exec', 'forward', 'get', 'health', 'history', 'hosts', 'ls', 'ops', 'put', 'read',
-    'recordings', 'runbook', 'scheduled', 'scheduled_run', 'session',
+    'audit', 'backups', 'exec', 'forward', 'get', 'health', 'history', 'hosts', 'keychain', 'ls', 'ops', 'put',
+    'read', 'recordings', 'runbook', 'scheduled', 'scheduled_run', 'session', 'snippets',
   ]);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object');
@@ -1631,4 +1636,228 @@ test('Remote MCP 端点鉴权后按账号维度限流：超限 429 + Retry-After
   });
   assert.equal(reset.status, 200);
   assert.equal((await reset.json()).result.serverInfo.name, 'edgessh');
+});
+
+// ---- C3：Streamable HTTP 传输协商、协议版本与 OAuth 发现元数据 ----
+
+test('Remote MCP Streamable HTTP：Accept 协商 JSON/SSE、406、GET/DELETE 405 与协议版本', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = await f.create(['read'], null, 'Stream Agent');
+
+  // JSON 默认（无 Accept）保持现有行为。
+  const jsonDefault = await f.callMcp(
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+    { token: token.token },
+  );
+  assert.equal(jsonDefault.status, 200);
+  assert.match(jsonDefault.headers.get('Content-Type') ?? '', /^application\/json/);
+  assert.equal(jsonDefault.headers.get('MCP-Protocol-Version'), '2025-03-26');
+  assert.equal((await jsonDefault.json() as any).result.protocolVersion, '2025-03-26');
+
+  // Accept: text/event-stream 时返回 SSE（单条 message 事件，data 可解析）。
+  const sse = await f.callMcp(
+    { jsonrpc: '2.0', id: 2, method: 'ping' },
+    { token: token.token, headers: { Accept: 'text/event-stream' } },
+  );
+  assert.equal(sse.status, 200);
+  assert.match(sse.headers.get('Content-Type') ?? '', /^text\/event-stream/);
+  assert.equal(sse.headers.get('MCP-Protocol-Version'), '2025-06-18');
+  const sseText = await sse.text();
+  const sseEvent = sseText.match(/^event: message\ndata: (.+)\n\n$/m);
+  assert.ok(sseEvent, 'SSE 格式应为 event: message + data');
+  assert.deepEqual(JSON.parse(sseEvent![1]!), { jsonrpc: '2.0', id: 2, result: {} });
+
+  // Accept 同时含 SSE 与 JSON，q 相同时 SSE 优先；JSON 权重更高时 JSON 优先。
+  const ssePreferred = await f.callMcp({ jsonrpc: '2.0', id: 3, method: 'ping' }, {
+    token: token.token, headers: { Accept: 'application/json, text/event-stream' },
+  });
+  assert.match(ssePreferred.headers.get('Content-Type') ?? '', /^text\/event-stream/);
+  const jsonPreferred = await f.callMcp({ jsonrpc: '2.0', id: 4, method: 'ping' }, {
+    token: token.token, headers: { Accept: 'application/json;q=1, text/event-stream;q=0.5' },
+  });
+  assert.match(jsonPreferred.headers.get('Content-Type') ?? '', /^application\/json/);
+
+  // Accept 只含不支持的媒体类型 → 406。
+  const notAcceptable = await f.callMcp({ jsonrpc: '2.0', id: 5, method: 'ping' }, {
+    token: token.token, headers: { Accept: 'text/plain' },
+  });
+  assert.equal(notAcceptable.status, 406);
+  assert.equal((await notAcceptable.json() as any).error.code, -32600);
+
+  // 通知在 SSE 模式下仍返回 202 空响应体（Streamable HTTP 约定与 Accept 无关）。
+  const notificationSse = await f.callMcp({ jsonrpc: '2.0', method: 'notifications/initialized' }, {
+    token: token.token, headers: { Accept: 'text/event-stream' },
+  });
+  assert.equal(notificationSse.status, 202);
+  assert.equal(await notificationSse.text(), '');
+
+  // MCP-Protocol-Version 请求头：合法值回显，非法值返回 400。
+  const versionOk = await f.callMcp({ jsonrpc: '2.0', id: 6, method: 'ping' }, {
+    token: token.token, headers: { 'MCP-Protocol-Version': '2024-11-05' },
+  });
+  assert.equal(versionOk.status, 200);
+  assert.equal(versionOk.headers.get('MCP-Protocol-Version'), '2024-11-05');
+  const versionBad = await f.callMcp({ jsonrpc: '2.0', id: 7, method: 'ping' }, {
+    token: token.token, headers: { 'MCP-Protocol-Version': '2099-01-01' },
+  });
+  assert.equal(versionBad.status, 400);
+  assert.equal((await versionBad.json() as any).error.code, -32600);
+
+  // GET / DELETE 明确 405（GET 无服务端主动推送，DELETE 无状态会话）。
+  const getMethod = await f.callMcp(undefined, { token: token.token, method: 'GET' });
+  assert.equal(getMethod.status, 405);
+  assert.equal(getMethod.headers.get('Allow'), 'POST');
+  const deleteMethod = await f.callMcp(undefined, { token: token.token, method: 'DELETE' });
+  assert.equal(deleteMethod.status, 405);
+  assert.equal(deleteMethod.headers.get('Allow'), 'POST');
+});
+
+test('Remote MCP 401 带 WWW-Authenticate 与 resource_metadata 发现地址', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const noToken = await f.callMcp({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+  assert.equal(noToken.status, 401);
+  const header = noToken.headers.get('WWW-Authenticate') ?? '';
+  assert.match(header, /^Bearer /);
+  assert.match(header, /realm="edgessh-mcp"/);
+  // APP_ORIGIN = origin，resource_metadata 指向公开发现元数据。
+  assert.match(header, /resource_metadata="https:\/\/ssh\.example\.com\/\.well-known\/oauth-protected-resource"/);
+});
+
+test('GET /.well-known/oauth-protected-resource 返回 RFC 9728 元数据且与真实鉴权一致', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const root = await worker.fetch(new Request(`${origin}/.well-known/oauth-protected-resource`), f.env);
+  assert.equal(root.status, 200);
+  assert.match(root.headers.get('Content-Type') ?? '', /^application\/json/);
+  assert.equal(root.headers.get('Cache-Control'), 'no-store');
+  const metadata = await root.json() as any;
+  assert.equal(metadata.resource, `${origin}/mcp`);
+  assert.equal(metadata.resource_name, 'EdgeSSH Remote MCP');
+  assert.deepEqual(metadata.authorization_servers, [], 'EdgeSSH 不提供 MCP OAuth 授权服务器，不得编造');
+  assert.deepEqual(metadata.bearer_methods_supported, ['header']);
+  assert.deepEqual(metadata.scopes_supported, ['read', 'connect', 'exec', 'sftp', 'credentials', 'manage']);
+
+  // path-specific 变体同样可用。
+  const variant = await worker.fetch(new Request(`${origin}/.well-known/oauth-protected-resource/mcp`), f.env);
+  assert.equal(variant.status, 200);
+  assert.equal((await variant.json() as any).resource, `${origin}/mcp`);
+
+  // 非 GET 明确 405；未配置 APP_ORIGIN 时回退请求 origin。
+  const noOriginEnv = { ...f.env, APP_ORIGIN: undefined } as unknown as Env;
+  const fallback = await worker.fetch(
+    new Request('https://ssh.example.com/.well-known/oauth-protected-resource'), noOriginEnv,
+  );
+  assert.equal((await fallback.json() as any).resource, 'https://ssh.example.com/mcp');
+  const post = await worker.fetch(new Request(`${origin}/.well-known/oauth-protected-resource`, {
+    method: 'POST',
+  }), f.env);
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get('Allow'), 'GET, HEAD');
+});
+
+// ---- C3：snippets / keychain 只读工具 ----
+
+test('Remote MCP snippets 只读工具：分页、读取、截断、权限与不初始化默认库', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = await f.create(['read'], null, 'Snippet Reader');
+
+  const list = await f.callTool(token.token, 'snippets', {});
+  assert.equal(list.response.status, 200);
+  const listPayload = JSON.parse(list.result.content[0].text);
+  assert.equal(listPayload.snippets.length, 0);
+  assert.equal(listPayload.total, 0);
+  // 不初始化默认片段库：读取后 snippets 表仍为空。
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM snippets').get()!.count, 0);
+
+  const idA = await f.insertSnippet('重启服务', { command: 'systemctl restart nginx' });
+  const longCommand = `echo ${'x'.repeat(20 * 1024)}`;
+  const idB = await f.insertSnippet('长命令', { command: longCommand });
+  const idC = await f.insertSnippet('批量脚本', { runbook: 'steps:\n  - run: echo hi\n' });
+  await f.insertSnippet('另一个', { command: 'pwd' });
+
+  const full = JSON.parse((await f.callTool(token.token, 'snippets', {})).result.content[0].text);
+  assert.equal(full.total, 4);
+  assert.equal(full.snippets.length, 4);
+  const summary = full.snippets.find((item: any) => item.id === idC);
+  assert.equal(summary.hasCommand, false);
+  assert.equal(summary.hasRunbook, true);
+
+  const paged = JSON.parse((await f.callTool(token.token, 'snippets', { limit: 2, offset: 0 })).result.content[0].text);
+  assert.equal(paged.snippets.length, 2);
+  assert.equal(paged.hasMore, true);
+  assert.equal(paged.nextOffset, 2);
+
+  const detail = JSON.parse((await f.callTool(token.token, 'snippets', { id: idA })).result.content[0].text);
+  assert.equal(detail.snippet.name, '重启服务');
+  assert.equal(detail.snippet.command, 'systemctl restart nginx');
+  assert.equal(detail.truncated, false);
+
+  // 内容超限截断并显式标记，不返回完整内容。
+  const truncated = JSON.parse((await f.callTool(token.token, 'snippets', { id: idB })).result.content[0].text);
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.commandTruncated, true);
+  assert.equal(truncated.commandOriginalBytes, 20 * 1024 + 5);
+  assert.ok(truncated.snippet.command.length < 20 * 1024);
+
+  const runbook = JSON.parse((await f.callTool(token.token, 'snippets', { id: idC })).result.content[0].text);
+  assert.equal(runbook.snippet.runbook, 'steps:\n  - run: echo hi\n');
+
+  const missing = await f.callTool(token.token, 'snippets', { id: '99999999-9999-4999-8999-999999999999' });
+  assert.equal(missing.response.status, 404);
+
+  // 参数校验：带 id 时不允许 limit/offset。
+  const badParams = await f.callTool(token.token, 'snippets', { id: idA, limit: 10 });
+  assert.equal(badParams.body.error.code, -32602);
+  // 只读：不写片段相关 D1。
+  assert.deepEqual(applicationWrites(f.writes).filter((sql) => /snippet/i.test(sql)), []);
+});
+
+test('Remote MCP keychain 只读工具：元数据概览、截断与永不返回私钥/口令', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = await f.create(['read'], null, 'Keychain Reader');
+
+  const empty = JSON.parse((await f.callTool(token.token, 'keychain', {})).result.content[0].text);
+  assert.equal(empty.keys.length, 0);
+  assert.equal(empty.total, 0);
+
+  const privateKey = '-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET-MATERIAL\n-----END OPENSSH PRIVATE KEY-----';
+  const idA = await f.insertKeychain({
+    name: '生产密钥', publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnly', fingerprint: 'SHA256:A'.repeat(43),
+  });
+  const idB = await f.insertKeychain({
+    name: '证书密钥', publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther',
+    fingerprint: 'SHA256:B'.repeat(43), privateKey, passphrase: 'jump-secret',
+    certificate: 'ssh-ed25519-cert-v01@openssh.com AAACert',
+  });
+
+  const list = JSON.parse((await f.callTool(token.token, 'keychain', {})).result.content[0].text);
+  assert.equal(list.total, 2);
+  const serialized = JSON.stringify(list);
+  assert.equal(serialized.includes('SECRET-MATERIAL'), false);
+  assert.equal(serialized.includes(privateKey), false);
+  assert.equal(serialized.includes('passphrase'), false);
+  const keyB = list.keys.find((item: any) => item.id === idB);
+  assert.equal(keyB.hasCertificate, true);
+
+  const detail = JSON.parse((await f.callTool(token.token, 'keychain', { keyId: idB })).result.content[0].text);
+  assert.equal(detail.key.name, '证书密钥');
+  assert.equal(detail.key.hasCertificate, true);
+  assert.match(detail.key.certificate, /^ssh-ed25519-cert/);
+  assert.equal(detail.key.privateKey, undefined);
+  assert.equal(detail.key.passphrase, undefined);
+  assert.equal(JSON.stringify(detail).includes('SECRET-MATERIAL'), false);
+
+  // 公钥超限截断。
+  const bigKey = await f.insertKeychain({
+    name: '大公钥', publicKey: `ssh-ed25519 ${'A'.repeat(6 * 1024)}`, fingerprint: 'SHA256:C'.repeat(43),
+  });
+  const truncated = JSON.parse((await f.callTool(token.token, 'keychain', { keyId: bigKey })).result.content[0].text);
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.publicKeyTruncated, true);
+  assert.ok(truncated.key.publicKey.length < 6 * 1024);
+
+  const missing = await f.callTool(token.token, 'keychain', { keyId: '99999999-9999-4999-8999-999999999999' });
+  assert.equal(missing.response.status, 404);
+
+  // 只读：不写密钥链 D1。
+  assert.deepEqual(applicationWrites(f.writes).filter((sql) => /keychain/i.test(sql)), []);
 });

@@ -46,7 +46,7 @@
 - Cloudflare 模式 Secret：`ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`。
 - GitHub 模式 Secret：从 Actions 同步 `GH_CLIENT_SECRET`。
 - 可选 Secret：配置 `MESH_API_TOKEN` 时同步到主 Worker，用于 Mesh 节点自动入网。
-- 普通变量：`AUTH_PROVIDER`、`APP_ORIGIN`、解析得到的 `CLOUDFLARE_ACCOUNT_ID`、可选的 `AUDIT_LIMIT`、可选的 `AUDIT_SESSION_CREATE`、可选的 `SESSION_IDLE_TIMEOUT_MINUTES`（默认 `1440`）；GitHub 模式还有 `GH_CLIENT_ID`、解析得到的 `GH_ADMIN_ID`。部署过独立预览 Worker 后，主 Worker 还会保留 `PREVIEW_ORIGIN`（常规发布不会自动删除）。
+- 普通变量：`AUTH_PROVIDER`、`APP_ORIGIN`、解析得到的 `CLOUDFLARE_ACCOUNT_ID`、可选的 `AUDIT_LIMIT`、可选的 `AUDIT_SESSION_CREATE`、可选的 `SESSION_IDLE_TIMEOUT_MINUTES`（默认 `1440`）；GitHub 模式还有 `GH_CLIENT_ID`、解析得到的 `GH_ADMIN_ID`。部署过独立预览 Worker 后，主 Worker 还会保留 `PREVIEW_ORIGIN`（常规发布不会自动删除）。Remote MCP 的 RFC 9728 发现元数据与 401 `resource_metadata` 复用 `APP_ORIGIN`（未配置时回退请求 origin），无需额外配置。
 - 独立预览 Worker：只绑定 `SSH_SESSIONS` Durable Object 并设置 `PREVIEW_ORIGIN`，不绑定 D1、`ASSETS`、`MESH` 或主站接口；每次运行 `部署预览 Worker` 会更新主站配置与预览 Worker。
 
 这些自动配置无需再去 Worker 控制台维护一遍。运行时 Secret 不写源码、普通变量或临时配置。旧模式的 Secret 可能保留，但运行时不读取另一种模式的认证凭据。
