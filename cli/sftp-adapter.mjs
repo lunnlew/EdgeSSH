@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { authFor, health, loadConfig, siteOrigin } from './lib/config.mjs';
+import { loadConfig, openAuthSession, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
 import { connect, hostByName } from './lib/operations.mjs';
 import { openRawSftp, parseSftpAdapterArgs, runRawSftp, SFTP_ADAPTER_TIMEOUT_SECONDS } from './lib/sftp-adapter.mjs';
@@ -16,9 +16,8 @@ try {
   const config = await loadConfig();
   const origin = siteOrigin(config.origin || (() => { throw cliError('auth', 'Run edgessh login --url https://ssh.example.com first'); })());
   timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), SFTP_ADAPTER_TIMEOUT_SECONDS * 1000);
-  const { authProvider } = await health(origin, controller.signal);
-  const auth = await authFor(origin, controller.signal);
-  client = new Client(origin, auth.token, controller.signal, authProvider === 'github' ? 'bearer' : 'access');
+  const session = await openAuthSession(origin, controller.signal, { config });
+  client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth });
   const host = await hostByName(client, selector);
   const main = await connect(client, host, { timeout: SFTP_ADAPTER_TIMEOUT_SECONDS }, 'sftp');
   const { channel, initialCredit } = await openRawSftp(client, main);

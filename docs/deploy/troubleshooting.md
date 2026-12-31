@@ -106,7 +106,7 @@
 ## CLI 登录、令牌与协议不匹配
 
 - GitHub 模式 `edgessh login` 通过浏览器完成授权并用本机回环回调兑换不透明 CLI 令牌；令牌过期、被网页撤销、退出登录（提升 `authRevision` 作废全部 CLI 令牌）或超出主机/操作范围时会报 `auth`。重新执行 `edgessh login --url <站点>` 或在网页「安全与审计 → CLI 令牌」创建新令牌，经 `--token` / `EDGESSH_TOKEN` 传入。旧版 CLI 0.24.0 及更早使用的签名 JWT 不再接受，CLI 与服务端需成对更新。
-- `edgessh logout` 只清理本地站点、令牌和指纹配置，不撤销服务端令牌，也不删除 cloudflared 共享缓存。
+- `edgessh logout` 只清理本地站点、令牌、指纹、认证模式缓存和本地 Access token 缓存文件，不撤销服务端令牌，也不删除 cloudflared 共享缓存。
 - 受限令牌访问范围外主机、缺少 `connect`（`forward` 使用）或 `sftp`（`edgessh-sftp` 使用）操作、或票据模式与目标不匹配时会被服务端拒绝；请在网页调整令牌或改用具备权限的令牌。
 - CLI 0.25.0+ 的令牌治理、0.26.0+ 的 `forward`、0.27.0+ 的 `edgessh-sftp` 都要求配套更新的服务端；出现未知协议、`exec` 输出异常或缺少新命令时，先确认 CLI 与服务端版本匹配。
 
