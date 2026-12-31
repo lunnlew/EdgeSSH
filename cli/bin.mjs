@@ -20,6 +20,7 @@ import {
 import { buildScheduledRequest, parseScheduledArgs, scheduledRunFailed } from './lib/scheduled.mjs';
 import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
 import { parseRecordArgs } from './lib/record.mjs';
+import { CliTiming, timingEnabled } from './lib/timing.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -70,6 +71,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --record                 Record terminal or exec output (encrypted, redacted, bounded)
+  --timings                Print connection phase timings to stderr (or set EDGESSH_TIMING=1)
   --json                   Exec: one JSON object with stdout/stderr/exitCode
   --json-stream            Exec: NDJSON events on stdout (start/stdout/stderr/exit/error; data is base64)
   --stdin                  Exec: stream local stdin to the remote command (16 MiB default max)
@@ -203,7 +205,7 @@ try {
   let parsed;
   try {
     parsed = parseArgs({ allowPositionals: true, options: {
-      url: { type: 'string' }, json: { type: 'boolean' }, 'json-stream': { type: 'boolean' }, record: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      url: { type: 'string' }, json: { type: 'boolean' }, 'json-stream': { type: 'boolean' }, record: { type: 'boolean' }, timings: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
@@ -409,6 +411,8 @@ try {
       // 手动执行定时任务在调度 DO 内同步跑完整批量执行，时限与 runbook 一致放宽 5 秒。
       const longRunning = command === 'runbook' || (scheduledCommand && scheduledRequest.sub === 'run');
       timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), (longRunning ? options.timeout + 5 : options.timeout) * 1000);
+      const timing = timingEnabled(options) ? new CliTiming() : null;
+      timing?.begin('auth discover');
       const { authProvider } = await health(origin, controller.signal);
       if (command === 'login') {
         if (loginName !== undefined && authProvider !== 'github') throw usageError('--name is only valid with GitHub login');
@@ -429,6 +433,7 @@ try {
       } else {
         const auth = await authFor(origin, controller.signal);
         client = new Client(origin, auth.token, controller.signal, auth.mode);
+        timing?.end('auth discover');
         if (command === 'runbook') {
           const result = await client.request('/api/batch/exec', runbookRequest, (options.timeout + 5) * 1000);
           process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -532,7 +537,9 @@ try {
           }
         } else {
           const hostSelector = gitSsh ? gitHost : forwardProfile ? forwardProfile.host : args[0];
+          timing?.begin('hosts');
           const host = await hostByName(client, hostSelector);
+          timing?.end('hosts');
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw usageError('connect requires an interactive terminal; agents should use exec');
           if (options.agent) {
             try { agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] }); }
@@ -540,7 +547,7 @@ try {
           }
           if (command === 'get' || command === 'put') {
             const openChannel = async () => {
-              const main = await connect(client, host, options, 'sftp', undefined, agentIdentity);
+              const main = await connect(client, host, options, 'sftp', undefined, agentIdentity, timing);
               try {
                 const channel = await sftp(client, main);
                 let closed = false;
@@ -579,7 +586,7 @@ try {
             const connectionOptions = gitSsh ? { ...options, stdin: true } : options;
             const execCommand = command === 'exec' ? args[1] : gitSsh ? gitCommand : undefined;
             const mode = execLikeHere ? 'exec' : command === 'connect' ? undefined : command === 'forward' ? 'forward' : 'sftp';
-            const main = await connect(client, host, connectionOptions, mode, execCommand, agentIdentity);
+            const main = await connect(client, host, connectionOptions, mode, execCommand, agentIdentity, timing);
             if (execLikeHere) {
               if (jsonStream) process.stdout.write(`${JSON.stringify({ type: 'start', host: host.name, hostId: host.id, command: execCommand })}\n`);
               const code = await execute(main, connectionOptions);

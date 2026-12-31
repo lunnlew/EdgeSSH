@@ -107,7 +107,13 @@ test('exec stdin streams bounded binary input with flow control and deferred EOF
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /not ready/);
   await f.session.handleChannel(91, frame(91, [0, 42, 4, 32768]));
   await f.session.handleChannel(99, frame(99, [0]));
-  assert.equal(f.messages.filter(message => message.type === 'ready').length, 1);
+  const readyFrames = f.messages.filter(message => message.type === 'ready');
+  assert.equal(readyFrames.length, 1);
+  assert.deepEqual(Object.keys(readyFrames[0]!).sort(), ['timings', 'type']);
+  for (const key of ['dnsMs', 'tcpMs', 'kexMs', 'authMs', 'channelMs', 'totalMs']) {
+    assert.equal(typeof readyFrames[0]!.timings[key], 'number', key);
+    assert.ok(readyFrames[0]!.timings[key] >= 0, key);
+  }
   assert.notEqual(f.sent.at(-1)![0], 96);
   await f.session.handleClientMessage(Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]).buffer);
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -229,7 +235,15 @@ test('SFTP-only authentication opens no shell or monitoring channel', async () =
   const f = fixture('sftp'); f.session.setSFTPAttachUrl('/api/sftp?session=test&token=test');
   await f.session.client.handleAuth(52, new Uint8Array([52]));
   assert.equal(f.sent.length, 0);
-  assert.deepEqual(f.messages, [{ type: 'ready' }, { type: 'sftp_attach', url: '/api/sftp?session=test&token=test' }]);
+  assert.equal(f.messages.length, 2);
+  const [ready, attach] = f.messages;
+  assert.equal(ready.type, 'ready');
+  assert.equal(attach.type, 'sftp_attach');
+  assert.equal(attach.url, '/api/sftp?session=test&token=test');
+  for (const key of ['dnsMs', 'tcpMs', 'kexMs', 'authMs', 'channelMs', 'totalMs']) {
+    assert.equal(typeof ready.timings[key], 'number', key);
+    assert.ok(ready.timings[key] >= 0, key);
+  }
   await assert.rejects(f.session.handleClientMessage(new ArrayBuffer(1)), /disabled/);
   f.session.close(true);
 });

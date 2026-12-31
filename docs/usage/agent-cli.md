@@ -113,6 +113,22 @@ CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`�
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出；`--json-stream` 以 NDJSON 逐行输出开始/数据/结束事件（失败时以 stdout 末行 `error` 事件代替 stderr 错误行）。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`exec --json-stream` 本地失败前可能已输出部分事件；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
 - 除 `login` 与交互式 `connect` 外，非交互命令不会提示读取终端输入；SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
+### 连接计时（`--timings` / `EDGESSH_TIMING=1`）
+
+排查连接慢在哪里时，可给 `connect`、`exec`、`git-ssh`、`get`/`put`、`ls` 等需要建立 SSH 会话的命令加 `--timings`，或设置环境变量 `EDGESSH_TIMING=1`（二者任一开启即可）。默认关闭；开启后只在 stderr 追加一行阶段耗时，stdout 仍保持原样（`--json`/`--json-stream` 输出可直接解析）：
+
+```text
+edgessh timing: auth discover=120.4ms, hosts=35.2ms, credentials=48.1ms, session ticket=51.7ms, WS open=62.3ms, SSH ready=180.9ms, total=498.6ms
+```
+
+阶段依次为：`auth discover`（`/api/health`、登录方式识别与获取令牌/CLI 令牌）、`hosts`（`GET /api/hosts` 解析主机）、`credentials`（读取主机及跳板机凭据）、`session ticket`（`POST /api/session`）、`WS open`（`/api/ssh` WebSocket 升级）、`SSH ready`（发送 `connect` 到收到 `ready` 帧）和 `total`（从开始计时到 SSH 就绪）。计时使用 `performance.now()`，不写本地配置、不额外请求服务端；输出不包含主机名、地址、用户名、令牌或命令。
+
+服务端对应观测点（无需额外开关，不新增 D1/KV 写入）：
+
+- Worker `/api/*` 响应附带 `Server-Timing` 响应头，格式为 `auth;dur=…, d1;dur=…, handler;dur=…, total;dur=…`（毫秒，`d1` 为当前请求等待 D1 的累计时间；WebSocket 101 升级响应按 Workers 运行时限制原样透传，不附带该头）。
+- Durable Object 的 `ready` 帧附带 `timings` 对象：`dnsMs`、`tcpMs`、`kexMs`、`authMs`、`channelMs`、`totalMs`。多跳 ProxyJump 连接按各跳累计（`dns`/`tcp` 含首跳与直连目标，经跳板机的目标 TCP 由 `direct-tcpip` 通道打开时间计入 `tcpMs`；KEX/认证/通道阶段为所有跳板机与目标会话之和；`totalMs` 从收到 `connect` 报文到目标 `ready`/exec 就绪）。旧客户端会忽略新增字段；现有 `status` 事件顺序与语义不变。
+- 开启结构化日志（`OBSERVABILITY_ENABLED`）时，`ssh.connection_ready` / `ssh.connection_failed` 等事件会附带上述数值字段，仍只输出白名单字段与主机哈希，不含主机名、地址、用户名、凭据或命令。
+
 ### 批量多主机执行与参数化 Runbook（runbook）
 
 `edgessh runbook` 在一次请求内把同一命令或已保存的 runbook 分发到多台主机并行执行，复用现有 SSH 会话与 `exec` 通道，结果按主机聚合 stdout、stderr、退出码与耗时：

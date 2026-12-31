@@ -19,6 +19,7 @@ import { ForwardingState } from '../forwarding/state';
 import { FORWARD_RETENTION_MS, previewError } from '../forwarding/security';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, classifyWebSocketClose } from '../observability/classify';
+import { ConnectionTimingTracker, connectionTimingLogFields } from '../shared/connection-timing';
 import { isSessionJti } from '../accounts/sessions';
 import { connectionStageForError } from '../shared/connection-diagnostics';
 import {
@@ -263,8 +264,10 @@ export class SSHSessionDO implements DurableObject {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const startedAt = Date.now();
+    const messageStartedAt = performance.now();
     let connectHostId: string | undefined;
     let connectConfig: ReturnType<typeof parseConnectMessage> | undefined;
+    let connectionTimings: ConnectionTimingTracker | undefined;
     const processSession = this.processAttachments.sessionFor(ws);
     if (processSession || isProcessWebSocket(ws, this.processAttachments)) {
       try {
@@ -352,7 +355,8 @@ export class SSHSessionDO implements DurableObject {
           }
         }
       }
-      const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet() };
+      connectionTimings = new ConnectionTimingTracker(messageStartedAt);
+      const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet(), timings: connectionTimings };
       this.pendingConnections.set(ws, pending);
       ws.serializeAttachment({ role: 'main', phase: 'connecting', ...(attachment?.jti ? { jti: attachment.jti } : {}) } satisfies MainAttachment);
       this.clearDeadline(ws);
@@ -374,6 +378,7 @@ export class SSHSessionDO implements DurableObject {
         ...(hostId ? { hostId } : {}),
         ...(connectConfig ? { mode: connectConfig.mode ?? 'connect', authMethod: connectConfig.authMethod } : {}),
         durationMs: Date.now() - startedAt,
+        ...(connectionTimings ? connectionTimingLogFields(connectionTimings.snapshot()) : {}),
       });
       const stage = connectionStageForError(failure.errorKind, undefined, undefined, error instanceof Error ? error.message : String(error));
       this.reject(ws, error instanceof Error ? error.message : String(error), !(error instanceof SSHAuthDefectError), {

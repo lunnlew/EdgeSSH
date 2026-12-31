@@ -24,6 +24,7 @@ import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
 import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-limit';
 import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observability/log';
 import { classifyWorkerError } from './observability/classify';
+import { ApiTiming, attachServerTiming, withD1Timing } from './observability/timing';
 import { mcpRoute } from './mcp/server';
 import { HostHealthDO } from './health/host-health-do';
 import { hostHealthRoute } from './health/host-health-route';
@@ -150,6 +151,161 @@ async function processUpgrade(request: Request, env: Env, accountId: string): Pr
   return response;
 }
 
+async function handleRequest(
+  request: Request, env: Env, ctx: ExecutionContext | undefined, timing: ApiTiming,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const isApiRequest = url.pathname.startsWith('/api/');
+  const isForwardRequest = url.pathname.startsWith('/_forward/');
+  const isMcpRequest = url.pathname === '/mcp';
+  if (isProductionHttp(request)) {
+    if (isApiRequest) return corsResponse(jsonError('HTTPS is required', 403));
+    if (request.method === 'GET' || request.method === 'HEAD') return httpsRedirect(request);
+    return jsonError('HTTPS is required', 403);
+  }
+  // 定时任务入口：仅接受 POST + cron 参数 + x-cron-secret（未配置 CRON_SECRET 时始终拒绝），
+  // 不经过 Cookie/CLI 鉴权，也不作为普通页面或 API 路由暴露。
+  if (url.pathname === '/__cron') return await cronRoute(request, env);
+  // Cookie 认证只接受同源请求；写操作必须有 Origin，阻断跨站表单与 CSRF。
+  // CLI 授权码兑换不依赖 Cookie，而是校验本地 PKCE verifier，允许无 Origin 的非浏览器客户端调用。
+  const origin = request.headers.get('Origin');
+  const cliCodeExchange = url.pathname === '/api/cli-token' && request.method === 'POST';
+  if ((isApiRequest || isForwardRequest) && ((origin && origin !== url.origin)
+    || (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && origin !== url.origin && !cliCodeExchange)
+    || request.headers.get('Sec-Fetch-Site') === 'cross-site')) return jsonError('不允许跨站请求。', 403);
+  if (isApiRequest && request.method === 'OPTIONS') {
+    return corsResponse(corsPreflightResponse());
+  }
+  if (url.pathname === '/api/health' && request.method === 'GET') {
+    timing.markAuthDone();
+    return corsResponse(secureResponse(Response.json({ status: 'ok', runtime: 'cloudflare-workers', ssh: true, authProvider: authProvider(env) }, { headers: { 'Cache-Control': 'no-store' } })));
+  }
+  // Remote MCP 独立命名空间：POST + JSON-RPC，使用 CLI 令牌 Bearer 鉴权，不经过 Cookie / CORS 流程。
+  if (isMcpRequest) return await mcpRoute(request, env);
+  const clientIp = clientAddress(request);
+  const protectedLimit = protectedRateLimit(request.method, url.pathname);
+  // 限流发生在鉴权、解密与 Durable Object 调用之前，避免被刷请求消耗昂贵资源。
+  const authRule = authRateLimitRule(request.method, url.pathname);
+  if (authRule) {
+    const limited = await guardRateLimit(env, [{ rule: authRule, dimension: 'ip', value: clientIp }]);
+    if (limited) return limited;
+  }
+  if (protectedLimit?.dimensions.includes('ip')) {
+    const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'ip', value: clientIp }], { cors: isApiRequest });
+    if (limited) return limited;
+  }
+  const authentication = await authRoute(request, env);
+  if (authentication) {
+    timing.markAuthDone();
+    return secureResponse(authentication);
+  }
+  const account = isApiRequest || isForwardRequest ? await currentAccount(request, env) : null;
+  if ((isApiRequest || isForwardRequest) && !account) return jsonError('请先登录。', 401);
+  if (protectedLimit?.dimensions.includes('account') && account) {
+    const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'account', value: account.id }], { cors: isApiRequest });
+    if (limited) return limited;
+  }
+  // 认证（含限流/令牌/会话校验）完成后才开始计 handler 阶段。
+  timing.markAuthDone();
+  // 转发返回目标网站自己的 CSP，不套主应用 CSP；此路径仍必须先通过管理员认证。
+  if (isForwardRequest) return await trustedForwardRoute(request, env, account!.id);
+  if (url.pathname === '/api/auth/me' && request.method === 'GET') return json({ account, provider: authProvider(env) });
+  const cliToken = account?.cliToken;
+  if (url.pathname === '/api/cli-tokens' || url.pathname.startsWith('/api/cli-tokens/')) {
+    return corsResponse(await cliTokensRoute(request, env, account!, url.pathname));
+  }
+  if (url.pathname.startsWith('/api/security/')) {
+    // 二次验证兑换只要求有效令牌；其余安全设置只能由 manage 令牌或浏览器会话修改。
+    if (url.pathname !== '/api/security/step-up' && url.pathname !== '/api/security/step-up/passkey/options') assertCliTokenAction(cliToken, 'manage');
+    return corsResponse(await securityRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken)));
+  }
+  if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export' || url.pathname === '/api/audit/verify') {
+    assertCliTokenAction(cliToken, 'manage');
+    return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
+  }
+  if (url.pathname === '/api/recordings' || url.pathname.startsWith('/api/recording/')) {
+    return corsResponse(await recordingRoute(request, env, account!.id, url.pathname, cliToken));
+  }
+  if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
+  if (url.pathname.startsWith('/api/host-health/')) {
+    return await hostHealthRoute(request, env, account!.id, url.pathname, cliToken);
+  }
+  if (url.pathname === '/api/ops/status') {
+    // 运维状态中心（C-4）：只读汇总，账号隔离，不暴露敏感配置。
+    return await opsStatusRoute(request, env, account!.id, cliToken);
+  }
+  if (url.pathname.startsWith('/api/snippets')) {
+    assertCliTokenAction(cliToken, 'manage');
+    return await snippetsRoute(request, env, account!.id, url.pathname);
+  }
+  if (url.pathname === '/api/batch/exec' || url.pathname === '/api/batch/history'
+    || url.pathname.startsWith('/api/batch/history/')) {
+    return await batchRoute(request, env, account!.id, url.pathname, cliToken);
+  }
+  if (url.pathname === '/api/scheduled/jobs' || url.pathname.startsWith('/api/scheduled/jobs/')) {
+    // 定时批量任务（C3）：创建/编辑涉及自动化凭据使用，统一要求 manage 令牌。
+    assertCliTokenAction(cliToken, 'manage');
+    return await scheduledRoute(request, env, account!.id, url.pathname, cliToken);
+  }
+  if (url.pathname === '/api/runbooks' || url.pathname.startsWith('/api/runbooks/')) {
+    if (request.method === 'GET') assertCliTokenAction(cliToken, 'read');
+    else assertCliTokenAction(cliToken, 'manage');
+    return await runbooksRoute(request, env, account!.id, url.pathname);
+  }
+  if (url.pathname.startsWith('/api/keychain')) {
+    assertCliTokenAction(cliToken, 'manage');
+    return await keychainRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken));
+  }
+  if (url.pathname === '/api/folder-exports' || url.pathname.startsWith('/api/folder-exports/')) {
+    // 大目录后台导出（B2）：创建/下载/取消/重试要求 sftp 权限，列表/状态要求 read，按主机范围过滤。
+    return await folderExportRoute(request, env, account!.id, url.pathname, cliToken);
+  }
+  if (url.pathname === '/api/backups' || url.pathname.startsWith('/api/backups/')) {
+    return await backupsRoute(request, env, account!.id, url.pathname, cliToken);
+  }
+  if (url.pathname.startsWith('/api/forward-rules')) {
+    assertCliTokenAction(cliToken, 'manage');
+    return await forwardRulesRoute(request, env, account!.id, url.pathname);
+  }
+  if (url.pathname.startsWith('/api/mesh/')) {
+    assertCliTokenAction(cliToken, 'manage');
+    return corsResponse(await meshRoute(request, env, url.pathname));
+  }
+  if (url.pathname === '/api/forwarding') {
+    assertCliTokenAction(cliToken, 'manage');
+    return await forwardingRoute(request, env, account!.id);
+  }
+  if (url.pathname === '/api/session') {
+    if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
+    return corsResponse(await issueSessionTicket(request, env, account!.id, cliToken, account?.session?.jti));
+  }
+  if (url.pathname === '/api/ssh') {
+    if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
+    assertCliTokenConnection(cliToken);
+    // 成功时 sshUpgrade 返回 101 WebSocket 升级响应，corsResponse 内部会原样
+    // 放行（不重新包装）；失败时返回 JSON 错误，正常附加 CORS 头。
+    return corsResponse(await sshUpgrade(request, env, account!.id));
+  }
+  if (url.pathname === '/api/sftp') {
+    if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
+    assertCliTokenAction(cliToken, 'sftp');
+    return corsResponse(await sftpUpgrade(request, env, account!.id));
+  }
+  if (url.pathname === '/api/sftp-download') {
+    if (request.method !== 'GET') return jsonError('Method not allowed', 405);
+    assertCliTokenAction(cliToken, 'sftp');
+    return await sftpDownload(request, env, account!.id);
+  }
+  if (url.pathname === '/api/processes') {
+    if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
+    assertCliTokenAction(cliToken, 'manage');
+    return corsResponse(await processUpgrade(request, env, account!.id));
+  }
+  if (isApiRequest) return corsResponse(jsonError('Not found', 404));
+  if (!env.ASSETS) return jsonError('Static assets binding is not configured', 503);
+  return secureResponse(await env.ASSETS.fetch(request));
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const startedAt = Date.now();
@@ -157,147 +313,11 @@ export default {
     const isApiRequest = url.pathname.startsWith('/api/');
     const isForwardRequest = url.pathname.startsWith('/_forward/');
     const isMcpRequest = url.pathname === '/mcp';
+    const timing = new ApiTiming();
+    const requestEnv = isApiRequest ? withD1Timing(env, timing) : env;
     try {
-      if (isProductionHttp(request)) {
-        if (isApiRequest) return corsResponse(jsonError('HTTPS is required', 403));
-        if (request.method === 'GET' || request.method === 'HEAD') return httpsRedirect(request);
-        return jsonError('HTTPS is required', 403);
-      }
-      // 定时任务入口：仅接受 POST + cron 参数 + x-cron-secret（未配置 CRON_SECRET 时始终拒绝），
-      // 不经过 Cookie/CLI 鉴权，也不作为普通页面或 API 路由暴露。
-      if (url.pathname === '/__cron') return await cronRoute(request, env);
-      // Cookie 认证只接受同源请求；写操作必须有 Origin，阻断跨站表单与 CSRF。
-      // CLI 授权码兑换不依赖 Cookie，而是校验本地 PKCE verifier，允许无 Origin 的非浏览器客户端调用。
-      const origin = request.headers.get('Origin');
-      const cliCodeExchange = url.pathname === '/api/cli-token' && request.method === 'POST';
-      if ((isApiRequest || isForwardRequest) && ((origin && origin !== url.origin)
-        || (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && origin !== url.origin && !cliCodeExchange)
-        || request.headers.get('Sec-Fetch-Site') === 'cross-site')) return jsonError('不允许跨站请求。', 403);
-      if (isApiRequest && request.method === 'OPTIONS') {
-        return corsResponse(corsPreflightResponse());
-      }
-      if (url.pathname === '/api/health' && request.method === 'GET') {
-        return corsResponse(secureResponse(Response.json({ status: 'ok', runtime: 'cloudflare-workers', ssh: true, authProvider: authProvider(env) }, { headers: { 'Cache-Control': 'no-store' } })));
-      }
-      // Remote MCP 独立命名空间：POST + JSON-RPC，使用 CLI 令牌 Bearer 鉴权，不经过 Cookie / CORS 流程。
-      if (isMcpRequest) return await mcpRoute(request, env);
-      const clientIp = clientAddress(request);
-      const protectedLimit = protectedRateLimit(request.method, url.pathname);
-      // 限流发生在鉴权、解密与 Durable Object 调用之前，避免被刷请求消耗昂贵资源。
-      const authRule = authRateLimitRule(request.method, url.pathname);
-      if (authRule) {
-        const limited = await guardRateLimit(env, [{ rule: authRule, dimension: 'ip', value: clientIp }]);
-        if (limited) return limited;
-      }
-      if (protectedLimit?.dimensions.includes('ip')) {
-        const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'ip', value: clientIp }], { cors: isApiRequest });
-        if (limited) return limited;
-      }
-      const authentication = await authRoute(request, env);
-      if (authentication) return secureResponse(authentication);
-      const account = isApiRequest || isForwardRequest ? await currentAccount(request, env) : null;
-      if ((isApiRequest || isForwardRequest) && !account) return jsonError('请先登录。', 401);
-      if (protectedLimit?.dimensions.includes('account') && account) {
-        const limited = await guardRateLimit(env, [{ rule: protectedLimit.rule, dimension: 'account', value: account.id }], { cors: isApiRequest });
-        if (limited) return limited;
-      }
-      // 转发返回目标网站自己的 CSP，不套主应用 CSP；此路径仍必须先通过管理员认证。
-      if (isForwardRequest) return await trustedForwardRoute(request, env, account!.id);
-      if (url.pathname === '/api/auth/me' && request.method === 'GET') return json({ account, provider: authProvider(env) });
-      const cliToken = account?.cliToken;
-      if (url.pathname === '/api/cli-tokens' || url.pathname.startsWith('/api/cli-tokens/')) {
-        return corsResponse(await cliTokensRoute(request, env, account!, url.pathname));
-      }
-      if (url.pathname.startsWith('/api/security/')) {
-        // 二次验证兑换只要求有效令牌；其余安全设置只能由 manage 令牌或浏览器会话修改。
-        if (url.pathname !== '/api/security/step-up' && url.pathname !== '/api/security/step-up/passkey/options') assertCliTokenAction(cliToken, 'manage');
-        return corsResponse(await securityRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken)));
-      }
-      if (url.pathname === '/api/audit' || url.pathname === '/api/audit/export' || url.pathname === '/api/audit/verify') {
-        assertCliTokenAction(cliToken, 'manage');
-        return corsResponse(await auditRoute(request, env, account!.id, url.pathname));
-      }
-      if (url.pathname === '/api/recordings' || url.pathname.startsWith('/api/recording/')) {
-        return corsResponse(await recordingRoute(request, env, account!.id, url.pathname, cliToken));
-      }
-      if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
-      if (url.pathname.startsWith('/api/host-health/')) {
-        return await hostHealthRoute(request, env, account!.id, url.pathname, cliToken);
-      }
-      if (url.pathname === '/api/ops/status') {
-        // 运维状态中心（C-4）：只读汇总，账号隔离，不暴露敏感配置。
-        return await opsStatusRoute(request, env, account!.id, cliToken);
-      }
-      if (url.pathname.startsWith('/api/snippets')) {
-        assertCliTokenAction(cliToken, 'manage');
-        return await snippetsRoute(request, env, account!.id, url.pathname);
-      }
-      if (url.pathname === '/api/batch/exec' || url.pathname === '/api/batch/history'
-        || url.pathname.startsWith('/api/batch/history/')) {
-        return await batchRoute(request, env, account!.id, url.pathname, cliToken);
-      }
-      if (url.pathname === '/api/scheduled/jobs' || url.pathname.startsWith('/api/scheduled/jobs/')) {
-        // 定时批量任务（C3）：创建/编辑涉及自动化凭据使用，统一要求 manage 令牌。
-        assertCliTokenAction(cliToken, 'manage');
-        return await scheduledRoute(request, env, account!.id, url.pathname, cliToken);
-      }
-      if (url.pathname === '/api/runbooks' || url.pathname.startsWith('/api/runbooks/')) {
-        if (request.method === 'GET') assertCliTokenAction(cliToken, 'read');
-        else assertCliTokenAction(cliToken, 'manage');
-        return await runbooksRoute(request, env, account!.id, url.pathname);
-      }
-      if (url.pathname.startsWith('/api/keychain')) {
-        assertCliTokenAction(cliToken, 'manage');
-        return await keychainRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken));
-      }
-      if (url.pathname === '/api/folder-exports' || url.pathname.startsWith('/api/folder-exports/')) {
-        // 大目录后台导出（B2）：创建/下载/取消/重试要求 sftp 权限，列表/状态要求 read，按主机范围过滤。
-        return await folderExportRoute(request, env, account!.id, url.pathname, cliToken);
-      }
-      if (url.pathname === '/api/backups' || url.pathname.startsWith('/api/backups/')) {
-        return await backupsRoute(request, env, account!.id, url.pathname, cliToken);
-      }
-      if (url.pathname.startsWith('/api/forward-rules')) {
-        assertCliTokenAction(cliToken, 'manage');
-        return await forwardRulesRoute(request, env, account!.id, url.pathname);
-      }
-      if (url.pathname.startsWith('/api/mesh/')) {
-        assertCliTokenAction(cliToken, 'manage');
-        return corsResponse(await meshRoute(request, env, url.pathname));
-      }
-      if (url.pathname === '/api/forwarding') {
-        assertCliTokenAction(cliToken, 'manage');
-        return await forwardingRoute(request, env, account!.id);
-      }
-      if (url.pathname === '/api/session') {
-        if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
-        return corsResponse(await issueSessionTicket(request, env, account!.id, cliToken, account?.session?.jti));
-      }
-      if (url.pathname === '/api/ssh') {
-        if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
-        assertCliTokenConnection(cliToken);
-        // 成功时 sshUpgrade 返回 101 WebSocket 升级响应，corsResponse 内部会原样
-        // 放行（不重新包装）；失败时返回 JSON 错误，正常附加 CORS 头。
-        return corsResponse(await sshUpgrade(request, env, account!.id));
-      }
-      if (url.pathname === '/api/sftp') {
-        if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
-        assertCliTokenAction(cliToken, 'sftp');
-        return corsResponse(await sftpUpgrade(request, env, account!.id));
-      }
-      if (url.pathname === '/api/sftp-download') {
-        if (request.method !== 'GET') return jsonError('Method not allowed', 405);
-        assertCliTokenAction(cliToken, 'sftp');
-        return await sftpDownload(request, env, account!.id);
-      }
-      if (url.pathname === '/api/processes') {
-        if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
-        assertCliTokenAction(cliToken, 'manage');
-        return corsResponse(await processUpgrade(request, env, account!.id));
-      }
-      if (isApiRequest) return corsResponse(jsonError('Not found', 404));
-      if (!env.ASSETS) return jsonError('Static assets binding is not configured', 503);
-      return secureResponse(await env.ASSETS.fetch(request));
+      const response = await handleRequest(request, requestEnv, ctx, timing);
+      return isApiRequest ? attachServerTiming(response, timing.snapshot()) : response;
     } catch (error) {
       const failure = classifyWorkerError(error);
       const unexpected = failure.statusCode >= 500;
@@ -314,7 +334,8 @@ export default {
         durationMs: Date.now() - startedAt,
       }, authFailure ? { sampleEvery: OBSERVABILITY_SAMPLE_EVERY.authFailure, sampleKey: 'auth.request_rejected' } : undefined);
       const response = apiFailure(error);
-      return isApiRequest ? corsResponse(response) : response;
+      const finalResponse = isApiRequest ? corsResponse(response) : response;
+      return isApiRequest ? attachServerTiming(finalResponse, timing.snapshot()) : finalResponse;
     }
   },
 

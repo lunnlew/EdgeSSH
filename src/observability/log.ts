@@ -46,6 +46,13 @@ export interface ObservabilityEventInput {
   hostKeyAlgorithm?: string;
   statusCode?: number;
   route?: string;
+  /** 连接阶段计时（毫秒），仅为非负数值，不包含主机名/凭据/命令。 */
+  dnsMs?: number;
+  tcpMs?: number;
+  kexMs?: number;
+  authMs?: number;
+  channelMs?: number;
+  totalMs?: number;
 }
 
 export interface ObservabilityLogOptions {
@@ -69,7 +76,7 @@ const TOKEN_FIELDS = [
   'hostKeyAlgorithm', 'route',
 ] as const;
 const BOOLEAN_FIELDS = ['retryable'] as const;
-const NUMBER_FIELDS = ['durationMs'] as const;
+const DURATION_FIELDS = ['durationMs', 'dnsMs', 'tcpMs', 'kexMs', 'authMs', 'channelMs', 'totalMs'] as const;
 
 const sampleCounters = new Map<string, number>();
 
@@ -115,9 +122,11 @@ export function sanitizeObservabilityFields(input: Record<string, unknown>): Obs
   for (const field of BOOLEAN_FIELDS) {
     if (typeof input[field] === 'boolean') record[field] = input[field];
   }
-  const durationMs = input.durationMs;
-  if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0 && durationMs <= 2_147_483_647) {
-    record.durationMs = Math.round(durationMs);
+  for (const field of DURATION_FIELDS) {
+    const value = input[field];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 2_147_483_647) {
+      record[field] = Math.round(value);
+    }
   }
   const closeCode = input.closeCode;
   if (typeof closeCode === 'number' && Number.isInteger(closeCode) && closeCode >= 1000 && closeCode <= 4999) {

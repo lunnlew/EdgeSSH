@@ -129,4 +129,11 @@
 - **失败重试与隔离**：执行失败按 120 秒间隔最多重试 2 次（`retry_count`），耗尽后等待下一次计划触发（预算重置）；调度表达式损坏的任务自动停用；主机集内已删除主机逐台跳过，全部失效按失败处理；单任务失败不影响其他任务。每次运行状态写入 `cron_state`（`scheduled:<jobId>`：last_status/last_summary；派发轮次 `scheduled_exec`），命令/Runbook 引用与参数经 AES-256-GCM 加密存放（AAD 绑定账户与 `scheduled:<jobId>`），明文列只保存单行命令摘要。
 - **结果与通知**：结果复用 C2 `batch_jobs`/`batch_job_hosts`（受 `BATCH_HISTORY_RETENTION_DAYS` 保留期与 32 KiB 输出截断约束），审计走与手动批量执行相同的聚合路径（来源 `scheduled`）；Webhook 复用 N-1 `CRON_WEBHOOK_*` 配置，失败/拒绝必发，成功仅在 `CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS` 开启时发送，通知只含任务名、计数与耗时。
 
+## 连接阶段延迟观测（S19，零额外写入）
+
+- **Worker Server-Timing**：所有 `/api/*` 非 101 响应附带 `Server-Timing: auth;dur=…, d1;dur=…, handler;dur=…, total;dur=…`（毫秒，最多一位小数）。`auth` 为限流、登录路由、Cookie/CLI 令牌与账号解析等鉴权阶段；`d1` 为当前请求等待 `env.DB` 查询的累计时间（通过在请求级浅包装 D1 绑定计时，不改变查询语义、不新增读写）；`handler` 为鉴权完成后路由处理耗时；`total` 为 Worker 入口至响应返回。仅输出固定阶段名与数值，不含路由、主机名、账号、令牌或凭据。WebSocket 101 升级响应按 Workers 运行时限制原样透传，不附加该头（避免破坏握手）；失败/限流的 JSON 响应同样附带。不新增 D1/KV 写入或外部请求。
+- **DO/SSH `ready` 帧 `timings`**：`ready` 帧新增 `timings` 数值对象 `{ dnsMs, tcpMs, kexMs, authMs, channelMs, totalMs }`，旧客户端可忽略。`dnsMs` 为公网目标/跳板机 DNS 校验解析耗时；`tcpMs` 为出站 TCP 连接及跳板机 `direct-tcpip` 通道打开耗时；`kexMs` 为版本交换、KEX 与主机密钥校验；`authMs` 为 SSH 认证往返；`channelMs` 为认证成功到 shell/exec/forward/sftp 通道就绪；`totalMs` 从收到 `connect` 报文到 `ready`/exec 就绪。多跳 ProxyJump 连接将各跳阶段累加为同一组数值（不提供 hop 级数组；每跳仍会有独立的 `hop`/`hopIndex` 状态事件与结构化日志）。不含主机名、地址、用户名、凭据或命令；不改变现有 `status` 事件顺序与语义，不增加任何 D1/KV 写入。
+- **可选结构化日志**：启用 `OBSERVABILITY_ENABLED` 时，`ssh.connection_ready` / `ssh.connection_failed` 及 DO 连接失败日志会附带上述数值字段（`durationMs`、`dnsMs`、`tcpMs`、`kexMs`、`authMs`、`channelMs`、`totalMs`），沿用 `src/observability/log.ts` 白名单与主机哈希；未开启时零输出。
+- **CLI 计时**：`--timings` 或 `EDGESSH_TIMING=1` 时仅在 stderr 输出一行 `edgessh timing: auth discover=…ms, hosts=…ms, credentials=…ms, session ticket=…ms, WS open=…ms, SSH ready=…ms, total=…ms`；默认关闭，stdout 的 `--json`/`--json-stream` 结果保持纯 JSON/NDJSON，不写本地配置、不产生额外服务端请求。
+
 需要新能力时，先在 GitHub 提交具体使用场景。不要通过删除公网地址校验、Access 校验或主机指纹确认来实现快捷绕过。

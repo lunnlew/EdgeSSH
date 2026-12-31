@@ -36,6 +36,8 @@
 
 `HOST_HEALTH_ENABLED` / `CRON_ENABLED` 未开启时，页面顶部明确提示对应巡检未开启，历史数据仍按已落库内容展示。
 
+连接延迟观测（S19）不改变本页接口与数据：`/api/ops/status` 等 `/api/*` 响应同样附带 `Server-Timing`（`auth`/`d1`/`handler`/`total`），DO `ready` 帧附带 `timings`（`dnsMs`/`tcpMs`/`kexMs`/`authMs`/`channelMs`/`totalMs`）；诊断连接慢在哪一层时无需开启额外开关或新增写入，详见 [支持范围与限制](../reference/limits.md)。
+
 ## 实现位置
 
 - 后端汇总接口：`src/ops/ops-status.ts`（路由注册于 `src/worker.ts`），存储水位口径与短缓存见 `loadOpsStorage` / `OPS_STORAGE_*` 常量
