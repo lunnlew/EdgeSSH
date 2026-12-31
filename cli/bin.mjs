@@ -547,9 +547,6 @@ try {
           }
         } else {
           const hostSelector = gitSsh ? gitHost : forwardProfile ? forwardProfile.host : args[0];
-          timing?.begin('hosts');
-          const host = await hostByName(client, hostSelector);
-          timing?.end('hosts');
           if (command === 'connect' && (!process.stdin.isTTY || !process.stdout.isTTY || options.json)) throw usageError('connect requires an interactive terminal; agents should use exec');
           if (options.agent) {
             try { agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] }); }
@@ -557,7 +554,7 @@ try {
           }
           if (command === 'get' || command === 'put') {
             const openChannel = async () => {
-              const main = await connect(client, host, options, 'sftp', undefined, agentIdentity, timing);
+              const main = await connect(client, hostSelector, options, 'sftp', undefined, agentIdentity, timing);
               try {
                 const channel = await sftp(client, main);
                 let closed = false;
@@ -596,7 +593,8 @@ try {
             const connectionOptions = gitSsh ? { ...options, stdin: true } : options;
             const execCommand = command === 'exec' ? args[1] : gitSsh ? gitCommand : undefined;
             const mode = execLikeHere ? 'exec' : command === 'connect' ? undefined : command === 'forward' ? 'forward' : 'sftp';
-            const main = await connect(client, host, connectionOptions, mode, execCommand, agentIdentity, timing);
+            const main = await connect(client, hostSelector, connectionOptions, mode, execCommand, agentIdentity, timing);
+            const host = main.host;
             if (execLikeHere) {
               if (jsonStream) process.stdout.write(`${JSON.stringify({ type: 'start', host: host.name, hostId: host.id, command: execCommand })}\n`);
               const code = await execute(main, connectionOptions);

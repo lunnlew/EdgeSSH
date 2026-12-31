@@ -155,11 +155,12 @@ test('connect 仅在终端/exec 且 --record 显式开启时发送 record=true',
     username: 'root', authMethod: 'password', fingerprint: `SHA256:${'C'.repeat(43)}`,
   };
   const sent = [];
+  const requests = [];
   const client = {
     origin: 'https://ssh.example.com',
     async request(path) {
-      if (path.endsWith('/credentials')) return { password: 'test-only' };
-      if (path === '/api/session') return { ticket: 'ticket', sessionId: 'session' };
+      requests.push(path);
+      if (path === '/api/connect') return { ticket: 'ticket', sessionId: 'session' };
       throw new Error(`unexpected request ${path}`);
     },
     async open() {
@@ -174,6 +175,8 @@ test('connect 仅在终端/exec 且 --record 显式开启时发送 record=true',
   await connect(client, host, { ...baseOptions, record: true }, undefined, undefined);
   assert.equal(sent.at(-1).record, true);
   assert.equal('mode' in sent.at(-1), false);
+  assert.equal(sent.at(-1).hostId, host.id);
+  assert.equal(requests.every((path) => path === '/api/connect'), true);
 
   await connect(client, host, { ...baseOptions, record: true }, 'exec', 'true');
   assert.equal(sent.at(-1).record, true);

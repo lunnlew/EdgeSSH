@@ -136,6 +136,8 @@ test('限流 key 包含规则与维度，入口策略映射到对应规则', () 
   assert.equal(authRateLimitRule('GET', '/api/hosts'), null);
   assert.deepEqual(protectedRateLimit('POST', '/api/session'),
     { rule: RATE_LIMIT_RULES.session, dimensions: ['ip', 'account'] });
+  assert.deepEqual(protectedRateLimit('POST', '/api/connect'),
+    { rule: RATE_LIMIT_RULES.session, dimensions: ['ip', 'account'] });
   for (const pathname of ['/api/ssh', '/api/sftp', '/api/processes', '/api/sftp-download']) {
     assert.deepEqual(protectedRateLimit('GET', pathname),
       { rule: RATE_LIMIT_RULES.wsUpgrade, dimensions: ['ip', 'account'] }, pathname);

@@ -293,14 +293,15 @@ test('edgessh forward run executes a saved profile through a forward-mode sessio
     request.on('end', () => {
       const json = (value) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
       if (request.url === '/api/health') return json({ authProvider: 'github' });
-      if (request.url === '/api/hosts') return json({ hosts: [{
-        id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'root', authMethod: 'publickey',
-        fingerprint, hasCredential: true,
-      }] });
-      if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'test-key' });
-      if (request.url === '/api/session') {
+      if (request.url === '/api/connect') {
         seen.sessionRequest = JSON.parse(body);
-        return json({ sessionId: 's1', ticket: 't1' });
+        return json({
+          sessionId: 's1', ticket: 't1', mode: 'forward',
+          host: {
+            id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'root', authMethod: 'publickey',
+            termType: 'xterm-256color', fingerprint, hasCredential: true,
+          },
+        });
       }
       response.writeHead(404); response.end();
     });

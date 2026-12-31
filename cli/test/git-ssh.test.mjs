@@ -84,12 +84,16 @@ test('git-ssh streams raw binary stdin/stdout/stderr through bounded exec and pr
     request.on('end', () => {
       const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
       if (request.url === '/api/health') return json({ authProvider: 'github' });
-      if (request.url === '/api/hosts') return json({ hosts: [{
-        id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'git', authMethod: 'publickey',
-        fingerprint, hasCredential: true,
-      }] });
-      if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'test-key' });
-      if (request.url === '/api/session') { seen.sessionRequest = JSON.parse(body); return json({ sessionId: 's1', ticket: 't1' }); }
+      if (request.url === '/api/connect') {
+        seen.sessionRequest = JSON.parse(body);
+        return json({
+          sessionId: 's1', ticket: 't1', mode: 'exec',
+          host: {
+            id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'git', authMethod: 'publickey',
+            termType: 'xterm-256color', fingerprint, hasCredential: true,
+          },
+        });
+      }
       response.writeHead(404); response.end();
     });
   });
@@ -137,14 +141,16 @@ test('git-ssh streams raw binary stdin/stdout/stderr through bounded exec and pr
     assert.equal(inputBytes, input.length);
     assert.equal(Buffer.concat(inputFrames).equals(input), true);
     assert.ok(inputFrames.every(frame => frame.length <= 64 * 1024));
-    assert.equal(seen.connect.host, '127.0.0.1');
+    assert.equal(seen.connect.hostId, 'h1');
+    assert.equal(seen.connect.host, undefined);
+    assert.equal(seen.connect.privateKey, undefined);
     assert.equal(seen.connect.mode, 'exec');
     assert.equal(seen.connect.command, "git-upload-pack 'repo.git'");
     assert.equal(seen.connect.stdin, true);
     assert.equal(seen.connect.maxOutputBytes, 64 * 1024 * 1024);
     assert.equal(seen.connect.maxStdinBytes, 64 * 1024 * 1024);
     assert.equal(seen.connect.timeoutMs, 600_000);
-    assert.deepEqual(seen.sessionRequest, { hostId: 'h1', mode: 'exec' });
+    assert.deepEqual(seen.sessionRequest, { host: 'prod', mode: 'exec' });
   } finally {
     for (const socket of wss.clients) socket.terminate();
     await new Promise(resolve => wss.close(resolve));

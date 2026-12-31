@@ -13,6 +13,8 @@ export interface MainAttachment {
   hostId?: string;
   jti?: string;
   cliTokenId?: string;
+  /** 票据由 /api/connect 签发：允许轻量 connect 报文由 DO 解析保存的主机与跳板机凭据。 */
+  serverResolved?: boolean;
 }
 export interface SFTPAttachment { role: 'sftp'; phase: 'connected' }
 export interface ProcessAttachment { role: 'process'; phase: 'connected' }

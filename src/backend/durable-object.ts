@@ -31,6 +31,9 @@ import {
   assertSessionAuthorized, decodeSessionTargetBinding, isSessionMode, isValidSessionTargetBinding,
   type SessionMode, type SessionTargetBinding,
 } from './session-target';
+import {
+  isServerResolvedConnectFrame, parseServerConnectMessage, resolveStoredHostConnection,
+} from './server-connect';
 
 interface StoredTicket {
   secret: number[];
@@ -41,6 +44,7 @@ interface StoredTicket {
   hostId?: string;
   jti?: string;
   cliTokenId?: string;
+  serverResolved?: boolean;
 }
 interface TicketAuthorization {
   allowedMode?: SessionMode;
@@ -48,6 +52,7 @@ interface TicketAuthorization {
   hostId?: string;
   jti?: string;
   cliTokenId?: string;
+  serverResolved?: boolean;
 }
 type SessionBinding = 'browser_session' | 'cli_token';
 const TICKET_STORAGE_KEY = 'session-ticket';
@@ -152,6 +157,9 @@ export class SSHSessionDO implements DurableObject {
       const rawHostId = request.headers.get('x-host-id');
       const rawJti = request.headers.get('x-session-jti');
       const rawCliTokenId = request.headers.get('x-cli-token-id');
+      const rawResolved = request.headers.get('x-session-resolved');
+      if (rawResolved !== null && rawResolved !== '1') return Response.json({ error: 'Invalid session scope' }, { status: 400 });
+      const serverResolved = rawResolved === '1';
       if (rawHostId && !HOST_ID_PATTERN.test(rawHostId)) return Response.json({ error: 'Invalid host identifier' }, { status: 400 });
       if (rawCliTokenId && !isCliTokenId(rawCliTokenId)) return Response.json({ error: 'Invalid CLI token identifier' }, { status: 400 });
       // 浏览器会话 jti 只作为会话绑定标识，不与主机目标本身的授权参与；
@@ -168,6 +176,9 @@ export class SSHSessionDO implements DurableObject {
         allowedMode = rawMode;
         binding = decoded;
       }
+      if (serverResolved && (!allowedMode || !binding || !rawHostId)) {
+        return Response.json({ error: 'Invalid session scope' }, { status: 400 });
+      }
       const secret = crypto.getRandomValues(new Uint8Array(32));
       const created = await createTicket(secret, ip);
       const stored = await this.state.storage.transaction(async (tx) => {
@@ -178,6 +189,7 @@ export class SSHSessionDO implements DurableObject {
           ...(rawHostId ? { hostId: rawHostId.toLowerCase() } : {}),
           ...(jti ? { jti } : {}),
           ...(cliTokenId ? { cliTokenId } : {}),
+          ...(serverResolved ? { serverResolved: true } : {}),
         };
         await tx.put(TICKET_STORAGE_KEY, ticketData satisfies StoredTicket);
         await tx.put('account-id', accountId);
@@ -273,6 +285,7 @@ export class SSHSessionDO implements DurableObject {
       ...(authorization.hostId ? { hostId: authorization.hostId } : {}),
       ...(authorization.jti ? { jti: authorization.jti } : {}),
       ...(authorization.cliTokenId ? { cliTokenId: authorization.cliTokenId } : {}),
+      ...(authorization.serverResolved ? { serverResolved: true } : {}),
     } satisfies MainAttachment);
     this.sftpAttachments.registerToken(sftpAttachToken, sftpAttachUrl, server);
     this.processAttachments.registerToken(processAttachToken, processAttachUrl, server);
@@ -337,12 +350,27 @@ export class SSHSessionDO implements DurableObject {
       if (typeof message !== 'string' || message.length > 160 * 1024) throw new Error('The first WebSocket message must be a connect JSON object');
       let decoded: unknown;
       try { decoded = JSON.parse(message); } catch { throw new Error('Invalid connect JSON'); }
-      const config = parseConnectMessage(decoded);
-      connectConfig = config;
       const attachment = ws.deserializeAttachment() as MainAttachment | null;
-      connectHostId = attachment?.role === 'main' ? attachment.hostId : undefined;
-      if (attachment?.role === 'main' && attachment.phase === 'waiting') {
-        assertSessionAuthorized(config, attachment.allowedMode, attachment.binding);
+      let serverRequest: ReturnType<typeof parseServerConnectMessage> | undefined;
+      let config: ReturnType<typeof parseConnectMessage> | undefined;
+      if (isServerResolvedConnectFrame(decoded)) {
+        // 轻量报文只允许在 /api/connect 签发的票据上使用（该入口已完成 step-up、审计与主机范围校验）。
+        if (!attachment || attachment.role !== 'main' || attachment.phase !== 'waiting'
+          || attachment.serverResolved !== true || !attachment.hostId) {
+          throw new Error('Server-resolved connection is not authorized for this session');
+        }
+        serverRequest = parseServerConnectMessage(decoded);
+        if (serverRequest.hostId !== undefined && serverRequest.hostId !== attachment.hostId.toLowerCase()) {
+          throw new Error('The connection host does not match the session ticket');
+        }
+        connectHostId = attachment.hostId;
+      } else {
+        config = parseConnectMessage(decoded);
+        connectConfig = config;
+        connectHostId = attachment?.role === 'main' ? attachment.hostId : undefined;
+        if (attachment?.role === 'main' && attachment.phase === 'waiting') {
+          assertSessionAuthorized(config, attachment.allowedMode, attachment.binding);
+        }
       }
       // 绑定会话凭据标识（首次连接由 /connect 设置；重连与直连消息路径也在此确认）。
       const boundJti = attachment?.role === 'main' && isSessionJti(attachment.jti) ? attachment.jti : null;
@@ -385,7 +413,14 @@ export class SSHSessionDO implements DurableObject {
         ...(boundCliTokenId ? { cliTokenId: boundCliTokenId } : {}),
       } satisfies MainAttachment);
       this.clearDeadline(ws);
-      await this.connectionPipeline.establish(ws, config, pending, connectHostId);
+      if (serverRequest) {
+        const accountId = await this.state.storage.get<string>('account-id');
+        if (typeof accountId !== 'string' || !accountId) throw new Error('Session account is unavailable');
+        config = await resolveStoredHostConnection(this.env, accountId, attachment!.hostId!, serverRequest);
+        connectConfig = config;
+        assertSessionAuthorized(config, attachment!.allowedMode, attachment!.binding);
+      }
+      await this.connectionPipeline.establish(ws, config!, pending, connectHostId);
       // 会话建立成功：若绑定会话凭据，安排定时吊销检查。
       await this.scheduleRevokeCheck();
     } catch (error) {
@@ -774,10 +809,12 @@ export class SSHSessionDO implements DurableObject {
         ? stored.hostId.toLowerCase() : undefined;
       const jti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
       const cliTokenId = isCliTokenId(stored.cliTokenId) ? stored.cliTokenId.toLowerCase() : undefined;
+      const serverResolved = stored.serverResolved === true && Boolean(allowedMode && binding && hostId);
       return {
         ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
         ...(hostId ? { hostId } : {}), ...(jti ? { jti } : {}),
         ...(cliTokenId ? { cliTokenId } : {}),
+        ...(serverResolved ? { serverResolved: true } : {}),
       };
     });
   }

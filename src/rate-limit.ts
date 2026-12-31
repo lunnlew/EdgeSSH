@@ -309,7 +309,7 @@ const HOST_CREDENTIAL_READ_PATH = /^\/api\/hosts\/[a-f0-9-]{36}\/(credentials|ju
 
 /** 需要账号建立后继续校验 account 维度的受保护入口。 */
 export function protectedRateLimit(method: string, pathname: string): ProtectedRateLimit | null {
-  if (method === 'POST' && pathname === '/api/session') {
+  if (method === 'POST' && (pathname === '/api/session' || pathname === '/api/connect')) {
     return { rule: RATE_LIMIT_RULES.session, dimensions: ['ip', 'account'] };
   }
   if (method === 'POST' && pathname === '/api/batch/exec') {

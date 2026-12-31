@@ -197,12 +197,13 @@ async function startExecServer(mode) {
     request.on('end', () => {
       const json = (value) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
       if (request.url === '/api/health') return json({ authProvider: 'github' });
-      if (request.url === '/api/hosts') return json({ hosts: [{
-        id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'root', authMethod: 'publickey',
-        fingerprint, hasCredential: true,
-      }] });
-      if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'test-key' });
-      if (request.url === '/api/session') return json({ sessionId: 's1', ticket: 't1' });
+      if (request.url === '/api/connect') return json({
+        sessionId: 's1', ticket: 't1', mode: JSON.parse(body).mode,
+        host: {
+          id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'root', authMethod: 'publickey',
+          termType: 'xterm-256color', fingerprint, hasCredential: true,
+        },
+      });
       response.writeHead(404); response.end();
     });
   });
@@ -286,7 +287,7 @@ test('edgessh exec --json-stream emits start/stdout/exit events and error events
   assert.deepEqual(failedEvents[1], { type: 'error', error: 'remote exploded', kind: 'remote' });
 });
 
-const TIMING_PATTERN = /^edgessh timing: auth discover=\d+\.\d+ms, hosts=\d+\.\d+ms, credentials=\d+\.\d+ms, session ticket=\d+\.\d+ms, WS open=\d+\.\d+ms, SSH ready=\d+\.\d+ms, total=\d+\.\d+ms$/;
+const TIMING_PATTERN = /^edgessh timing: auth discover=\d+\.\d+ms, connect=\d+\.\d+ms, WS open=\d+\.\d+ms, SSH ready=\d+\.\d+ms, total=\d+\.\d+ms$/;
 
 test('edgessh --timings / EDGESSH_TIMING prints phases to stderr without touching stdout JSON', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'edgessh-timing-bin-'));
