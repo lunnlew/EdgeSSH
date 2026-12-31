@@ -325,7 +325,7 @@ export async function restoreBrowserBackup(text: string, passphrase: string, opt
         timeoutMs: job.timeoutMs,
         taskTimeoutMs: job.taskTimeoutMs,
         maxOutputBytes: job.maxOutputBytes,
-        // 危险命令确认沿用创建时的记录：创建接口仍会重新检测并写审计，启用 TOTP 时仍要求 step-up。
+        // 危险命令确认沿用创建时的记录：创建接口仍会重新检测并写审计，启用 MFA（TOTP 或 Passkey）时仍要求 step-up。
         ...(job.dangerousConfirmed ? { confirmDangerous: true } : {}),
       });
       restoredScheduledJobs++;

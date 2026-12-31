@@ -220,6 +220,16 @@ export async function otpStatus(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYP
     : { enabled: false };
 }
 
+/** 账号级 MFA 启用状态：TOTP 或 Passkey 任一启用即视为已启用 MFA（覆盖危险命令门禁等任何因子判断）。 */
+export async function mfaStatus(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>, accountId: string): Promise<{
+  enabled: boolean; totp: boolean; passkey: boolean;
+}> {
+  const payload = await readSecurityPayload(env, accountId);
+  const totp = Boolean(payload?.otpSecret);
+  const passkey = Boolean(payload?.passkeyMfa);
+  return { enabled: totp || passkey, totp, passkey };
+}
+
 export function createOtpSetup(): { secret: string; uri: string } {
   const secret = generateTotpSecret();
   return { secret, uri: totpUri(secret, OTP_LABEL, OTP_ISSUER) };

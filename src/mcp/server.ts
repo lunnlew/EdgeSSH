@@ -696,7 +696,7 @@ async function runRunbookTool(
     }), env, accountId, '/api/batch/exec', token);
   } catch (error) {
     if (error instanceof APIError) {
-      // 危险命令拒绝（含 TOTP 已启用时的 step-up 缺失）以 isError 结果返回，而不是 JSON-RPC 错误。
+      // 危险命令拒绝（含已启用 TOTP 或 Passkey 时的 step-up 缺失）以 isError 结果返回，而不是 JSON-RPC 错误。
       if (error.status === 403 && (error.code === 'dangerous_command_confirmation_required' || error.code === 'step_up_required')) {
         return { content: [{ type: 'text', text: error.message }], isError: true };
       }

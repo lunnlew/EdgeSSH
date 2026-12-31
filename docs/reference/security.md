@@ -222,7 +222,7 @@ Worker 在独立命名空间 `POST /mcp` 提供无状态 Remote MCP（Streamable
 `POST /api/batch/exec` 允许已登录网页会话或具有 `exec` 操作的 CLI 令牌在最多 20 台主机上执行同一命令或参数化 runbook：
 
 - **授权与范围**：入口先校验 `exec` 操作；CLI 令牌只能选择其 `hostIds` 范围内的主机，范围外主机按不存在处理。主机选择器与 runbook 解析均基于当前账号的加密元数据索引，不接受任意连接目标或凭据。请求体大小上限 160 KiB，字段白名单固定，未知字段直接返回 400。
-- **危险命令二次确认**：Worker 在每个主机完成参数替换后扫描危险命令（`rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、`>`/`>>`/`&>` 文件重定向，排除 `>&` 与 `/dev/null`）。命中时默认拒绝：启用 TOTP 的账号必须通过现有 step-up 验证（复用 `requireStepUp` 与 5 分钟会话绑定令牌，校验失败写 `dangerous_command` 审计）；未启用 TOTP 时必须显式 `confirmDangerous: true`，否则返回 403 `dangerous_command_confirmation_required` 并写审计。只有未被条件跳过的步骤参与检测。
+- **危险命令二次确认**：Worker 在每个主机完成参数替换后扫描危险命令（`rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、`>`/`>>`/`&>` 文件重定向，排除 `>&` 与 `/dev/null`）。命中时默认拒绝：启用任意 MFA 因子（TOTP 或 Passkey）的账号必须通过现有 step-up 验证（复用 `requireStepUp` 与 5 分钟会话绑定令牌，支持 TOTP、Passkey 与恢复码，校验失败写 `dangerous_command` 审计）；未启用任何 MFA 时必须显式 `confirmDangerous: true`，否则返回 403 `dangerous_command_confirmation_required` 并写审计。只有未被条件跳过的步骤参与检测。
 - **执行边界**：Worker 只向**一个**新建 Durable Object 发送内部 `/batch-exec` 请求（带 `x-account-id`，DO 拒绝账户不匹配的请求）；DO 使用有界全局信号量（1..5，默认 4）并发建立独立的 SSH 无头会话（复用现有认证、主机指纹/CA、ProxyJump、SSH Agent 与 `exec` 通道），每条命令受单命令超时与整批总超时约束。主机凭据仅在 Worker→DO 内部 binding 传输，不写入 D1、响应或审计。结果仅保存在 DO 内存中，每主机输出默认 64 KiB、最高 256 KiB，超出按 UTF-8 截断并标记 `truncated`；不按主机新建 DO，不在 DO 内重新加密，也不为每主机写 D1。
 - **限流**：该入口纳入受保护限流（每 IP 与账号双维度，20 次/分钟，内存+D1 混合计数）。
 - **审计来源**：沿用 `requestAuditSource`（`cli:<令牌名>` / `web` / `access`），记录批次与每主机结果以及危险命令事件。

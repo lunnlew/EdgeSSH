@@ -1,5 +1,5 @@
 import './page.css';
-import { api, APIError, type AuditListResponse } from '../../shared/cloud-api';
+import { api, APIError, securityOtpStatus, type AuditListResponse } from '../../shared/cloud-api';
 import { clearStepUpToken, requestStepUpToken } from '../../shared/step-up';
 import { buildAuditQueryString } from '../../shared/audit-query';
 import { auditActionLabel, auditSourceLabel, auditTargetLabel } from '../security/audit-format';
@@ -29,7 +29,7 @@ export class BatchConsolePage {
   private lastResponse: BatchExecApiResponse | null = null;
   private lastPayload: Partial<BatchExecPayload> = {};
   private pendingDangerousPayload: BatchExecPayload | null = null;
-  private otpEnabled: boolean | null = null;
+  private mfaEnabled: boolean | null = null;
   private loadToken = 0;
   // 批量执行历史（C2）：分页状态与展开中的任务。
   private historyTotal = 0;
@@ -137,7 +137,7 @@ export class BatchConsolePage {
     this.lastResponse = null;
     this.lastPayload = {};
     this.pendingDangerousPayload = null;
-    this.otpEnabled = null;
+    this.mfaEnabled = null;
     this.runbooks.clear();
     this.historyTotal = 0;
     this.historyNextOffset = null;
@@ -187,11 +187,12 @@ export class BatchConsolePage {
   private async refreshSecurityHint(): Promise<void> {
     const hint = this.get('#batch-security-hint');
     try {
-      const { enabled } = await api<{ enabled: boolean }>('/api/security/otp');
-      this.otpEnabled = enabled;
+      const status = await securityOtpStatus();
+      const enabled = status.enabled || (status.passkeys?.length ?? 0) > 0;
+      this.mfaEnabled = enabled;
       hint.textContent = enabled
-        ? '已启用 TOTP / Passkey：危险命令需 step-up 二次验证。'
-        : '未启用二次验证：危险命令需显式勾选确认。';
+        ? '已启用 TOTP 或 Passkey：危险命令需 step-up 二次验证。'
+        : '未启用 MFA（TOTP 或 Passkey）：危险命令需显式勾选确认。';
     } catch {
       hint.textContent = '危险命令执行前需 step-up 二次验证或显式确认。';
     }
@@ -375,8 +376,8 @@ export class BatchConsolePage {
       // 前端先做危险命令预检：在真正调用 API 前完成 step-up 或显式确认（后端仍强制校验兜底）。
       const reasons = this.dangerReasons();
       if (reasons.length > 0) {
-        if (this.otpEnabled === null) await this.refreshSecurityHint();
-        if (this.otpEnabled) {
+        if (this.mfaEnabled === null) await this.refreshSecurityHint();
+        if (this.mfaEnabled) {
           this.setStatus('危险命令需要二次验证，请完成 step-up 验证…', 'info');
           const token = await requestStepUpToken().catch(() => null);
           if (!token) {

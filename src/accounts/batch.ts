@@ -20,7 +20,7 @@ import { decryptHost } from './crypto.ts';
 import { ensureMetadataIndex } from './metadata-index.ts';
 import { listSnippets } from './snippets.ts';
 import { recordAudit, recordAuditBatch, requestAuditSource, type AuditBatchEntry } from './audit.ts';
-import { otpStatus, requireStepUp } from './security.ts';
+import { mfaStatus, requireStepUp } from './security.ts';
 import { assertCliTokenAction, cliTokenAllowsHost, type CliTokenContext } from './cli-tokens.ts';
 import {
   getBatchJobDetail, parseBatchHistoryPagination, persistBatchJobHistory,
@@ -373,8 +373,8 @@ export async function batchRoute(
   }
 
   if (dangerous.length > 0) {
-    const otp = await otpStatus(env, accountId);
-    if (otp.enabled) {
+    const mfa = await mfaStatus(env, accountId);
+    if (mfa.enabled) {
       try {
         await requireStepUp(request, env, accountId);
       } catch (error) {
@@ -384,7 +384,7 @@ export async function batchRoute(
     } else if (body.confirmDangerous !== true) {
       await recordAudit(env, accountId, 'dangerous_command', 'batch', jobId, auditSource);
       throw new APIError(
-        `检测到危险命令（${collectDangerousSummary(dangerous)}），需要二次确认：启用 TOTP 后使用 step-up 验证，或显式传入 confirmDangerous: true。`,
+        `检测到危险命令（${collectDangerousSummary(dangerous)}），需要二次确认：启用 TOTP 或 Passkey 后使用 step-up 验证，或显式传入 confirmDangerous: true。`,
         403,
         'dangerous_command_confirmation_required',
       );

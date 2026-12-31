@@ -24,7 +24,7 @@
 危险命令检测复用 Worker 的 `detectDangerousCommand`（`rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`、`wipefs`/`shred`、文件输出重定向等），输入时即显示警告；提交时前端先做预检，**在调用 API 之前**完成二次确认：
 
 - **已启用 TOTP / Passkey**：先弹出 step-up 二次验证对话框（动态验证码、Passkey 或恢复码）。取消则显示「已取消二次验证（step-up 中断）」，不发出批量请求；通过后携带 `X-Step-Up-Token` 仅提交一次。
-- **未启用二次验证**：先弹出「危险命令确认」对话框，必须勾选确认后才会以 `confirmDangerous: true` 提交；取消不执行。
+- **未启用任何 MFA（TOTP 且未注册 Passkey）**：先弹出「危险命令确认」对话框，必须勾选确认后才会以 `confirmDangerous: true` 提交；取消不执行。
 - **后端兜底**：即使模板参数展开后才命中危险命令模式，Worker 仍会拒绝并要求 step-up 或显式确认，前端在收到 403 时继续走同一套确认流程。
 
 ## 结果与告警
