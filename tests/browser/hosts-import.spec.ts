@@ -163,3 +163,110 @@ test('没有标签的主机不显示标签筛选条', { tag: '@hosts-import' }, 
   await expect(page.locator('#host-tag-filters')).toBeHidden();
   await expect(page.locator('.host-row .host-tag-badge')).toHaveCount(0);
 });
+
+test('批量操作：勾选主机批量打标签、改分组并经确认删除', { tag: '@hosts-import' }, async ({ page }) => {
+  const list = TAGGED_HOSTS.map((item) => ({ ...item, tags: item.tags ? [...item.tags] : undefined }));
+  const calls: Array<{ method: string; body: Record<string, any> }> = [];
+  await dashboardFixture(page, { hosts: list });
+  await page.route('**/api/hosts/bulk', async (route) => {
+    const method = route.request().method();
+    const body = route.request().postDataJSON() as Record<string, any>;
+    calls.push({ method, body });
+    const ids = body.ids as string[];
+    if (method === 'PATCH') {
+      for (const item of list) {
+        if (!ids.includes(item.id)) continue;
+        if (typeof body.group === 'string') item.group = body.group;
+        if (Array.isArray(body.tags)) item.tags = [...new Set([...(item.tags ?? []), ...body.tags])];
+      }
+      return route.fulfill({ json: { updated: ids.length, total: ids.length, failed: [] } });
+    }
+    if (method === 'DELETE') {
+      for (const id of ids) {
+        const index = list.findIndex((item) => item.id === id);
+        if (index >= 0) list.splice(index, 1);
+      }
+      return route.fulfill({ json: { deleted: ids.length, total: ids.length, failed: [] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.reload();
+
+  await page.locator('#toggle-host-bulk').click();
+  await expect(page.locator('#host-bulk-bar')).toBeVisible();
+  await expect(page.locator('#toggle-host-bulk')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.host-row .host-select')).toHaveCount(4);
+
+  await page.locator('[data-bulk-select-all]').click();
+  await expect(page.locator('[data-bulk-count]')).toHaveText('4');
+  await page.locator('[data-bulk-select-none]').click();
+  await expect(page.locator('[data-bulk-count]')).toHaveText('0');
+  await expect(page.locator('[data-bulk-tag]')).toBeDisabled();
+
+  await page.locator('.host-row[data-host-id="alpha"] .host-select').check();
+  await page.locator('.host-row[data-host-id="beta"] .host-select').check();
+  await expect(page.locator('[data-bulk-count]')).toHaveText('2');
+
+  await page.locator('[data-bulk-tags]').fill('prod, web');
+  await page.locator('[data-bulk-tag]').click();
+  await expect(page.locator('#home-notice')).toContainText('已为 2 台主机添加标签');
+  await expect(page.locator('.host-row[data-host-id="alpha"] .host-tag-badge', { hasText: 'web' })).toBeVisible();
+  await expect(page.locator('.host-row[data-host-id="beta"] .host-tag-badge', { hasText: 'db' })).toBeVisible();
+  expect(calls[0]).toEqual({ method: 'PATCH', body: { ids: ['alpha', 'beta'], tags: ['prod', 'web'] } });
+
+  await page.locator('[data-bulk-group]').fill('核心');
+  await page.locator('[data-bulk-group-apply]').click();
+  await expect(page.locator('#home-notice')).toContainText('已将 2 台主机移动到分组「核心」');
+  expect(calls[1]).toEqual({ method: 'PATCH', body: { ids: ['alpha', 'beta'], group: '核心' } });
+
+  await page.locator('[data-bulk-select-none]').click();
+  await page.locator('.host-row[data-host-id="gamma"] .host-select').check();
+  await expect(page.locator('[data-bulk-count]')).toHaveText('1');
+  page.on('dialog', (dialog) => { void dialog.accept(); });
+  await page.locator('[data-bulk-delete]').click();
+  await expect(page.locator('#home-notice')).toContainText('已删除 1 台主机');
+  expect(calls[2]).toEqual({ method: 'DELETE', body: { ids: ['gamma'], confirm: true } });
+  await expect(page.locator('#host-bulk-bar')).toBeHidden();
+  await expect(page.locator('.host-row')).toHaveCount(3);
+});
+
+test('主机库导出：CSV 与 SSH config 按钮触发下载并带格式参数', { tag: '@hosts-import' }, async ({ page }) => {
+  const formats: string[] = [];
+  await dashboardFixture(page);
+  await page.route(/\/api\/hosts\/export/, async (route) => {
+    const format = new URL(route.request().url()).searchParams.get('format') ?? '';
+    formats.push(format);
+    if (format === 'ssh-config') {
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="edgessh-hosts.sshconfig"',
+        },
+        body: 'Host Alpha\n  HostName 192.0.2.10\n',
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="edgessh-hosts.csv"',
+      },
+      body: 'name,host,port,username,group,tags\r\nAlpha prod web,192.0.2.10,2222,deploy,生产环境,"prod,web"\r\n',
+    });
+  });
+  await page.reload();
+
+  const csvDownloadPromise = page.waitForEvent('download');
+  await page.locator('#export-hosts-csv').click();
+  const csvDownload = await csvDownloadPromise;
+  expect(csvDownload.suggestedFilename()).toBe('edgessh-hosts.csv');
+  await expect(page.locator('#home-notice')).toContainText('已导出主机清单 CSV');
+
+  const sshDownloadPromise = page.waitForEvent('download');
+  await page.locator('#export-hosts-ssh').click();
+  const sshDownload = await sshDownloadPromise;
+  expect(sshDownload.suggestedFilename()).toBe('edgessh-hosts.sshconfig');
+  await expect(page.locator('#home-notice')).toContainText('已导出 SSH config');
+  expect(formats).toEqual(['csv', 'ssh-config']);
+});
