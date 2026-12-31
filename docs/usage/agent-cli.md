@@ -128,7 +128,7 @@ edgessh runbook deploy-check --hosts HOST_ID_1,HOST_ID_2 --param release=2026.12
 # 直接运行本地 Runbook 文件（CLI 0.28.0+；无需先在网页保存）
 edgessh runbook --file ./runbook.yaml --hosts HOST_ID_1,HOST_ID_2 --param service=nginx
 
-# 危险命令需要显式二次确认（未启用 TOTP 时）
+# 危险命令需要显式二次确认（未启用任何 MFA 时）
 edgessh runbook cleanup --hosts HOST_ID_1 --confirm-dangerous
 
 # 控制并发、单命令超时、总超时与每主机输出上限
@@ -180,7 +180,7 @@ steps:
 - 步骤类型：`command` 为单条命令；`steps` 为顺序子步骤（可嵌套）；`parallel` 下的子步骤并发执行（子步骤只能是命令）。`continueOnError: true` 允许该步骤失败后继续后续步骤；默认失败即停止该主机后续步骤。
 - `params` 定义参数（`required: true` 或字符串 `default`，二者不能同时设置）；`vars` 定义可被占位符引用的变量（支持引用其他变量，循环引用报错）。占位符使用双花括号包裹 `params.name`、`vars.name` 或 `host.name`（也可省略前缀直接写参数/变量名）。`host.*` 支持 `id`、`name`、`group`、`host`、`port`、`username`、`authMethod`、`family`、`distribution`、`systemName`、`tags`。未定义占位符、缺失必填参数或替换后命令超过 4096 字节都会在执行前返回 400。
 - `when` 条件字段：`tags`、`hostType`（匹配 `family`/`distribution`/`systemName` 任一）、`family`、`distribution`、`group`、`name`、`host`、`id`、`username`；不同字段之间为 AND，同一字段多个值为 OR，大小写不敏感，`tags` 为任一命中。条件不满足的步骤记入该主机的 `skipped`（`reason` 为 `condition` 或 `all_children_skipped`），不建立连接也不执行。主机标签可通过主机 API/前端在主机资料中设置（最多 20 个、每个最长 32 字符）。
-- 危险命令二次确认：替换后的任一计划命令命中 `rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、文件重定向 `>`/`>>`/`&>`（排除 `>&` 文件描述符复制与 `/dev/null`）时默认拒绝。启用 TOTP 的账号必须提供 step-up 令牌（CLI 在设置 `EDGESSH_STEP_UP_CODE` 时自动兑换并重试一次）；未启用 TOTP 时必须显式传入 `--confirm-dangerous`（API 为 `confirmDangerous: true`）。拒绝与确认都会写入 `dangerous_command` 审计。被条件跳过的危险步骤不触发确认。
+- 危险命令二次确认：替换后的任一计划命令命中 `rm -rf`、`dd`、`shutdown`/`reboot`/`poweroff`/`halt`、`mkfs`/`mke2fs`/`wipefs`/`shred`、文件重定向 `>`/`>>`/`&>`（排除 `>&` 文件描述符复制与 `/dev/null`）时默认拒绝。启用 TOTP 或 Passkey（任意 MFA 因子）的账号必须提供 step-up 令牌（CLI 在设置 `EDGESSH_STEP_UP_CODE` 时自动兑换 TOTP 并重试一次）；未启用任何 MFA 时必须显式传入 `--confirm-dangerous`（API 为 `confirmDangerous: true`）。拒绝与确认都会写入 `dangerous_command` 审计。被条件跳过的危险步骤不触发确认。
 - 批量接口 `POST /api/batch/exec` 受每 IP + 账号 20 次/分钟的限流保护；请求体字段仅允许 `hosts`/`hostIds`、`command`、`runbook`、`runbookId`、`runbookName`、`params`、`concurrency`、`timeoutMs`、`taskTimeoutMs`、`maxOutputBytes`、`confirmDangerous`。
 
 ### 定时批量任务（scheduled）

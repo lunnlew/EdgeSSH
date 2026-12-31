@@ -261,7 +261,7 @@ export class ScheduledJobsPage {
     const warning = this.get('#sched-danger-warning');
     warning.hidden = reasons.length === 0;
     warning.textContent = reasons.length
-      ? `检测到危险命令特征（${reasons.join('、')}）：定时场景没有在线确认环节，需要勾选下方显式确认（或启用 TOTP 后通过 step-up 验证）。`
+      ? `检测到危险命令特征（${reasons.join('、')}）：定时场景没有在线确认环节，需要勾选下方显式确认（或启用 TOTP 或 Passkey 后通过 step-up 验证）。`
       : '';
     this.editingDangerous = reasons.length > 0 && this.editingId !== null;
     const ackRow = this.get('#sched-danger-ack-row');

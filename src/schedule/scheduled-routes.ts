@@ -3,7 +3,7 @@
  * - GET/POST /api/scheduled/jobs、PUT/DELETE /api/scheduled/jobs/<id>、
  *   POST /api/scheduled/jobs/<id>/toggle 与 /run（需 manage 权限，账号隔离）；
  * - 创建/编辑时解析命令或 runbookId + 主机集（复用批量执行同一套校验与主机解密），
- *   危险命令必须显式确认（TOTP 启用走 step-up，否则 confirmDangerous=true），
+ *   危险命令必须显式确认（MFA 启用走 step-up，否则 confirmDangerous=true），
  *   拒绝与确认路径均写审计；调度表达式在此校验并预计算 next_run_at；
  * - 命令/Runbook 引用与参数经 AES-256-GCM 加密存放（AAD 绑定账户与任务 ID），
  *   明文列只保存单行命令摘要（command_name）；
@@ -21,7 +21,7 @@ import { APIError, json, readJSON } from '../accounts/http.ts';
 import { decryptHost, encryptHost } from '../accounts/crypto.ts';
 import { recordAudit, requestAuditSource } from '../accounts/audit.ts';
 import type { CliTokenContext } from '../accounts/cli-tokens.ts';
-import { otpStatus, requireStepUp } from '../accounts/security.ts';
+import { mfaStatus, requireStepUp } from '../accounts/security.ts';
 import { parseBatchHistoryPagination, queryScheduledJobRunStats } from '../accounts/batch-history.ts';
 import {
   collectDangerousSummary, hostContext, hostConnectConfig, parseHostSelectors, parseParamsBody,
@@ -299,8 +299,8 @@ async function gateDangerousCommands(
   confirmDangerous: boolean, jobId: string, auditSource: string,
 ): Promise<boolean> {
   if (findings.length === 0) return false;
-  const otp = await otpStatus(env, accountId);
-  if (otp.enabled) {
+  const mfa = await mfaStatus(env, accountId);
+  if (mfa.enabled) {
     try {
       await requireStepUp(request, env, accountId);
     } catch (error) {
@@ -313,7 +313,7 @@ async function gateDangerousCommands(
   if (confirmDangerous !== true) {
     await recordAudit(env, accountId, 'dangerous_command', 'scheduled', jobId, auditSource);
     throw new APIError(
-      `检测到危险命令（${collectDangerousSummary(findings)}），定时执行时无法在线二次确认：请在创建时显式传入 confirmDangerous: true，或启用 TOTP 后通过 step-up 验证。`,
+      `检测到危险命令（${collectDangerousSummary(findings)}），定时执行时无法在线二次确认：请在创建时显式传入 confirmDangerous: true，或启用 TOTP 或 Passkey 后通过 step-up 验证。`,
       403,
       'dangerous_command_confirmation_required',
     );

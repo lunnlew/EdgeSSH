@@ -75,7 +75,7 @@ async function batchFixture(page: Page, options: { otpEnabled?: boolean; outcome
       return route.fulfill({
         status: 403,
         json: {
-          error: '检测到危险命令（rm -rf），需要二次确认：启用 TOTP 后使用 step-up 验证，或显式传入 confirmDangerous: true。',
+          error: '检测到危险命令（rm -rf），需要二次确认：启用 TOTP 或 Passkey 后使用 step-up 验证，或显式传入 confirmDangerous: true。',
           code: 'dangerous_command_confirmation_required',
         },
       });

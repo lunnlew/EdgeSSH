@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import type { Env } from '../src/types.ts';
+import { assertionCredential, createEs256Authenticator, registrationCredential, type TestAuthenticator } from './helpers/webauthn.ts';
 
 const bundle = await build({
   stdin: {
@@ -13,7 +14,7 @@ const bundle = await build({
       export { persistBatchJobHistory, batchHistoryCsv, queryScheduledJobRunStats, BATCH_HISTORY_CSV_HEADER } from './src/accounts/batch-history.ts';
       export { encryptHost } from './src/accounts/crypto.ts';
       export { createCliToken } from './src/accounts/cli-tokens.ts';
-      export { enableOtp, issueStepUpToken } from './src/accounts/security.ts';
+      export { enableOtp, issueStepUpToken, createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey } from './src/accounts/security.ts';
       export { generateTotpSecret, totpCode } from './src/accounts/totp.ts';
       export { SSHSessionDO } from './src/backend/durable-object.ts';
       export { validateSnippet } from './src/accounts/snippets.ts';
@@ -36,6 +37,7 @@ const bundle = await build({
 const {
   worker, batchRoute, hostConnectConfig, encryptHost, persistBatchJobHistory, batchHistoryCsv,
   queryScheduledJobRunStats, BATCH_HISTORY_CSV_HEADER, createCliToken, enableOtp, issueStepUpToken,
+  createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey,
   generateTotpSecret, totpCode, SSHSessionDO, validateSnippet, normalizeHostTags, apiFailure,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
@@ -172,6 +174,23 @@ function fixture() {
     sqlite, env, prepare, batchCalls, doCalls, insertHost, insertSnippet, createToken, workerCall, auditRows,
     setDoHandler(handler: typeof doHandler) { doHandler = handler; },
   };
+}
+
+async function registerOwnerPasskey(env: Env): Promise<TestAuthenticator> {
+  const auth = await createEs256Authenticator();
+  const rpId = new URL(origin).hostname;
+  const options = await createPasskeyRegistrationOptions(env, 'owner', rpId);
+  const credential = await registrationCredential(auth, options.publicKey.challenge, rpId, origin);
+  await registerPasskey(env, 'owner', { name: 'Test Passkey', challengeId: options.challengeId, credential }, origin, rpId, Date.now(), 'web');
+  return auth;
+}
+
+async function issueOwnerPasskeyStepUpToken(env: Env, auth: TestAuthenticator, counter: number): Promise<string> {
+  const rpId = new URL(origin).hostname;
+  const options = await createStepUpPasskeyOptions(env, 'owner', rpId);
+  const credential = await assertionCredential(auth, options.publicKey.challenge, counter, rpId, origin);
+  const issued = await issueStepUpTokenWithPasskey(env, 'owner', options.challengeId, credential, origin, rpId, Date.now(), null);
+  return issued.token as string;
 }
 
 test('CLI 令牌批量命令：主机范围校验、单 DO 调用、按主机输出聚合与审计聚合写入', async (context) => {
@@ -345,6 +364,7 @@ test('危险命令默认拒绝：未确认时 403 且不调用 DO，确认后执
   const blockedBody = await blocked.json() as any;
   assert.equal(blockedBody.code, 'dangerous_command_confirmation_required');
   assert.match(blockedBody.error, /危险命令/);
+  assert.match(blockedBody.error, /启用 TOTP 或 Passkey 后使用 step-up 验证/);
   assert.equal(f.doCalls.length, 0);
   const blockedAudit = f.auditRows();
   assert.equal(blockedAudit.length, 1);
@@ -401,6 +421,45 @@ test('启用 TOTP 时危险命令要求 step-up，普通命令与非危险步骤
   assert.equal(f.doCalls.length, 2);
   const dangerousRows = f.auditRows().filter((row) => row.action === 'dangerous_command');
   assert.equal(dangerousRows.length, 2);
+});
+
+test('仅启用 Passkey 时危险命令要求 step-up，confirmDangerous 不能绕过，有效 Passkey step-up 通过', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken({ actions: ['exec'], name: 'Passkey Bot' });
+  const auth = await registerOwnerPasskey(f.env);
+
+  const safe = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: [hostA], command: 'echo safe' },
+  });
+  assert.equal(safe.status, 200);
+  assert.equal(f.doCalls.length, 1);
+
+  // passkey-only 账号即使携带 confirmDangerous: true 也必须走 step-up。
+  const bypass = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: [hostA], command: 'rm -rf /tmp/cache', confirmDangerous: true },
+  });
+  assert.equal(bypass.status, 403);
+  assert.equal((await bypass.json() as any).code, 'step_up_required');
+  assert.equal(f.doCalls.length, 1);
+  assert.equal(f.auditRows().filter((row) => row.action === 'dangerous_command').length, 1);
+
+  const missing = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: [hostA], command: 'shutdown -h now' },
+  });
+  assert.equal(missing.status, 403);
+  assert.equal((await missing.json() as any).code, 'step_up_required');
+  assert.equal(f.doCalls.length, 1);
+
+  const stepUpToken = await issueOwnerPasskeyStepUpToken(f.env, auth, 1);
+  const confirmed = await f.workerCall('POST', '/api/batch/exec', {
+    token,
+    headers: { 'X-Step-Up-Token': stepUpToken },
+    body: { hosts: [hostA], command: 'reboot' },
+  });
+  assert.equal(confirmed.status, 200);
+  assert.equal(f.doCalls.length, 2);
+  assert.equal(f.auditRows().filter((row) => row.action === 'dangerous_command').length, 3);
 });
 
 test('runbook 危险步骤在所有主机被条件跳过时不要求二次确认', async (context) => {

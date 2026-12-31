@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import type { Env } from '../src/types.ts';
+import { assertionCredential, createEs256Authenticator, registrationCredential, type TestAuthenticator } from './helpers/webauthn.ts';
 
 const bundle = await build({
   stdin: {
@@ -13,7 +14,9 @@ const bundle = await build({
       export { runScheduledDispatch } from './src/schedule/scheduled-cron.ts';
       export { parseCronExpression, computeNextRunAt, parseScheduleSpec, describeSchedule, SCHEDULE_ONCE_MAX_FUTURE_DAYS } from './src/schedule/schedule-time.ts';
       export { encryptHost } from './src/accounts/crypto.ts';
-      export { createCliToken } from './src/accounts/cli-tokens.ts';`,
+      export { createCliToken } from './src/accounts/cli-tokens.ts';
+      export { enableOtp, issueStepUpToken, createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey } from './src/accounts/security.ts';
+      export { generateTotpSecret, totpCode } from './src/accounts/totp.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -31,7 +34,9 @@ const bundle = await build({
 const {
   worker, ScheduledJobsDO, scheduledCronStateTask, scheduledJobPayloadContext, SCHEDULED_RETRY_DELAY_MS,
   SCHEDULED_RETRY_LIMIT, runScheduledDispatch, parseCronExpression, computeNextRunAt, parseScheduleSpec,
-  describeSchedule, SCHEDULE_ONCE_MAX_FUTURE_DAYS, encryptHost, createCliToken,
+  describeSchedule, SCHEDULE_ONCE_MAX_FUTURE_DAYS, encryptHost, createCliToken, enableOtp, issueStepUpToken,
+  createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey,
+  generateTotpSecret, totpCode,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -271,9 +276,9 @@ function fixture(overrides: Partial<Env> = {}): Fixture {
     return created.token as string;
   };
   const workerCall = async (
-    method: string, pathname: string, options: { token?: string; body?: unknown } = {},
+    method: string, pathname: string, options: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
   ): Promise<Response> => {
-    const headers = new Headers();
+    const headers = new Headers(options.headers);
     if (options.token) headers.set('Authorization', `Bearer ${options.token}`);
     if (options.body !== undefined) headers.set('Content-Type', 'application/json');
     if (!['GET', 'HEAD'].includes(method)) headers.set('Origin', origin);
@@ -343,6 +348,23 @@ async function triggerJob(
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jobId, accountId: 'owner', scheduledFor: scheduledFor ?? Date.now() }),
   }));
+}
+
+async function registerOwnerPasskey(env: Env): Promise<TestAuthenticator> {
+  const auth = await createEs256Authenticator();
+  const rpId = new URL(origin).hostname;
+  const options = await createPasskeyRegistrationOptions(env, 'owner', rpId);
+  const credential = await registrationCredential(auth, options.publicKey.challenge, rpId, origin);
+  await registerPasskey(env, 'owner', { name: 'Test Passkey', challengeId: options.challengeId, credential }, origin, rpId, Date.now(), 'web');
+  return auth;
+}
+
+async function issueOwnerPasskeyStepUpToken(env: Env, auth: TestAuthenticator, counter: number): Promise<string> {
+  const rpId = new URL(origin).hostname;
+  const options = await createStepUpPasskeyOptions(env, 'owner', rpId);
+  const credential = await assertionCredential(auth, options.publicKey.challenge, counter, rpId, origin);
+  const issued = await issueStepUpTokenWithPasskey(env, 'owner', options.challengeId, credential, origin, rpId, Date.now(), null);
+  return issued.token as string;
 }
 
 // ---------------------------------------------------------------- 路由与校验
@@ -421,6 +443,72 @@ test('创建定时任务：危险命令默认拒绝、确认后放行并写审�
   const row = f.sqlite.prepare('SELECT dangerous_confirmed FROM scheduled_jobs WHERE id = ?').get(created.jobId) as any;
   assert.equal(row.dangerous_confirmed, 1);
   assert.equal((f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'dangerous_command'").get() as any).n, 2);
+});
+
+test('创建定时任务：仅启用 Passkey 时危险命令必须 step-up，confirmDangerous 不能绕过，有效 Passkey step-up 通过', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+  const auth = await registerOwnerPasskey(f.env);
+
+  const bypass = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: {
+      name: '危险任务', hosts: [hostA], command: 'rm -rf /tmp/data',
+      scheduleType: 'interval', intervalMinutes: 60, confirmDangerous: true,
+    },
+  });
+  assert.equal(bypass.status, 403);
+  assert.equal((await bypass.json() as any).code, 'step_up_required');
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS n FROM scheduled_jobs').get() as any).n, 0);
+  assert.equal((f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'dangerous_command'").get() as any).n, 1);
+
+  const stepUpToken = await issueOwnerPasskeyStepUpToken(f.env, auth, 1);
+  const confirmed = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    headers: { 'X-Step-Up-Token': stepUpToken },
+    body: {
+      name: '危险任务', hosts: [hostA], command: 'rm -rf /tmp/data',
+      scheduleType: 'interval', intervalMinutes: 60,
+    },
+  });
+  assert.equal(confirmed.status, 201);
+  const created = await confirmed.json() as { jobId: string };
+  const row = f.sqlite.prepare('SELECT dangerous_confirmed FROM scheduled_jobs WHERE id = ?').get(created.jobId) as any;
+  assert.equal(row.dangerous_confirmed, 1);
+  assert.equal((f.sqlite.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'dangerous_command'").get() as any).n, 2);
+});
+
+test('创建定时任务：启用 TOTP 时危险命令要求 step-up，有效 TOTP step-up 通过', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+  const base = Date.now() - 120_000;
+  const secret = generateTotpSecret();
+  await enableOtp(f.env, 'owner', secret, await totpCode(secret, base), base, 'web');
+
+  const missing = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: {
+      name: '危险任务', hosts: [hostA], command: 'shutdown -h now',
+      scheduleType: 'interval', intervalMinutes: 60, confirmDangerous: true,
+    },
+  });
+  assert.equal(missing.status, 403);
+  assert.equal((await missing.json() as any).code, 'step_up_required');
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS n FROM scheduled_jobs').get() as any).n, 0);
+
+  const issueAt = base + 30_000;
+  const { token: stepUpToken } = await issueStepUpToken(f.env, 'owner', await totpCode(secret, issueAt), issueAt, null);
+  const confirmed = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    headers: { 'X-Step-Up-Token': stepUpToken },
+    body: {
+      name: '危险任务', hosts: [hostA], command: 'shutdown -h now',
+      scheduleType: 'interval', intervalMinutes: 60,
+    },
+  });
+  assert.equal(confirmed.status, 201);
 });
 
 test('创建定时任务：调度与来源校验分支', async (context) => {

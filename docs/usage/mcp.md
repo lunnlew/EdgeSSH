@@ -105,7 +105,7 @@ CLI 令牌操作与 MCP 工具的对应关系：
 
 - 默认（不传或 `confirmDangerous: false`）：拒绝执行，返回 `isError: true` 的工具结果并在审计中写入 `dangerous_command` 记录，不会静默执行。
 - `confirmDangerous: true`：放行执行，同样写入 `dangerous_command` 审计。
-- 账户启用 TOTP 后，MCP 无法完成 step-up 二次验证，危险命令一律拒绝（`isError` + `dangerous_command` 审计）；需要执行时请在网页端完成 step-up 或改用 CLI。
+- 账户启用 MFA（TOTP 或 Passkey）后，MCP 无法完成 step-up 二次验证，危险命令一律拒绝（`isError` + `dangerous_command` 审计）；需要执行时请在网页端完成 step-up 或改用 CLI。
 
 runbook 结果中的 `skipped` 表示因条件（`when.tags`/`hostType` 等）被跳过的步骤；所有主机的执行计划在服务端展开，客户端无法指定目标地址、端口或凭据。
 
