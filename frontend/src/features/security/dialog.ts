@@ -557,8 +557,13 @@ export class SecurityDialog {
       const result = await triggerBackup();
       clearStepUpToken();
       if (generation !== this.generation || !this.root.open) return;
+      const backup = result.backup;
+      const automation = typeof backup.snippetCount === 'number' && typeof backup.forwardRuleCount === 'number'
+        && typeof backup.scheduledJobCount === 'number'
+        ? `、${backup.snippetCount} 个片段/Runbook、${backup.forwardRuleCount} 条转发规则、${backup.scheduledJobCount} 个定时任务`
+        : '';
       this.setBackupMessage(
-        `快照已创建：${result.backup.hostCount} 台主机、${result.backup.keychainCount} 个密钥、${SecurityDialog.formatBackupSize(result.backup.sizeBytes)}。`,
+        `快照已创建：${backup.hostCount} 台主机、${backup.keychainCount} 个密钥${automation}、${SecurityDialog.formatBackupSize(backup.sizeBytes)}。`,
         'success',
       );
       await this.loadBackups(generation);
