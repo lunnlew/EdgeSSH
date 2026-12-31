@@ -31,6 +31,9 @@ import { classifySshError, sshFailureStage, type ErrorClassification } from '../
 import { connectionStageForError, connectionStageForEvent } from '../shared/connection-diagnostics';
 import { SessionRecorder, type RecordingContext } from '../accounts/recording';
 import type { HostCertificateObservation } from '../ssh/host-certificate';
+import {
+  ConnectionTimingTracker, connectionTimingLogFields, type ConnectionTimings,
+} from '../shared/connection-timing';
 
 const LOCAL_WINDOW_THRESHOLD = 512 * 1024;
 const AUTH_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -49,6 +52,13 @@ export class SSHSession {
   private readonly waitUntil?: (promise: Promise<unknown>) => void;
   private readonly onHostCertificate?: (observation: HostCertificateObservation) => void | Promise<void>;
   private readonly startedAt = Date.now();
+  private readonly timings: ConnectionTimingTracker;
+  private readonly sessionStartedAt: number;
+  private kexRecorded = false;
+  private authRecorded = false;
+  private channelRecorded = false;
+  private authStartedAt: number | undefined;
+  private authCompletedAt: number | undefined;
   private failureClassification: ErrorClassification | undefined;
   private readonly ws: WebSocket | null;
   private readonly socket: SSHByteStream;
@@ -102,6 +112,8 @@ export class SSHSession {
       recording?: RecordingContext;
       waitUntil?: (promise: Promise<unknown>) => void;
       onHostCertificate?: (observation: HostCertificateObservation) => void | Promise<void>;
+      /** 连接阶段计时跟踪器；未传入时仅为本会话创建本地计时。 */
+      timings?: ConnectionTimingTracker;
     },
   ) {
     this.ws = ws;
@@ -111,6 +123,8 @@ export class SSHSession {
     this.hooks = hooks;
     this.waitUntil = options?.waitUntil;
     this.onHostCertificate = options?.onHostCertificate;
+    this.timings = options?.timings ?? new ConnectionTimingTracker();
+    this.sessionStartedAt = performance.now();
     this.recorder = config.record && options?.recording ? new SessionRecorder(options.recording) : undefined;
     this.ready = new Promise<void>((resolve, reject) => {
       this.settleReady = resolve;
@@ -238,10 +252,39 @@ export class SSHSession {
     };
   }
 
+  private recordKexComplete(now = performance.now()): void {
+    if (this.kexRecorded) return;
+    this.kexRecorded = true;
+    this.timings.add('kex', now - this.sessionStartedAt);
+    this.authStartedAt = now;
+  }
+
+  private recordAuthComplete(now = performance.now()): void {
+    if (this.authRecorded) return;
+    this.recordKexComplete(now);
+    this.authRecorded = true;
+    this.authCompletedAt = now;
+    this.timings.add('auth', now - (this.authStartedAt ?? now));
+  }
+
+  private recordChannelReady(now = performance.now()): void {
+    if (this.channelRecorded) return;
+    this.channelRecorded = true;
+    this.recordAuthComplete(now);
+    this.timings.add('channel', now - (this.authCompletedAt ?? now));
+  }
+
+  private connectionTimings(): ConnectionTimings {
+    return this.timings.snapshot();
+  }
+
   private markTransportReady(): void {
     if (this.readySettled) return;
     this.readySettled = true;
+    const now = performance.now();
+    this.recordChannelReady(now);
     const negotiated = this.client.negotiated();
+    const timings = this.connectionTimings();
     logObservabilityEvent({
       event: 'ssh.connection_ready',
       level: 'info',
@@ -249,6 +292,7 @@ export class SSHSession {
       phase: 'authenticated',
       ...this.logContext(),
       durationMs: Date.now() - this.startedAt,
+      ...connectionTimingLogFields(timings),
       ...(negotiated.kex ? { kex: negotiated.kex } : {}),
       ...(negotiated.hostKeyAlgorithm ? { hostKeyAlgorithm: negotiated.hostKeyAlgorithm } : {}),
       cipherC2S: negotiated.cipherC2S,
@@ -611,7 +655,7 @@ export class SSHSession {
     if (this.state === 'closed') return;
     this.markTransportReady();
     this.hooks?.execReady?.();
-    this.sendJson({ type: 'ready' });
+    this.sendJson({ type: 'ready', timings: this.connectionTimings() });
   }
 
   private markReady(): void {
@@ -624,6 +668,7 @@ export class SSHSession {
     this.sendJson({
       type: 'ready',
       negotiated: this.client.negotiated(),
+      timings: this.connectionTimings(),
     });
     this.status('shell_ready', 'Shell is ready');
     this.touchActivity();
@@ -708,11 +753,14 @@ export class SSHSession {
   }
 
   private async handleAuthenticated(): Promise<void> {
+    const now = performance.now();
+    this.recordKexComplete(now);
+    this.recordAuthComplete(now);
     if (this.config.mode === 'forward' || this.config.mode === 'sftp') {
       this.state = 'ready';
       this.markTransportReady();
       this.startKeepalive();
-      this.sendJson({ type: 'ready' });
+      this.sendJson({ type: 'ready', timings: this.connectionTimings() });
       if (this.config.mode === 'sftp' && this.sftp.attachUrl) this.sendJson({ type: 'sftp_attach', url: this.sftp.attachUrl });
       return;
     }
@@ -723,6 +771,7 @@ export class SSHSession {
   }
 
   private status(event: string, message: string): void {
+    if (event === 'authenticating') this.recordKexComplete();
     if (this.hooks?.status) this.hooks.status(event, message);
     else {
       const stage = connectionStageForEvent(event);
@@ -784,6 +833,7 @@ export class SSHSession {
       retryable: classification.retryable,
       closeCode: retryable ? 1011 : 4001,
       durationMs: Date.now() - this.startedAt,
+      ...connectionTimingLogFields(this.connectionTimings()),
     });
     const stage = connectionStageForError(classification.errorKind, this.client.phase, event, message);
     this.sendJson({

@@ -180,7 +180,7 @@ async function answerAgentSign(channel, message, agentIdentity, username) {
   }
 }
 
-export async function connect(client, host, options, mode, command, agentIdentity = null) {
+export async function connect(client, host, options, mode, command, agentIdentity = null, timing = null) {
   const key = `${client.origin}|${host.host}:${host.port}`;
   const config = await loadConfig();
   const pinned = options.fingerprint || config.knownHosts?.[key] || host.fingerprint || undefined;
@@ -194,10 +194,12 @@ export async function connect(client, host, options, mode, command, agentIdentit
     entry.pinned = (entry.hopIndex === 1 ? options['jump-fingerprint'] : undefined) || known || entry.hop.fingerprint || undefined;
   }
   // With --agent only the target uses the local agent; jump hops keep their saved credentials.
+  timing?.begin('credentials');
   const [credential, ...jumpCredentials] = await Promise.all([
     agentIdentity ? Promise.resolve(null) : client.request(`/api/hosts/${host.id}/credentials`, {}),
     ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
   ]);
+  timing?.end('credentials');
   let wireJump;
   for (let index = jumpHops.length - 1; index >= 0; index--) {
     const { hop, pinned: hopPinned, credential: jumpCredential } = {
@@ -212,8 +214,12 @@ export async function connect(client, host, options, mode, command, agentIdentit
   }
   const wantsExecInput = mode === 'exec' && (options.stdin === true || options['stdin-file'] !== undefined);
   const execEnv = mode === 'exec' && options.env && Object.keys(options.env).length ? options.env : undefined;
+  timing?.begin('session ticket');
   const ticket = await client.request('/api/session', { hostId: host.id, mode: mode ?? 'connect' });
+  timing?.end('session ticket');
+  timing?.begin('WS open');
   const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
+  timing?.end('WS open');
   channel.send({
     type: 'connect', host: host.host, port: host.port, username: host.username,
     ...(agentIdentity
@@ -265,6 +271,7 @@ export async function connect(client, host, options, mode, command, agentIdentit
     current.knownHosts = { ...current.knownHosts, [knownKey]: message.fingerprint };
     await saveConfig(current);
   };
+  timing?.begin('SSH ready');
   await channel.until('ready', async message => {
     if (message.type === 'agent_sign') {
       try { await answerAgentSign(channel, message, agentIdentity, host.username); }
@@ -274,6 +281,8 @@ export async function connect(client, host, options, mode, command, agentIdentit
     if (message.type === 'auth_prompt') { await answerAuthPrompt(channel, message, mode, host, host.jump); return; }
     await trust(message);
   });
+  timing?.end('SSH ready');
+  timing?.flush();
   return channel;
 }
 export const EXEC_DEFAULT_OUTPUT_BYTES = 1024 * 1024;

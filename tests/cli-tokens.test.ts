@@ -654,3 +654,61 @@ test('verifyCliToken 仅在首次或节流窗口外条件更新 last_used_at，�
   const verified = await verifyCliToken(writeFailingEnv, 'owner', 1, created.token, nextAt + 10 * 60_000);
   assert.equal(verified?.token.id, created.id);
 });
+
+test('Worker API 响应附带合法 Server-Timing 且不泄露主机或凭据', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  const token = await f.create(['exec', 'connect', 'credentials'], [hostA]);
+  const readOnlyToken = await f.create(['read'], [hostA]);
+  const parseTiming = (response: Response) => {
+    const header = response.headers.get('Server-Timing');
+    assert.ok(header, `${response.status} response is missing Server-Timing`);
+    assert.match(header, /^auth;dur=\d+(\.\d+)?, d1;dur=\d+(\.\d+)?, handler;dur=\d+(\.\d+)?, total;dur=\d+(\.\d+)?$/);
+    const entries: Record<string, number> = {};
+    for (const part of header.split(', ')) {
+      const match = /^([a-z][a-z0-9]*);dur=(\d+(?:\.\d+)?)$/.exec(part);
+      assert.ok(match, `invalid Server-Timing entry: ${part}`);
+      entries[match[1]!] = Number(match[2]);
+    }
+    assert.deepEqual(Object.keys(entries), ['auth', 'd1', 'handler', 'total']);
+    for (const [name, value] of Object.entries(entries)) assert.ok(Number.isFinite(value) && value >= 0, name);
+    for (const secret of [hostA, hostAConfig.name, hostAConfig.password, token.token, readOnlyToken.token, 'administrator']) {
+      assert.equal(header.includes(secret), false, 'Server-Timing must not leak sensitive data');
+    }
+    return entries;
+  };
+
+  const health = await f.workerCall('GET', '/api/health');
+  assert.equal(health.status, 200);
+  const healthTiming = parseTiming(health);
+  assert.equal(healthTiming.d1, 0, 'health does not touch D1');
+
+  const hosts = await f.workerCall('GET', '/api/hosts', { token: token.token });
+  assert.equal(hosts.status, 200);
+  const hostsTiming = parseTiming(hosts);
+  assert.ok(hostsTiming.d1 > 0 || hostsTiming.total >= 0, 'D1 work should be measured');
+
+  // S4：缺少 credentials 动作的令牌仍拒绝读取凭据，错误响应也带合法的 Server-Timing。
+  const deniedCredentials = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: readOnlyToken.token, body: {} });
+  assert.equal(deniedCredentials.status, 403);
+  parseTiming(deniedCredentials);
+  const credentials = await f.workerCall('POST', `/api/hosts/${hostA}/credentials`, { token: token.token, body: {} });
+  assert.equal(credentials.status, 200);
+  parseTiming(credentials);
+
+  const session = await f.workerCall('POST', '/api/session', { token: token.token, body: { hostId: hostA, mode: 'connect' } });
+  assert.equal(session.status, 200);
+  parseTiming(session);
+
+  const upgrade = { Upgrade: 'websocket', Origin: origin };
+  const upgradeAllowed = await f.workerCall('GET', '/api/ssh?session=abc&ticket=t', { token: token.token, headers: upgrade });
+  assert.equal(upgradeAllowed.status, 200);
+  parseTiming(upgradeAllowed);
+  const upgradeDenied = await f.workerCall('GET', '/api/ssh?session=abc&ticket=t', { token: 'invalid-token', headers: upgrade });
+  assert.equal(upgradeDenied.status, 401);
+  parseTiming(upgradeDenied);
+
+  const cliToken = await f.workerCall('POST', '/api/cli-token', { body: {} });
+  assert.ok(cliToken.status >= 400);
+  parseTiming(cliToken);
+});

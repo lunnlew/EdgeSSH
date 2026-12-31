@@ -9,7 +9,7 @@ export const CLI_COMMANDS = [
 ];
 
 export const CLI_OPTIONS = [
-  '--url', '--json', '--json-stream', '--record', '--stdin', '--stdin-file', '--env', '--timeout',
+  '--url', '--json', '--json-stream', '--timings', '--record', '--stdin', '--stdin-file', '--env', '--timeout',
   '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
   '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
@@ -103,6 +103,7 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '(-h --help)'{-h,--help}'[Show help]' \\
     '--json[Exec: one JSON object with stdout/stderr/exitCode]' \\
     '--json-stream[Exec: NDJSON streaming start/stdout/stderr/exit events]' \\
+    '--timings[Print connection phase timings to stderr]' \\
     '--record[Record terminal or exec output (encrypted, redacted)]' \\
     '--stdin[Exec: stream local stdin to the remote command]' \\
     '--stdin-file[Exec: stream a local file to the remote command stdin]:file:_files' \\
@@ -222,6 +223,7 @@ function fishScript() {
   const optionDescriptions = {
     '--json': 'Exec: one JSON result object',
     '--json-stream': 'Exec: NDJSON streaming events',
+    '--timings': 'Print connection phase timings to stderr',
     '--record': 'Record terminal or exec output',
     '--stdin': 'Exec: stream local stdin',
     '--stdin-file': 'Exec: stream a local file to stdin',

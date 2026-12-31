@@ -286,4 +286,48 @@ test('edgessh exec --json-stream emits start/stdout/exit events and error events
   assert.deepEqual(failedEvents[1], { type: 'error', error: 'remote exploded', kind: 'remote' });
 });
 
+const TIMING_PATTERN = /^edgessh timing: auth discover=\d+\.\d+ms, hosts=\d+\.\d+ms, credentials=\d+\.\d+ms, session ticket=\d+\.\d+ms, WS open=\d+\.\d+ms, SSH ready=\d+\.\d+ms, total=\d+\.\d+ms$/;
+
+test('edgessh --timings / EDGESSH_TIMING prints phases to stderr without touching stdout JSON', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'edgessh-timing-bin-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const server = await startExecServer('ok');
+  t.after(() => server.close());
+  const configPath = join(directory, 'config.json');
+  const token = 'edgessh_cli_' + 'T'.repeat(43);
+  await writeFile(configPath, JSON.stringify({ origin: server.origin, tokens: { [server.origin]: token }, knownHosts: {} }), { mode: 0o600 });
+  const baseEnv = { ...process.env, EDGESSH_CONFIG: configPath };
+  delete baseEnv.EDGESSH_TOKEN;
+  delete baseEnv.EDGESSH_ACCESS_TOKEN;
+  delete baseEnv.EDGESSH_TIMING;
+  const run = (args, env = baseEnv) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [bin, '--url', server.origin, ...args], { env });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+    child.on('close', code => resolve({ code, stdout, stderr }));
+  });
+
+  const plain = await run(['exec', 'prod', '--json', '--', 'echo hello']);
+  assert.equal(plain.code, 3, plain.stderr);
+  assert.equal(plain.stderr, '');
+  assert.deepEqual(JSON.parse(plain.stdout), { stdout: 'hello\n', stderr: '', exitCode: 3, signal: null });
+
+  const flag = await run(['exec', 'prod', '--json', '--timings', '--', 'echo hello']);
+  assert.equal(flag.code, 3, flag.stderr);
+  assert.deepEqual(JSON.parse(flag.stdout), { stdout: 'hello\n', stderr: '', exitCode: 3, signal: null });
+  assert.match(flag.stderr.trim(), TIMING_PATTERN);
+
+  const fromEnv = await run(['exec', 'prod', '--json', '--', 'echo hello'], { ...baseEnv, EDGESSH_TIMING: '1' });
+  assert.equal(fromEnv.code, 3, fromEnv.stderr);
+  assert.deepEqual(JSON.parse(fromEnv.stdout), { stdout: 'hello\n', stderr: '', exitCode: 3, signal: null });
+  assert.match(fromEnv.stderr.trim(), TIMING_PATTERN);
+
+  const streamed = await run(['exec', 'prod', '--json-stream', '--timings', '--', 'echo hello']);
+  assert.equal(streamed.code, 3, streamed.stderr);
+  const events = streamed.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.map(event => event.type), ['start', 'stdout', 'exit']);
+  assert.match(streamed.stderr.trim(), TIMING_PATTERN);
+});
+
 

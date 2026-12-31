@@ -106,6 +106,7 @@ CLI 进程退出码与错误输出约定：
 - `--json` 时 CLI 自身错误在 stderr 输出单行 `{"error":"...","kind":"usage|auth|remote|transfer"}`；不带 `--json` 时为 `edgessh: [kind] ...`。`get ... -` 的 stdout 只写文件字节，CLI 错误仍只写 stderr。
 - stdout 只承载命令结果或远程命令输出；进度、登录浏览器 URL、传输重试提示和错误只写 stderr（`--json` 时省略传输重试提示；`--json-stream` 时以 stdout 末行 `error` 事件代替）。`exec` 不用 `--json` 时远端 stdout/stderr 分别透传；`exec --json` 仅在远端命令结束并取得退出状态后一次性写结果对象，本地失败时不写结果对象；`exec --json-stream` 逐行输出开始/数据/结束事件，数据事件在到达时即时输出，本地失败时前序事件可能已输出，并以末行 `error` 事件与退出码判断。
 - 除 `login` 的浏览器流程与交互式 `connect` 外，非交互命令不会等待终端输入；SSH 认证提示会直接以 `auth` 错误失败并提示改用 `connect` 或网页终端。SIGINT/SIGTERM 返回 130/143，并关闭本地连接。主机列表、文件列表和文件操作成功结果始终是 JSON。
+- 排查连接延迟可用 `--timings` 或环境变量 `EDGESSH_TIMING=1`（默认关闭）：仅在 stderr 追加一行 `edgessh timing: auth discover=…ms, hosts=…ms, credentials=…ms, session ticket=…ms, WS open=…ms, SSH ready=…ms, total=…ms`，stdout 的 JSON/NDJSON 结果不变；服务端 `/api/*` 响应附带 `Server-Timing`，DO `ready` 帧附带 `timings` 数值字段，详见 [Agent CLI 文档](../docs/usage/agent-cli.md)。
 
 ## 批量多主机执行与 Runbook（runbook）
 

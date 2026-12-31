@@ -39,6 +39,12 @@ test('结构化记录按白名单构造，主机标识只输出不可逆哈希',
     errorCode: 'kex_failed',
     retryable: false,
     durationMs: 12.6,
+    dnsMs: 3.2,
+    tcpMs: 4,
+    kexMs: 5.5,
+    authMs: 6,
+    channelMs: 7,
+    totalMs: 12.6,
     closeCode: 4001,
     mode: 'sftp',
     authMethod: 'publickey',
@@ -59,6 +65,12 @@ test('结构化记录按白名单构造，主机标识只输出不可逆哈希',
     errorCode: 'kex_failed',
     retryable: false,
     durationMs: 13,
+    dnsMs: 3,
+    tcpMs: 4,
+    kexMs: 6,
+    authMs: 6,
+    channelMs: 7,
+    totalMs: 13,
     closeCode: 4001,
     statusCode: 502,
     mode: 'sftp',
@@ -112,6 +124,8 @@ test('敏感字段与非白名单字段一律丢弃，非法令牌值也不会�
     closeReason: 'ssh auth failed',
     retryable: 'no',
     durationMs: -5,
+    dnsMs: '3',
+    tcpMs: -1,
     closeCode: 99,
     statusCode: 99,
   });
@@ -132,6 +146,8 @@ test('敏感字段与非白名单字段一律丢弃，非法令牌值也不会�
   assert.equal('closeReason' in record, false);
   assert.equal('retryable' in record, false);
   assert.equal('durationMs' in record, false);
+  assert.equal('dnsMs' in record, false);
+  assert.equal('tcpMs' in record, false);
   assert.equal('closeCode' in record, false);
   assert.equal('statusCode' in record, false);
   assert.equal(sanitizeObservabilityFields({ event: 'INVALID EVENT' }), null);

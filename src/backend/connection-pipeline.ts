@@ -21,11 +21,14 @@ import { connectionStageForEvent } from '../shared/connection-diagnostics';
 import { logObservabilityEvent } from '../observability/log';
 import { recordHostCertificateObservation } from '../accounts/host-certificates';
 import type { HostCertificateObservation } from '../ssh/host-certificate';
+import { ConnectionTimingTracker } from '../shared/connection-timing';
 
 export interface PendingConnection {
   cancelled: boolean;
   socket?: Socket;
   closedSockets: WeakSet<Socket>;
+  /** 连接阶段计时：DNS/TCP 由流水线累加，KEX/认证/通道由各跳 SSHSession 累加。 */
+  timings?: ConnectionTimingTracker;
 }
 
 export interface ConnectionPipelineHost {
@@ -106,10 +109,12 @@ export class ConnectionPipeline {
       }
     }
     const viaMesh = Boolean(host.env.MESH) && isMeshAddress(config.host);
+    const dnsStartedAt = performance.now();
     const [targetAddresses, jumpAddresses] = await Promise.all([
       viaMesh ? Promise.resolve([config.host]) : jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
       jump ? assertPublicTarget(jump.host) : Promise.resolve([] as string[]),
     ]);
+    pending.timings?.add('dns', performance.now() - dnsStartedAt);
     this.assertActive(ws, pending);
     this.sendStatus(ws, 'tcp_connecting', jump
       ? `Connecting to jump${jumpChain.length > 1 ? ` 1/${jumpChain.length}` : ''} ${toSocketHostname(jump.host)}:${jump.port} → ${config.host}:${config.port}`
@@ -146,14 +151,18 @@ export class ConnectionPipeline {
             host.jumpPrompts.confirmHostKey(ws, fingerprint, keyType, expectedFingerprint, hopIndex),
           promptKeyboardInteractive: (challenge) => host.jumpPrompts.promptKeyboardInteractive(ws, challenge, hopIndex),
         };
-        const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks);
+        const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks, {
+          ...(pending.timings ? { timings: pending.timings } : {}),
+        });
         jumpSessions.push(jumpSession);
         host.jumpSessions.set(ws, jumpSessions);
         await jumpSession.start();
         await jumpSession.ready;
         this.assertActive(ws, pending, jumpSocket);
         const next = jumpChain[index + 1] ?? config;
+        const tunnelStartedAt = performance.now();
         const forward = await jumpSession.openForward(next.port, next.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+        pending.timings?.add('tcp', performance.now() - tunnelStartedAt);
         this.assertActive(ws, pending, jumpSocket);
         this.sendStatus(ws, 'forward_opened',
           jumpChain.length > 1
@@ -193,6 +202,7 @@ export class ConnectionPipeline {
       ...(recording ? { recording } : {}),
       ...(waitUntil ? { waitUntil } : {}),
       ...(onHostCertificate ? { onHostCertificate } : {}),
+      ...(pending.timings ? { timings: pending.timings } : {}),
     });
     const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
     if (sftpAttachUrl) ssh.setSFTPAttachUrl(sftpAttachUrl);
@@ -216,7 +226,8 @@ export class ConnectionPipeline {
     options: { hostId?: string; signal?: AbortSignal } = {},
   ): Promise<SSHSession> {
     const host = this.host;
-    const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet() };
+    const timingTracker = new ConnectionTimingTracker();
+    const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet(), timings: timingTracker };
     const abort = (): void => {
       pending.cancelled = true;
       closePendingSocket(pending);
@@ -255,10 +266,12 @@ export class ConnectionPipeline {
         }
       }
       const viaMesh = Boolean(host.env.MESH) && isMeshAddress(config.host);
+      const dnsStartedAt = performance.now();
       const [targetAddresses, jumpAddresses] = await Promise.all([
         viaMesh ? Promise.resolve([config.host]) : jump ? Promise.resolve([] as string[]) : assertPublicTarget(config.host),
         jump ? assertPublicTarget(jump.host) : Promise.resolve([] as string[]),
       ]);
+      timingTracker.add('dns', performance.now() - dnsStartedAt);
       if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
       let socket: SSHByteStream;
       if (jump) {
@@ -284,13 +297,15 @@ export class ConnectionPipeline {
             confirmHostKey: async () => false,
             promptKeyboardInteractive: async () => null,
           };
-          const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks);
+          const jumpSession = new SSHSession(null, stream, jumpConfig, jumpHooks, { timings: timingTracker });
           jumpSessions.push(jumpSession);
           await jumpSession.start();
           await jumpSession.ready;
           if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
           const next = jumpChain[index + 1] ?? config;
+          const tunnelStartedAt = performance.now();
           const forward = await jumpSession.openForward(next.port, next.host, { openTimeoutMs: 15_000, idleTimeoutMs: 0 });
+          timingTracker.add('tcp', performance.now() - tunnelStartedAt);
           if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
           stream = new ChannelByteStream(forward);
         }
@@ -314,6 +329,7 @@ export class ConnectionPipeline {
       const ssh = new SSHSession(null, socket, targetConfig, targetHooks, {
         ...(options.hostId ? { hostId: options.hostId } : {}),
         ...(onHostCertificate ? { onHostCertificate } : {}),
+        timings: timingTracker,
       });
       pending.socket = undefined;
       try {
@@ -410,6 +426,15 @@ export class ConnectionPipeline {
   }
 
   private async openVerifiedAddress(addresses: string[], port: number, pending: PendingConnection, viaMesh = false): Promise<Socket> {
+    const startedAt = performance.now();
+    try {
+      return await this.openVerifiedAddressImpl(addresses, port, pending, viaMesh);
+    } finally {
+      pending.timings?.add('tcp', performance.now() - startedAt);
+    }
+  }
+
+  private async openVerifiedAddressImpl(addresses: string[], port: number, pending: PendingConnection, viaMesh: boolean): Promise<Socket> {
     let lastError: unknown = new Error('No verified target address is available');
     for (const address of addresses) {
       if (pending.cancelled) throw new Error('SSH connection attempt was cancelled');
