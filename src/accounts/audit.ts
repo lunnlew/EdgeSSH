@@ -6,20 +6,19 @@ import { logObservabilityEvent, resetObservabilitySamplingForTests, shouldSample
 import { auditCsv } from './audit-csv.ts';
 import { AUDIT_ACTIONS, type AuditAction } from '../shared/audit-actions.ts';
 import {
+  AUDIT_HARD_LIMIT, AUDIT_LIMIT, AUDIT_MAX_OFFSET, AUDIT_MAX_PAGE_SIZE, AUDIT_MIN_LIMIT, auditRetentionLimit,
+} from './audit-limits.ts';
+import {
   commitFallbackAuditChainHead, computeAuditChainFields, computeAuditChainFieldsBatch, fallbackAuditChainHead,
   insertChainedAudit, insertChainedAuditBatch, runFallbackAuditChainAppend, verifyAuditChain,
   type AuditChainFields, type AuditChainRecordInput,
 } from './audit-chain.ts';
+import {
+  MAX_AUDIT_ARCHIVE_DOWNLOAD_BYTES, auditArchiveBucket, auditArchiveEnabled, listAuditArchives, readAuditArchive,
+} from './audit-archive.ts';
 
 export { AUDIT_ACTIONS, type AuditAction };
-
-/** 默认每账号保留条数（也是列表分页的默认/最大页大小）。 */
-export const AUDIT_LIMIT = 200;
-/** AUDIT_LIMIT 可配置范围与数据库硬上限（迁移 0015 的触发器以此兜底）。 */
-export const AUDIT_MIN_LIMIT = 50;
-export const AUDIT_HARD_LIMIT = 1000;
-export const AUDIT_MAX_PAGE_SIZE = 200;
-export const AUDIT_MAX_OFFSET = 100_000;
+export { AUDIT_HARD_LIMIT, AUDIT_LIMIT, AUDIT_MAX_OFFSET, AUDIT_MAX_PAGE_SIZE, AUDIT_MIN_LIMIT, auditRetentionLimit };
 const AUDIT_SOURCE_MAX_LENGTH = 128;
 
 export interface AuditEntry {
@@ -78,15 +77,6 @@ export function requestAuditSource(env: Pick<Env, 'AUTH_PROVIDER'>, cliToken?: {
     return normalizeAuditSource(name ? `cli:${name}` : 'cli') ?? 'cli';
   }
   return authProvider(env) === 'github' ? 'web' : 'access';
-}
-
-/** 解析 AUDIT_LIMIT（50–1000 的整数，默认 200）；缺省或非法值回退默认 200。 */
-export function auditRetentionLimit(env: Pick<Env, 'AUDIT_LIMIT'>): number {
-  const raw = env.AUDIT_LIMIT?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return AUDIT_LIMIT;
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < AUDIT_MIN_LIMIT || value > AUDIT_HARD_LIMIT) return AUDIT_LIMIT;
-  return value;
 }
 
 /**
@@ -253,11 +243,14 @@ export async function recordAuditBatch(
   }
 }
 
+export type AuditRetentionEnv = Pick<Env, 'DB' | 'AUDIT_LIMIT'> & Partial<Pick<Env, 'BACKUPS' | 'RECORDINGS'>>;
+
 /**
  * 低频同步可配置保留窗口：在列出/导出审计时写入 audit_retention 并按当前上限裁剪一次。
- * 之后新插入由触发器按同一上限自动裁剪；在首次同步前触发器仍以硬上限 1000 兜底。
+ * 绑定可用 R2 归档桶时不在此处删除超出窗口的行（由归档任务先加密归档再删除，避免丢行）；
+ * 未绑定 R2 时保持原有语义，直接按保留窗口裁剪（优雅降级）。
  */
-async function syncAuditRetention(env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string): Promise<number> {
+async function syncAuditRetention(env: AuditRetentionEnv, accountId: string): Promise<number> {
   const retention = auditRetentionLimit(env);
   try {
     await env.DB.prepare(
@@ -265,13 +258,15 @@ async function syncAuditRetention(env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountI
        ON CONFLICT(account_id) DO UPDATE SET retention_limit = excluded.retention_limit
        WHERE audit_retention.retention_limit != excluded.retention_limit`,
     ).bind(accountId, retention).run();
-    await env.DB.prepare(
-      `DELETE FROM audit_log
-       WHERE account_id = ?
-         AND id NOT IN (
-           SELECT id FROM audit_log WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
-         )`,
-    ).bind(accountId, accountId, retention).run();
+    if (!auditArchiveBucket(env)) {
+      await env.DB.prepare(
+        `DELETE FROM audit_log
+         WHERE account_id = ?
+           AND id NOT IN (
+             SELECT id FROM audit_log WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+           )`,
+      ).bind(accountId, accountId, retention).run();
+    }
   } catch (error) {
     console.error('[audit] 同步审计保留窗口失败', error instanceof Error ? error.message : 'unknown');
   }
@@ -297,7 +292,7 @@ function buildFilter(filter: AuditFilter): { where: string; binds: Array<string 
 }
 
 export async function queryAudit(
-  env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string, query: AuditQuery = {},
+  env: AuditRetentionEnv, accountId: string, query: AuditQuery = {},
   options: { syncRetention?: boolean } = {},
 ): Promise<AuditPage> {
   const retentionLimit = options.syncRetention === false
@@ -330,7 +325,7 @@ export async function queryAudit(
 }
 
 export async function listAudit(
-  env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string, query: AuditQuery = {},
+  env: AuditRetentionEnv, accountId: string, query: AuditQuery = {},
 ): Promise<AuditEntry[]> {
   return (await queryAudit(env, accountId, query)).entries;
 }
@@ -397,12 +392,34 @@ export function parseAuditPagination(params: URLSearchParams): { limit: number; 
  * GET /api/audit：列出保留窗口内最近记录，支持 action（可重复或逗号分隔）、
  * from/to（闭区间，ISO 8601 或 Unix 秒）、limit/offset 分页。
  * GET /api/audit/export?format=json|csv：复用相同筛选条件，导出当前窗口内全部匹配记录。
- * GET /api/audit/verify：校验当前账户审计哈希链，返回被篡改记录与链头信息。
+ * GET /api/audit/verify：校验当前账户审计哈希链（含 R2 归档跨归档衔接），返回被篡改记录与链头信息。
+ * GET /api/audit/archives：列出当前账户已归档的 R2 清单（不含对象键与密文）。
+ * GET /api/audit/archives/:id/download：解密下载一份归档的 JSONL 审计行并记录审计事件。
  */
 export async function auditRoute(
   request: Request, env: Env, accountId: string, pathname: string,
-  options: { syncRetention?: boolean } = {},
+  options: { syncRetention?: boolean; auditSource?: string | null } = {},
 ): Promise<Response> {
+  if (pathname === '/api/audit/archives') {
+    if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
+    return json({ enabled: auditArchiveEnabled(env), archives: await listAuditArchives(env, accountId) });
+  }
+  const archiveDownload = /^\/api\/audit\/archives\/([a-f0-9-]{36})\/download$/.exec(pathname);
+  if (archiveDownload) {
+    if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
+    const archiveId = archiveDownload[1]!;
+    const { jsonl } = await readAuditArchive(env, accountId, archiveId);
+    if (new TextEncoder().encode(jsonl).length > MAX_AUDIT_ARCHIVE_DOWNLOAD_BYTES) {
+      throw new APIError('审计归档下载内容超过大小限制。', 413, 'audit_archive_too_large');
+    }
+    await recordAudit(env, accountId, 'audit.archive.download', 'audit_archive', archiveId, options.auditSource ?? null);
+    const headers = new Headers({
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Content-Disposition': `attachment; filename="edgessh-audit-archive-${archiveId}.jsonl"`,
+      'Cache-Control': 'no-store',
+    });
+    return secureResponse(new Response(jsonl, { headers }));
+  }
   if (pathname !== '/api/audit' && pathname !== '/api/audit/export' && pathname !== '/api/audit/verify') {
     throw new APIError('接口不存在。', 404);
   }

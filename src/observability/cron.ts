@@ -9,6 +9,7 @@ import { inspectCertificate } from '../ssh/certificate-expiry.ts';
 import { inspectStoredHostCertificate, listHostCertificateRecordsForCron } from '../accounts/host-certificates.ts';
 import { RATE_LIMIT_RULES } from '../rate-limit.ts';
 import { backupEnabled, runBackupTask, type BackupSnapshotSummary } from '../backups/snapshot.ts';
+import { auditArchiveBucket, runAuditArchiveTask, type AuditArchiveTaskSummary } from '../accounts/audit-archive.ts';
 import { hostHash, logObservabilityEvent } from './log.ts';
 import { jsonError, secureResponse } from '../http-security.ts';
 import { isWebPushEnabled, notifyWebPush, type WebPushNotifyResult } from '../notifications/webpush.ts';
@@ -144,6 +145,8 @@ export interface CronSummary {
   cleanup: CleanupSummary;
   /** 云端加密备份（C5）：本轮快照汇总（未启用/跳过时全为 0）。 */
   backup: BackupSnapshotSummary;
+  /** 审计日志自动归档（C2）：本轮归档/清理汇总（无 R2 绑定时 skipped=no_r2_binding）。 */
+  auditArchive: AuditArchiveTaskSummary;
   hasAlerts: boolean;
   notified: boolean;
   notification: NotificationResult;
@@ -300,6 +303,10 @@ function emptyCleanup(): CleanupSummary {
 
 function emptyBackup(): BackupSnapshotSummary {
   return { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 };
+}
+
+function emptyAuditArchive(): AuditArchiveTaskSummary {
+  return { accounts: 0, archived: 0, archives: 0, deleted: 0, pruned: 0, bytes: 0, failed: 0 };
 }
 
 /** 主机离线探测：每轮只检查最久未探测的有限数量主机（CRON_MAX_PROBES），批量写回状态。 */
@@ -520,10 +527,13 @@ export async function runCleanupTask(env: Env, now: number): Promise<CleanupSumm
     ['revokedSessions', 'DELETE FROM revoked_sessions WHERE jti IN (SELECT jti FROM revoked_sessions WHERE expires_at <= ? LIMIT 500)', [nowSeconds]],
     ['cliAuthCodes', 'DELETE FROM cli_auth_codes WHERE code_hash IN (SELECT code_hash FROM cli_auth_codes WHERE expires_at <= ? LIMIT 500)', [now]],
     ['cliTokens', 'DELETE FROM cli_tokens WHERE token_hash IN (SELECT token_hash FROM cli_tokens WHERE expires_at <= ? LIMIT 500)', [now]],
-    ['auditLog', 'DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE created_at < ? LIMIT 500)', [auditCutoff]],
     ['orphanHostStatus', 'DELETE FROM cron_host_status WHERE host_id IN (SELECT host_id FROM cron_host_status WHERE host_id NOT IN (SELECT id FROM hosts) LIMIT 500)', []],
     ['orphanHostCertificates', `DELETE FROM host_certificates WHERE rowid IN (SELECT hc.rowid FROM host_certificates hc WHERE NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = hc.host_id AND h.account_id = hc.account_id) LIMIT 500)`, []],
   ];
+  // 配置了 R2 归档桶时，审计行只由归档任务在成功写入 R2 对象与清单后删除，避免清理任务先删未归档行。
+  if (!auditArchiveBucket(env)) {
+    deletes.splice(5, 0, ['auditLog', 'DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE created_at < ? LIMIT 500)', [auditCutoff]]);
+  }
   const summary = emptyCleanup();
   for (const [key, sql, binds] of deletes) {
     const statement = env.DB.prepare(sql);
@@ -789,6 +799,7 @@ function disabledSummary(cron: string, startedAt: number): CronSummary {
     anomalies: emptyAnomalies(),
     cleanup: emptyCleanup(),
     backup: emptyBackup(),
+    auditArchive: emptyAuditArchive(),
     hasAlerts: false,
     notified: false,
     notification: { notified: false, skipped: 'disabled' },
@@ -801,7 +812,8 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
   const now = options.now ?? wallStartedAt;
   const cron = options.cron?.trim() || 'manual';
   const backupOn = backupEnabled(env);
-  if (!cronEnabled(env) && !backupOn) return disabledSummary(cron, now);
+  const archiveOn = auditArchiveBucket(env) !== null;
+  if (!cronEnabled(env) && !backupOn && !archiveOn) return disabledSummary(cron, now);
 
   let lastRun = new Map<string, number>();
   try {
@@ -826,6 +838,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
   let anomalies = emptyAnomalies(intEnv(env.CRON_ANOMALY_WINDOW_MINUTES, 60, 1, 7 * 24 * 60));
   let cleanup = emptyCleanup();
   let backup = emptyBackup();
+  let auditArchive = emptyAuditArchive();
 
   const execute = async <T>(task: CronTaskName, run: () => Promise<T>): Promise<T | undefined> => {
     if (!isDue(task)) {
@@ -882,6 +895,20 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
     skippedTasks.push('backup');
   }
 
+  // 审计日志自动归档（C2）：随定时巡检或绑定 R2 归档桶时运行（不改变既有任务列表/状态键）；
+  // 无 R2 绑定时安全降级（跳过且不删除 D1 行），失败由归档任务记录结构化日志并下轮重试。
+  if (cronEnabled(env) || archiveOn) {
+    try {
+      auditArchive = await runAuditArchiveTask(env, now);
+    } catch {
+      auditArchive = { ...emptyAuditArchive(), failed: 1 };
+      logObservabilityEvent({
+        event: 'audit.archive_failed', level: 'error', stage: 'cron', operation: 'archive',
+        errorKind: 'internal', errorCode: 'task_failed', retryable: true,
+      });
+    }
+  }
+
   if (stateStatements.length) {
     try {
       await runStatements(env, stateStatements);
@@ -910,6 +937,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
     anomalies,
     cleanup,
     backup,
+    auditArchive,
     hasAlerts,
     notified: false,
     notification: { notified: false, skipped: 'no_alerts' },
