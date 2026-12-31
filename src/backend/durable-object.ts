@@ -1,5 +1,4 @@
 import { parseConnectMessage, type Env } from '../types';
-import { createTicket, verifyTicket } from './security';
 import { SSHSession } from './session';
 import { ATTACH_TOKEN_PATTERN, AuxiliaryAttachRegistry } from './attach-registry';
 import {
@@ -25,38 +24,35 @@ import { isCliTokenId } from '../accounts/cli-tokens';
 import { connectionStageForError } from '../shared/connection-diagnostics';
 import {
   SESSION_REVOKED_CLOSE_CODE, SESSION_REVOKE_CHECK_INTERVAL_MS, cliTokenRevokedInStore,
-  logRevocationCheckFailure, sessionRevokedInStore,
+  logRevocationCheckFailure, sessionRevokedInStore, workspaceAuthRevisionRevokedInStore,
 } from './session-revocation';
 import {
-  assertSessionAuthorized, decodeSessionTargetBinding, isSessionMode, isValidSessionTargetBinding,
+  assertSessionAuthorized,
   type SessionMode, type SessionTargetBinding,
 } from './session-target';
+import {
+  SESSION_TICKET_TTL_MS, verifySessionTicket, type VerifiedSessionTicket,
+} from './session-ticket-signing';
 import {
   isServerResolvedConnectFrame, parseServerConnectMessage, resolveStoredHostConnection,
 } from './server-connect';
 
-interface StoredTicket {
-  secret: number[];
-  expiresAt: number;
-  ip: string;
-  allowedMode?: SessionMode;
-  binding?: SessionTargetBinding;
-  hostId?: string;
-  jti?: string;
-  cliTokenId?: string;
-  serverResolved?: boolean;
-}
 interface TicketAuthorization {
+  accountId: string;
   allowedMode?: SessionMode;
   binding?: SessionTargetBinding;
   hostId?: string;
   jti?: string;
   cliTokenId?: string;
   serverResolved?: boolean;
+  authRevision?: number;
 }
 type SessionBinding = 'browser_session' | 'cli_token';
-const TICKET_STORAGE_KEY = 'session-ticket';
-const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+/** 已消费票据的 tid 标记：tid -> 票据过期时间（毫秒），由 alarm 清理。 */
+const USED_TICKETS_KEY = 'session-ticket-used';
+/** 任一格式错误/无效票据都会一次性烧掉该 DO 的票据槽位（与旧存储票据被消费语义一致）。 */
+const TICKET_BURNED_KEY = 'session-ticket-burned';
+const IDLE_CLEANUP_DELAY_MS = 7 * 86400_000;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
 
 export class SSHSessionDO implements DurableObject {
@@ -78,6 +74,8 @@ export class SSHSessionDO implements DurableObject {
   private sessionJti: string | null = null;
   /** 本 DO 绑定的 CLI 令牌行 id（只含标识，不含明文令牌或摘要；可空：浏览器 / 旧 Cookie / Access）。 */
   private sessionCliTokenId: string | null = null;
+  /** 签发票据时的 workspace authRevision（全量退出后新连接立即被拒）。 */
+  private sessionAuthRevision: number | null = null;
 
   constructor(state: DurableObjectState, env: Env, options?: { batchRunner?: BatchRunner }) {
     this.state = state;
@@ -149,57 +147,6 @@ export class SSHSessionDO implements DurableObject {
       const response = await runBatchExec(parsed, runner);
       return Response.json(response, { headers: { 'Cache-Control': 'no-store' } });
     }
-    if (url.pathname === '/ticket' && request.method === 'POST') {
-      const ip = request.headers.get('x-client-ip') ?? 'unknown';
-      if (!/^[0-9a-f:.]{2,64}$|^local$|^unknown$/i.test(ip)) return Response.json({ error: 'Invalid client address' }, { status: 400 });
-      const rawMode = request.headers.get('x-session-mode');
-      const rawBinding = request.headers.get('x-session-binding');
-      const rawHostId = request.headers.get('x-host-id');
-      const rawJti = request.headers.get('x-session-jti');
-      const rawCliTokenId = request.headers.get('x-cli-token-id');
-      const rawResolved = request.headers.get('x-session-resolved');
-      if (rawResolved !== null && rawResolved !== '1') return Response.json({ error: 'Invalid session scope' }, { status: 400 });
-      const serverResolved = rawResolved === '1';
-      if (rawHostId && !HOST_ID_PATTERN.test(rawHostId)) return Response.json({ error: 'Invalid host identifier' }, { status: 400 });
-      if (rawCliTokenId && !isCliTokenId(rawCliTokenId)) return Response.json({ error: 'Invalid CLI token identifier' }, { status: 400 });
-      // 浏览器会话 jti 只作为会话绑定标识，不与主机目标本身的授权参与；
-      // 无 jti（CLI 令牌 / 旧 Cookie / Access 模式）时不校验，继续保留兼容行为。
-      const jti = rawJti && isSessionJti(rawJti) ? rawJti : undefined;
-      // CLI 令牌只传递令牌行 id，供连接建立与后续周期检查判断撤销/过期/authRevision。
-      const cliTokenId = rawCliTokenId ? rawCliTokenId.toLowerCase() : undefined;
-      let allowedMode: SessionMode | undefined;
-      let binding: SessionTargetBinding | undefined;
-      if (rawMode || rawBinding) {
-        if (!rawMode || !rawBinding || !isSessionMode(rawMode)) return Response.json({ error: 'Invalid session scope' }, { status: 400 });
-        const decoded = decodeSessionTargetBinding(rawBinding);
-        if (!decoded) return Response.json({ error: 'Invalid session scope' }, { status: 400 });
-        allowedMode = rawMode;
-        binding = decoded;
-      }
-      if (serverResolved && (!allowedMode || !binding || !rawHostId)) {
-        return Response.json({ error: 'Invalid session scope' }, { status: 400 });
-      }
-      const secret = crypto.getRandomValues(new Uint8Array(32));
-      const created = await createTicket(secret, ip);
-      const stored = await this.state.storage.transaction(async (tx) => {
-        if (await tx.get(TICKET_STORAGE_KEY)) return false;
-        const ticketData: StoredTicket = {
-          secret: Array.from(secret), expiresAt: created.expiresAt, ip,
-          ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
-          ...(rawHostId ? { hostId: rawHostId.toLowerCase() } : {}),
-          ...(jti ? { jti } : {}),
-          ...(cliTokenId ? { cliTokenId } : {}),
-          ...(serverResolved ? { serverResolved: true } : {}),
-        };
-        await tx.put(TICKET_STORAGE_KEY, ticketData satisfies StoredTicket);
-        await tx.put('account-id', accountId);
-        await tx.put('alarm-kind', 'ticket-expiry');
-        await tx.setAlarm(created.expiresAt);
-        return true;
-      });
-      secret.fill(0);
-      return stored ? Response.json(created) : Response.json({ error: 'Ticket already created' }, { status: 409 });
-    }
     // Remote MCP 一次性执行入口：Worker 已校验 CLI 令牌与主机范围并在服务端组装连接配置，
     // 这里复用现有 ConnectionPipeline/SSHSession/SFTP 控制器，用虚拟 WebSocket 收集结果。
     if (url.pathname === '/mcp-exec' || url.pathname === '/mcp-sftp') {
@@ -210,8 +157,12 @@ export class SSHSessionDO implements DurableObject {
     if (url.pathname === '/folder-export') {
       return await this.handleFolderExport(request);
     }
+    // S17：旧 Worker→DO `/ticket` 签票入口已移除；票据在 Worker 本地签名、DO 本地验签。
+    if (url.pathname === '/ticket') return Response.json({ error: 'Not found' }, { status: 404 });
     // 主通道和辅助通道均绑定签发票据的账户，持有别人的 URL 也不能附着会话。
-    if (await this.state.storage.get('account-id') !== accountId) {
+    // 无状态票据（S17）首次 /connect 时对象尚未写入 account-id，允许在验签通过后绑定。
+    const storedAccount = await this.state.storage.get('account-id');
+    if (storedAccount !== accountId && !(url.pathname === '/connect' && storedAccount === undefined)) {
       return Response.json({ error: 'Session owner mismatch' }, { status: 403 });
     }
     if (url.pathname === '/forward-http') return this.forwarding.trusted(request);
@@ -267,13 +218,14 @@ export class SSHSessionDO implements DurableObject {
     }
     const ticket = request.headers.get('x-session-ticket');
     const ip = request.headers.get('x-client-ip') ?? 'unknown';
-    const authorization = ticket ? await this.consumeTicket(ticket, ip) : null;
+    const authorization = ticket ? await this.consumeTicket(ticket, ip, accountId) : null;
     if (!authorization) {
       return Response.json({ error: 'Invalid session ticket' }, { status: 401 });
     }
-    // 记录本 DO 绑定的浏览器会话 jti / CLI 令牌 id，供连接建立校验与后续定时吊销检查使用。
+    // 记录本 DO 绑定的浏览器会话 jti / CLI 令牌 id / authRevision，供连接建立校验与后续定时吊销检查使用。
     if (authorization.jti) this.sessionJti = authorization.jti;
     if (authorization.cliTokenId) this.sessionCliTokenId = authorization.cliTokenId;
+    if (authorization.authRevision !== undefined) this.sessionAuthRevision = authorization.authRevision;
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -286,6 +238,7 @@ export class SSHSessionDO implements DurableObject {
       ...(authorization.jti ? { jti: authorization.jti } : {}),
       ...(authorization.cliTokenId ? { cliTokenId: authorization.cliTokenId } : {}),
       ...(authorization.serverResolved ? { serverResolved: true } : {}),
+      ...(authorization.authRevision !== undefined ? { authRevision: authorization.authRevision } : {}),
     } satisfies MainAttachment);
     this.sftpAttachments.registerToken(sftpAttachToken, sftpAttachUrl, server);
     this.processAttachments.registerToken(processAttachToken, processAttachUrl, server);
@@ -376,8 +329,11 @@ export class SSHSessionDO implements DurableObject {
       const boundJti = attachment?.role === 'main' && isSessionJti(attachment.jti) ? attachment.jti : null;
       const boundCliTokenId = attachment?.role === 'main' && isCliTokenId(attachment.cliTokenId)
         ? attachment.cliTokenId.toLowerCase() : null;
+      const boundAuthRevision = attachment?.role === 'main' && typeof attachment.authRevision === 'number'
+        && Number.isInteger(attachment.authRevision) && attachment.authRevision >= 0 ? attachment.authRevision : null;
       if (boundJti) this.sessionJti = boundJti;
       if (boundCliTokenId) this.sessionCliTokenId = boundCliTokenId;
+      if (boundAuthRevision !== null) this.sessionAuthRevision = boundAuthRevision;
       // 连接建立时重新校验绑定凭据是否仍有效（对撤销后新签发的票据直接拒绝）。
       if (boundJti || boundCliTokenId) {
         const operation = boundCliTokenId ? 'cli_token' : undefined;
@@ -403,6 +359,29 @@ export class SSHSessionDO implements DurableObject {
             : '登录会话已被吊销，请重新登录。', false);
           return;
         }
+      } else if (boundAuthRevision !== null) {
+        // 旧版无 jti Cookie / Access 票据：Worker 跳过完整认证后仍比对 workspace authRevision。
+        const accountId = await this.state.storage.get<string>('account-id');
+        if (typeof accountId === 'string') {
+          let revoked = false;
+          try {
+            revoked = await workspaceAuthRevisionRevokedInStore(this.env, accountId, boundAuthRevision);
+          } catch (error) {
+            logRevocationCheckFailure(error);
+            this.reject(ws, '会话状态校验失败，请重新连接。', true);
+            return;
+          }
+          if (revoked) {
+            logObservabilityEvent({
+              event: 'session.revoked_connection_rejected',
+              level: 'info',
+              stage: 'session_revocation',
+              role: 'main',
+            });
+            this.reject(ws, '登录会话已被吊销，请重新登录。', false);
+            return;
+          }
+        }
       }
       connectionTimings = new ConnectionTimingTracker(messageStartedAt);
       const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet(), timings: connectionTimings };
@@ -411,6 +390,7 @@ export class SSHSessionDO implements DurableObject {
         role: 'main', phase: 'connecting',
         ...(boundJti ? { jti: boundJti } : {}),
         ...(boundCliTokenId ? { cliTokenId: boundCliTokenId } : {}),
+        ...(boundAuthRevision !== null ? { authRevision: boundAuthRevision } : {}),
       } satisfies MainAttachment);
       this.clearDeadline(ws);
       if (serverRequest) {
@@ -487,6 +467,7 @@ export class SSHSessionDO implements DurableObject {
 
   async alarm(): Promise<void> {
     const kind = await this.state.storage.get<string>('alarm-kind');
+    await this.pruneUsedTicketMarkers();
     if (kind === 'revoke-check') {
       // 有活跃连接时定期检查会话凭据是否已失效；无活跃连接时切换到空闲清理，避免空转。
       if (this.hasSessionBinding() && this.hasActiveConnections()) {
@@ -516,13 +497,32 @@ export class SSHSessionDO implements DurableObject {
         return;
       }
       await this.state.storage.put('alarm-kind', 'idle-cleanup');
-      await this.state.storage.setAlarm(Date.now() + 7 * 86400_000);
+      await this.state.storage.setAlarm(Date.now() + IDLE_CLEANUP_DELAY_MS);
       return;
     }
-    // ticket-expiry 与 idle-cleanup：删除授权元数据，对象进入空闲状态。
-    await this.state.storage.delete(TICKET_STORAGE_KEY);
+    // ticket-expiry 与 idle-cleanup：删除票据使用标记与授权元数据，对象进入空闲状态。
+    await this.state.storage.delete(USED_TICKETS_KEY);
+    await this.state.storage.delete(TICKET_BURNED_KEY);
     await this.state.storage.delete('account-id');
     await this.state.storage.delete('alarm-kind');
+  }
+
+  /** 清理过期的 tid 已用标记，防止已用票据记录随时间无界增长。 */
+  private async pruneUsedTicketMarkers(now = Date.now()): Promise<void> {
+    const storage = this.state.storage as Partial<DurableObjectStorage> | undefined;
+    if (!storage || typeof storage.get !== 'function' || typeof storage.put !== 'function'
+      || typeof storage.delete !== 'function') return;
+    const used = await storage.get(USED_TICKETS_KEY);
+    if (!used || typeof used !== 'object' || Array.isArray(used)) return;
+    const kept: Record<string, number> = {};
+    let changed = false;
+    for (const [tid, expiresAt] of Object.entries(used as Record<string, unknown>)) {
+      if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > now) kept[tid] = expiresAt;
+      else changed = true;
+    }
+    if (!changed) return;
+    if (Object.keys(kept).length === 0) await storage.delete(USED_TICKETS_KEY);
+    else await storage.put(USED_TICKETS_KEY, kept);
   }
 
   /** 吊销后主动关闭全部相关 WebSocket 并终止上游 SSH 会话/通道，调用现有 cleanup。 */
@@ -544,8 +544,9 @@ export class SSHSessionDO implements DurableObject {
     // 吊销后不再检查；切换到闲置清理，待对象自然回收。
     this.sessionJti = null;
     this.sessionCliTokenId = null;
+    this.sessionAuthRevision = null;
     void this.state.storage.put('alarm-kind', 'idle-cleanup').then(() =>
-      this.state.storage.setAlarm(Date.now() + 7 * 86400_000)).catch(() => undefined);
+      this.state.storage.setAlarm(Date.now() + IDLE_CLEANUP_DELAY_MS)).catch(() => undefined);
   }
 
   /** 是否存在活跃会话（主会话、跳板机或连接中），用于决定是否继续吊销检查。 */
@@ -566,7 +567,10 @@ export class SSHSessionDO implements DurableObject {
     const accountId = await this.state.storage.get<string>('account-id');
     if (typeof accountId !== 'string') return null;
     if (this.sessionJti
-      && await sessionRevokedInStore(this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000))) {
+      && await sessionRevokedInStore(
+        this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000),
+        this.sessionAuthRevision ?? undefined,
+      )) {
       return 'browser_session';
     }
     if (this.sessionCliTokenId
@@ -603,7 +607,7 @@ export class SSHSessionDO implements DurableObject {
       await this.state.storage.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
     } else {
       await this.state.storage.put('alarm-kind', 'idle-cleanup');
-      await this.state.storage.setAlarm(Date.now() + 7 * 86400_000);
+      await this.state.storage.setAlarm(Date.now() + IDLE_CLEANUP_DELAY_MS);
     }
   }
 
@@ -767,56 +771,83 @@ export class SSHSessionDO implements DurableObject {
     return Response.json({ accepted: true }, { status: 202, headers: { 'Cache-Control': 'no-store' } });
   }
 
-  private async consumeTicket(ticket: string, ip: string): Promise<TicketAuthorization | null> {
+  /**
+   * 本地验签并一次性消费无状态签名票据（S17）：
+   *  - 验签/过期/用途域/DO 会话 id/IP 绑定/声明校验全部在 DO 本地完成，不回调 Worker；
+   *  - 首次成功消费把 tid 记录到 DO storage（带票据过期时间），重复使用同一票据一律拒绝；
+   *  - 任一格式错误/无效票据同样烧掉该 DO 的票据槽位（与旧存储票据一次性语义一致），
+   *    槽位与已用标记由现有 alarm（ticket-expiry / idle-cleanup / revoke-check）清理。
+   */
+  private async consumeTicket(ticket: string, ip: string, accountId: string): Promise<TicketAuthorization | null> {
+    const now = Date.now();
+    const stateId = (this.state as Partial<DurableObjectState>).id;
+    const expectedSessionId = stateId && typeof stateId.toString === 'function' ? stateId.toString() : undefined;
+    let verified: VerifiedSessionTicket | null = null;
+    try {
+      verified = await verifySessionTicket(this.env, ticket, {
+        ...(expectedSessionId !== undefined ? { sessionId: expectedSessionId } : {}),
+        clientIp: ip,
+        now,
+      });
+    } catch {
+      verified = null;
+    }
+    if (!verified || verified.accountId !== accountId) {
+      await this.burnTicketSlot(now);
+      return null;
+    }
+    const consumed = verified;
     return this.state.storage.transaction(async (tx) => {
-      const stored = await tx.get<StoredTicket>(TICKET_STORAGE_KEY);
-      if (!stored) return null;
-      // A presented ticket is one-shot even when malformed, which closes the
-      // replay race without retaining authorization material after an attempt.
-      await tx.delete(TICKET_STORAGE_KEY);
-      await tx.deleteAlarm();
-      // 清理最终闲置对象的授权元数据；活跃连接不依赖此定时器继续传输。
-      // 有会话凭据绑定（浏览器 jti 或 CLI 令牌）时改由 revoke-check 定时检查，否则仍用闲置清理。
-      const storedJti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
-      const storedCliTokenId = isCliTokenId(stored.cliTokenId) ? stored.cliTokenId.toLowerCase() : undefined;
-      if (storedJti || storedCliTokenId) {
+      const storedAccount = await tx.get<string>('account-id');
+      if (storedAccount !== undefined && storedAccount !== accountId) return null;
+      if (await tx.get<boolean>(TICKET_BURNED_KEY)) return null;
+      const usedValue = await tx.get<Record<string, number>>(USED_TICKETS_KEY);
+      const used: Record<string, number> = usedValue && typeof usedValue === 'object' && !Array.isArray(usedValue)
+        ? { ...usedValue } : {};
+      if (Object.prototype.hasOwnProperty.call(used, consumed.ticketId)) return null;
+      for (const [tid, expiresAt] of Object.entries(used)) {
+        if (typeof expiresAt !== 'number' || expiresAt <= now) delete used[tid];
+      }
+      used[consumed.ticketId] = consumed.expiresAt;
+      await tx.put(USED_TICKETS_KEY, used);
+      if (storedAccount === undefined) await tx.put('account-id', accountId);
+      // 有会话凭据绑定（浏览器 jti 或 CLI 令牌）时由 revoke-check 定时检查，否则仍用闲置清理。
+      if (consumed.jti || consumed.cliTokenId) {
         await tx.put('alarm-kind', 'revoke-check');
-        await tx.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
+        await tx.setAlarm(now + SESSION_REVOKE_CHECK_INTERVAL_MS);
       } else {
         await tx.put('alarm-kind', 'idle-cleanup');
-        await tx.setAlarm(Date.now() + 7 * 86400_000);
+        await tx.setAlarm(now + IDLE_CLEANUP_DELAY_MS);
       }
-      // 不校验 stored.ip !== ip：反代/CDN（如腾讯云 EdgeOne）多节点回源会让
-      // CF-Connecting-IP 在签发与使用两次请求间不一致，导致 ticket 误判失效
-      // （概率性 "WebSocket 传输错误"）。详见 verifyTicket 注释。stored.ip 保留用于审计。
-      if (stored.expiresAt < Date.now() || stored.secret.length !== 32) return null;
-      const secret = new Uint8Array(stored.secret);
-      let valid = false;
-      try {
-        valid = await verifyTicket(secret, ticket, ip);
-      } finally {
-        secret.fill(0);
-      }
-      if (!valid) return null;
-      let allowedMode: SessionMode | undefined;
-      let binding: SessionTargetBinding | undefined;
-      if (stored.allowedMode !== undefined || stored.binding !== undefined) {
-        if (!isSessionMode(stored.allowedMode) || !isValidSessionTargetBinding(stored.binding)) return null;
-        allowedMode = stored.allowedMode;
-        binding = stored.binding;
-      }
-      const hostId = typeof stored.hostId === 'string' && HOST_ID_PATTERN.test(stored.hostId)
-        ? stored.hostId.toLowerCase() : undefined;
-      const jti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
-      const cliTokenId = isCliTokenId(stored.cliTokenId) ? stored.cliTokenId.toLowerCase() : undefined;
-      const serverResolved = stored.serverResolved === true && Boolean(allowedMode && binding && hostId);
       return {
-        ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
-        ...(hostId ? { hostId } : {}), ...(jti ? { jti } : {}),
-        ...(cliTokenId ? { cliTokenId } : {}),
-        ...(serverResolved ? { serverResolved: true } : {}),
-      };
+        accountId,
+        ...(consumed.mode ? { allowedMode: consumed.mode } : {}),
+        ...(consumed.binding ? { binding: consumed.binding } : {}),
+        ...(consumed.hostId ? { hostId: consumed.hostId } : {}),
+        ...(consumed.jti ? { jti: consumed.jti } : {}),
+        ...(consumed.cliTokenId ? { cliTokenId: consumed.cliTokenId } : {}),
+        ...(consumed.serverResolved ? { serverResolved: true } : {}),
+        ...(consumed.authRevision !== undefined ? { authRevision: consumed.authRevision } : {}),
+      } satisfies TicketAuthorization;
     });
+  }
+
+  /** 格式错误/无效票据同样一次性拒绝：烧掉该 DO 的票据槽位并安排到期清理。 */
+  private async burnTicketSlot(now: number): Promise<void> {
+    const storage = this.state.storage as Partial<DurableObjectStorage> | undefined;
+    if (!storage || typeof storage.transaction !== 'function') return;
+    try {
+      await storage.transaction(async (tx) => {
+        if (await tx.get<boolean>(TICKET_BURNED_KEY)) return;
+        const used = await tx.get<Record<string, number>>(USED_TICKETS_KEY);
+        if (used && typeof used === 'object' && !Array.isArray(used) && Object.keys(used).length > 0) return;
+        await tx.put(TICKET_BURNED_KEY, true);
+        await tx.put('alarm-kind', 'ticket-expiry');
+        await tx.setAlarm(now + SESSION_TICKET_TTL_MS);
+      });
+    } catch {
+      // 存储故障时仍返回 401 拒绝该次连接。
+    }
   }
 
   private reject(

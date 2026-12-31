@@ -2,7 +2,7 @@ import type { Env } from './types';
 import { SSHSessionDO } from './backend/durable-object';
 import { AuditChainDO } from './backend/audit-chain-do';
 import { corsPreflightResponse, corsResponse, hasValidWebSocketOrigin, httpsRedirect, isProductionHttp, jsonError, secureResponse } from './http-security';
-import { currentAccount } from './accounts/auth';
+import { currentAccount, type WorkspaceAccount } from './accounts/auth';
 import { authRoute } from './accounts/auth-routes';
 import { authProvider } from './accounts/auth-provider';
 import { hostsRoute } from './accounts/hosts';
@@ -19,7 +19,9 @@ import { folderExportRoute } from './exports/folder-export';
 import { assertCliTokenAction, assertCliTokenConnection, cliTokensRoute } from './accounts/cli-tokens';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
-import { clientAddress, issueSessionTicket, resolveConnectSession } from './backend/session-ticket';
+import {
+  clientAddress, issueSessionTicket, resolveConnectSession, verifySessionTicket, type VerifiedSessionTicket,
+} from './backend/session-ticket';
 import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
 import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-limit';
 import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observability/log';
@@ -55,6 +57,31 @@ function applySessionRefresh(response: Response, cookie: string | undefined): Re
     headers.append('Set-Cookie', cookie);
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
+}
+
+/**
+ * S17：`/api/ssh` 携带有效签名票据时直接在 Worker 本地验签得到账户，
+ * 跳过重复的完整账号/CLI 令牌加载（省一次 D1 认证查询）；票据失效/缺失时回退原有认证。
+ * 仅 GitHub 模式启用（Access 模式继续走完整 Access JWT 校验）；令牌撤销/过期与主机绑定
+ * 仍由 DO 在连接建立时按票据中的 cliTokenId/jti/authRevision 点查校验。
+ */
+async function verifiedUpgradeTicket(request: Request, env: Env): Promise<WorkspaceAccount | null> {
+  if (authProvider(env) !== 'github') return null;
+  if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return null;
+  const url = new URL(request.url);
+  const ticket = url.searchParams.get('ticket');
+  const sessionId = url.searchParams.get('session');
+  if (!ticket || !sessionId) return null;
+  let id: DurableObjectId;
+  try { id = env.SSH_SESSIONS.idFromString(sessionId); } catch { return null; }
+  let verified: VerifiedSessionTicket | null;
+  try {
+    verified = await verifySessionTicket(env, ticket, { sessionId: id.toString(), clientIp: clientAddress(request) });
+  } catch {
+    return null;
+  }
+  if (!verified) return null;
+  return { id: verified.accountId, username: '' };
 }
 
 async function sshUpgrade(request: Request, env: Env, accountId: string): Promise<Response> {
@@ -219,7 +246,11 @@ async function handleRequest(
     timing.markAuthDone();
     return secureResponse(authentication);
   }
-  const account = isApiRequest || isForwardRequest ? await currentAccount(request, env) : null;
+  const upgradeTicket = isApiRequest && url.pathname === '/api/ssh' && request.method === 'GET'
+    ? await verifiedUpgradeTicket(request, env) : null;
+  const account = isApiRequest || isForwardRequest
+    ? (upgradeTicket ?? await currentAccount(request, env))
+    : null;
   if (account?.sessionCookie) {
     sessionRefresh.cookie = account.sessionCookie;
     // 刷新 Cookie 只通过响应头写回，不从 /api/auth/me 等 JSON 响应中暴露。
@@ -302,15 +333,21 @@ async function handleRequest(
   }
   if (url.pathname === '/api/connect') {
     if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
-    return corsResponse(await resolveConnectSession(request, env, account!.id, cliToken, account?.session?.jti));
+    return corsResponse(await resolveConnectSession(
+      request, env, account!.id, cliToken, account?.session?.jti, account?.authRevision,
+    ));
   }
   if (url.pathname === '/api/session') {
     if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
-    return corsResponse(await issueSessionTicket(request, env, account!.id, cliToken, account?.session?.jti));
+    return corsResponse(await issueSessionTicket(
+      request, env, account!.id, cliToken, account?.session?.jti, account?.authRevision,
+    ));
   }
   if (url.pathname === '/api/ssh') {
     if (request.method !== 'GET') return corsResponse(jsonError('Method not allowed', 405));
-    assertCliTokenConnection(cliToken);
+    // 有效签名票据已在签票时完成令牌动作/主机范围校验，跳过 Worker 侧二次令牌加载；
+    // 回退完整认证路径时保持原有动作门控。
+    if (!upgradeTicket) assertCliTokenConnection(cliToken);
     // 成功时 sshUpgrade 返回 101 WebSocket 升级响应，corsResponse 内部会原样
     // 放行（不重新包装）；失败时返回 JSON 错误，正常附加 CORS 头。
     return corsResponse(await sshUpgrade(request, env, account!.id));

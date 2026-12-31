@@ -71,7 +71,7 @@ function fixture(overrides: Partial<Env> = {}) {
   const sessionStub = {
     async fetch(request: Request) {
       const pathname = new URL(request.url).pathname;
-      if (pathname === '/ticket') return Response.json({ ticket: 'ticket-once', expiresAt: Date.now() + 60_000 });
+      if (pathname === '/ticket') throw new Error('Stateless ticket issuance must not fetch DO /ticket');
       return Response.json({ ok: true, path: pathname });
     },
   };

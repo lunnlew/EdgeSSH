@@ -31,7 +31,7 @@
 | `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |
 | `ENCRYPTION_KEY` | Secret，仅高级恢复/首次自备 | 32 字节 Base64；已有 Worker 密钥不会被覆盖 |
 | `ENCRYPTION_KEYS` | Secret，仅轮换/多密钥 | `kid:base64key` 逗号分隔或 JSON 数组，第一项为写密钥、其余仅解密；配置后协同 `npm run rotate:encryption` 轮换；详见「加密密钥版本与轮换」 |
-| `SESSION_SIGNING_KEY` | Secret，可选（单签名密钥） | 32 字节 Base64，与资料加密密钥分离；独立用于浏览器会话 Cookie 与 step-up JWT 签名，JWT header 带派生 `kid`；仅在未配置 `SESSION_SIGNING_KEYS` 时生效；未配置任何会话签名密钥时回退 `ENCRYPTION_KEY` 派生 |
+| `SESSION_SIGNING_KEY` | Secret，可选（单签名密钥） | 32 字节 Base64，与资料加密密钥分离；独立用于浏览器会话 Cookie、step-up JWT 与无状态会话票据（S17）签名，JWT header 带派生 `kid`；仅在未配置 `SESSION_SIGNING_KEYS` 时生效；未配置任何会话签名密钥时回退 `ENCRYPTION_KEY` 派生 |
 | `SESSION_SIGNING_KEYS` | Secret，可选（轮换/多签名密钥） | `kid:base64key` 逗号分隔或 JSON 数组（最多 8 把）；**第一项为当前签发密钥，其余仅验签**；显式配置时同步到 Worker，留空/删除则保留 Worker 现有值；轮换后旧密钥留在列表即可继续验证旧会话，移除后对应 `kid` 令牌立即失效 |
 | `SESSION_IDLE_TIMEOUT_MINUTES` | Variable | 可选，浏览器会话空闲超时分钟数，5–43200 的整数，默认 `1440`（24 小时）；绝对有效期上限固定 30 天（活跃请求只滑动刷新活动时间，不延长绝对到期）；非法值部署时拒绝、运行时回退 24 小时；CLI Bearer 令牌与 Cloudflare Access 模式不受影响 |
 | `FOLDER_EXPORT_MAX_BYTES` | Variable | 可选，大目录后台导出单任务 ZIP 合计上限，默认 `1073741824`（1 GiB），硬上限 `4293918720`（4 GiB - 1 MiB）；非法值回退默认并收敛到硬上限 |
@@ -61,11 +61,11 @@
 
 ## 会话签名密钥轮换与空闲超时
 
-- **签名密钥与数据密钥分离**：浏览器会话 Cookie 与 step-up JWT 优先使用 `SESSION_SIGNING_KEYS` 第一项（或单独 `SESSION_SIGNING_KEY`）经 HKDF 按用途派生的密钥，并在 JWT header 写入 `kid`；验签按 `kid` 选择密钥。更换 `ENCRYPTION_KEY`/`ENCRYPTION_KEYS` 只影响资料密文，不再强制已有会话失效。
+- **签名密钥与数据密钥分离**：浏览器会话 Cookie、step-up JWT 与无状态会话票据（S17）优先使用 `SESSION_SIGNING_KEYS` 第一项（或单独 `SESSION_SIGNING_KEY`）经 HKDF 按用途（`github-oauth-cookie` / `step-up-token` / `session-ticket:v1`）派生的密钥，并在 JWT header 写入 `kid`；验签按 `kid` 选择密钥。更换 `ENCRYPTION_KEY`/`ENCRYPTION_KEYS` 只影响资料密文，不再强制已有会话失效。
 - **旧令牌兼容**：未配置上述签名密钥时行为与旧版一致（从 `ENCRYPTION_KEY` 或 `ENCRYPTION_KEYS` 第一项派生）；无 `kid` 的旧 Cookie / step-up 令牌始终按 `ENCRYPTION_KEY` 派生密钥回退验签，`kid` 为旧派生值的令牌也兼容。显式 `kid` 未知时直接拒绝，不回退旧密钥。
 - **轮换步骤**：
   1. 生成新的 32 字节 Base64 密钥并安全备份（`node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`）。
-  2. 在 Actions Secrets 配置 `SESSION_SIGNING_KEYS=newkid:NEW_KEY,oldkid:OLD_KEY`（新密钥在前，旧密钥保留原 `kid` 与密钥内容），运行 **Deploy**。新签发令牌使用新 `kid`，旧会话/未过期 step-up 令牌仍可验证，已登录用户无需重新登录。
+  2. 在 Actions Secrets 配置 `SESSION_SIGNING_KEYS=newkid:NEW_KEY,oldkid:OLD_KEY`（新密钥在前，旧密钥保留原 `kid` 与密钥内容），运行 **Deploy**。新签发令牌与 60 秒会话票据使用新 `kid`，旧会话/未过期 step-up 令牌/短时旧票据仍可验证，已登录用户无需重新登录。
   3. 等待旧会话自然到期（绝对上限 30 天，或超过空闲超时后失效），或在维护窗口执行 `/api/auth/logout` 强制全员重新登录。
   4. 将 `SESSION_SIGNING_KEYS` 改为只剩新密钥并重新 **Deploy**；旧 `kid` 令牌立即被拒绝。若不再使用单密钥 Secret `SESSION_SIGNING_KEY`，可在 Cloudflare 控制台或 `wrangler secret delete SESSION_SIGNING_KEY` 删除（`SESSION_SIGNING_KEYS` 非空时运行时会忽略单密钥）。
 - **空闲超时**：会话绝对有效期固定 30 天；超过 `SESSION_IDLE_TIMEOUT_MINUTES`（默认 24 小时）没有认证请求即拒绝（401）。活跃请求达到刷新阈值（默认 10 分钟，空闲窗口更短时自动收敛为窗口的一半）时，响应会通过 `Set-Cookie` 重签同一 Cookie（`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=<剩余绝对有效期>`），刷新 `iat` 并缩短 `Max-Age`，不延长原绝对到期。Cookie 与 step-up 令牌的旧无 `kid` 兼容、轮换细节见 `docs/deploy/runtime-secrets.md` 与根目录 `DEPLOYMENT.md`。

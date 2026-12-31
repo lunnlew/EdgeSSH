@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | `ENCRYPTION_KEY` | 两种模式 | 首次安全随机生成；后续保留原值；仅用于解密历史 v1 与派生 kid 的 v2 密文时也可保留 |
 | `ENCRYPTION_KEYS` | 可选（仅轮换/多密钥） | 从 GitHub Actions 同名 Secret 显式同步；`kid:base64key` 列表（逗号分隔或 JSON 数组），第一项为写密钥，其余仅解密 |
-| `SESSION_SIGNING_KEYS` | 可选（会话/step-up 签名轮换） | 从 GitHub Actions 同名 Secret 显式同步；`kid:base64key` 列表（逗号分隔或 JSON 数组，最多 8 把），第一项签发、其余验签；与 `ENCRYPTION_KEY` 分离，未配置时回退旧派生行为 |
-| `SESSION_SIGNING_KEY` | 可选（单会话签名密钥） | 从 GitHub Actions 同名 Secret 显式同步；32 字节 Base64，kid 自动派生；仅在未配置 `SESSION_SIGNING_KEYS` 时使用 |
+| `SESSION_SIGNING_KEYS` | 可选（会话/step-up/票据签名轮换） | 从 GitHub Actions 同名 Secret 显式同步；`kid:base64key` 列表（逗号分隔或 JSON 数组，最多 8 把），第一项签发、其余验签；与 `ENCRYPTION_KEY` 分离，未配置时回退旧派生行为；无状态会话票据按独立用途域 `session-ticket:v1` 派生 |
+| `SESSION_SIGNING_KEY` | 可选（单会话签名密钥） | 从 GitHub Actions 同名 Secret 显式同步；32 字节 Base64，kid 自动派生；仅在未配置 `SESSION_SIGNING_KEYS` 时使用；同样经独立用途域签名会话票据 |
 | `ACCESS_TEAM_DOMAIN` | Cloudflare | 自动读取 Zero Trust 组织 |
 | `ACCESS_AUD` | Cloudflare | 自动读取对应 Access 应用 |
 | `GH_CLIENT_SECRET` | GitHub | 从 GitHub Actions 同名 Secret 同步 |
@@ -52,7 +52,7 @@ Secret 只通过标准输入交给 Wrangler，不写入文件、命令行参数�
 - **`kid` 与兼容**：新签发令牌在 JWT header 带 `kid`（显式配置值或密钥内容 SHA-256 前 8 字节派生值）；验签按 `kid` 精确选密钥，显式 `kid` 未知时直接拒绝且不回落旧密钥。无 `kid` 的旧会话与旧 step-up 令牌按 `ENCRYPTION_KEY` 派生密钥回退验签，升级/轮换过渡期旧会话保持有效。
 - **轮换（不强制全员重新登录）**：
   1. 生成新密钥：`node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` 并安全备份。
-  2. 在 Actions Secrets 配置 `SESSION_SIGNING_KEYS=newkid:NEW_KEY_BASE64,oldkid:OLD_KEY_BASE64`（旧密钥保留原 `kid` 与密钥内容），运行 **Deploy**。部署脚本同步该 Secret；新令牌使用新 `kid` 签发，旧 `kid` 留在列表内继续验签。
+  2. 在 Actions Secrets 配置 `SESSION_SIGNING_KEYS=newkid:NEW_KEY_BASE64,oldkid:OLD_KEY_BASE64`（旧密钥保留原 `kid` 与密钥内容），运行 **Deploy**。部署脚本同步该 Secret；新令牌/会话票据使用新 `kid` 签发，旧 `kid` 留在列表内继续验签（含 60 秒内未过期的无状态会话票据，S17 独立用途域 `session-ticket:v1`）。
   3. 等待旧会话自然到期（绝对上限 30 天；超过空闲超时也会失效），或在维护窗口执行 `/api/auth/logout` 全量作废旧会话与 CLI 令牌。
   4. 在 Actions 将 `SESSION_SIGNING_KEYS` 改为只剩新密钥并重新 **Deploy**；旧 `kid` 的会话与未过期 step-up 令牌立即失效。若曾使用单密钥 Secret `SESSION_SIGNING_KEY`，请改用 `SESSION_SIGNING_KEYS` 轮换，并在 Cloudflare 控制台或 `wrangler secret delete SESSION_SIGNING_KEY` 删除旧单密钥，避免以后移除多密钥列表时旧值重新生效。
   5. 回滚：过渡期把旧密钥放回 `SESSION_SIGNING_KEYS` 第一项（新密钥保留在第二项以验证过渡期签发的令牌）后重新部署即可。
