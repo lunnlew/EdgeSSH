@@ -38,8 +38,9 @@ export interface ChannelDispatchHost {
   inputFlow: TerminalInputQueue;
   state(): SessionPhase;
   setState(state: SessionPhase): void;
-  pendingChannelRequest(): PendingChannelRequest | null;
-  setPendingChannelRequest(request: PendingChannelRequest | null): void;
+  /** 当前在途的 want-reply 通道请求队列；PTY 与 shell 流水线发送时同时有两个。 */
+  queuePendingChannelRequests(requests: readonly PendingChannelRequest[]): void;
+  takePendingChannelRequest(): PendingChannelRequest | null;
   armShellTimer(): void;
   markReady(): void;
   markExecReady(): void;
@@ -89,11 +90,15 @@ export class ChannelMessageDispatcher {
           for (const [name, value] of Object.entries(this.host.config.env ?? {})) {
             await this.host.client.sendEncrypted(channel.buildEnvRequest(name, value));
           }
-          this.host.setPendingChannelRequest('exec');
+          // env 请求 want-reply=false，不等待回复，直接与 exec 请求同一批发出。
+          this.host.queuePendingChannelRequests(['exec']);
           await this.host.client.sendEncrypted(channel.buildExecRequest(this.host.config.command!));
         } else {
-          this.host.setPendingChannelRequest('pty');
+          // 终端通道：PTY 与 shell 请求流水线发送，同一批发出后在途消费各自的回复。
+          // 两者都保留 want-reply，以便检测并上报 PTY/shell 被拒。
+          this.host.queuePendingChannelRequests(['pty', 'shell']);
           await this.host.client.sendEncrypted(channel.buildPTYRequest(this.host.config.cols, this.host.config.rows, this.host.config.term));
+          await this.host.client.sendEncrypted(channel.buildShellRequest());
         }
       } else if (await this.host.systemProbe.handleOpenConfirmation(channel)) {
         // handled by system probe controller
@@ -125,21 +130,28 @@ export class ChannelMessageDispatcher {
     if (type === SSH_MSG_CHANNEL_SUCCESS || type === SSH_MSG_CHANNEL_FAILURE) {
       channel.handleRequestResult(payload);
       if (isShell) {
-        const pending = this.host.pendingChannelRequest();
-        if (!pending || (pending === 'exec' ? this.host.state() !== 'pty' : pending !== this.host.state())) throw new Error('Unexpected SSH channel request result');
-        this.host.setPendingChannelRequest(null);
-        if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error(`SSH server rejected the ${pending === 'pty' ? 'PTY' : pending} request`);
+        const pending = this.host.takePendingChannelRequest();
+        if (!pending) throw new Error('Unexpected SSH channel request result');
+        const state = this.host.state();
         if (pending === 'exec') {
+          if (state !== 'pty') throw new Error('Unexpected SSH channel request result');
+          if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error('SSH server rejected the exec request');
           this.host.setState('ready');
           this.host.markExecReady();
           // Commands without stdin receive EOF immediately, like ssh -n.
           if (!this.host.config.stdin) await this.host.client.sendEncrypted(channel.buildEof());
         } else if (pending === 'pty') {
+          if (state !== 'pty') throw new Error('Unexpected SSH channel request result');
+          if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error('SSH server rejected the PTY request');
+          // shell 请求已在 PTY 请求之后流水线发出，无需再次发送；现在等待它的回复或首包数据。
           this.host.setState('shell');
-          this.host.setPendingChannelRequest('shell');
-          await this.host.client.sendEncrypted(channel.buildShellRequest());
           this.host.armShellTimer();
-        } else this.host.markReady();
+        } else {
+          // shell 回复可能晚于首包数据（数据已触发 markReady）或 shell 计时器。
+          if (state !== 'shell' && state !== 'ready') throw new Error('Unexpected SSH channel request result');
+          if (type === SSH_MSG_CHANNEL_FAILURE) throw new Error('SSH server rejected the shell request');
+          if (state === 'shell') this.host.markReady();
+        }
       } else if (await this.host.systemProbe.handleRequestResult(channel, type)) {
         // handled by system probe controller
       } else if (this.host.sftp.handleRequestResult(channel, type)) {

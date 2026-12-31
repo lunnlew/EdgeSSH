@@ -24,7 +24,7 @@ import { TerminalInputQueue } from './input-queue';
 import { ForwardChannel, type ForwardChannelOptions } from '../forwarding/channel';
 import { ForwardBridge } from './forward-bridge';
 import { SSH_OPEN_UNKNOWN_CHANNEL_TYPE } from '../types';
-import { ChannelMessageDispatcher, type SessionPhase } from './channel-dispatch';
+import { ChannelMessageDispatcher, type PendingChannelRequest, type SessionPhase } from './channel-dispatch';
 import { DEFAULT_EXEC_OUTPUT_BYTES, DEFAULT_EXEC_STDIN_BYTES, formatExecByteLimit } from '../exec-limits';
 import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, sshFailureStage, type ErrorClassification } from '../observability/classify';
@@ -75,7 +75,7 @@ export class SSHSession {
     reject: (error: Error) => void;
   } | null = null;
   private nextAgentSignId = 0;
-  private pendingChannelRequest: 'pty' | 'shell' | 'exec' | null = null;
+  private pendingChannelRequests: PendingChannelRequest[] = [];
   private nextChannelID = 1;
   private readonly systemProbe: SystemProbeController;
   private readonly inputFlow: TerminalInputQueue;
@@ -197,8 +197,8 @@ export class SSHSession {
       inputFlow: this.inputFlow,
       state: () => this.state,
       setState: (state) => { this.state = state; },
-      pendingChannelRequest: () => this.pendingChannelRequest,
-      setPendingChannelRequest: (request) => { this.pendingChannelRequest = request; },
+      queuePendingChannelRequests: (requests) => { this.pendingChannelRequests = [...requests]; },
+      takePendingChannelRequest: () => this.pendingChannelRequests.shift() ?? null,
       armShellTimer: () => { this.shellTimer = setTimeout(() => this.markReady(), 3000); },
       markReady: () => this.markReady(),
       markExecReady: () => this.markExecReady(),
@@ -443,6 +443,7 @@ export class SSHSession {
     this.lifetimeTimer = null;
     this.keepaliveTimer = null;
     this.shellTimer = null;
+    this.pendingChannelRequests = [];
     this.inputFlow.reset();
     this.forwardBridge.dispose();
     this.sftp.shutdown(normal);
@@ -617,7 +618,7 @@ export class SSHSession {
     if (this.state === 'ready' || this.state === 'closed') return;
     if (this.shellTimer) clearTimeout(this.shellTimer);
     this.shellTimer = null;
-    this.pendingChannelRequest = null;
+    // 若已因首包数据或 shell 计时器进入 ready，保留在途 shell 回复以便后续静默消费。
     this.state = 'ready';
     this.markTransportReady();
     this.sendJson({
