@@ -19,6 +19,7 @@ import {
 } from './lib/runbook.mjs';
 import { buildScheduledRequest, parseScheduledArgs, scheduledRunFailed } from './lib/scheduled.mjs';
 import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
+import { parseRecordArgs } from './lib/record.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -45,6 +46,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh scheduled run <jobId>              Run one scheduled job now and print its run summary (JSON)
   edgessh history list [--limit N]           List batch execution history (JSON, limit 1..50)
   edgessh history show <jobId>               Show one batch job with per-host truncated output (JSON)
+  edgessh record export <id> -o <file.cast>  Export one recording as asciicast v2 (.cast; '-' = stdout)
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080] [--remote 8080:127.0.0.1:80]
                                               Local TCP/SOCKS5 loopback forwarding and remote (-R) reverse tunnel (Ctrl+C exits)
@@ -100,6 +102,7 @@ Options:
   --task-timeout <seconds> runbook: per-command timeout 1..300 (default 30)
   --confirm-dangerous      runbook: explicitly confirm commands detected as dangerous (OTP disabled mode)
   --limit <n>              history list: page size 1..50 (default 20)
+  -o, --output <file>      record export: output .cast file ('-' = stdout)
   --enable                 scheduled toggle: enable the job
   --disable                scheduled toggle: disable the job
   --bind <address>         forward: loopback listener address 127.0.0.1|::1|localhost (default 127.0.0.1)
@@ -211,6 +214,7 @@ try {
       command: { type: 'string' }, file: { type: 'string' }, concurrency: { type: 'string' }, 'task-timeout': { type: 'string' },
       'confirm-dangerous': { type: 'boolean' },
       limit: { type: 'string' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
+      output: { type: 'string', short: 'o' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
   const options = parsed.values;
@@ -225,7 +229,7 @@ try {
     const auditSub = command === 'audit' && args.length > 0 && args[0] === 'verify' ? 'verify' : null;
     const arity = {
       login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], audit: [1, 1], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
-      runbook: [0, 1], scheduled: [0, 2], history: [0, 2],
+      runbook: [0, 1], scheduled: [0, 2], history: [0, 2], record: [2, 2],
       connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], completions: [1, 1],
     }[command] ?? (command === 'forward'
       ? (forwardSub === 'save' ? [3, 3] : forwardSub === 'list' ? [1, 1] : forwardSub === null ? [1, 1] : [2, 2])
@@ -266,6 +270,7 @@ try {
     const runbookCommand = command === 'runbook';
     const scheduledCommand = command === 'scheduled';
     const historyCommand = command === 'history';
+    const recordCommand = command === 'record';
     const runbookOnlyOptions = ['hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'confirm-dangerous'];
     if (!runbookCommand && runbookOnlyOptions.some(key => options[key] !== undefined)) {
       throw usageError('--hosts, --param, --command, --file, --concurrency, --task-timeout and --confirm-dangerous are only valid with runbook');
@@ -278,6 +283,8 @@ try {
     }
     if (options.enable !== undefined && options.disable !== undefined) throw usageError('Use either --enable or --disable, not both');
     if ((scheduledCommand || historyCommand) && options.force) throw usageError('--force is not valid with scheduled or history');
+    if (recordCommand && options.force) throw usageError('--force is not valid with record');
+    if (options.output !== undefined && !recordCommand) throw usageError('-o/--output is only valid with record export');
     if (runbookCommand && options.agent) throw usageError('--agent is not supported with runbook');
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
     if (gitSsh && options.force) throw usageError('--force is not valid with git-ssh');
@@ -298,7 +305,7 @@ try {
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history'].includes(command)) throw usageError('--agent is only valid for host connection commands');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history', 'record'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
@@ -315,7 +322,7 @@ try {
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest;
+    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest, recordRequest;
     if (runbookCommand) {
       let selector;
       if (args.length === 1) {
@@ -351,6 +358,8 @@ try {
       });
     }
     if (historyCommand) historyRequest = buildHistoryRequest(parseHistoryArgs(args), { limit: options.limit });
+    if (recordCommand) recordRequest = parseRecordArgs(args, { output: options.output });
+    if (recordRequest?.output === '-' && options.json) throw usageError('--json cannot be used when record export writes to stdout');
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -439,6 +448,14 @@ try {
         } else if (command === 'history') {
           const result = await client.request(historyRequest.path, historyRequest.body);
           process.stdout.write(`${JSON.stringify(result)}\n`);
+        } else if (recordCommand) {
+          const { filename, buffer, contentType } = await client.download(recordRequest.path, options.timeout * 1000);
+          if (recordRequest.output === '-') {
+            process.stdout.write(buffer);
+          } else {
+            await writeFile(recordRequest.output, buffer, { mode: 0o600 });
+            process.stdout.write(`${JSON.stringify({ ok: true, file: recordRequest.output, bytes: buffer.length, filename, contentType })}\n`);
+          }
         } else if (command === 'status') {
           const identity = await client.request('/api/auth/me');
           process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);

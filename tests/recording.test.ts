@@ -16,10 +16,16 @@ import { decryptBytes, encryptBytes } from '../src/accounts/crypto.ts';
 import { createCliToken, type CliTokenContext } from '../src/accounts/cli-tokens.ts';
 import { apiFailure } from '../src/accounts/http.ts';
 import { parseConnectMessage } from '../src/types.ts';
+import {
+  ASCICAST_CONTENT_TYPE, asciicastEventLine, asciicastEventType, asciicastHeader, asciicastTimeSeconds,
+  recordingExportFilename,
+} from '../src/accounts/recording-asciicast.ts';
 
 const bundle = await build({
   stdin: {
-    contents: `export { default as worker } from './src/worker.ts'; export { SSHSession } from './src/backend/session.ts';`,
+    contents: `export { default as worker } from './src/worker.ts'; export { SSHSession } from './src/backend/session.ts';
+      export { enableOtp, issueStepUpToken } from './src/accounts/security.ts';
+      export { generateTotpSecret, totpCode } from './src/accounts/totp.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -34,7 +40,7 @@ const bundle = await build({
   }],
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
-const { worker, SSHSession } = await import(
+const { worker, SSHSession, enableOtp, issueStepUpToken, generateTotpSecret, totpCode } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
 ) as any;
 
@@ -65,7 +71,7 @@ function fixture(overrides: Partial<Env> = {}) {
     '0007_access_admin.sql', '0008_cli_auth_codes.sql', '0009_cli_tokens.sql', '0010_host_metadata.sql',
     '0011_rate_limits.sql', '0012_audit_retention.sql', '0013_cli_token_last_used.sql',
     '0014_revoked_sessions.sql', '0015_audit_source.sql', '0016_metadata_index.sql',
-    '0020_audit_chain_and_recordings.sql',
+    '0017_step_up_uses.sql', '0020_audit_chain_and_recordings.sql',
   ]) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
@@ -90,9 +96,11 @@ function fixture(overrides: Partial<Env> = {}) {
     DB: { prepare, batch: async (statements: any[]) => Promise.all(statements.map((statement) => statement.run())) },
     ...overrides,
   } as unknown as Env;
-  const callRoute = async (accountId: string, path: string, token?: CliTokenContext, method = 'GET') => {
+  const callRoute = async (
+    accountId: string, path: string, token?: CliTokenContext, method = 'GET', headers: Record<string, string> = {},
+  ) => {
     try {
-      return await recordingRoute(new Request(`${origin}${path}`, { method }), env, accountId, path, token);
+      return await recordingRoute(new Request(`${origin}${path}`, { method, headers }), env, accountId, path, token);
     } catch (error) {
       return apiFailure(error);
     }
@@ -481,6 +489,18 @@ test('Worker 回放路由：CLI 令牌权限/主机范围与跨站写保护生�
   assert.equal((await fetchAs(`/api/recording/${recB.id}`, readHostA.token)).status, 403);
   assert.equal((await fetchAs('/api/recordings', execOnly.token)).status, 403);
   assert.equal((await fetchAs('/api/recordings')).status, 401);
+
+  // Worker 路由同样透传录制导出：CLI 令牌 read 权限与主机范围生效，未登录 401。
+  const exported = await fetchAs(`/api/recording/${recA.id}/export`, readAll.token);
+  assert.equal(exported.status, 200);
+  assert.equal(exported.headers.get('content-disposition'), `attachment; filename="edgessh-recording-${recA.id}.cast"`);
+  const exportedText = await exported.text();
+  assert.equal(JSON.parse(exportedText.split('\n')[0]).version, 2);
+  assert.ok(exportedText.includes('"alpha"'));
+  assert.equal((await fetchAs(`/api/recording/${recA.id}/export`, readHostA.token)).status, 200);
+  assert.equal((await fetchAs(`/api/recording/${recB.id}/export`, readHostA.token)).status, 403);
+  assert.equal((await fetchAs(`/api/recording/${recA.id}/export`, execOnly.token)).status, 403);
+  assert.equal((await fetchAs(`/api/recording/${recA.id}/export`)).status, 401);
 });
 
 test('SSHSession 仅在显式开启且提供录制上下文时旁路录制，关闭时 finalize 落盘', async (context) => {
@@ -533,4 +553,216 @@ test('SSHSession 仅在显式开启且提供录制上下文时旁路录制，关
   const execDetail = await getRecording(f.env, 'owner', exec.recorder.id, 1000);
   assert.equal(execDetail!.recording.mode, 'exec');
   assert.deepEqual(execDetail!.events.map((event) => [event.s, event.d]), [['o', 'stdout line'], ['e', 'stderr line']]);
+});
+
+test('asciicast v2 序列化：header/事件/时间换算、特殊字符与二进制安全 JSON 转义、安全文件名', () => {
+  const headerLine = asciicastHeader({ startedAt: 1_700_000_000_250 });
+  assert.ok(headerLine.endsWith('\n'));
+  assert.equal(headerLine.slice(0, -1).includes('\n'), false);
+  const header = JSON.parse(headerLine);
+  assert.deepEqual(Object.keys(header), ['version', 'width', 'height', 'timestamp', 'title']);
+  assert.equal(header.version, 2);
+  assert.equal(header.width, 80);
+  assert.equal(header.height, 24);
+  assert.equal(header.timestamp, 1_700_000_000);
+  assert.equal(typeof header.title, 'string');
+  assert.equal(headerLine.includes('owner'), false);
+  assert.equal(header.env, undefined);
+
+  assert.equal(asciicastTimeSeconds(0), 0);
+  assert.equal(asciicastTimeSeconds(1500), 1.5);
+  assert.equal(asciicastTimeSeconds(1), 0.001);
+  assert.equal(asciicastTimeSeconds(-500), 0);
+  assert.equal(asciicastTimeSeconds(Number.NaN), 0);
+  assert.equal(asciicastEventType('t'), 'o');
+  assert.equal(asciicastEventType('o'), 'o');
+  assert.equal(asciicastEventType('e'), 'o');
+  assert.equal(asciicastEventType('i'), 'i');
+  assert.equal(asciicastEventLine(1500, 'e', 'a'), '[1.5,"o","a"]\n');
+
+  // 所有 ASCII 控制字符、引号、反斜杠、终端转义序列、多字节 UTF-8 与孤立代理项都必须保持单行合法 JSON。
+  let control = '';
+  for (let code = 0; code <= 0x1f; code++) control += String.fromCharCode(code);
+  const special = `quote" backslash\\ ${control} esc\u001b[31m中文😀\ud800`;
+  const line = asciicastEventLine(250, 't', special);
+  assert.equal(line.slice(0, -1).includes('\n'), false);
+  assert.equal(line.slice(0, -1).includes('\r'), false);
+  const parsed = JSON.parse(line);
+  assert.equal(parsed[0], 0.25);
+  assert.equal(parsed[1], 'o');
+  assert.equal(parsed[2], special);
+  assert.match(line, /\\u001b/);
+  assert.ok(line.includes('quote\\"'));
+
+  assert.equal(recordingExportFilename('abc_DEF-123'), 'edgessh-recording-abc_DEF-123.cast');
+  for (const unsafe of ['../evil', 'a/b', 'a\r\nX-Injected: 1', 'a"b', '']) {
+    const filename = recordingExportFilename(unsafe);
+    assert.equal(filename, 'edgessh-recording-recording.cast');
+    assert.equal(/[\r\n"/\\]/.test(filename), false);
+  }
+});
+
+test('录制导出路由：输出合规 asciicast v2、跨分片流式合并、no-store、安全文件名与审计写入', async (context) => {
+  const bucket = new FakeR2();
+  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  context.after(() => f.sqlite.close());
+  const now = Date.now();
+  let clock = now;
+  const recorder = new SessionRecorder({
+    env: f.env, accountId: 'owner', hostId: hostA, mode: 'exec', now: () => clock,
+  });
+  const special = `quote" backslash\\ tab\tesc\u001b[31mred\u001b[0m 中文😀\n`;
+  recorder.record('stdout', encoder.encode(`${'x'.repeat(20_000)}\n${special}`));
+  clock += 500;
+  recorder.record('stderr', encoder.encode('stderr-line\n'));
+  const metadata = await recorder.finalize();
+  assert.ok(metadata.chunkCount >= 3, `chunkCount=${metadata.chunkCount}`);
+
+  const response = await f.callRoute('owner', `/api/recording/${metadata.id}/export`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), ASCICAST_CONTENT_TYPE);
+  assert.equal(response.headers.get('content-disposition'), `attachment; filename="edgessh-recording-${metadata.id}.cast"`);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  const text = await response.text();
+  const lines = text.split('\n');
+  assert.equal(lines.at(-1), '');
+  lines.pop();
+  const header = JSON.parse(lines[0]);
+  assert.equal(header.version, 2);
+  assert.equal(header.width, 80);
+  assert.equal(header.height, 24);
+  assert.equal(header.timestamp, Math.floor(now / 1000));
+  assert.equal(text.includes('host_a'), false);
+
+  const events = lines.slice(1).map((line) => JSON.parse(line) as [number, string, string]);
+  assert.ok(events.length >= 2);
+  let joined = '';
+  let lastTime = -1;
+  for (const event of events) {
+    assert.equal(event.length, 3);
+    assert.equal(event[1], 'o');
+    assert.equal(typeof event[0], 'number');
+    assert.ok(event[0] >= lastTime, '事件时间必须非递减');
+    lastTime = event[0];
+    joined += event[2];
+  }
+  assert.ok(joined.includes('x'.repeat(20_000)));
+  assert.ok(joined.includes(special));
+  assert.ok(joined.includes('stderr-line\n'));
+  assert.equal(events[0][0], 0);
+  assert.equal(events.at(-1)![0], 0.5);
+  assert.equal(events.map((event) => event[2]).join(''), `${'x'.repeat(20_000)}\n${special}stderr-line\n`);
+
+  const auditRows = f.sqlite.prepare(
+    "SELECT action, target_type, target_id, source FROM audit_log WHERE action = 'recording.export'",
+  ).all() as Array<{ action: string; target_type: string; target_id: string; source: string }>;
+  assert.equal(auditRows.length, 1);
+  assert.equal(auditRows[0].target_type, 'recording');
+  assert.equal(auditRows[0].target_id, metadata.id);
+  assert.equal(auditRows[0].source, 'web');
+  assert.equal(JSON.stringify(auditRows).includes('xxxx'), false);
+});
+
+test('录制导出边界：空事件仅输出 header、过期/不存在/非法 ID 返回 404、非 GET 返回 405', async (context) => {
+  const bucket = new FakeR2();
+  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  context.after(() => f.sqlite.close());
+  const now = Date.now();
+  insertRecordingRow(f.sqlite, { id: 'empty-rec', expiresAt: now + 60_000, startedAt: now });
+  insertRecordingRow(f.sqlite, { id: 'expired-rec', expiresAt: now - 1, startedAt: now - 1000 });
+
+  const empty = await f.callRoute('owner', '/api/recording/empty-rec/export');
+  assert.equal(empty.status, 200);
+  const emptyLines = (await empty.text()).split('\n').filter(Boolean);
+  assert.equal(emptyLines.length, 1);
+  const header = JSON.parse(emptyLines[0]);
+  assert.equal(header.version, 2);
+  assert.equal(empty.headers.get('content-disposition'), 'attachment; filename="edgessh-recording-empty-rec.cast"');
+
+  assert.equal((await f.callRoute('owner', '/api/recording/expired-rec/export')).status, 404);
+  assert.equal((await f.callRoute('owner', '/api/recording/missing-rec/export')).status, 404);
+  assert.equal((await f.callRoute('owner', '/api/recording/..%2Fbad/export')).status, 404);
+  assert.equal((await f.callRoute('owner', '/api/recording/empty-rec/export', undefined, 'POST')).status, 405);
+});
+
+test('录制导出授权：跨账号 404、主机范围 403、CLI read/manage 权限与审计来源', async (context) => {
+  const bucket = new FakeR2();
+  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  context.after(() => f.sqlite.close());
+  const now = Date.now();
+  const make = async (accountId: string, hostId: string | undefined, text: string) => {
+    const recorder = new SessionRecorder({
+      env: f.env, accountId, ...(hostId ? { hostId } : {}), mode: 'terminal', now: () => now,
+    });
+    recorder.record('terminal', encoder.encode(text));
+    return recorder.finalize();
+  };
+  const recA = await make('owner', hostA, 'a-output');
+  const recB = await make('owner', hostB, 'b-output');
+  const recNoHost = await make('owner', undefined, 'direct-output');
+  const recOther = await make('other', hostA, 'other-output');
+
+  const sessionA = await f.callRoute('owner', `/api/recording/${recA.id}/export`);
+  assert.equal(sessionA.status, 200);
+  assert.ok((await sessionA.text()).includes('"a-output"'));
+  assert.equal((await f.callRoute('other', `/api/recording/${recOther.id}/export`)).status, 200);
+  assert.equal((await f.callRoute('owner', `/api/recording/${recOther.id}/export`)).status, 404);
+  assert.equal((await f.callRoute('other', `/api/recording/${recA.id}/export`)).status, 404);
+
+  const token = (overrides: Partial<CliTokenContext>): CliTokenContext => ({
+    id: 't1', name: 'CI', actions: ['read'], hostIds: null, expiresAt: Date.now() + 60_000, createdAt: Date.now(),
+    ...overrides,
+  });
+  const readAll = token({});
+  assert.equal((await f.callRoute('owner', `/api/recording/${recA.id}/export`, readAll)).status, 200);
+  const restricted = token({ hostIds: [hostA] });
+  assert.equal((await f.callRoute('owner', `/api/recording/${recA.id}/export`, restricted)).status, 200);
+  assert.equal((await f.callRoute('owner', `/api/recording/${recB.id}/export`, restricted)).status, 403);
+  assert.equal((await f.callRoute('owner', `/api/recording/${recNoHost.id}/export`, restricted)).status, 403);
+  assert.equal((await f.callRoute('owner', `/api/recording/${recA.id}/export`, token({ actions: ['exec'] }))).status, 403);
+  assert.equal((await f.callRoute('owner', `/api/recording/${recA.id}/export`, token({ actions: ['manage'] }))).status, 200);
+
+  const cliAudit = f.sqlite.prepare(
+    "SELECT source FROM audit_log WHERE action = 'recording.export' AND target_id = ? ORDER BY rowid DESC LIMIT 1",
+  ).get(recA.id) as { source: string };
+  assert.equal(cliAudit.source, 'cli:CI');
+});
+
+test('录制导出 MFA step-up：未验证 403 step_up_required、令牌单次使用且审计仅在成功后写入', async (context) => {
+  const bucket = new FakeR2();
+  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  context.after(() => f.sqlite.close());
+  const now = Date.now();
+  const secret = generateTotpSecret();
+  const enrollAt = now - 120_000;
+  await enableOtp(f.env, 'owner', secret, await totpCode(secret, enrollAt), enrollAt);
+  const recorder = new SessionRecorder({
+    env: f.env, accountId: 'owner', hostId: hostA, mode: 'terminal', now: () => now,
+  });
+  recorder.record('terminal', encoder.encode('mfa-output'));
+  const metadata = await recorder.finalize();
+  const path = `/api/recording/${metadata.id}/export`;
+
+  const denied = await f.callRoute('owner', path);
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: '此操作需要二次验证码。', code: 'step_up_required', stepUp: 'otp' });
+  const countAudit = () => Number((f.sqlite.prepare(
+    "SELECT COUNT(*) AS count FROM audit_log WHERE action = 'recording.export'",
+  ).get() as { count: number }).count);
+  assert.equal(countAudit(), 0);
+
+  const issueAt = now + 30_000;
+  const issued = await issueStepUpToken(f.env, 'owner', await totpCode(secret, issueAt), issueAt);
+  const allowed = await f.callRoute('owner', path, undefined, 'GET', { 'X-Step-Up-Token': issued.token });
+  assert.equal(allowed.status, 200);
+  const body = await allowed.text();
+  assert.equal(JSON.parse(body.split('\n')[0]).version, 2);
+  assert.ok(body.includes('"mfa-output"'));
+  assert.equal(countAudit(), 1);
+
+  const reused = await f.callRoute('owner', path, undefined, 'GET', { 'X-Step-Up-Token': issued.token });
+  assert.equal(reused.status, 403);
+  assert.equal((await reused.json() as { code?: string }).code, 'step_up_reused');
+  assert.equal(countAudit(), 1);
 });

@@ -174,6 +174,54 @@ export class Client {
     if (!response.ok) throw cliError('remote', result.error || `HTTP ${response.status}`);
     return result;
   }
+  /**
+   * 下载二进制/文本附件（如录制导出 .cast）：沿用 request 的认证与错误分类，
+   * 403 step_up_required 时用 EDGESSH_STEP_UP_CODE 完成 step-up 并重试一次。
+   */
+  async download(path, timeoutMs = 60_000) {
+    const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
+    const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
+    const authError = () => {
+      this.stepUpToken = null;
+      return cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+    };
+    let response = await this.send(path, undefined, null, timeoutMs);
+    if (isAuthStatus(response) || isNonJSONAuth(response)) {
+      await response.body?.cancel();
+      throw authError();
+    }
+    if (response.status === 403) {
+      const data = await response.json().catch(() => ({}));
+      if (data.code === 'step_up_required' || data.stepUp === 'otp') {
+        const token = await this.verifyStepUp();
+        response = await this.send(path, undefined, token, timeoutMs);
+        if (isAuthStatus(response) || isNonJSONAuth(response)) {
+          await response.body?.cancel();
+          throw authError();
+        }
+      } else {
+        this.stepUpToken = null;
+        throw cliError('auth', typeof data.error === 'string' && data.error ? data.error : 'Access denied');
+      }
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      const message = typeof data.error === 'string' && data.error ? data.error : `HTTP ${response.status}`;
+      if (response.status === 401 || response.status === 403) {
+        this.stepUpToken = null;
+        throw cliError('auth', message);
+      }
+      throw cliError('remote', message);
+    }
+    this.stepUpToken = null;
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    return {
+      filename: match?.[1] ?? 'edgessh-recording.cast',
+      contentType: response.headers.get('content-type') ?? 'application/x-asciicast',
+      buffer: Buffer.from(await response.arrayBuffer()),
+    };
+  }
   async open(path) {
     let url;
     try { url = new URL(path, this.origin); }

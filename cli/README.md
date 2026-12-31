@@ -48,6 +48,7 @@ edgessh scheduled toggle JOB_ID --disable
 edgessh scheduled run JOB_ID
 edgessh history list --limit 10
 edgessh history show JOB_ID
+edgessh record export RECORDING_ID -o session.cast
 edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
@@ -151,6 +152,20 @@ edgessh history show <jobId> [--json]
 - `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset, retentionDays }`，每项为任务摘要（`jobId`/`source`/`commandName`/`hostCount`/`okCount`/`failedCount`/`skippedCount`/`timedOut`/`durationMs`/`createdAt`/`expiresAt`）；`--limit` 为 1..50 的整数（默认 20），超出范围在联网前以 `usage`（2）拒绝。
 - `show` 输出与接口字段完全一致的 `{ job, hosts }`：每主机含 `hostId`/`name`/`ok`/`exitCode`/`durationMs`/`error`/`stdout`/`stderr`/`truncated`/`skipped`/`timedOut`，其中 `stdout`/`stderr` 是服务端按保留策略截断后的摘要（单流 ≤ 32 KiB，截断时 `truncated: true`），完整输出只在执行当次响应中返回。
 - 退出码遵循统一分类：参数错误 2、令牌权限不足或越权任务（403）3、任务不存在/已过期（404）等服务端错误 4。
+
+## 会话录制导出（record export）
+
+`edgessh record export <id> -o <file.cast>` 通过 `GET /api/recording/<id>/export` 下载服务端已脱敏录制的 asciicast v2 文件（需 CLI `read` 令牌，按令牌主机范围过滤；启用 MFA 时与导出私钥/下载备份一致需要 step-up，可用 `EDGESSH_STEP_UP_CODE` 自动完成并重试一次）：
+
+```sh
+edgessh record export RECORDING_ID -o session.cast
+edgessh record export RECORDING_ID --output - > session.cast
+```
+
+- `-o, --output <file>` 必填：写入本地文件（POSIX 上权限 0600）并在 stdout 输出 JSON 摘要 `{ ok, file, bytes, filename, contentType }`；`-o -` 将原始 `.cast` 写到 stdout，此时不允许 `--json`。
+- 录制 ID 仅允许 `[A-Za-z0-9_-]{1,64}`；非法 ID、缺少 `-o`、额外参数以及 `--force`/`--agent` 等组合在联网前以 `usage`（退出码 2）拒绝。
+- 权限与服务端一致：越权主机范围或令牌缺少 `read`（403）归 `auth`（退出码 3），录制不存在/已过期（404）等服务端错误归 `remote`（退出码 4）；`--json` 按统一 `{"error","kind"}` 写 stderr。
+- 导出文件符合 asciicast v2：header 行为 `{"version":2,"width":80,"height":24,"timestamp":...,"title":...}`，事件行为 `[time, "o", data]`（时间相对会话开始、单位秒；终端/stdout/stderr 均映射为 `o`，录制不含输入所以没有 `i`）。响应带 `Cache-Control: no-store` 与安全文件名 `edgessh-recording-<id>.cast`。
 
 ## 加密备份与恢复（export/import）
 
@@ -323,7 +338,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 
 ## Shell 补全（completions）
 
-`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward`/`scheduled`/`history` 子命令以及 `--on-conflict` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
+`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward`/`scheduled`/`history`/`record` 子命令以及 `--on-conflict` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
 
 ```sh
 # bash
@@ -355,6 +370,7 @@ edgessh completions fish > ~/.config/fish/completions/edgessh.fish
 - `get/put` 在连接中断后会自动重建 SSH/SFTP 会话并续传：上传从远端半文件已落盘大小继续，下载从本地已收字节偏移继续并校验远端文件大小与 mtime；默认重试 3 次，可用 `--retries 0..10` 调整（退避 0.5/1/2/4 秒，内部同样封顶 10 次），总时限由 `--timeout` 强制截止。认证失败或服务端明确拒绝（权限、目标已存在、大小/mtime 冲突、超限、下载超时）不会重试。`--retries` 仅适用于 `get/put`。
 - `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
 - `export/import` 使用本地 `scrypt` + `AES-256-GCM` 加密/解密备份，输出文件权限尽量设为 0600；口令只从 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file` 读取，不进入命令行参数、配置或网络请求；导入 dry-run 不发写入请求。备份包含所有主机与密钥链凭据，访问文件即等同访问这些秘密。
+- `record export` 只调用现有 `GET /api/recording/<id>/export`，不建立 SSH 会话或 Durable Object；服务端逐分片解密并流式输出，单录制大小受既有 `RECORDING_MAX_BYTES`（默认 1 MiB、硬上限 5 MiB）约束；导出会写 `recording.export` 审计（仅录制 ID 与来源，不含内容）。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar

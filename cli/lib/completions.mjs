@@ -4,7 +4,7 @@ export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 
 export const CLI_COMMANDS = [
   'login', 'status', 'logout', 'hosts', 'audit', 'export', 'import', 'exec', 'git-ssh',
-  'runbook', 'scheduled', 'history', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
+  'runbook', 'scheduled', 'history', 'record', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
   'completions', 'help',
 ];
 
@@ -14,12 +14,13 @@ export const CLI_OPTIONS = [
   '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
   '--local', '--socks', '--hosts', '--param', '--command', '--file', '--concurrency',
-  '--task-timeout', '--confirm-dangerous', '--limit', '--enable', '--disable', '--help',
+  '--task-timeout', '--confirm-dangerous', '--limit', '--enable', '--disable', '--output', '--help',
 ];
 
 const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove', 'export', 'import'];
 const SCHEDULED_SUBCOMMANDS = ['list', 'show', 'toggle', 'run'];
 const HISTORY_SUBCOMMANDS = ['list', 'show'];
+const RECORD_SUBCOMMANDS = ['export'];
 const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
 
 function bashScript() {
@@ -65,6 +66,12 @@ _edgessh_completions() {
     history)
       if [[ $COMP_CWORD -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "${HISTORY_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    record)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${RECORD_SUBCOMMANDS.join(' ')}" -- "$cur") )
         return 0
       fi
       ;;
@@ -127,6 +134,7 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--limit[history list: page size 1..50]:count:' \\
     '--enable[scheduled toggle: enable the job]' \\
     '--disable[scheduled toggle: disable the job]' \\
+    '(-o --output)'{-o,--output}'[record export: output .cast file]:file:_files' \\
     '--bind[forward: loopback listener address]:address:(127.0.0.1 ::1 localhost)' \\
     '*--local[forward: local TCP listener LOCAL_PORT:REMOTE_HOST:REMOTE_PORT]:mapping:' \\
     '*--socks[forward: loopback SOCKS5 listener]:port:' \\
@@ -164,6 +172,11 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
             _values 'history command' ${HISTORY_SUBCOMMANDS.join(' ')}
           fi
           ;;
+        record)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'record command' ${RECORD_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
         export|import)
           _files
           ;;
@@ -190,6 +203,7 @@ function fishScript() {
     runbook: 'Run a parameterized runbook across multiple hosts',
     scheduled: 'List, show, toggle or run scheduled batch jobs',
     history: 'List batch execution history or show one job',
+    record: 'Export a session recording as asciicast v2 (.cast)',
     forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
     connect: 'Interactive terminal',
     ls: 'List remote directory',
@@ -238,6 +252,7 @@ function fishScript() {
     '--limit': 'history list: page size 1..50',
     '--enable': 'scheduled toggle: enable the job',
     '--disable': 'scheduled toggle: disable the job',
+    '--output': 'record export: output .cast file',
     '--bind': 'forward: loopback bind address',
     '--local': 'forward: LOCAL_PORT:REMOTE_HOST:REMOTE_PORT',
     '--socks': 'forward: loopback SOCKS5 port',
@@ -248,7 +263,7 @@ function fishScript() {
     const flags = option === '--help' ? '-s h -l help' : `-l ${long}`;
     const needsArg = ['url', 'stdin-file', 'env', 'timeout', 'max-output', 'max-stdin', 'fingerprint', 'jump-fingerprint',
       'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks',
-      'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit']
+      'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit', 'output']
       .includes(long) ? ' -r' : '';
     const description = optionDescriptions[option] ?? 'Show help';
     const values = option === '--on-conflict' ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'` : '';
@@ -259,6 +274,7 @@ function fishScript() {
   lines.push("complete -c edgessh -n '__fish_seen_subcommand_from audit' -a 'verify'");
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from scheduled' -n 'not __fish_seen_subcommand_from ${SCHEDULED_SUBCOMMANDS.join(' ')}' -a '${SCHEDULED_SUBCOMMANDS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from history' -n 'not __fish_seen_subcommand_from ${HISTORY_SUBCOMMANDS.join(' ')}' -a '${HISTORY_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from record' -n 'not __fish_seen_subcommand_from ${RECORD_SUBCOMMANDS.join(' ')}' -a '${RECORD_SUBCOMMANDS.join(' ')}'`);
   return `${lines.join('\n')}\n`;
 }
 

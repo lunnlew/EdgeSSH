@@ -36,6 +36,7 @@ export const AUDIT_ACTIONS = [
   'scheduled_job.create',
   'scheduled_job.update',
   'scheduled_job.delete',
+  'recording.export',
 ] as const;
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -75,6 +76,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'scheduled_job.create': '创建定时任务',
   'scheduled_job.update': '修改定时任务',
   'scheduled_job.delete': '删除定时任务',
+  'recording.export': '导出会话录制',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -88,6 +90,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   mcp: 'MCP',
   backup: '云端备份',
   scheduled: '定时任务',
+  recording: '会话录制',
   push: 'Web Push',
 };
 
