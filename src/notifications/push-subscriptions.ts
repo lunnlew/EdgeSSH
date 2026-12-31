@@ -4,6 +4,7 @@ import { recordAudit } from '../accounts/audit.ts';
 import {
   WEBPUSH_MAX_SUBSCRIPTIONS_PER_ACCOUNT, base64UrlDecode, base64UrlEncode, utf8, webPushPublicConfig,
 } from './webpush.ts';
+import { validatePushEndpointValue } from './push-endpoint.ts';
 
 /**
  * Web Push 订阅存储与接口（Q6）：
@@ -16,7 +17,6 @@ import {
 export const PUSH_SUBSCRIPTIONS_PATH = '/api/security/push';
 export const PUSH_SUBSCRIPTIONS_BASE = '/api/security/push/subscriptions';
 
-const MAX_ENDPOINT_LENGTH = 4096;
 const MAX_SUBSCRIPTION_ID_LENGTH = 64;
 const SUBSCRIPTION_MESSAGE_LIMIT = 8 * 1024;
 
@@ -57,15 +57,9 @@ export async function endpointHash(endpoint: string): Promise<string> {
 }
 
 export function validatePushEndpoint(value: unknown): string {
-  if (typeof value !== 'string') throw new APIError('推送订阅地址无效。', 400, 'invalid_push_endpoint');
-  const endpoint = value.trim();
-  if (!endpoint || endpoint.length > MAX_ENDPOINT_LENGTH) throw new APIError('推送订阅地址无效。', 400, 'invalid_push_endpoint');
-  let url: URL;
-  try { url = new URL(endpoint); } catch { throw new APIError('推送订阅地址无效。', 400, 'invalid_push_endpoint'); }
-  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) {
-    throw new APIError('推送订阅地址必须为 HTTPS 地址。', 400, 'invalid_push_endpoint');
-  }
-  return endpoint;
+  const result = validatePushEndpointValue(value);
+  if (!result.ok) throw new APIError(result.message, 400, 'invalid_push_endpoint');
+  return result.endpoint;
 }
 
 export function validateSubscriptionInput(body: Record<string, unknown>): ValidatedSubscriptionInput {

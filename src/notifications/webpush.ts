@@ -1,5 +1,6 @@
 import type { Env } from '../types.ts';
 import { logObservabilityEvent } from '../observability/log.ts';
+import { validatePushEndpointValue } from './push-endpoint.ts';
 
 /**
  * Web Push 告警通道（Q6）：VAPID JWT（RFC 8292，ES256）+ RFC 8291 aes128gcm 载荷加密。
@@ -321,17 +322,14 @@ async function deliverPush(
   tokenCache: Map<string, string>,
   options: WebPushSendOptions,
 ): Promise<WebPushSendResult> {
-  let url: URL;
-  try {
-    url = new URL(subscription.endpoint);
-  } catch {
-    return { sent: false, gone: false, skipped: 'invalid_endpoint' };
-  }
-  if (url.protocol !== 'https:') return { sent: false, gone: false, skipped: 'invalid_endpoint' };
+  // 发送前再次校验：防止历史订阅行或绕过创建接口写入的地址让 Worker 访问任意目标。
+  const validated = validatePushEndpointValue(subscription.endpoint);
+  if (!validated.ok) return { sent: false, gone: false, skipped: 'invalid_endpoint' };
+  const url = validated.url;
   const fetchImpl = options.fetchImpl ?? fetch;
   let token = tokenCache.get(url.origin);
   if (!token) {
-    token = await buildVapidJwt(config, subscription.endpoint, options.now);
+    token = await buildVapidJwt(config, validated.endpoint, options.now);
     tokenCache.set(url.origin, token);
   }
   let body: Uint8Array;
@@ -341,8 +339,9 @@ async function deliverPush(
     return { sent: false, gone: false, skipped: 'invalid_subscription' };
   }
   try {
-    const response = await fetchImpl(subscription.endpoint, {
+    const response = await fetchImpl(validated.endpoint, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         Authorization: `vapid t=${token}, k=${config.publicKey}`,
         'Content-Encoding': 'aes128gcm',
@@ -354,6 +353,13 @@ async function deliverPush(
       body: body as unknown as BodyInit,
       signal: AbortSignal.timeout(5000),
     });
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      logObservabilityEvent({
+        event: 'cron.webpush_failed', level: 'warn', stage: 'cron',
+        errorKind: 'webpush', errorCode: 'redirect_blocked', retryable: false, operation: 'webpush',
+      });
+      return { sent: false, status: response.status, gone: false, skipped: 'redirect_blocked' };
+    }
     if (response.ok) return { sent: true, status: response.status, gone: false };
     const gone = response.status === 404 || response.status === 410;
     if (!gone) {

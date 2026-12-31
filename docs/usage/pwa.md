@@ -32,7 +32,7 @@ Service Worker 只预缓存同源静态外壳：应用 HTML、构建后的 JS/CS
 
 - **前提条件**：部署 Worker 必须配置 VAPID 密钥（Worker Secrets `VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`，可选 `VAPID_SUBJECT`；见 `DEPLOYMENT.md`），并通过 HTTPS 域名访问；未配置或密钥格式无效时服务端静默关闭，不发送任何推送请求，面板显示「未启用」。
 - **浏览器与安装态**：桌面 Chrome / Firefox、Android 安装态可直接订阅；iOS / iPadOS 需 16.4+ 且必须先「添加到主屏幕」再从安装的应用打开；浏览器不支持、页面不在安全上下文或未授予通知权限时，面板会显示原因与失败提示。订阅必须在用户点击「订阅推送通知」的手势中完成，并通过浏览器通知权限请求。
-- **订阅管理**：订阅成功后会登记到服务端 D1 `push_subscriptions`，每账号最多保留 5 个设备订阅；面板展示每个订阅的端点主机与登记/最近上报时间（仅摘要，不回传端点完整地址或密钥），可「取消本机订阅」或逐条「移除」。端点必须为 `https://`，浏览器推送服务返回 404/410 的失效订阅会在后续发送时自动清理（单次发送最多清理 5 条，单轮最多处理 20 条订阅）。订阅与退订写入安全审计（`push.subscribe` / `push.unsubscribe`）。
+- **订阅管理**：订阅成功后会登记到服务端 D1 `push_subscriptions`，每账号最多保留 5 个设备订阅；面板展示每个订阅的端点主机与登记/最近上报时间（仅摘要，不回传端点完整地址或密钥），可「取消本机订阅」或逐条「移除」。服务端仅接受已知浏览器推送服务的 `https://` 订阅 endpoint（默认 443 端口、不含用户信息与片段、长度 ≤4096）：FCM `fcm.googleapis.com`（兼容旧版 `android.googleapis.com`）、Apple `web.push.apple.com`（`*.push.apple.com`）、Mozilla `updates.push.services.mozilla.com`（`*.push.services.mozilla.com`）与 Windows WNS `*.notify.windows.com`；任意其它域名、内网/环回/保留 IP 地址、非默认端口或非 HTTPS 地址会返回 400 与中文错误。推送出站请求不跟随重定向（`redirect: 'manual'`，3xx 直接拒绝），发送前还会再次校验 endpoint，历史非法订阅行按 `invalid_endpoint` 跳过而不发起请求。浏览器推送服务返回 404/410 的失效订阅会在后续发送时自动清理（单次发送最多清理 5 条，单轮最多处理 20 条订阅）。订阅与退订写入安全审计（`push.subscribe` / `push.unsubscribe`）。
 - **通知与隐私**：推送载荷与 Webhook 使用同一隐私口径，只包含告警标题、计数、截断主机哈希与时间，不含主机名、IP、端口、凭据、Cookie 或令牌；单条载荷上限 3000 字节，并沿用现有告警的去重/节流与触发条件。点击系统通知会聚焦已打开的 EdgeSSH 窗口，否则打开应用首页。
 - **Service Worker 边界不变**：`push` / `notificationclick` 处理器只负责展示通知与聚焦/打开窗口；`/api/*`、`/auth/*` 等敏感请求仍不进入离线缓存。
 
