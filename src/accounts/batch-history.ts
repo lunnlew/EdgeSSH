@@ -13,6 +13,7 @@ import type { Env } from '../types.ts';
 import type { BatchExecResponse, BatchHostResult, BatchSkippedStep, BatchStepResult } from '../shared/batch-contracts.ts';
 import { logObservabilityEvent } from '../observability/log.ts';
 import { APIError } from './http.ts';
+import { csvCell } from './audit-csv.ts';
 import { cliTokenAllowsHost, type CliTokenContext } from './cli-tokens.ts';
 
 export const BATCH_HISTORY_DEFAULT_RETENTION_DAYS = 30;
@@ -27,6 +28,11 @@ export const BATCH_HISTORY_MAX_OFFSET = 10_000;
 export const BATCH_HISTORY_PURGE_LIMIT = 50;
 /** 单次 D1 batch 写入的语句数上限：1 条任务行 + ≤20 条主机行远低于该值。 */
 export const BATCH_HISTORY_WRITE_CHUNK = 40;
+/** 批量历史 CSV 导出单次最多导出的任务行数（按创建时间倒序，与列表同口径）。 */
+export const BATCH_HISTORY_EXPORT_LIMIT = 1000;
+/** 定时任务详情展示的最近运行条数与 7 天成功率统计窗口。 */
+export const SCHEDULED_RUN_RECENT_LIMIT = 10;
+export const SCHEDULED_RUN_STATS_WINDOW_MS = 7 * 86_400_000;
 const COMMAND_NAME_MAX_CHARS = 200;
 export const BATCH_HISTORY_TRUNCATION_MARKER = '…[输出已截断]';
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -100,6 +106,8 @@ export interface BatchJobHistoryEntry {
   jobId: string;
   source: string;
   commandName: string;
+  /** 定时任务来源 ID：定时任务运行（含手动立即执行）非空；手动批量执行与旧行均为 null。 */
+  scheduledJobId: string | null;
   hostCount: number;
   okCount: number;
   failedCount: number;
@@ -133,6 +141,7 @@ interface BatchJobRow {
   id: string;
   source: string;
   command_name: string;
+  scheduled_job_id: string | null;
   host_count: number;
   ok_count: number;
   failed_count: number;
@@ -162,6 +171,8 @@ export interface BatchJobPersistInput {
   accountId: string;
   source: string;
   commandName: string;
+  /** 定时任务运行传入任务 ID；手动批量执行不传（落库为 NULL）。 */
+  scheduledJobId?: string | null;
   response: BatchExecResponse;
   retentionDays: number;
   now?: number;
@@ -172,6 +183,7 @@ function jobRowToEntry(row: BatchJobRow): BatchJobHistoryEntry {
     jobId: row.id,
     source: row.source,
     commandName: row.command_name,
+    scheduledJobId: row.scheduled_job_id ?? null,
     hostCount: Number(row.host_count),
     okCount: Number(row.ok_count),
     failedCount: Number(row.failed_count),
@@ -217,14 +229,15 @@ export async function persistBatchJobHistory(env: BatchHistoryEnv, input: BatchJ
   try {
     const statements = [
       env.DB.prepare(
-        `INSERT INTO batch_jobs(id, account_id, source, command_name, host_count, ok_count, failed_count,
-           skipped_count, timed_out, duration_ms, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO batch_jobs(id, account_id, source, command_name, scheduled_job_id, host_count, ok_count,
+           failed_count, skipped_count, timed_out, duration_ms, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         input.jobId,
         input.accountId,
         input.source,
         sanitizeCommandName(input.commandName),
+        input.scheduledJobId ?? null,
         input.response.results.length,
         okCount,
         input.response.results.length - okCount,
@@ -357,7 +370,7 @@ export async function queryBatchJobHistory(
   const where = `WHERE j.account_id = ? AND j.expires_at > ?${scope.clause}`;
   const listBinds: Array<string | number> = [accountId, now, ...scope.binds];
   const rows = (await env.DB.prepare(
-    `SELECT j.id, j.source, j.command_name, j.host_count, j.ok_count, j.failed_count,
+    `SELECT j.id, j.source, j.command_name, j.scheduled_job_id, j.host_count, j.ok_count, j.failed_count,
             j.skipped_count, j.timed_out, j.duration_ms, j.created_at, j.expires_at
      FROM batch_jobs j ${where}
      ORDER BY j.created_at DESC, j.rowid DESC LIMIT ? OFFSET ?`,
@@ -382,7 +395,7 @@ export async function getBatchJobDetail(
   if (!JOB_ID_PATTERN.test(jobId)) throw new APIError('批量任务不存在。', 404);
   const now = Date.now();
   const row = await env.DB.prepare(
-    `SELECT id, source, command_name, host_count, ok_count, failed_count,
+    `SELECT id, source, command_name, scheduled_job_id, host_count, ok_count, failed_count,
             skipped_count, timed_out, duration_ms, created_at, expires_at
      FROM batch_jobs WHERE id = ? AND account_id = ?`,
   ).bind(jobId, accountId).first<BatchJobRow>();
@@ -401,6 +414,162 @@ export async function getBatchJobDetail(
     throw new APIError('CLI 令牌无权访问此批量任务。', 403);
   }
   return { job: jobRowToEntry(row), hosts };
+}
+
+/** 批量历史 CSV 表头（B6，与 audit-csv 相同的 CRLF 行尾与单元格转义/公式注入防护）。 */
+export const BATCH_HISTORY_CSV_HEADER = [
+  'jobId', 'createdAt', 'source', 'commandName', 'scheduledJobId', 'hostCount', 'okCount',
+  'failedCount', 'skippedCount', 'timedOut', 'durationMs', 'expiresAt',
+] as const;
+
+/** 序列化批量历史为 CSV：复用 csvCell 的 RFC 4180 转义与公式注入前置单引号防护。 */
+export function batchHistoryCsv(entries: readonly BatchJobHistoryEntry[]): string {
+  const lines = [BATCH_HISTORY_CSV_HEADER.join(',')];
+  for (const entry of entries) {
+    lines.push([
+      csvCell(entry.jobId),
+      csvCell(entry.createdAt),
+      csvCell(entry.source),
+      csvCell(entry.commandName),
+      csvCell(entry.scheduledJobId),
+      csvCell(entry.hostCount),
+      csvCell(entry.okCount),
+      csvCell(entry.failedCount),
+      csvCell(entry.skippedCount),
+      csvCell(entry.timedOut ? 'true' : 'false'),
+      csvCell(entry.durationMs),
+      csvCell(entry.expiresAt),
+    ].join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+/**
+ * 导出保留窗口内的批量历史（B6）：按账号过滤，CLI 令牌按主机范围过滤，
+ * 最多导出 BATCH_HISTORY_EXPORT_LIMIT 条（创建时间倒序）。
+ */
+export async function queryBatchJobHistoryForExport(
+  env: BatchHistoryEnv, accountId: string, cliToken?: CliTokenContext,
+  options: BatchHistoryReadOptions = {},
+): Promise<BatchJobHistoryEntry[]> {
+  const now = Date.now();
+  if (options.purgeExpired !== false) await purgeExpiredBatchJobs(env, now, accountId);
+  const scope = scopeFilter(cliToken);
+  const where = `WHERE j.account_id = ? AND j.expires_at > ?${scope.clause}`;
+  const rows = (await env.DB.prepare(
+    `SELECT j.id, j.source, j.command_name, j.scheduled_job_id, j.host_count, j.ok_count, j.failed_count,
+            j.skipped_count, j.timed_out, j.duration_ms, j.created_at, j.expires_at
+     FROM batch_jobs j ${where}
+     ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?`,
+  ).bind(accountId, now, ...scope.binds, BATCH_HISTORY_EXPORT_LIMIT).all<BatchJobRow>()).results ?? [];
+  return rows.map(jobRowToEntry);
+}
+
+export type ScheduledRunStatus = 'ok' | 'failed' | 'refused';
+
+/** 定时任务单次运行摘要（来自 batch_jobs；refused 来自 scheduled_jobs 最近状态）。 */
+export interface ScheduledRunRecord {
+  jobId: string | null;
+  at: number;
+  status: ScheduledRunStatus;
+  total: number;
+  ok: number;
+  failed: number;
+  skipped: number;
+  durationMs: number;
+  error?: string;
+}
+
+export interface ScheduledJobStats7d {
+  ok: number;
+  failed: number;
+  refused: number;
+  total: number;
+  /** 0–100；仅按 ok/(ok+failed) 计算，refused 不入分母；没有 ok/failed 时为 null。 */
+  successRate: number | null;
+}
+
+export interface ScheduledJobRunStats {
+  recentRuns: ScheduledRunRecord[];
+  stats7d: ScheduledJobStats7d;
+}
+
+export interface ScheduledJobRunStatsOptions {
+  now?: number;
+  /**
+   * 最近一次 refused 运行（scheduled_jobs.last_status='refused' 时由调用方传入）：
+   * refused 不产生 batch_jobs 行，仅将最近一次 refused 并入近 10 次与 7 天计数。
+   */
+  latestRefused?: { at: number; error?: string | null } | null;
+}
+
+/**
+ * 定时任务运行历史聚合（Q4）：近 10 次运行 + 7 天成功率/计数，
+ * 仅统计当前账号、未过期的 batch_jobs 行（scheduled_job_id = 任务 ID）。
+ */
+export async function queryScheduledJobRunStats(
+  env: BatchHistoryEnv, accountId: string, scheduledJobId: string,
+  options: ScheduledJobRunStatsOptions = {},
+): Promise<ScheduledJobRunStats> {
+  const now = options.now ?? Date.now();
+  const since = now - SCHEDULED_RUN_STATS_WINDOW_MS;
+  const rows = (await env.DB.prepare(
+    `SELECT id, source, command_name, scheduled_job_id, host_count, ok_count, failed_count,
+            skipped_count, timed_out, duration_ms, created_at, expires_at
+     FROM batch_jobs
+     WHERE account_id = ? AND scheduled_job_id = ? AND expires_at > ?
+     ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+  ).bind(accountId, scheduledJobId, now, SCHEDULED_RUN_RECENT_LIMIT).all<BatchJobRow>()).results ?? [];
+  const windowRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN failed_count = 0 AND timed_out = 0 THEN 1 ELSE 0 END), 0) AS ok_count,
+            COALESCE(SUM(CASE WHEN failed_count = 0 AND timed_out = 0 THEN 0 ELSE 1 END), 0) AS failed_count
+     FROM batch_jobs
+     WHERE account_id = ? AND scheduled_job_id = ? AND created_at >= ? AND expires_at > ?`,
+  ).bind(accountId, scheduledJobId, since, now).first<{ total: number; ok_count: number; failed_count: number }>();
+
+  const recentRuns: ScheduledRunRecord[] = rows.map((row) => {
+    const failed = Number(row.failed_count) > 0 || Number(row.timed_out) === 1;
+    return {
+      jobId: row.id,
+      at: Number(row.created_at),
+      status: failed ? 'failed' : 'ok',
+      total: Number(row.host_count),
+      ok: Number(row.ok_count),
+      failed: Number(row.failed_count),
+      skipped: Number(row.skipped_count),
+      durationMs: Number(row.duration_ms),
+    };
+  });
+  const refused = options.latestRefused;
+  if (refused && Number.isFinite(refused.at)) {
+    recentRuns.unshift({
+      jobId: null,
+      at: refused.at,
+      status: 'refused',
+      total: 0,
+      ok: 0,
+      failed: 0,
+      skipped: 0,
+      durationMs: 0,
+      ...(refused.error ? { error: refused.error } : {}),
+    });
+    recentRuns.length = Math.min(recentRuns.length, SCHEDULED_RUN_RECENT_LIMIT);
+  }
+  const ok = Number(windowRow?.ok_count ?? 0);
+  const failed = Number(windowRow?.failed_count ?? 0);
+  const refused7d = refused && Number.isFinite(refused.at) && refused.at >= since ? 1 : 0;
+  const decided = ok + failed;
+  return {
+    recentRuns,
+    stats7d: {
+      ok,
+      failed,
+      refused: refused7d,
+      total: decided + refused7d,
+      successRate: decided > 0 ? Math.round((ok / decided) * 100) : null,
+    },
+  };
 }
 
 /** 解析 /api/batch/history 分页参数：limit 1..50（默认 20），offset 0..10000。 */

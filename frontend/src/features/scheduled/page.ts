@@ -11,7 +11,7 @@ import {
   type ScheduledJobDetail, type ScheduledJobsResponse, type ScheduledJobView,
   type ScheduleFormOptions, type ScheduleMode, type ScheduledRunSummary,
 } from './model';
-import { renderScheduledJob, scheduledPageTemplate } from './view';
+import { renderScheduledJob, renderScheduledRuns, scheduledPageTemplate } from './view';
 
 type StatusKind = 'info' | 'ok' | 'error';
 
@@ -35,6 +35,7 @@ export class ScheduledJobsPage {
   private nextOffset: number | null = null;
   private loading = false;
   private readonly loadToken = { value: 0 };
+  private readonly expandedRuns = new Set<string>();
   private submitting = false;
 
   constructor(options: ScheduledPageOptions = {}) {
@@ -106,6 +107,7 @@ export class ScheduledJobsPage {
     this.jobs = [];
     this.total = 0;
     this.nextOffset = null;
+    this.expandedRuns.clear();
     this.loadToken.value++;
     this.resetForm();
     this.get('#sched-job-list').replaceChildren();
@@ -274,6 +276,7 @@ export class ScheduledJobsPage {
     show('#sched-field-weekly', mode === 'weekly');
     show('#sched-field-weekly-time', mode === 'weekly');
     show('#sched-field-custom', mode === 'custom');
+    show('#sched-field-once', mode === 'once');
   }
 
   private numberField(selector: string): number {
@@ -289,6 +292,7 @@ export class ScheduledJobsPage {
       weeklyDay: Number(this.get<HTMLSelectElement>('#sched-weekly-day').value),
       weeklyTime: this.get<HTMLInputElement>('#sched-weekly-time').value || '09:00',
       customCron: this.get<HTMLInputElement>('#sched-custom-cron').value,
+      runAt: this.get<HTMLInputElement>('#sched-run-at').value,
     };
   }
 
@@ -381,6 +385,7 @@ export class ScheduledJobsPage {
       if (reset) {
         list.replaceChildren();
         this.jobs = [];
+        this.expandedRuns.clear();
       }
       this.jobs = [...this.jobs, ...page.jobs];
       for (const job of page.jobs) list.append(renderScheduledJob(job));
@@ -404,6 +409,29 @@ export class ScheduledJobsPage {
     }
   }
 
+  private async toggleJobRuns(id: string): Promise<void> {
+    const item = this.get('#sched-job-list').querySelector<HTMLElement>(`.sched-job-item[data-job-id="${CSS.escape(id)}"]`);
+    const container = item?.querySelector<HTMLElement>('.sched-job-runs');
+    if (!item || !container) return;
+    if (this.expandedRuns.has(id)) {
+      this.expandedRuns.delete(id);
+      container.hidden = true;
+      container.replaceChildren();
+      return;
+    }
+    this.expandedRuns.add(id);
+    container.hidden = false;
+    container.replaceChildren(document.createTextNode('运行记录加载中…'));
+    try {
+      const detail = await api<ScheduledJobDetail>(`/api/scheduled/jobs/${encodeURIComponent(id)}`);
+      if (!this.expandedRuns.has(id)) return;
+      container.replaceChildren(renderScheduledRuns(detail.recentRuns, detail.stats7d));
+    } catch (error) {
+      if (!this.expandedRuns.has(id)) return;
+      container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : '运行记录加载失败，请重试。'));
+    }
+  }
+
   private jobById(id: string): ScheduledJobView | undefined {
     return this.jobs.find((job) => job.id === id);
   }
@@ -414,6 +442,10 @@ export class ScheduledJobsPage {
     if (action === 'result') {
       void this.navigate?.('batch');
       this.setStatus('已跳转到批量执行页，可在「历史」标签回溯最近结果。', 'info');
+      return;
+    }
+    if (action === 'history') {
+      void this.toggleJobRuns(id);
       return;
     }
     if (action === 'toggle') {
@@ -490,6 +522,7 @@ export class ScheduledJobsPage {
       this.get<HTMLSelectElement>('#sched-weekly-day').value = String(schedule.weeklyDay);
       this.get<HTMLInputElement>('#sched-weekly-time').value = schedule.weeklyTime;
       this.get<HTMLInputElement>('#sched-custom-cron').value = schedule.customCron;
+      this.get<HTMLInputElement>('#sched-run-at').value = schedule.runAt;
       this.renderScheduleFields();
       this.get<HTMLInputElement>('#sched-concurrency').value = String(detail.concurrency);
       this.get<HTMLInputElement>('#sched-timeout').value = String(Math.round(detail.timeoutMs / 1000));

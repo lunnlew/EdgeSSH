@@ -318,7 +318,8 @@ export async function restoreBrowserBackup(text: string, passphrase: string, opt
         ...(job.command !== undefined ? { command: job.command } : { runbookId: resolveRestoredRunbookId(job, restoredSnippets) }),
         ...(job.params !== undefined ? { params: job.params } : {}),
         scheduleType: job.scheduleType,
-        ...(job.scheduleType === 'interval' ? { intervalMinutes: job.intervalMinutes } : { cron: job.cronExpr }),
+        ...(job.scheduleType === 'interval' ? { intervalMinutes: job.intervalMinutes }
+          : job.scheduleType === 'once' ? { runAt: job.runAt } : { cron: job.cronExpr }),
         enabled: job.enabled,
         concurrency: job.concurrency,
         timeoutMs: job.timeoutMs,

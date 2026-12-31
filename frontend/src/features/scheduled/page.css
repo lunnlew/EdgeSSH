@@ -109,3 +109,52 @@
 .sched-danger-button {
   border: 1px solid color-mix(in srgb, #f87171 40%, transparent);
 }
+
+.sched-field-hint {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  opacity: 0.72;
+}
+
+.sched-job-runs {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.sched-runs-summary {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sched-run-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.sched-run-item {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12px;
+}
+
+.sched-run-detail {
+  color: color-mix(in srgb, currentColor 76%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.sched-run-empty {
+  font-size: 12px;
+  opacity: 0.72;
+}
+
+.sched-badge[data-kind='skipped'],
+.sched-badge[data-kind='missing'] {
+  color: color-mix(in srgb, currentColor 70%, transparent);
+}

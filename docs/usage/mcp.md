@@ -90,10 +90,10 @@ CLI 令牌操作与 MCP 工具的对应关系：
 | `health` | `hostId`，可选 `range`（`24h`/`7d`/`30d`/`90d`，默认 `7d`） | 文本 JSON：可用性比例、延迟分位、离线事件的历史聚合（与 `GET /api/host-health/<hostId>` 相同数据）；只读，不写 D1、不调用 DO |
 | `recordings` | 可选 `hostId` | 文本 JSON：未过期录制的元数据列表（id、主机、模式、状态、大小、起止时间）与 `total`；只读，不含回放事件或正文 |
 | `audit` | 可选 `actions`（1–20 个动作名）、`from`/`to`（ISO 8601 或 Unix 秒，闭区间）、`limit`（1–200，默认 20）、`offset` | 文本 JSON：`entries`、`total`、`hasMore`、`nextOffset`；与 `GET /api/audit` 相同的过滤与分页语义 |
-| `history` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回任务摘要页；提供 `jobId` 返回任务与每主机结果。详情沿用 C2 的 `truncated` 存储截断标记，并在 MCP 侧把每流先限制为 8 KiB、完整序列化响应限制为 256 KiB；`mcpTruncated` 与 `mcpResponse.truncated` 显式声明 MCP 额外限幅。读取不清理过期任务 |
-| `scheduled` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回定时任务摘要；提供 `jobId` 返回调度、主机集与解密后的命令/Runbook 引用和参数。只读，不会创建、编辑、启停或执行任务 |
+| `history` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回任务摘要页；提供 `jobId` 返回任务与每主机结果。每个任务带 `scheduledJobId`（定时任务 id，手动批量执行为 `null`）；详情沿用 C2 的 `truncated` 存储截断标记，并在 MCP 侧把每流先限制为 8 KiB、完整序列化响应限制为 256 KiB；`mcpTruncated` 与 `mcpResponse.truncated` 显式声明 MCP 额外限幅。读取不清理过期任务 |
+| `scheduled` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回定时任务摘要；提供 `jobId` 返回调度（`interval` / `cron` / 一次性 `once`，`once` 带 `runAt`）、主机集与解密后的命令/Runbook 引用和参数，以及 `recentRuns`（近 10 次运行）与 `stats7d`（7 天成功率/计数）。只读，不会创建、编辑、启停或执行任务 |
 | `scheduled_run` | `jobId` | 文本 JSON：执行状态、汇总计数与 `runJobId`（可继续交给 `history` 查询）；仅 `manage`（全部主机）令牌可用，未知或跨账号任务返回 404 |
-| `ops` | 无参数 | 文本 JSON：令牌范围内的主机健康、离线事件、证书临期汇总与巡检任务状态；与 `GET /api/ops/status` 相同数据，不触发探测或 Durable Object |
+| `ops` | 无参数 | 文本 JSON：令牌范围内的主机健康、离线事件、证书临期汇总、巡检任务状态与定时任务状态（`scheduledTasks`，按账号与令牌主机范围过滤）；与 `GET /api/ops/status` 相同数据，不触发探测或 Durable Object |
 | `backups` | 无参数 | 文本 JSON：备份 `enabled`/`configured`、间隔、保留份数与最近 20 条备份元数据（含失败记录）。不提供触发或下载；大响应与 step-up/manage 边界保留在 REST 和网页 |
 | `session` | 可选 `limit`（1–50，默认 20） | 文本 JSON：当前令牌元数据、最近审计与 `session.create` 记录；仅 `manage` 令牌可用 |
 
@@ -114,7 +114,7 @@ runbook 结果中的 `skipped` 表示因条件（`when.tags`/`hostType` 等）�
 `hosts`、`health`、`recordings`、`audit`、`history`、`scheduled`、`ops`、`backups` 仅做只读查询，都需要 `read` 令牌操作（`session` 仍需 `manage`）：
 
 - `health` 复用主机健康历史查询，`recordings` 只返回录制元数据（不返回回放事件与正文），`audit` 复用 `/api/audit` 的动作白名单、时间窗与分页语义；
-- `history` 复用批量历史列表/详情并按令牌主机范围过滤，`scheduled` 复用定时任务列表/详情并采用同样的全主机范围语义，`ops` 复用运维状态汇总；
+- `history` 复用批量历史列表/详情并按令牌主机范围过滤（任务带 `scheduledJobId`，定时任务运行非空、手动批量为 `null`），`scheduled` 复用定时任务列表/详情（含 `recentRuns` 与 `stats7d`，支持一次性 `once` 调度）并采用同样的全主机范围语义，`ops` 复用运维状态汇总（含 `scheduledTasks`）；
 - `backups` 只调用备份列表入口，返回配置摘要与最近 20 条元数据，不触发快照、不读取或下载 R2 对象。
 
 MCP 的只读入口显式关闭 REST 读取路径中的维护写入：不清理过期历史/录制，不同步审计保留窗口，也不回填主机元数据索引。因此除每次调用必需的 `mcp.tool.call` 审计与 CLI 令牌最后使用时间的既有节流更新外，只读工具不写 D1、不调用 Durable Object；`scheduled_run` 是唯一新增的写/执行工具。跨账号数据不会出现在列表结果中，范围外详情返回 403，未知或跨账号详情返回 404。

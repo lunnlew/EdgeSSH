@@ -164,6 +164,13 @@ export interface OpsCronTaskState {
   lastStatus: 'ok' | 'failed' | null;
   counts?: OpsCronTaskCounts;
 }
+export interface OpsScheduledTaskState {
+  task: string;
+  jobId: string | null;
+  name: string;
+  lastRunAt: number | null;
+  lastStatus: 'ok' | 'failed' | 'refused' | 'skipped' | 'missing' | null;
+}
 export interface OpsStatusResponse {
   hostHealthEnabled: boolean;
   cronEnabled: boolean;
@@ -171,6 +178,7 @@ export interface OpsStatusResponse {
   offlineEvents: OpsOfflineEvent[];
   certificates: OpsCertificateSummary;
   cronTasks: OpsCronTaskState[];
+  scheduledTasks: OpsScheduledTaskState[];
   generatedAt: number;
 }
 export const getOpsStatus = (): Promise<OpsStatusResponse> => api('/api/ops/status');

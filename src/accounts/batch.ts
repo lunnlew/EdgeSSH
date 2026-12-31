@@ -15,6 +15,7 @@ import type { Env, SSHConnectionConfig, JumpConnectionConfig } from '../types.ts
 import type { HostPayload, JumpPayload } from './host-payload.ts';
 import type { BatchHostPlan, BatchExecRequest, BatchExecResponse, BatchExecApiResponse, BatchStepResult, BatchHostResult } from '../shared/batch-contracts.ts';
 import { APIError, json, readJSON } from './http.ts';
+import { secureResponse } from '../http-security.ts';
 import { decryptHost } from './crypto.ts';
 import { ensureMetadataIndex } from './metadata-index.ts';
 import { listSnippets } from './snippets.ts';
@@ -24,6 +25,7 @@ import { assertCliTokenAction, cliTokenAllowsHost, type CliTokenContext } from '
 import {
   getBatchJobDetail, parseBatchHistoryPagination, persistBatchJobHistory,
   queryBatchJobHistory, batchHistoryRetentionDays,
+  batchHistoryCsv, queryBatchJobHistoryForExport,
 } from './batch-history.ts';
 import {
   BATCH_DEFAULT_CONCURRENCY, BATCH_DEFAULT_MAX_OUTPUT_BYTES, BATCH_DEFAULT_TASK_TIMEOUT_MS,
@@ -301,6 +303,21 @@ export async function batchRoute(
         nextOffset: page.nextOffset,
         retentionDays: batchHistoryRetentionDays(env),
       });
+    }
+    if (pathname === '/api/batch/history/export') {
+      const params = new URL(request.url).searchParams;
+      const format = params.get('format') ?? 'csv';
+      if (format !== 'csv') throw new APIError('导出格式仅支持 csv。', 400);
+      const entries = await queryBatchJobHistoryForExport(env, accountId, cliToken, {
+        purgeExpired: options.purgeExpiredHistory,
+      });
+      return secureResponse(new Response(batchHistoryCsv(entries), {
+        headers: {
+          'Cache-Control': 'no-store',
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="edgessh-batch-history.csv"',
+        },
+      }));
     }
     const jobId = pathname.slice('/api/batch/history/'.length);
     const detail = await getBatchJobDetail(env, accountId, jobId, cliToken, {

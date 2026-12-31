@@ -130,9 +130,11 @@ export interface BackupSnapshotForwardRule {
 /** 定时任务（Q1）：调度、主机集与加密载荷（命令 / Runbook 引用 + 参数）的白名单字段。 */
 export interface BackupSnapshotScheduledJob {
   name: string;
-  scheduleType: 'interval' | 'cron';
+  scheduleType: 'interval' | 'cron' | 'once';
   intervalMinutes?: number;
   cronExpr?: string;
+  /** once 调度：UTC 毫秒时间戳（恢复时需仍为未来时间，否则创建接口拒绝）。 */
+  runAt?: number;
   enabled: boolean;
   hostIds: string[];
   command?: string;
@@ -309,6 +311,7 @@ interface ScheduledJobRow {
   schedule_type: string;
   interval_minutes: number | null;
   cron_expr: string | null;
+  run_at: number | null;
   enabled: number;
   host_ids: string;
   encrypted_payload: string;
@@ -406,6 +409,7 @@ async function toSnapshotScheduledJob(
   if (typeof row.name !== 'string' || !row.name) throw invalid();
   let intervalMinutes: number | undefined;
   let cronExpr: string | undefined;
+  let runAt: number | undefined;
   if (row.schedule_type === 'interval') {
     const minutes = Number(row.interval_minutes);
     if (!Number.isInteger(minutes) || minutes < 1) throw invalid();
@@ -413,6 +417,10 @@ async function toSnapshotScheduledJob(
   } else if (row.schedule_type === 'cron') {
     if (typeof row.cron_expr !== 'string' || !row.cron_expr) throw invalid();
     cronExpr = row.cron_expr;
+  } else if (row.schedule_type === 'once') {
+    const value = Number(row.run_at);
+    if (row.run_at === null || !Number.isSafeInteger(value) || value <= 0) throw invalid();
+    runAt = value;
   } else {
     throw invalid();
   }
@@ -428,6 +436,7 @@ async function toSnapshotScheduledJob(
     scheduleType: row.schedule_type,
     ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
     ...(cronExpr !== undefined ? { cronExpr } : {}),
+    ...(runAt !== undefined ? { runAt } : {}),
     enabled: row.enabled === 1,
     hostIds: hostIds as string[],
     ...(hasCommand ? { command: payload.command as string } : { runbookId, ...(runbookName ? { runbookName } : {}) }),
@@ -459,7 +468,7 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
     'SELECT id, encrypted_payload FROM forward_rules WHERE account_id = ? ORDER BY id LIMIT ?',
   ).bind(accountId, MAX_BACKUP_SNAPSHOT_FORWARD_RULES + 1).all<EncryptedRow>()).results, MAX_BACKUP_SNAPSHOT_FORWARD_RULES, '转发规则');
   const scheduledRows = assertWithinLimit((await env.DB.prepare(
-    `SELECT id, name, schedule_type, interval_minutes, cron_expr, enabled, host_ids, encrypted_payload,
+    `SELECT id, name, schedule_type, interval_minutes, cron_expr, run_at, enabled, host_ids, encrypted_payload,
        concurrency, timeout_ms, task_timeout_ms, max_output_bytes, dangerous_confirmed
      FROM scheduled_jobs WHERE account_id = ? ORDER BY id LIMIT ?`,
   ).bind(accountId, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS + 1).all<ScheduledJobRow>()).results, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS, '定时任务');

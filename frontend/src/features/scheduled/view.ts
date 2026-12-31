@@ -1,11 +1,14 @@
-import { type ScheduledJobView } from './model';
+import {
+  formatRunDuration, formatSuccessRate, formatTime, scheduledRunStatusLabel,
+  type ScheduledJobStats7d, type ScheduledJobView, type ScheduledRunRecord,
+} from './model';
 
 export function scheduledPageTemplate(): string {
   return `
     <header class="batch-heading">
       <div><p class="home-eyebrow">SCHEDULED RUNBOOK · C3</p>
         <h1 id="scheduled-heading" tabindex="-1">定时任务</h1>
-        <p>把命令或已保存的 Runbook 与主机组绑定，按「每 N 分钟 / 每天 / 每周」自动批量执行；结果写入批量执行历史，危险命令需在创建时显式确认。</p></div>
+        <p>把命令或已保存的 Runbook 与主机组绑定，按「每 N 分钟 / 每天 / 每周 / 指定时刻（一次性）」自动批量执行；结果写入批量执行历史，危险命令需在创建时显式确认。</p></div>
     </header>
     <p class="batch-status" id="sched-status" role="status" aria-live="polite">准备就绪。</p>
     <form class="batch-form" id="sched-form" autocomplete="off" novalidate>
@@ -46,6 +49,7 @@ export function scheduledPageTemplate(): string {
               <option value="daily">每天</option>
               <option value="weekly">每周</option>
               <option value="custom">自定义 cron（UTC）</option>
+              <option value="once">指定时刻（一次性）</option>
             </select>
           </label>
           <label class="batch-field" id="sched-field-interval">间隔（分钟）<input type="number" id="sched-interval" min="1" max="10080" step="1" value="15"></label>
@@ -58,6 +62,8 @@ export function scheduledPageTemplate(): string {
           </label>
           <label class="batch-field" id="sched-field-weekly-time" hidden>时间（UTC）<input type="time" id="sched-weekly-time" value="09:00"></label>
           <label class="batch-field" id="sched-field-custom" hidden>cron 表达式<input type="text" id="sched-custom-cron" placeholder="*/15 * * * *" maxlength="64"></label>
+          <label class="batch-field" id="sched-field-once" hidden>执行时刻（本地时间）<input type="datetime-local" id="sched-run-at">
+            <small class="sched-field-hint">到点只执行一次，失败重试耗尽或成功后自动停用（最多提前 366 天）</small></label>
         </div>
         <div class="batch-options">
           <label>并发数<input type="number" id="sched-concurrency" min="1" max="5" step="1" value="4"></label>
@@ -128,13 +134,58 @@ export function renderScheduledJob(job: ScheduledJobView): HTMLElement {
     ${job.lastError ? `<p class="sched-job-error">${escapeHtml(job.lastError)}</p>` : ''}
     <div class="sched-job-actions">
       ${job.lastJobId ? actionButton(job.id, 'result', '查看最近结果') : ''}
+      ${actionButton(job.id, 'history', '运行记录')}
       ${actionButton(job.id, 'run', '立即执行')}
       ${actionButton(job.id, 'toggle', job.enabled ? '停用' : '启用')}
       ${actionButton(job.id, 'edit', '编辑')}
       ${actionButton(job.id, 'delete', '删除', 'sched-danger-button')}
     </div>
+    <div class="sched-job-runs" hidden></div>
   `;
   return item;
+}
+
+/** 任务详情运行记录：7 天成功率 + 近 10 次运行（ok/failed/refused）。 */
+export function renderScheduledRuns(
+  runs: readonly ScheduledRunRecord[] | undefined,
+  stats: ScheduledJobStats7d | undefined,
+): DocumentFragment {
+  const fragment = document.createDocumentFragment();
+  const summary = document.createElement('p');
+  summary.className = 'sched-runs-summary';
+  summary.textContent = formatSuccessRate(stats);
+  fragment.append(summary);
+  const list = document.createElement('ul');
+  list.className = 'sched-run-list';
+  if (!runs || runs.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'sched-run-empty';
+    empty.textContent = '暂无运行记录（仅统计保留期内的任务运行）。';
+    list.append(empty);
+    fragment.append(list);
+    return fragment;
+  }
+  for (const run of runs) {
+    const item = document.createElement('li');
+    item.className = 'sched-run-item';
+    item.dataset.status = run.status;
+    const badge = document.createElement('span');
+    badge.className = 'sched-badge';
+    badge.dataset.kind = run.status;
+    badge.textContent = scheduledRunStatusLabel(run.status);
+    const detail = document.createElement('span');
+    detail.className = 'sched-run-detail';
+    if (run.status === 'refused') {
+      detail.textContent = `${formatTime(run.at)}${run.error ? ` · ${run.error}` : ''}`;
+    } else {
+      detail.textContent = `${formatTime(run.at)} · 共 ${run.total} 台 · 成功 ${run.ok} · 失败 ${run.failed}`
+        + `${run.skipped ? ` · 跳过 ${run.skipped}` : ''}${formatRunDuration(run.durationMs)}`;
+    }
+    item.append(badge, detail);
+    list.append(item);
+  }
+  fragment.append(list);
+  return fragment;
 }
 
 export function escapeHtml(value: string): string {

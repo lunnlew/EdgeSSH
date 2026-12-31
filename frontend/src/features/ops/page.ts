@@ -1,7 +1,7 @@
 import './page.css';
 import {
   getOpsStatus, type OpsCertificateSummary, type OpsCronTaskState, type OpsHostStatus,
-  type OpsOfflineEvent, type OpsStatusResponse,
+  type OpsOfflineEvent, type OpsScheduledTaskState, type OpsStatusResponse,
 } from '../../shared/cloud-api';
 import { formatHealthDuration, formatHealthRate, formatHealthTime } from '../hosts/health-chart';
 import { opsStatusPageTemplate } from './view';
@@ -40,6 +40,8 @@ export class OpsStatusPage {
   private readonly certFlagged: HTMLElement;
   private readonly cronGrid: HTMLElement;
   private readonly cronCount: HTMLElement;
+  private readonly scheduledGrid: HTMLElement;
+  private readonly scheduledCount: HTMLElement;
   private loadToken = 0;
 
   constructor() {
@@ -60,6 +62,8 @@ export class OpsStatusPage {
     this.certFlagged = this.get('#ops-cert-flagged');
     this.cronGrid = this.get('#ops-cron-tasks');
     this.cronCount = this.get('#ops-cron-count');
+    this.scheduledGrid = this.get('#ops-scheduled-tasks');
+    this.scheduledCount = this.get('#ops-scheduled-count');
     this.get('#ops-refresh').addEventListener('click', () => { void this.load(); });
     window.addEventListener('auth-required', () => this.clear());
   }
@@ -109,6 +113,7 @@ export class OpsStatusPage {
     this.renderEvents(status.offlineEvents);
     this.renderCertificates(status.certificates);
     this.renderCronTasks(status.cronTasks);
+    this.renderScheduledTasks(status.scheduledTasks ?? []);
   }
 
   private renderBanner(status: OpsStatusResponse): void {
@@ -299,5 +304,47 @@ export class OpsStatusPage {
 
     card.append(head, body);
     return card;
+  }
+
+  private renderScheduledTasks(tasks: OpsScheduledTaskState[]): void {
+    const jobTasks = tasks.filter((task) => task.jobId !== null);
+    this.scheduledCount.textContent = tasks.length === 0
+      ? '暂无定时任务'
+      : tasks.some((task) => task.lastStatus === 'failed' || task.lastStatus === 'refused')
+        ? `${jobTasks.length} 个任务 · 存在异常`
+        : `${jobTasks.length} 个任务`;
+    const fragment = document.createDocumentFragment();
+    for (const task of tasks) {
+      const card = document.createElement('article');
+      card.className = 'ops-cron-card';
+      card.dataset.task = task.task;
+      const head = document.createElement('div');
+      head.className = 'ops-cron-head';
+      const title = document.createElement('div');
+      title.className = 'ops-cron-title';
+      const label = document.createElement('strong');
+      label.textContent = task.name;
+      const hint = document.createElement('small');
+      hint.textContent = task.jobId === null ? '定时任务派发轮次' : '定时任务';
+      title.append(label, hint);
+      head.append(title);
+      const status = document.createElement('span');
+      const tone = task.lastStatus === 'failed' || task.lastStatus === 'refused'
+        ? 'is-failed' : task.lastStatus === 'ok' ? 'is-ok' : 'is-idle';
+      status.className = `ops-cron-status ${tone}`;
+      status.textContent = task.lastStatus === 'failed' ? '失败'
+        : task.lastStatus === 'refused' ? '已拒绝'
+          : task.lastStatus === 'ok' ? '正常'
+            : task.lastStatus === 'skipped' ? '已跳过'
+              : task.lastStatus === 'missing' ? '已删除' : '未运行';
+      status.setAttribute('aria-label', `最近状态：${status.textContent}`);
+      head.append(status);
+      const body = document.createElement('p');
+      body.className = 'ops-cron-body';
+      body.textContent = `最近运行 ${task.lastRunAt === null ? '从未运行' : formatDate(task.lastRunAt)}`;
+      card.append(head, body);
+      fragment.append(card);
+    }
+    this.scheduledGrid.replaceChildren(fragment);
   }
 }

@@ -15,7 +15,10 @@ const BUDGETS = {
   // （备份懒加载 chunk 约 +7.0 KiB、备份与安全对话框约 +0.8 KiB），总 JS 上调约 8 KiB。
   // Q3 主机库导出与批量运维：批量面板/导出 API 懒加载 chunk 约 +4.3 KiB、首页批量入口
   // 与选中态约 +2.3 KiB，总 JS 上调约 6 KiB。
-  totalJs: 2012,
+  // Q4 定时任务增强与批量历史导出：scheduled 页面（once 表单/运行记录）、batch 页面
+  // （导出按钮/定时徽标）与 ops 页面（定时任务段）均为既有懒加载 chunk，实测总 JS
+  // 2017.26 KiB（新增约 5.3 KiB，无新增首屏/入口代码），总 JS 上调 8 KiB 至 2020 KiB。
+  totalJs: 2020,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。

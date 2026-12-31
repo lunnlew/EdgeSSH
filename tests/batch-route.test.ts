@@ -10,7 +10,7 @@ const bundle = await build({
   stdin: {
     contents: `export { default as worker } from './src/worker.ts';
       export { batchRoute, hostConnectConfig } from './src/accounts/batch.ts';
-      export { persistBatchJobHistory } from './src/accounts/batch-history.ts';
+      export { persistBatchJobHistory, batchHistoryCsv, queryScheduledJobRunStats, BATCH_HISTORY_CSV_HEADER } from './src/accounts/batch-history.ts';
       export { encryptHost } from './src/accounts/crypto.ts';
       export { createCliToken } from './src/accounts/cli-tokens.ts';
       export { enableOtp, issueStepUpToken } from './src/accounts/security.ts';
@@ -34,7 +34,8 @@ const bundle = await build({
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
 const {
-  worker, batchRoute, hostConnectConfig, encryptHost, persistBatchJobHistory, createCliToken, enableOtp, issueStepUpToken,
+  worker, batchRoute, hostConnectConfig, encryptHost, persistBatchJobHistory, batchHistoryCsv,
+  queryScheduledJobRunStats, BATCH_HISTORY_CSV_HEADER, createCliToken, enableOtp, issueStepUpToken,
   generateTotpSecret, totpCode, SSHSessionDO, validateSnippet, normalizeHostTags, apiFailure,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
@@ -650,6 +651,7 @@ test('批量执行历史（C2）：任务摘要与每主机行落库，分页列
   assert.equal(listBody.jobs[0].jobId, runbookJobId);
   assert.equal(listBody.jobs[0].commandName, '巡检');
   assert.equal(listBody.jobs[0].hostCount, 1);
+  assert.equal(listBody.jobs[0].scheduledJobId, null, '手动批量执行 scheduledJobId 为 null');
   assert.equal(listBody.hasMore, true);
   assert.equal(listBody.nextOffset, 1);
   const nextPage = await f.workerCall('GET', '/api/batch/history?limit=1&offset=1', { token });
@@ -882,7 +884,251 @@ test('定时任务（C3）运行结果复用批量执行历史：来源与摘要
   assert.equal(entry!.hostCount, 1);
   const detail = await f.workerCall('GET', `/api/batch/history/${jobId}`, { token });
   assert.equal(detail.status, 200);
-  const detailBody = await detail.json() as { hosts: Array<{ stdout: string; ok: boolean }> };
+  const detailBody = await detail.json() as { job: { scheduledJobId: string | null }; hosts: Array<{ stdout: string; ok: boolean }> };
+  assert.equal(detailBody.job.scheduledJobId, null, '手动批量执行详情 scheduledJobId 为 null');
   assert.equal(detailBody.hosts.length, 1);
   assert.match(detailBody.hosts[0]!.stdout, /dev\/sda1/);
+});
+
+test('批量历史 scheduledJobId：定时任务运行（含手动立即执行）非空，手动批量执行为 null', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken({ actions: ['exec', 'read'], name: 'CI Bot' });
+  const manual = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: [hostA], command: 'uptime' },
+  });
+  assert.equal(manual.status, 200);
+  const manualJobId = ((await manual.json()) as any).jobId as string;
+  const scheduledJobId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const runJobId = crypto.randomUUID();
+  await persistBatchJobHistory(f.env, {
+    jobId: runJobId,
+    accountId: 'owner',
+    source: 'command',
+    commandName: 'echo hi',
+    scheduledJobId,
+    response: {
+      results: [{
+        hostId: hostA, name: 'prod-web', ok: true, exitCode: 0,
+        stdout: 'ok', stderr: '', durationMs: 4, steps: [], skipped: [],
+      }],
+      timedOut: false,
+      durationMs: 4,
+    },
+    retentionDays: 30,
+  });
+  const list = await (await f.workerCall('GET', '/api/batch/history', { token })).json() as any;
+  const byId = new Map(list.jobs.map((job: any) => [job.jobId, job]));
+  assert.equal((byId.get(manualJobId) as any).scheduledJobId, null);
+  assert.equal((byId.get(runJobId) as any).scheduledJobId, scheduledJobId);
+  const detail = await (await f.workerCall('GET', `/api/batch/history/${runJobId}`, { token })).json() as any;
+  assert.equal(detail.job.scheduledJobId, scheduledJobId);
+  const stored = f.sqlite.prepare('SELECT scheduled_job_id FROM batch_jobs WHERE id = ?').get(runJobId) as any;
+  assert.equal(stored.scheduled_job_id, scheduledJobId);
+  const manualStored = f.sqlite.prepare('SELECT scheduled_job_id FROM batch_jobs WHERE id = ?').get(manualJobId) as any;
+  assert.equal(manualStored.scheduled_job_id, null);
+});
+
+/** 解析 RFC 4180 CSV（仅测试用，支持双引号包裹与转义引号）。 */
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index]!;
+    if (quoted) {
+      if (ch === '"') {
+        if (text[index + 1] === '"') { cell += '"'; index++; } else quoted = false;
+      } else cell += ch;
+      continue;
+    }
+    if (ch === '"') { quoted = true; continue; }
+    if (ch === ',') { row.push(cell); cell = ''; continue; }
+    if (ch === '\r' && text[index + 1] === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      index++;
+      continue;
+    }
+    cell += ch;
+  }
+  return rows;
+}
+
+test('B6 批量历史 CSV 导出：转义/公式注入/回环/令牌范围/权限/响应头', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  await f.insertHost(hostB, hostPayloads[hostB]!);
+  const globalReader = await f.createToken({ actions: ['read'], hostIds: null, name: 'Global Reader' });
+  const scopedReader = await f.createToken({ actions: ['read'], hostIds: [hostA], name: 'Scoped Reader' });
+  const execOnly = await f.createToken({ actions: ['exec'], name: 'Exec Only' });
+
+  // 手动批量执行（hostA，scheduled_job_id 为 NULL）。
+  const manual = await f.workerCall('POST', '/api/batch/exec', {
+    token: await f.createToken({ actions: ['exec'], name: 'Exec' }), body: { hosts: [hostA], command: 'uptime' },
+  });
+  assert.equal(manual.status, 200);
+  const manualJobId = ((await manual.json()) as any).jobId as string;
+
+  // 定时任务运行（hostB，带 scheduled_job_id，命令含公式注入前缀与引号/逗号）。
+  const scheduledJobId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const scheduledRunId = crypto.randomUUID();
+  const createdAt = 1_800_000_000_000;
+  await persistBatchJobHistory(f.env, {
+    jobId: scheduledRunId,
+    accountId: 'owner',
+    source: 'command',
+    commandName: '=HYPERLINK("http://evil","click"), ok',
+    scheduledJobId,
+    response: {
+      results: [{
+        hostId: hostB, name: 'prod-db', ok: false, exitCode: 1,
+        stdout: 'out', stderr: 'err', durationMs: 9, steps: [], skipped: [],
+      }],
+      timedOut: false,
+      durationMs: 9,
+    },
+    retentionDays: 30,
+    now: createdAt,
+  });
+
+  const exportUrl = '/api/batch/history/export?format=csv';
+  const response = await f.workerCall('GET', exportUrl, { token: globalReader });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Type'), 'text/csv; charset=utf-8');
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="edgessh-batch-history.csv"');
+  const csv = await response.text();
+  assert.ok(csv.endsWith('\r\n'));
+  const rows = parseCsv(csv);
+  assert.deepEqual(rows[0], [...BATCH_HISTORY_CSV_HEADER]);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[1]![0], scheduledRunId);
+  assert.equal(rows[1]![1], String(createdAt));
+  assert.equal(rows[1]![3], '\'=HYPERLINK("http://evil","click"), ok', '公式注入前缀被前置单引号，引号/逗号按 RFC 4180 转义');
+  assert.equal(rows[1]![4], scheduledJobId);
+  assert.equal(rows[1]![5], '1');
+  assert.equal(rows[1]![6], '0');
+  assert.equal(rows[1]![7], '1');
+  assert.equal(rows[1]![9], 'false');
+  assert.equal(rows[2]![0], manualJobId);
+  assert.equal(rows[2]![4], '', '手动批量执行 scheduledJobId 为空单元格');
+  // 原始 CSV 中公式单元格确实以单引号包裹的引号字段出现。
+  assert.ok(csv.includes('"\'=HYPERLINK(""http://evil"",""click""), ok"'));
+
+  // 令牌主机范围过滤：只含 hostA 的任务（手动执行），含 hostB 的定时运行被排除。
+  const scoped = await f.workerCall('GET', exportUrl, { token: scopedReader });
+  assert.equal(scoped.status, 200);
+  const scopedRows = parseCsv(await scoped.text());
+  assert.deepEqual(scopedRows.map((row) => row[0]), [BATCH_HISTORY_CSV_HEADER[0], manualJobId]);
+
+  // 权限：无 read 动作 403；非 GET 405；非法 format 400；缺省 format 默认 csv。
+  assert.equal((await f.workerCall('GET', exportUrl, { token: execOnly })).status, 403);
+  assert.equal((await f.workerCall('POST', '/api/batch/history/export', { token: globalReader, body: {} })).status, 405);
+  const badFormat = await f.workerCall('GET', '/api/batch/history/export?format=json', { token: globalReader });
+  assert.equal(badFormat.status, 400);
+  assert.match((await badFormat.json() as any).error, /仅支持 csv/);
+  const defaultFormat = await f.workerCall('GET', '/api/batch/history/export', { token: globalReader });
+  assert.equal(defaultFormat.status, 200);
+  assert.equal(parseCsv(await defaultFormat.text()).length, 3);
+
+  // 跨账号：只返回表头，不泄漏其他账号数据。
+  const other = await batchRoute(
+    new Request(`${origin}/api/batch/history/export?format=csv`, { headers: { Origin: origin } }),
+    f.env, 'someone-else', '/api/batch/history/export',
+  );
+  assert.equal(other.status, 200);
+  assert.deepEqual(parseCsv(await other.text()), [[...BATCH_HISTORY_CSV_HEADER]]);
+
+  // 纯函数：所有公式前缀字符（= + - @）均前置单引号，换行/引号正确转义。
+  const csvText = batchHistoryCsv([
+    {
+      jobId: 'j1', source: '+cmd', commandName: '-1+2', scheduledJobId: '@SUM(A1)', hostCount: 1,
+      okCount: 1, failedCount: 0, skippedCount: 0, timedOut: false, durationMs: 1, createdAt: 1, expiresAt: 2,
+    },
+    {
+      jobId: 'j2', source: 'command', commandName: 'line1\r\nline2 "q"', scheduledJobId: null, hostCount: 0,
+      okCount: 0, failedCount: 0, skippedCount: 0, timedOut: true, durationMs: 0, createdAt: 2, expiresAt: 3,
+    },
+  ]);
+  assert.ok(csvText.includes("'@SUM(A1)"));
+  assert.ok(csvText.includes("'-1+2"));
+  assert.ok(csvText.includes("'+cmd"));
+  assert.ok(csvText.includes('"line1\r\nline2 ""q"""'));
+});
+
+test('定时任务运行统计聚合：近 10 次、7 天成功率/计数、最近 refused 与账号隔离', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const jobId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const now = 1_800_000_000_000;
+  const insert = (
+    id: string, scheduledJobId: string | null, createdAt: number,
+    counts: { ok?: number; failed?: number; timedOut?: number; account?: string },
+  ) => {
+    f.sqlite.prepare(
+      `INSERT INTO batch_jobs(id, account_id, source, command_name, scheduled_job_id, host_count, ok_count, failed_count,
+         skipped_count, timed_out, duration_ms, created_at, expires_at)
+       VALUES (?, ?, 'command', 'echo', ?, ?, ?, ?, 0, ?, 5, ?, ?)`,
+    ).run(
+      id, counts.account ?? 'owner', scheduledJobId, (counts.ok ?? 0) + (counts.failed ?? 0),
+      counts.ok ?? 0, counts.failed ?? 0, counts.timedOut ?? 0, createdAt, createdAt + 30 * 86_400_000,
+    );
+  };
+  // 12 条本任务运行：9 成功、2 失败、1 超时失败；其中 2 条在 7 天窗口外。
+  for (let index = 0; index < 12; index++) {
+    const status = index === 1 ? { failed: 1 } : index === 2 ? { ok: 1, failed: 1, timedOut: 1 } : { ok: 1 };
+    insert(`run-${index}`, jobId, now - 8 * 86_400_000 - index * 1000 + (index < 2 ? 0 : 0), status);
+  }
+  // 另一任务与其他账号的行不得混入。
+  insert('other-job', 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', now - 1000, { ok: 1 });
+  insert('other-account', jobId, now - 1000, { ok: 1, account: 'someone-else' });
+
+  const stats = await queryScheduledJobRunStats(f.env, 'owner', jobId, {
+    now,
+    latestRefused: { at: now - 500, error: '危险命令未确认' },
+  });
+  assert.equal(stats.recentRuns.length, 10);
+  assert.equal(stats.recentRuns[0]!.status, 'refused');
+  assert.equal(stats.recentRuns[0]!.jobId, null);
+  assert.equal(stats.recentRuns[0]!.error, '危险命令未确认');
+  assert.equal(stats.recentRuns[1]!.status, 'ok');
+  assert.equal(stats.recentRuns[1]!.jobId, 'run-0');
+  assert.equal(stats.recentRuns.some((run) => run.jobId === 'other-job' || run.jobId === 'other-account'), false);
+  // 12 条运行全部在 7 天窗口外：近 10 次仍可见（含最近 refused），7 天计数只剩 refused。
+  assert.deepEqual(stats.stats7d, { ok: 0, failed: 0, refused: 1, total: 1, successRate: null });
+  // 改用窗口内时间重跑：10 成功 1 普通失败 + 1 超时失败，另加最近 refused。
+  f.sqlite.prepare('DELETE FROM batch_jobs').run();
+  for (let index = 0; index < 12; index++) {
+    const status = index === 1 ? { failed: 1 } : index === 2 ? { ok: 1, failed: 1, timedOut: 1 } : { ok: 1 };
+    insert(`run-${index}`, jobId, now - index * 1000, status);
+  }
+  insert('old-run', jobId, now - 8 * 86_400_000, { ok: 1 });
+  insert('other-job', 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', now - 1000, { ok: 1 });
+  insert('other-account', jobId, now - 1000, { ok: 1, account: 'someone-else' });
+  const windowed = await queryScheduledJobRunStats(f.env, 'owner', jobId, {
+    now,
+    latestRefused: { at: now - 500 },
+  });
+  // 12 条窗口内：10 成功、index 1 失败、index 2 主机失败且超时 → 10 ok / 2 failed；最近 refused 另计。
+  assert.deepEqual(windowed.stats7d, { ok: 10, failed: 2, refused: 1, total: 13, successRate: 83 });
+  assert.equal(windowed.recentRuns.length, 10);
+  assert.equal(windowed.recentRuns[0]!.status, 'refused');
+  assert.equal(windowed.recentRuns[1]!.jobId, 'run-0');
+  assert.equal(windowed.recentRuns[2]!.status, 'failed');
+  assert.equal(windowed.recentRuns[3]!.status, 'failed');
+  assert.equal(windowed.recentRuns.filter((run) => run.status === 'ok').length, 7);
+
+  // 最近 refused 在 7 天窗口外：只进入近 10 次，不计入 7 天计数。
+  const oldRefused = await queryScheduledJobRunStats(f.env, 'owner', jobId, {
+    now,
+    latestRefused: { at: now - 8 * 86_400_000 },
+  });
+  assert.deepEqual(oldRefused.stats7d, { ok: 10, failed: 2, refused: 0, total: 12, successRate: 83 });
+
+  // 没有运行记录：成功率为 null。
+  const empty = await queryScheduledJobRunStats(f.env, 'owner', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', { now });
+  assert.deepEqual(empty, { recentRuns: [], stats7d: { ok: 0, failed: 0, refused: 0, total: 0, successRate: null } });
 });

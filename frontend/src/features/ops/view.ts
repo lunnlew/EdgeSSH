@@ -40,5 +40,12 @@ export function opsStatusPageTemplate(): string {
         <span class="ops-count" id="ops-cron-count"></span>
       </div>
       <div class="ops-cron-grid" id="ops-cron-tasks"></div>
+    </section>
+    <section class="ops-section" aria-labelledby="ops-scheduled-heading">
+      <div class="ops-section-heading">
+        <h2 id="ops-scheduled-heading">定时任务</h2>
+        <span class="ops-count" id="ops-scheduled-count"></span>
+      </div>
+      <div class="ops-cron-grid" id="ops-scheduled-tasks"></div>
     </section>`;
 }

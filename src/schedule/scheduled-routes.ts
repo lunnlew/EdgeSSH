@@ -22,7 +22,7 @@ import { decryptHost, encryptHost } from '../accounts/crypto.ts';
 import { recordAudit, requestAuditSource } from '../accounts/audit.ts';
 import type { CliTokenContext } from '../accounts/cli-tokens.ts';
 import { otpStatus, requireStepUp } from '../accounts/security.ts';
-import { parseBatchHistoryPagination } from '../accounts/batch-history.ts';
+import { parseBatchHistoryPagination, queryScheduledJobRunStats } from '../accounts/batch-history.ts';
 import {
   collectDangerousSummary, hostContext, hostConnectConfig, parseHostSelectors, parseParamsBody,
   positiveInt, resolveHosts, resolveRunbook,
@@ -36,7 +36,7 @@ import {
 const SCHEDULED_BODY_MAX_BYTES = 160 * 1024;
 const NAME_MAX_CHARS = 80;
 const ALLOWED_FIELDS = new Set([
-  'name', 'hosts', 'hostIds', 'command', 'runbookId', 'params', 'scheduleType', 'intervalMinutes', 'cron',
+  'name', 'hosts', 'hostIds', 'command', 'runbookId', 'params', 'scheduleType', 'intervalMinutes', 'cron', 'runAt',
   'enabled', 'concurrency', 'timeoutMs', 'taskTimeoutMs', 'maxOutputBytes', 'confirmDangerous',
 ]);
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -48,6 +48,7 @@ interface ScheduledJobListRow {
   schedule_type: string;
   interval_minutes: number | null;
   cron_expr: string | null;
+  run_at: number | null;
   enabled: number;
   host_ids: string;
   dangerous_confirmed: number;
@@ -92,7 +93,7 @@ interface ScheduledJobInput {
   confirmDangerous: boolean;
 }
 
-function parseJobBody(body: Record<string, unknown>, partial: boolean): Partial<ScheduledJobInput> {
+function parseJobBody(body: Record<string, unknown>, partial: boolean, now: number): Partial<ScheduledJobInput> {
   for (const field of Object.keys(body)) {
     if (!ALLOWED_FIELDS.has(field)) throw new APIError(`请求包含不支持的字段：${field}。`);
   }
@@ -119,9 +120,9 @@ function parseJobBody(body: Record<string, unknown>, partial: boolean): Partial<
     input.source = { runbookId: body.runbookId };
   }
   if (!partial || body.params !== undefined) input.params = parseParamsBody(body.params);
-  if (!partial || body.scheduleType !== undefined) {
+  if (!partial || body.scheduleType !== undefined || body.runAt !== undefined) {
     try {
-      input.schedule = parseScheduleSpec(body);
+      input.schedule = parseScheduleSpec(body, now);
     } catch (error) {
       throw new APIError(error instanceof Error ? error.message : '调度表达式无效。');
     }
@@ -148,7 +149,12 @@ function parseJobBody(body: Record<string, unknown>, partial: boolean): Partial<
   return input;
 }
 
-function resolveScheduleFromRow(row: Pick<ScheduledJobListRow, 'schedule_type' | 'interval_minutes' | 'cron_expr'>): ScheduleSpec {
+function resolveScheduleFromRow(
+  row: Pick<ScheduledJobListRow, 'schedule_type' | 'interval_minutes' | 'cron_expr' | 'run_at'>,
+): ScheduleSpec {
+  if (row.schedule_type === 'once') {
+    return { type: 'once', runAt: row.run_at === null || row.run_at === undefined ? 0 : Number(row.run_at) };
+  }
   return row.schedule_type === 'cron' && row.cron_expr
     ? { type: 'cron', expr: row.cron_expr }
     : { type: 'interval', minutes: Math.max(1, Number(row.interval_minutes) || 1) };
@@ -219,8 +225,9 @@ async function jobDetail(
   env: Env, accountId: string, jobId: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
   const row = await env.DB.prepare(
-    `SELECT id, name, command_name, schedule_type, interval_minutes, cron_expr, enabled, host_ids,
-       dangerous_confirmed, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes
+    `SELECT id, name, command_name, schedule_type, interval_minutes, cron_expr, run_at, enabled, host_ids,
+       dangerous_confirmed, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes,
+       last_run_at, last_status, last_error
      FROM scheduled_jobs WHERE id = ? AND account_id = ?`,
   ).bind(jobId, accountId).first<ScheduledJobListRow & { encrypted_payload: string }>();
   if (!row) throw new APIError('定时任务不存在。', 404);
@@ -228,6 +235,11 @@ async function jobDetail(
   const schedule = resolveScheduleFromRow(row);
   const hostIds = parseHostIds(row.host_ids);
   assertJobScope(cliToken, hostIds);
+  const runStats = await queryScheduledJobRunStats(env, accountId, jobId, {
+    latestRefused: row.last_status === 'refused' && row.last_run_at !== null
+      ? { at: Number(row.last_run_at), error: row.last_error }
+      : null,
+  });
   return json({
     id: row.id,
     name: row.name,
@@ -240,6 +252,11 @@ async function jobDetail(
     runbookId: payload.runbookId,
     params: payload.params ?? {},
     dangerousConfirmed: row.dangerous_confirmed === 1,
+    lastRunAt: row.last_run_at === null || row.last_run_at === undefined ? null : Number(row.last_run_at),
+    lastStatus: row.last_status ?? null,
+    lastError: row.last_error ?? null,
+    recentRuns: runStats.recentRuns,
+    stats7d: runStats.stats7d,
     concurrency: Number(row.concurrency),
     timeoutMs: Number(row.timeout_ms),
     taskTimeoutMs: Number(row.task_timeout_ms),
@@ -321,7 +338,7 @@ export async function scheduledRoute(
       const pagination = parseBatchHistoryPagination(new URL(request.url).searchParams);
       const scope = jobScopeFilter(cliToken, 'j');
       const rows = (await env.DB.prepare(
-        `SELECT j.id, j.name, j.command_name, j.schedule_type, j.interval_minutes, j.cron_expr, j.enabled, j.host_ids,
+        `SELECT j.id, j.name, j.command_name, j.schedule_type, j.interval_minutes, j.cron_expr, j.run_at, j.enabled, j.host_ids,
            j.dangerous_confirmed, j.last_run_at, j.last_job_id, j.last_status, j.last_error, j.next_run_at,
            j.concurrency, j.timeout_ms, j.task_timeout_ms, j.max_output_bytes, j.created_at, j.updated_at
          FROM scheduled_jobs j WHERE j.account_id = ?${scope.clause}
@@ -364,17 +381,21 @@ export async function scheduledRoute(
 
 async function createJob(request: Request, env: Env, accountId: string, auditSource: string, now: number): Promise<Response> {
   const body = await readJSON(request, SCHEDULED_BODY_MAX_BYTES);
-  const input = parseJobBody(body, false) as ScheduledJobInput;
+  const input = parseJobBody(body, false, now) as ScheduledJobInput;
   const jobId = crypto.randomUUID();
   const { plans, findings, commandName } = await buildPlans(env, accountId, input.source, input.params, input.selectors);
   const confirmed = await gateDangerousCommands(request, env, accountId, findings, input.confirmDangerous, jobId, auditSource);
   const nextRunAt = computeNextRunAt(input.schedule, now);
-  if (nextRunAt === null) throw new APIError('调度表达式无法计算下一次触发时间。');
+  if (nextRunAt === null) {
+    throw new APIError(input.schedule.type === 'once'
+      ? '一次性任务的执行时刻必须为未来时间。'
+      : '调度表达式无法计算下一次触发时间。');
+  }
   await env.DB.prepare(
-    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr,
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr, run_at,
        enabled, host_ids, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes,
        dangerous_confirmed, retry_count, next_run_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
   ).bind(
     jobId,
     accountId,
@@ -383,6 +404,7 @@ async function createJob(request: Request, env: Env, accountId: string, auditSou
     input.schedule.type,
     input.schedule.type === 'interval' ? input.schedule.minutes : null,
     input.schedule.type === 'cron' ? input.schedule.expr : null,
+    input.schedule.type === 'once' ? input.schedule.runAt : null,
     input.enabled ? 1 : 0,
     JSON.stringify(plans.map((plan) => plan.hostId)),
     await encryptHost(payloadForStorage(input.source, input.params), env, accountId, scheduledJobPayloadContext(jobId)),
@@ -401,13 +423,13 @@ async function createJob(request: Request, env: Env, accountId: string, auditSou
 
 async function updateJob(request: Request, env: Env, accountId: string, jobId: string, auditSource: string, now: number): Promise<Response> {
   const existing = await env.DB.prepare(
-    `SELECT id, name, command_name, schedule_type, interval_minutes, cron_expr, enabled, host_ids,
+    `SELECT id, name, command_name, schedule_type, interval_minutes, cron_expr, run_at, enabled, host_ids,
        dangerous_confirmed, concurrency, timeout_ms, task_timeout_ms, max_output_bytes, encrypted_payload
      FROM scheduled_jobs WHERE id = ? AND account_id = ?`,
   ).bind(jobId, accountId).first<ScheduledJobListRow & { encrypted_payload: string }>();
   if (!existing) throw new APIError('定时任务不存在。', 404);
   const body = await readJSON(request, SCHEDULED_BODY_MAX_BYTES);
-  const input = parseJobBody(body, true);
+  const input = parseJobBody(body, true, now);
   const stored = await decryptScheduledPayload(env, accountId, jobId, existing.encrypted_payload);
   const source = input.source
     ?? (stored.command !== undefined ? { command: stored.command }
@@ -429,9 +451,13 @@ async function updateJob(request: Request, env: Env, accountId: string, jobId: s
   const { plans, findings, commandName } = await buildPlans(env, accountId, merged.source, merged.params, merged.selectors);
   const confirmed = await gateDangerousCommands(request, env, accountId, findings, merged.confirmDangerous, jobId, auditSource);
   const nextRunAt = computeNextRunAt(merged.schedule, now);
-  if (nextRunAt === null) throw new APIError('调度表达式无法计算下一次触发时间。');
+  if (nextRunAt === null) {
+    throw new APIError(merged.schedule.type === 'once'
+      ? '一次性任务的执行时刻必须为未来时间。'
+      : '调度表达式无法计算下一次触发时间。');
+  }
   await env.DB.prepare(
-    `UPDATE scheduled_jobs SET name = ?, command_name = ?, schedule_type = ?, interval_minutes = ?, cron_expr = ?,
+    `UPDATE scheduled_jobs SET name = ?, command_name = ?, schedule_type = ?, interval_minutes = ?, cron_expr = ?, run_at = ?,
        enabled = ?, host_ids = ?, encrypted_payload = ?, concurrency = ?, timeout_ms = ?, task_timeout_ms = ?,
        max_output_bytes = ?, dangerous_confirmed = ?, retry_count = 0, next_run_at = ?, updated_at = ?
      WHERE id = ? AND account_id = ?`,
@@ -441,6 +467,7 @@ async function updateJob(request: Request, env: Env, accountId: string, jobId: s
     merged.schedule.type,
     merged.schedule.type === 'interval' ? merged.schedule.minutes : null,
     merged.schedule.type === 'cron' ? merged.schedule.expr : null,
+    merged.schedule.type === 'once' ? merged.schedule.runAt : null,
     merged.enabled ? 1 : 0,
     JSON.stringify(plans.map((plan) => plan.hostId)),
     await encryptHost(payloadForStorage(merged.source, merged.params), env, accountId, scheduledJobPayloadContext(jobId)),
@@ -462,11 +489,19 @@ async function toggleJob(request: Request, env: Env, accountId: string, jobId: s
   const body = await readJSON(request, SCHEDULED_BODY_MAX_BYTES);
   const enabled = boolField(body.enabled, 'enabled', true);
   const row = await env.DB.prepare(
-    'SELECT id, schedule_type, interval_minutes, cron_expr FROM scheduled_jobs WHERE id = ? AND account_id = ?',
+    'SELECT id, schedule_type, interval_minutes, cron_expr, run_at, last_run_at FROM scheduled_jobs WHERE id = ? AND account_id = ?',
   ).bind(jobId, accountId).first<ScheduledJobListRow>();
   if (!row) throw new APIError('定时任务不存在。', 404);
-  const nextRunAt = enabled ? computeNextRunAt(resolveScheduleFromRow(row), now) : null;
-  if (enabled && nextRunAt === null) throw new APIError('调度表达式无法计算下一次触发时间。');
+  const schedule = resolveScheduleFromRow(row);
+  const nextRunAt = enabled ? computeNextRunAt(schedule, now) : null;
+  if (enabled && nextRunAt === null) {
+    throw new APIError(schedule.type === 'once'
+      ? '一次性任务已过执行时刻，无法重新启用。'
+      : '调度表达式无法计算下一次触发时间。');
+  }
+  if (enabled && schedule.type === 'once' && row.last_run_at !== null && row.last_run_at !== undefined) {
+    throw new APIError('一次性任务已过执行时刻，无法重新启用。');
+  }
   await env.DB.prepare(
     'UPDATE scheduled_jobs SET enabled = ?, next_run_at = ?, retry_count = 0, updated_at = ? WHERE id = ? AND account_id = ?',
   ).bind(enabled ? 1 : 0, nextRunAt, now, jobId, accountId).run();

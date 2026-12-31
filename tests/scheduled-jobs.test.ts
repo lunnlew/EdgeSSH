@@ -11,7 +11,7 @@ const bundle = await build({
     contents: `export { default as worker } from './src/worker.ts';
       export { ScheduledJobsDO, scheduledCronStateTask, scheduledJobPayloadContext, SCHEDULED_RETRY_DELAY_MS, SCHEDULED_RETRY_LIMIT } from './src/schedule/scheduled-jobs-do.ts';
       export { runScheduledDispatch } from './src/schedule/scheduled-cron.ts';
-      export { parseCronExpression, computeNextRunAt, parseScheduleSpec } from './src/schedule/schedule-time.ts';
+      export { parseCronExpression, computeNextRunAt, parseScheduleSpec, describeSchedule, SCHEDULE_ONCE_MAX_FUTURE_DAYS } from './src/schedule/schedule-time.ts';
       export { encryptHost } from './src/accounts/crypto.ts';
       export { createCliToken } from './src/accounts/cli-tokens.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -31,7 +31,7 @@ const bundle = await build({
 const {
   worker, ScheduledJobsDO, scheduledCronStateTask, scheduledJobPayloadContext, SCHEDULED_RETRY_DELAY_MS,
   SCHEDULED_RETRY_LIMIT, runScheduledDispatch, parseCronExpression, computeNextRunAt, parseScheduleSpec,
-  encryptHost, createCliToken,
+  describeSchedule, SCHEDULE_ONCE_MAX_FUTURE_DAYS, encryptHost, createCliToken,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -113,6 +113,31 @@ test('parseScheduleSpec：调度参数校验', () => {
   assert.throws(() => parseScheduleSpec({ scheduleType: 'weekly' }), /scheduleType/);
 });
 
+test('once 调度：未来时间校验、上限、触发点与摘要', () => {
+  const now = Date.UTC(2026, 5, 10, 8, 0, 0);
+  const runAt = now + 90_000;
+  assert.deepEqual(parseScheduleSpec({ scheduleType: 'once', runAt }, now), { type: 'once', runAt });
+  assert.throws(() => parseScheduleSpec({ scheduleType: 'once', runAt: now }, now), /未来时间/);
+  assert.throws(() => parseScheduleSpec({ scheduleType: 'once', runAt: now - 1000 }, now), /未来时间/);
+  assert.throws(() => parseScheduleSpec({ scheduleType: 'once', runAt: now + 1.5 }, now), /runAt/);
+  assert.throws(() => parseScheduleSpec({ scheduleType: 'once', runAt: 'tomorrow' }, now), /runAt/);
+  assert.throws(() => parseScheduleSpec({ scheduleType: 'once' }, now), /runAt/);
+  assert.throws(
+    () => parseScheduleSpec({ scheduleType: 'once', runAt: now + SCHEDULE_ONCE_MAX_FUTURE_DAYS * 86_400_000 + 1 }, now),
+    /366 天/,
+  );
+  // 边界：恰好未来 366 天允许。
+  assert.equal(
+    parseScheduleSpec({ scheduleType: 'once', runAt: now + SCHEDULE_ONCE_MAX_FUTURE_DAYS * 86_400_000 }, now).type,
+    'once',
+  );
+  const spec = { type: 'once' as const, runAt };
+  assert.equal(computeNextRunAt(spec, now), runAt);
+  assert.equal(computeNextRunAt(spec, runAt), null, '到点后不再有下一次触发');
+  assert.equal(computeNextRunAt(spec, runAt + 1), null);
+  assert.equal(describeSchedule(spec), `指定时刻 ${new Date(runAt).toISOString()}`);
+});
+
 // ---------------------------------------------------------------- 测试夹具
 
 class FakeDOStorage {
@@ -144,6 +169,7 @@ interface Fixture {
   workerCall(method: string, pathname: string, options?: { token?: string; body?: unknown }): Promise<Response>;
   execCalls: Array<{ request: { jobId: string; hosts: Array<{ hostId: string; steps: unknown[] }> }; accountId: string }>;
   setExecFailure(message: string | null): void;
+  setHostFailure(value: boolean): void;
   scheduledDo(account?: string): InstanceType<typeof ScheduledJobsDO>;
   scheduledInstances(): Map<string, InstanceType<typeof ScheduledJobsDO>>;
 }
@@ -173,6 +199,7 @@ function fixture(overrides: Partial<Env> = {}): Fixture {
 
   const execCalls: Fixture['execCalls'] = [];
   let execFailure: string | null = null;
+  let hostFailure = false;
   const execBatch = async (request: any, accountId: string) => {
     execCalls.push({ request, accountId });
     if (execFailure) throw new Error(execFailure);
@@ -180,10 +207,11 @@ function fixture(overrides: Partial<Env> = {}): Fixture {
       results: request.hosts.map((host: any) => ({
         hostId: host.hostId,
         name: host.name,
-        ok: true,
-        exitCode: 0,
-        stdout: `ok:${host.hostId}`,
-        stderr: '',
+        ok: !hostFailure,
+        exitCode: hostFailure ? 1 : 0,
+        stdout: hostFailure ? '' : `ok:${host.hostId}`,
+        stderr: hostFailure ? 'boom' : '',
+        ...(hostFailure ? { error: 'Command exited with code 1' } : {}),
         durationMs: 3,
         steps: [],
         skipped: host.skipped ?? [],
@@ -256,6 +284,7 @@ function fixture(overrides: Partial<Env> = {}): Fixture {
   return {
     sqlite, env, insertHost, insertRunbook, createToken, workerCall, execCalls,
     setExecFailure(message: string | null) { execFailure = message; },
+    setHostFailure(value: boolean) { hostFailure = value; },
     scheduledDo(account = 'owner') {
       scheduledNamespace.get(scheduledNamespace.idFromName(account));
       return instances.get(account)!;
@@ -279,10 +308,10 @@ async function insertJobRow(
   const id = overrides.id ?? crypto.randomUUID();
   const payloadCommand = overrides.payload_command ?? 'echo hi';
   sqlite.prepare(
-    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr,
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr, run_at,
        enabled, host_ids, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes,
        dangerous_confirmed, retry_count, next_run_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id, 'owner',
     overrides.name ?? 'sql-job',
@@ -290,6 +319,7 @@ async function insertJobRow(
     overrides.schedule_type ?? 'interval',
     overrides.interval_minutes ?? 15,
     overrides.cron_expr ?? null,
+    overrides.run_at ?? null,
     overrides.enabled === undefined ? 1 : overrides.enabled,
     overrides.host_ids ?? JSON.stringify([hostA]),
     await encryptHost({ command: payloadCommand }, encryptionKey, 'owner', scheduledJobPayloadContext(id as string)),
@@ -515,11 +545,12 @@ test('调度 DO alarm：到期认领执行、审计与 C2 历史落库、cron_st
   assert.ok(row.next_run_at > Date.now() + 14 * 60_000);
 
   // C2 结果表：任务摘要 + 每主机行。
-  const batchJob = f.sqlite.prepare('SELECT source, command_name, host_count, ok_count FROM batch_jobs WHERE id = ?')
+  const batchJob = f.sqlite.prepare('SELECT source, command_name, host_count, ok_count, scheduled_job_id FROM batch_jobs WHERE id = ?')
     .get(row.last_job_id) as any;
   assert.equal(batchJob.source, 'command');
   assert.equal(batchJob.host_count, 2);
   assert.equal(batchJob.ok_count, 2);
+  assert.equal(batchJob.scheduled_job_id, created.jobId, '定时运行写入任务来源 ID');
   const hostRows = f.sqlite.prepare('SELECT host_id, ok FROM batch_job_hosts WHERE job_id = ? ORDER BY rowid')
     .all(row.last_job_id) as any[];
   assert.deepEqual(hostRows.map((r: any) => r.host_id), [hostA, hostB]);
@@ -683,10 +714,12 @@ test('调度 DO：Runbook 来源与手动立即执行（force 绕过 due 判定�
   assert.equal(summary.status, 'ok');
   assert.equal(summary.total, 1);
   assert.equal(summary.ok, 1);
-  const batchJob = f.sqlite.prepare('SELECT source, command_name FROM batch_jobs WHERE id = ?')
+  const batchJob = f.sqlite.prepare('SELECT source, command_name, scheduled_job_id FROM batch_jobs WHERE id = ?')
     .get(summary.runJobId) as any;
   assert.equal(batchJob.source, 'runbookId');
   assert.equal(batchJob.command_name, '磁盘巡检');
+  // 定时任务的手动立即执行同样计入任务级运行历史（scheduled_job_id = 任务 ID）。
+  assert.equal(batchJob.scheduled_job_id, created.jobId);
   const audit = f.sqlite.prepare("SELECT action FROM audit_log WHERE action = 'batch.exec'").all() as any[];
   assert.equal(audit.length, 1);
 });
@@ -819,4 +852,246 @@ test('手动执行与账号隔离', async (context) => {
   f.sqlite.prepare('UPDATE scheduled_jobs SET account_id = ? WHERE id = ?').run('someone-else', otherId);
   const detail = await f.workerCall('GET', `/api/scheduled/jobs/${otherId}`, { token });
   assert.equal(detail.status, 404);
+});
+
+// ---------------------------------------------------------------- Q4：一次性 once 调度
+
+test('once 调度：创建校验、到点只执行一次并自动停用、重复投递幂等', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+
+  const past = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token, body: { name: '过去时刻', hosts: [hostA], command: 'echo hi', scheduleType: 'once', runAt: Date.now() - 1000 },
+  });
+  assert.equal(past.status, 400);
+  const tooFar = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: {
+      name: '太远', hosts: [hostA], command: 'echo hi', scheduleType: 'once',
+      runAt: Date.now() + (SCHEDULE_ONCE_MAX_FUTURE_DAYS + 1) * 86_400_000,
+    },
+  });
+  assert.equal(tooFar.status, 400);
+  assert.match((await tooFar.json() as { error: string }).error, /366 天/);
+
+  const runAt = Date.now() + 90_000;
+  const createdResponse = await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: { name: '一次性任务', hosts: [hostA], command: 'echo hi', scheduleType: 'once', runAt },
+  });
+  assert.equal(createdResponse.status, 201);
+  const created = await createdResponse.json() as { jobId: string; nextRunAt: number };
+  assert.equal(created.nextRunAt, runAt);
+  const stored = f.sqlite.prepare('SELECT schedule_type, run_at, next_run_at, enabled FROM scheduled_jobs WHERE id = ?')
+    .get(created.jobId) as any;
+  assert.equal(stored.schedule_type, 'once');
+  assert.equal(stored.run_at, runAt);
+  assert.equal(stored.next_run_at, runAt);
+  assert.equal(stored.enabled, 1);
+
+  const list = await (await f.workerCall('GET', '/api/scheduled/jobs', { token })).json() as any;
+  assert.equal(list.jobs[0].schedule.type, 'once');
+  assert.equal(list.jobs[0].schedule.runAt, runAt);
+  assert.match(list.jobs[0].scheduleLabel, /指定时刻/);
+  const detail = await (await f.workerCall('GET', `/api/scheduled/jobs/${created.jobId}`, { token })).json() as any;
+  assert.equal(detail.schedule.type, 'once');
+  assert.equal(detail.schedule.runAt, runAt);
+
+  const instance = f.scheduledDo();
+  // 未到点：Cron 投递不会认领。
+  await triggerJob(instance, created.jobId, runAt - 1000);
+  await runAlarm(instance);
+  assert.equal(f.execCalls.length, 0, '未到点不执行');
+  const untouched = f.sqlite.prepare('SELECT enabled, next_run_at FROM scheduled_jobs WHERE id = ?').get(created.jobId) as any;
+  assert.equal(untouched.enabled, 1);
+  assert.equal(untouched.next_run_at, runAt);
+
+  // 到点：重复投递（入队去重 + 执行后再次投递）只执行一次。
+  await triggerJob(instance, created.jobId, runAt + 1000);
+  await triggerJob(instance, created.jobId, runAt + 1000);
+  await runAlarm(instance);
+  assert.equal(f.execCalls.length, 1);
+  const after = f.sqlite.prepare(
+    'SELECT last_status, last_job_id, enabled, next_run_at, retry_count FROM scheduled_jobs WHERE id = ?',
+  ).get(created.jobId) as any;
+  assert.equal(after.last_status, 'ok');
+  assert.equal(after.enabled, 0, '成功后自动停用');
+  assert.equal(after.next_run_at, null);
+  assert.equal(after.retry_count, 0);
+  const batchJob = f.sqlite.prepare('SELECT scheduled_job_id FROM batch_jobs WHERE id = ?').get(after.last_job_id) as any;
+  assert.equal(batchJob.scheduled_job_id, created.jobId);
+
+  await triggerJob(instance, created.jobId, runAt + 2000);
+  await runAlarm(instance);
+  assert.equal(f.execCalls.length, 1, '重复投递不重复执行');
+
+  // 已过执行时刻的 once 不允许重新启用。
+  const reenable = await f.workerCall('POST', `/api/scheduled/jobs/${created.jobId}/toggle`, {
+    token, body: { enabled: true },
+  });
+  assert.equal(reenable.status, 400);
+  assert.match((await reenable.json() as { error: string }).error, /一次性任务已过执行时刻/);
+});
+
+test('once 调度：失败重试 120s×2 耗尽后自动停用且不再重试', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+  const runAt = Date.now() + 90_000;
+  const created = await (await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: { name: '失败的一次性任务', hosts: [hostA], command: 'echo hi', scheduleType: 'once', runAt },
+  })).json() as { jobId: string; nextRunAt: number };
+  const instance = f.scheduledDo();
+  f.setExecFailure('批量执行服务暂时不可用');
+  const triggerAt = async (scheduledFor: number): Promise<void> => {
+    await triggerJob(instance, created.jobId, scheduledFor);
+    await runAlarm(instance);
+  };
+
+  const firstAt = created.nextRunAt + 1000;
+  await triggerAt(firstAt);
+  const first = f.sqlite.prepare(
+    'SELECT last_status, retry_count, enabled, next_run_at FROM scheduled_jobs WHERE id = ?',
+  ).get(created.jobId) as any;
+  assert.equal(first.last_status, 'failed');
+  assert.equal(first.retry_count, 1);
+  assert.equal(first.enabled, 1, '重试窗口内保持启用');
+  assert.ok(first.next_run_at >= firstAt + SCHEDULED_RETRY_DELAY_MS - 2000);
+  assert.ok(first.next_run_at <= firstAt + SCHEDULED_RETRY_DELAY_MS + 5000);
+
+  const secondAt = Number(first.next_run_at) + 1000;
+  await triggerAt(secondAt);
+  const second = f.sqlite.prepare(
+    'SELECT retry_count, enabled, next_run_at FROM scheduled_jobs WHERE id = ?',
+  ).get(created.jobId) as any;
+  assert.equal(second.retry_count, 2);
+  assert.equal(second.enabled, 1);
+  assert.ok(second.next_run_at >= secondAt + SCHEDULED_RETRY_DELAY_MS - 2000);
+  assert.ok(second.next_run_at <= secondAt + SCHEDULED_RETRY_DELAY_MS + 5000);
+
+  const thirdAt = Number(second.next_run_at) + 1000;
+  await triggerAt(thirdAt);
+  const third = f.sqlite.prepare(
+    'SELECT retry_count, enabled, next_run_at, last_status FROM scheduled_jobs WHERE id = ?',
+  ).get(created.jobId) as any;
+  assert.equal(third.last_status, 'failed');
+  assert.equal(third.retry_count, 0, '重试耗尽后计数清零');
+  assert.equal(third.enabled, 0, '重试耗尽后自动停用');
+  assert.equal(third.next_run_at, null);
+  assert.equal(f.execCalls.length, 3);
+
+  await triggerAt(thirdAt + 1000);
+  assert.equal(f.execCalls.length, 3, '停用后不再重试');
+});
+
+test('once 调度：拒绝终态自动停用；手动 force 不消耗重试预算且保留未到点计划', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+  const runAt = Date.now() + 3_600_000;
+  const created = await (await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: {
+      name: '一次性危险任务', hosts: [hostA], command: 'rm -rf /tmp/once', scheduleType: 'once', runAt,
+      confirmDangerous: true,
+    },
+  })).json() as { jobId: string };
+
+  // 未到点手动执行：成功且保留原定执行时刻与启用状态。
+  const runOk = await f.workerCall('POST', `/api/scheduled/jobs/${created.jobId}/run`, { token, body: {} });
+  assert.equal(runOk.status, 200);
+  const okSummary = await runOk.json() as { status: string; runJobId: string };
+  assert.equal(okSummary.status, 'ok');
+  let row = f.sqlite.prepare('SELECT enabled, next_run_at, retry_count FROM scheduled_jobs WHERE id = ?')
+    .get(created.jobId) as any;
+  assert.equal(row.enabled, 1);
+  assert.equal(row.next_run_at, runAt);
+  assert.equal(row.retry_count, 0);
+  const manualJob = f.sqlite.prepare('SELECT scheduled_job_id FROM batch_jobs WHERE id = ?').get(okSummary.runJobId) as any;
+  assert.equal(manualJob.scheduled_job_id, created.jobId, '手动立即执行计入任务运行历史');
+
+  // 未到点手动执行失败：不消耗重试预算、不改变 next_run_at。
+  f.setExecFailure('批量执行服务暂时不可用');
+  const runFailed = await f.workerCall('POST', `/api/scheduled/jobs/${created.jobId}/run`, { token, body: {} });
+  assert.equal(runFailed.status, 200);
+  assert.equal(((await runFailed.json()) as { status: string }).status, 'failed');
+  row = f.sqlite.prepare('SELECT enabled, next_run_at, retry_count FROM scheduled_jobs WHERE id = ?')
+    .get(created.jobId) as any;
+  assert.equal(row.enabled, 1);
+  assert.equal(row.next_run_at, runAt);
+  assert.equal(row.retry_count, 0);
+  f.setExecFailure(null);
+
+  // 到点执行时危险命令未确认：refused 终态并自动停用。
+  f.sqlite.prepare('UPDATE scheduled_jobs SET dangerous_confirmed = 0 WHERE id = ?').run(created.jobId);
+  const instance = f.scheduledDo();
+  await triggerJob(instance, created.jobId, runAt + 1000);
+  await runAlarm(instance);
+  row = f.sqlite.prepare('SELECT last_status, enabled, next_run_at, retry_count FROM scheduled_jobs WHERE id = ?')
+    .get(created.jobId) as any;
+  assert.equal(row.last_status, 'refused');
+  assert.equal(row.enabled, 0, '拒绝终态自动停用');
+  assert.equal(row.next_run_at, null);
+  assert.equal(row.retry_count, 0);
+
+  // 到点后的手动执行视为消费该一次性计划并停用。
+  const runAt2 = Date.now() + 90_000;
+  const second = await (await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: { name: '到点手动执行', hosts: [hostA], command: 'echo hi', scheduleType: 'once', runAt: runAt2 },
+  })).json() as { jobId: string };
+  const response = await instance.fetch(new Request('https://scheduled-jobs.internal/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jobId: second.jobId, accountId: 'owner', scheduledFor: runAt2 + 1000, force: true }),
+  }));
+  assert.equal(((await response.json()) as { status: string }).status, 'ok');
+  const afterDue = f.sqlite.prepare('SELECT enabled, next_run_at FROM scheduled_jobs WHERE id = ?')
+    .get(second.jobId) as any;
+  assert.equal(afterDue.enabled, 0);
+  assert.equal(afterDue.next_run_at, null);
+});
+
+test('定时任务详情：近 10 次运行（ok/failed/refused）与 7 天成功率', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+  const created = await (await f.workerCall('POST', '/api/scheduled/jobs', {
+    token,
+    body: {
+      name: '运行历史任务', hosts: [hostA], command: 'rm -rf /tmp/stats', scheduleType: 'interval',
+      intervalMinutes: 15, confirmDangerous: true,
+    },
+  })).json() as { jobId: string; nextRunAt: number };
+  const instance = f.scheduledDo();
+  const nextRunOf = async (): Promise<number> => Number((f.sqlite.prepare(
+    'SELECT next_run_at FROM scheduled_jobs WHERE id = ?',
+  ).get(created.jobId) as any).next_run_at);
+
+  // 第 1 次：成功。
+  await triggerJob(instance, created.jobId, created.nextRunAt + 1000);
+  await runAlarm(instance);
+  // 第 2 次：主机执行失败（产生 failed 状态的 batch_jobs 行并进入重试窗口）。
+  f.setHostFailure(true);
+  const secondAt = (await nextRunOf()) + 1000;
+  await triggerJob(instance, created.jobId, secondAt);
+  await runAlarm(instance);
+  f.setHostFailure(false);
+  // 第 3 次：危险命令未确认 → refused 终态（不产生 batch_jobs 行）。
+  f.sqlite.prepare('UPDATE scheduled_jobs SET dangerous_confirmed = 0 WHERE id = ?').run(created.jobId);
+  const thirdAt = (await nextRunOf()) + 1000;
+  await triggerJob(instance, created.jobId, thirdAt);
+  await runAlarm(instance);
+
+  const detail = await (await f.workerCall('GET', `/api/scheduled/jobs/${created.jobId}`, { token })).json() as any;
+  assert.deepEqual(detail.recentRuns.map((run: any) => run.status), ['refused', 'failed', 'ok']);
+  assert.equal(detail.recentRuns[0].jobId, null);
+  assert.match(detail.recentRuns[0].error ?? '', /危险命令未确认/);
+  assert.equal(detail.recentRuns[1].total, 1);
+  assert.equal(detail.recentRuns[1].failed, 1);
+  assert.equal(detail.recentRuns[2].ok, 1);
+  assert.deepEqual(detail.stats7d, { ok: 1, failed: 1, refused: 1, total: 3, successRate: 50 });
+  assert.equal(detail.recentRuns.length <= 10, true);
 });

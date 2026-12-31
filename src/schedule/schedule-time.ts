@@ -1,19 +1,25 @@
 /**
  * 定时任务调度时间计算（C3，纯逻辑无运行时依赖，便于单测）：
- * - 支持两种调度：固定间隔（分钟）与 5 字段 UTC cron 表达式（分 时 日 月 周）；
+ * - 支持三种调度：固定间隔（分钟）、5 字段 UTC cron 表达式（分 时 日 月 周）
+ *   与一次性指定时刻（once，run_at 为 UTC 毫秒时间戳，到点只执行一次）；
  * - cron 支持每字段星号、步进（星号/n 或 a-b/n）、单值、区间与逗号列表；周字段 0-7（7 视为周日）；
  * - computeNextRunAt 返回严格晚于给定时间的下一次触发点（分钟对齐，UTC），
- *   用于 due 判定与运行完成后的下一次排程；表达式无效或 5 年内无触发时返回 null。
+ *   用于 due 判定与运行完成后的下一次排程；表达式无效、once 已到点或 5 年内无触发时返回 null；
+ * - once 的 runAt 必须在未来且不超过未来 366 天（SCHEDULE_ONCE_MAX_FUTURE_DAYS）。
  */
 
 export const SCHEDULE_INTERVAL_MIN = 1;
 export const SCHEDULE_INTERVAL_MAX = 7 * 24 * 60;
 export const CRON_EXPR_MAX_CHARS = 64;
+/** 一次性任务执行时刻允许的最大提前量（天）：避免误填远古时间戳或超长预约。 */
+export const SCHEDULE_ONCE_MAX_FUTURE_DAYS = 366;
+export const SCHEDULE_ONCE_MAX_FUTURE_MS = SCHEDULE_ONCE_MAX_FUTURE_DAYS * 86_400_000;
 const NEXT_FIRE_SCAN_DAYS = 5 * 366;
 
 export type ScheduleSpec =
   | { type: 'interval'; minutes: number }
-  | { type: 'cron'; expr: string };
+  | { type: 'cron'; expr: string }
+  | { type: 'once'; runAt: number };
 
 export interface CronFields {
   minutes: readonly number[];
@@ -116,7 +122,10 @@ export function nextCronFire(fields: CronFields, afterMs: number): number | null
 }
 
 /** 校验调度参数并返回规范化后的调度描述；非法输入抛出带用户可读信息的错误。 */
-export function parseScheduleSpec(input: { scheduleType?: unknown; intervalMinutes?: unknown; cron?: unknown }): ScheduleSpec {
+export function parseScheduleSpec(
+  input: { scheduleType?: unknown; intervalMinutes?: unknown; cron?: unknown; runAt?: unknown },
+  now = Date.now(),
+): ScheduleSpec {
   const type = input.scheduleType;
   if (type === 'interval') {
     const minutes = input.intervalMinutes;
@@ -132,12 +141,29 @@ export function parseScheduleSpec(input: { scheduleType?: unknown; intervalMinut
     }
     return { type: 'cron', expr: input.cron.trim() };
   }
-  throw new Error('scheduleType 必须是 interval 或 cron。');
+  if (type === 'once') {
+    const runAt = input.runAt;
+    if (typeof runAt !== 'number' || !Number.isSafeInteger(runAt) || runAt <= 0) {
+      throw new Error('runAt 必须为 UTC 毫秒时间戳（正整数）。');
+    }
+    if (runAt <= now) {
+      throw new Error('runAt 必须为未来时间。');
+    }
+    if (runAt > now + SCHEDULE_ONCE_MAX_FUTURE_MS) {
+      throw new Error(`runAt 不能超过未来 ${SCHEDULE_ONCE_MAX_FUTURE_DAYS} 天。`);
+    }
+    return { type: 'once', runAt };
+  }
+  throw new Error('scheduleType 必须是 interval、cron 或 once。');
 }
 
-/** 计算下一次触发点：interval 为 afterMs + N 分钟，cron 为其后首个匹配分钟；无效返回 null。 */
+/** 计算下一次触发点：interval 为 afterMs + N 分钟，cron 为其后首个匹配分钟，once 为未到点的 runAt；无效或已到点返回 null。 */
 export function computeNextRunAt(spec: ScheduleSpec, afterMs: number): number | null {
   if (!Number.isFinite(afterMs) || afterMs < 0) return null;
+  if (spec.type === 'once') {
+    if (!Number.isFinite(spec.runAt) || spec.runAt <= 0) return null;
+    return spec.runAt > afterMs ? spec.runAt : null;
+  }
   if (spec.type === 'interval') return afterMs + spec.minutes * 60_000;
   const fields = parseCronExpression(spec.expr);
   if (!fields) return null;
@@ -147,5 +173,10 @@ export function computeNextRunAt(spec: ScheduleSpec, afterMs: number): number | 
 /** 单行调度摘要：前端列表与 last_summary 复用，不泄露命令内容。 */
 export function describeSchedule(spec: ScheduleSpec): string {
   if (spec.type === 'interval') return `每 ${spec.minutes} 分钟`;
+  if (spec.type === 'once') {
+    return Number.isFinite(spec.runAt) && spec.runAt > 0
+      ? `指定时刻 ${new Date(spec.runAt).toISOString()}`
+      : '指定时刻（无效）';
+  }
   return `cron ${spec.expr}`;
 }

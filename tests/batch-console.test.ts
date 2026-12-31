@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   batchAlerts, batchCsv, batchHistorySourceLabel, batchJobStatus, batchJobStatusLabel,
-  batchJobSummaryLine, batchJson, buildBatchHistoryQuery, buildBatchPayload, csvCell,
+  batchJobSummaryLine, batchJson, buildBatchHistoryExportPath, buildBatchHistoryQuery, buildBatchPayload, csvCell,
   extractInlineParams, formatDuration, formatHistoryTime, hostStatus, isHostTruncated,
   mapHistoryHost, parseRunbookParams, summarize,
   type BatchExecApiResponse, type BatchFormOptions, type BatchJobHistoryEntry,
@@ -132,6 +132,7 @@ const historyJob: BatchJobHistoryEntry = {
   jobId: 'abcd1234-abcd-4abc-8abc-abcdefabcdef',
   source: 'command',
   commandName: 'uname -a',
+  scheduledJobId: null,
   hostCount: 3,
   okCount: 2,
   failedCount: 1,
@@ -160,6 +161,7 @@ test('批量历史模型：任务状态徽标、摘要行与来源标签', () =>
 test('批量历史模型：分页查询参数、时间格式化与主机行映射为结果卡片视图', () => {
   assert.equal(buildBatchHistoryQuery(0), '/api/batch/history?limit=20&offset=0');
   assert.equal(buildBatchHistoryQuery(40), '/api/batch/history?limit=20&offset=40');
+  assert.equal(buildBatchHistoryExportPath(), '/api/batch/history/export?format=csv');
   assert.equal(formatHistoryTime(0), '—');
   assert.match(formatHistoryTime(1_790_100_000_000), /\d{4}/);
 
