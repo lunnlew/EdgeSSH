@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
-import { authFor, cloudflared, githubBrowserLogin, health, loadConfig, saveConfig, saveToken, siteOrigin } from './lib/config.mjs';
+import { clearAccessTokenCache, cloudflared, githubBrowserLogin, health, loadConfig, openAuthSession, saveConfig, saveToken, siteOrigin, updateAuthCache } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
 import { connect, execute, gitHostSelector, hostByName, sftp, terminal, validateGitRemoteCommand, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
@@ -383,6 +383,7 @@ try {
     const config = await loadConfig();
     if (command === 'logout') {
       await saveConfig({ knownHosts: {} });
+      await clearAccessTokenCache();
       process.stdout.write(`${JSON.stringify({ ok: true, message: 'CLI settings removed. cloudflared shared token cache is unchanged.' })}\n`);
     } else if (command === 'completions') {
       process.stdout.write(completionsScript(args[0]));
@@ -413,8 +414,8 @@ try {
       timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), (longRunning ? options.timeout + 5 : options.timeout) * 1000);
       const timing = timingEnabled(options) ? new CliTiming() : null;
       timing?.begin('auth discover');
-      const { authProvider } = await health(origin, controller.signal);
       if (command === 'login') {
+        const { authProvider } = await health(origin, controller.signal);
         if (loginName !== undefined && authProvider !== 'github') throw usageError('--name is only valid with GitHub login');
         const token = authProvider === 'github'
           ? (options.token || await githubBrowserLogin(origin, controller.signal, options.timeout * 1000, loginName))
@@ -423,16 +424,16 @@ try {
         const identity = await client.request('/api/auth/me');
         if (authProvider === 'github') {
           if (identity.provider !== 'github') throw cliError('auth', 'Expected GitHub login mode');
-          if (command === 'login') await saveConfig({ ...config, origin });
-          await saveToken(origin, token);
+          await saveToken(origin, token, updateAuthCache({ ...config, origin }, origin, authProvider));
         } else {
           if (identity.provider !== 'cloudflare') throw cliError('auth', 'This CLI version requires AUTH_PROVIDER=cloudflare');
-          if (command === 'login') await saveConfig({ ...config, origin });
+          await saveConfig(updateAuthCache({ ...config, origin }, origin, authProvider));
         }
+        await clearAccessTokenCache(origin);
         process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
       } else {
-        const auth = await authFor(origin, controller.signal);
-        client = new Client(origin, auth.token, controller.signal, auth.mode);
+        const session = await openAuthSession(origin, controller.signal, { config, forceProbe: options.url !== undefined });
+        client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth });
         timing?.end('auth discover');
         if (command === 'runbook') {
           const result = await client.request('/api/batch/exec', runbookRequest, (options.timeout + 5) * 1000);

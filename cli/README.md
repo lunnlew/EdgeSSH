@@ -14,13 +14,15 @@ edgessh hosts
 
 安装后提供 `edgessh` 与用于 OpenSSH `-S` 的 `edgessh-sftp` 两个命令。不全局安装时，用 `npx --yes @karoy/edgessh <命令>` 替代 `edgessh <命令>`。源码开发仍可在仓库根目录执行 `npm --prefix cli ci` 后用 `node cli/bin.mjs`，或执行 `npm install --global ./cli` 从本地安装。
 
-Cloudflare Access 模式下，`login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令通过 `cloudflared access token` 获取缓存令牌，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会复制到 CLI 配置。
+Cloudflare Access 模式下，`login` 调用 `cloudflared access login`，自动打开系统浏览器。用户完成原来的 Access 登录后，cloudflared 安全接收并缓存应用令牌。后续命令优先复用按 origin 缓存的 Access token（默认最长 5 分钟且不超过 JWT `exp` 提前 30 秒，可保存在独立 0600 缓存文件中，也可用 `EDGESSH_ACCESS_TOKEN_TTL_SECONDS` 调整或设为 `0` 禁用），命中时不再启动 `cloudflared access token`；未命中或已过期时再通过 `cloudflared access token` 获取，同时携带同源 `Origin`、Access header/cookie 访问现有接口。令牌不会输出到 CLI 的标准输出，也不会写入 CLI 主配置。
 
 这是 Access 的官方用户登录流程：[Cloudflare 文档](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/)。不需要 Service Token、额外回调服务或 Access Bypass。Access 应用应覆盖 EdgeSSH 整个域名，保护 `/api/*` 和 WebSocket。
 
 GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health` 的 `authProvider`：`edgessh login` 在本机回环端口启动一次性回调，打印并在支持的系统上打开 `${origin}/cli-auth?redirect=...&state=...&challenge=...`；管理员在已登录的浏览器完成授权后，回环回调只收到 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 调用 `POST /api/cli-token` 兑换不透明 CLI 令牌（`edgessh_cli_` 前缀、32 字节随机数；默认名称「CLI 登录」、30 天有效、全部主机与操作；可用 `--name <label>` 命名）。服务端仅保存令牌的 SHA-256 摘要，完整令牌只在创建时返回一次并保存在 CLI 配置（0600），不会打印到标准输出。也可在网页「安全与审计 → CLI 令牌」创建命名、按主机与操作（读取、终端/转发、命令执行、文件传输、读取主机凭据、管理）限制、独立设置 1–365 天有效期的令牌；`manage` 仅允许配合全部主机，每个账号最多 50 个有效令牌。读取已保存的主机/跳板机凭据（CLI 连接、`--agent` 的跳板机链与本地加密备份导出所需）要求令牌包含 `credentials` 或 `manage` 操作；新令牌需在网页显式勾选 `credentials`，浏览器登录创建的默认令牌自动包含全部操作。迁移 `0028_cli_token_credentials.sql` 会为已存在且含 `connect`/`exec`/`sftp` 之一的旧令牌自动回填 `credentials`，保持升级前行为不变。非交互环境可把新令牌交给 `edgessh login --url <site> --token <TOKEN>` 或直接设置 `EDGESSH_TOKEN`。`/cli-auth` 只接受 `127.0.0.1` / `localhost` 的 `/callback` 重定向、随机 `state` 与 S256 `challenge`，不开放任意跳转，也不在回调 URL 中返回长效令牌；Cloudflare Access 模式不使用 CLI 令牌。
 
 令牌在每次 Worker 请求入口只做一次 D1 验证，不在 WebSocket 每帧查询，验证成功时最后使用时间最多每 60 秒条件更新一次；网页创建/撤销令牌写入审计（仅令牌 ID，不含明文或摘要），不新增后台任务；撤销立即生效，网页退出登录提升 `authRevision` 同时作废该账号全部 CLI 令牌。令牌到期、被撤销或权限/主机范围不足时命令直接报错，用户重新执行 `edgessh login` 或更新令牌。Agent 调用普通命令不会自动弹浏览器、重试登录或重复执行远端命令；`get/put` 的网络中断续传只在同一条文件传输命令内进行。
+
+认证模式缓存与自动恢复：普通命令首次识别 `/api/health` 的 `authProvider` 后，会在 CLI 配置的 `authCache` 中按 origin 缓存 `github`/`cloudflare` 与探测时间（24 小时 TTL，不含任何令牌），后续命令直接复用缓存而不再请求 `/api/health`；`login`/`logout` 会刷新或清除该缓存，显式 `--url` 与环境变量令牌覆盖不会信任旧缓存。实际请求返回 401/403/3xx（含被重定向到 HTML 登录页）或 Access 认证失败时，CLI 清除该 origin 的认证缓存并回退 `/api/health` 探测一次；若解析出的 provider 或令牌发生变化，会用新认证重试当前 HTTP 请求一次（不重复执行远端命令），否则按原错误报错。强制刷新认证模式可执行 `edgessh logout` 后重新 `login`，或删除配置中的对应 `authCache` 项。
 
 需要 HTTP(S) 环境代理时，使用 Node.js 24.5+，设置 `HTTPS_PROXY`（以及按需设置 `HTTP_PROXY`、`NO_PROXY`），再启用 `NODE_USE_ENV_PROXY=1`。也可从源码运行 `node --use-env-proxy cli/bin.mjs <命令>`；HTTP 和 WebSocket 均沿用 Node 全局代理，不会自行改变系统网络配置。只使用可信代理。
 
@@ -333,9 +335,9 @@ edgessh hosts
 edgessh exec "内网 NAS" --jump-fingerprint 'SHA256:跳板机指纹' --fingerprint 'SHA256:目标指纹' -- 'hostname'
 ```
 
-CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的登录令牌、主机/跳板机指纹以及 `forward save` 保存的命名转发配置（`forwards` 映射，仅主机选择器/回环监听/远端目标，不含任何凭据），文件权限为 0600（Unix）。`logout` 会清除整个本地配置（包括已保存的转发配置）；可用 `EDGESSH_CONFIG` 指定路径。
+CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的登录令牌、主机/跳板机指纹、`forward save` 保存的命名转发配置（`forwards` 映射，仅主机选择器/回环监听/远端目标，不含任何凭据）以及按 origin 缓存认证模式的 `authCache` 映射（仅 `provider` 与 `checkedAt` 时间戳，24 小时 TTL，不含凭据），文件权限为 0600（Unix）。Access token 缓存单独保存在同目录的 `<配置文件>.access-token-cache.json`（权限 0600，按 origin 绑定，默认最长 5 分钟或到 JWT `exp` 前 30 秒，可用 `EDGESSH_ACCESS_TOKEN_TTL_SECONDS` 设为 0..3600 调整，`0` 表示禁用），`logout` 会一并删除。`logout` 会清除整个本地配置（包括已保存的转发配置）；可用 `EDGESSH_CONFIG` 指定路径。
 
-`edgessh logout` 清除 CLI 站点、令牌和指纹配置，**不撤销服务端令牌，也不删除 cloudflared 的共享令牌缓存或撤销 Access 令牌**。GitHub 模式下撤销单个令牌到网页「安全与审计 → CLI 令牌」，撤销立即生效；要作废全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。
+`edgessh logout` 清除 CLI 站点、令牌、指纹、认证模式缓存和本地 Access token 缓存文件，**不撤销服务端令牌，也不删除 cloudflared 的共享令牌缓存或撤销 Access 令牌**。GitHub 模式下撤销单个令牌到网页「安全与审计 → CLI 令牌」，撤销立即生效；要作废全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。
 
 ## Shell 补全（completions）
 
@@ -352,7 +354,7 @@ edgessh completions zsh > ~/.zfunc/_edgessh
 edgessh completions fish > ~/.config/fish/completions/edgessh.fish
 ```
 
-自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式，使用不透明 CLI 令牌）注入令牌；它们只在进程内使用。CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，网页「安全与审计 → CLI 令牌」可创建受限令牌并在请求入口校验主机范围与模式（`connect`/`exec`/`sftp`/`forward`）；读取主机/跳板机凭据还需要 `credentials`（或 `manage`）操作，仅含 `connect`/`exec`/`sftp` 的令牌会收到 403 并归类为 `auth`（退出码 3）。`manage` 允许管理工作区 API，且只能配全部主机，令牌管理接口本身仅限浏览器使用。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
+自动化环境可通过 `EDGESSH_ACCESS_TOKEN`（Access 模式）或 `EDGESSH_TOKEN`（GitHub 模式，使用不透明 CLI 令牌）注入令牌；它们只在进程内使用，优先于认证模式缓存，也不会读写本地 Access token 缓存（同时设置两者或显式 `--url` 时先回退 `/api/health` 探测 provider）。CLI 的远端权限取决于所用令牌：浏览器登录创建的默认令牌拥有全部主机与操作，网页「安全与审计 → CLI 令牌」可创建受限令牌并在请求入口校验主机范围与模式（`connect`/`exec`/`sftp`/`forward`）；读取主机/跳板机凭据还需要 `credentials`（或 `manage`）操作，仅含 `connect`/`exec`/`sftp` 的令牌会收到 403 并归类为 `auth`（退出码 3）。`manage` 允许管理工作区 API，且只能配全部主机，令牌管理接口本身仅限浏览器使用。工作区启用网页端 TOTP 二次验证后，CLI 读取主机/跳板机凭据或导出密钥链私钥等敏感请求同样受服务端保护：通过 `EDGESSH_STEP_UP_CODE` 提供当前 6 位动态验证码（不通过命令行参数传递），CLI 会换取 5 分钟令牌并在当前进程内缓存后重试原请求；缺少验证码、验证码错误或锁定会以 `auth` 类别（退出码 3）失败，不重试敏感请求。
 
 ## 资源消耗与连接释放
 

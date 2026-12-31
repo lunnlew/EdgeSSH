@@ -49,7 +49,9 @@ export class Channel {
     ws.on('error', () => this.fail(retryableError('WebSocket transport failed')));
     ws.on('unexpected-response', (_request, response) => {
       response.resume();
-      this.fail(cliError('auth', `WebSocket authentication/upgrade failed (HTTP ${response.statusCode}); run edgessh login if expired`));
+      const status = response.statusCode;
+      const refreshable = status === 401 || status === 403 || (status >= 300 && status < 400);
+      this.fail(cliError('auth', `WebSocket authentication/upgrade failed (HTTP ${status}); run edgessh login if expired`, refreshable ? { authRefreshable: true } : {}));
       ws.terminate();
     });
     ws.on('close', code => { clearInterval(this.heartbeat); signal?.removeEventListener('abort', this.abort); this.fail(retryableError(`Connection closed before completion (${code})`)); });
@@ -94,14 +96,32 @@ export class Channel {
   }
 }
 export class Client {
-  constructor(origin, token, signal, mode = 'access') {
+  constructor(origin, token, signal, mode = 'access', options = {}) {
     this.origin = origin;
     this.signal = signal;
-    this.headers = mode === 'bearer'
-      ? { Origin: origin, Authorization: `Bearer ${token}` }
-      : { Origin: origin, Cookie: `CF_Authorization=${token}`, 'cf-access-token': token };
+    this.refreshAuth = typeof options.refreshAuth === 'function' ? options.refreshAuth : null;
+    this.setAuth(mode, token);
     this.stepUpToken = null;
     this.channels = [];
+  }
+  setAuth(mode, token) {
+    this.mode = mode;
+    this.headers = mode === 'bearer'
+      ? { Origin: this.origin, Authorization: `Bearer ${token}` }
+      : { Origin: this.origin, Cookie: `CF_Authorization=${token}`, 'cf-access-token': token };
+  }
+  async withAuthRefresh(operation, allowRetry = true) {
+    try { return await operation(); }
+    catch (error) {
+      if (!allowRetry || !this.refreshAuth || error?.authRefreshable !== true) throw error;
+      let next;
+      try { next = await this.refreshAuth(); }
+      catch { throw error; }
+      if (!next || typeof next.token !== 'string' || !next.token || (next.mode !== 'bearer' && next.mode !== 'access')) throw error;
+      this.setAuth(next.mode, next.token);
+      this.stepUpToken = null;
+      return this.withAuthRefresh(operation, false);
+    }
   }
   async send(path, body, stepUpToken = null, timeoutMs = 15_000) {
     const headers = { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
@@ -118,9 +138,11 @@ export class Client {
     }
   }
   async readJSON(response) {
-    if (!response.headers.get('content-type')?.includes('application/json')) {
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
       await response.body?.cancel();
-      throw cliError('remote', 'Expected an EdgeSSH JSON response; check the site URL and login mode');
+      throw cliError('remote', 'Expected an EdgeSSH JSON response; check the site URL and login mode',
+        contentType.includes('text/html') ? { authRefreshable: true } : {});
     }
     try { return await response.json(); }
     catch (error) { throw withErrorKind(error, 'remote'); }
@@ -133,11 +155,11 @@ export class Client {
     const response = await this.send('/api/security/step-up', { code });
     if (response.status >= 300 && response.status < 400 || response.status === 401) {
       await response.body?.cancel();
-      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>', { authRefreshable: true });
     }
     if (response.status === 403 && !response.headers.get('content-type')?.includes('application/json')) {
       await response.body?.cancel();
-      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>', { authRefreshable: true });
     }
     const result = await this.readJSON(response);
     if (!response.ok) throw cliError('auth', typeof result.error === 'string' && result.error ? result.error : 'Step-up verification failed');
@@ -146,13 +168,18 @@ export class Client {
     return result.token;
   }
   async request(path, body, timeoutMs = 15_000) {
+    return this.withAuthRefresh(() => this.requestOnce(path, body, timeoutMs));
+  }
+  async requestOnce(path, body, timeoutMs = 15_000) {
     const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
     const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
+    const authError = (message = 'Login is required or expired; run edgessh login --url <site>') =>
+      cliError('auth', message, { authRefreshable: true });
     let response = await this.send(path, body, body === undefined ? null : this.stepUpToken, timeoutMs);
     if (isAuthStatus(response) || isNonJSONAuth(response)) {
       await response.body?.cancel();
       this.stepUpToken = null;
-      throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+      throw authError();
     }
     let result = await this.readJSON(response);
     if (response.status === 403 && (result.code === 'step_up_required' || result.stepUp === 'otp')) {
@@ -161,7 +188,7 @@ export class Client {
       if (isAuthStatus(response) || isNonJSONAuth(response)) {
         await response.body?.cancel();
         this.stepUpToken = null;
-        throw cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+        throw authError();
       }
       result = await this.readJSON(response);
     }
@@ -169,7 +196,7 @@ export class Client {
       this.stepUpToken = null;
       const message = typeof result.error === 'string' && result.error
         ? result.error : 'Login is required or expired; run edgessh login --url <site>';
-      throw cliError('auth', message);
+      throw authError(message);
     }
     if (!response.ok) throw cliError('remote', result.error || `HTTP ${response.status}`);
     return result;
@@ -179,11 +206,14 @@ export class Client {
    * 403 step_up_required 时用 EDGESSH_STEP_UP_CODE 完成 step-up 并重试一次。
    */
   async download(path, timeoutMs = 60_000) {
+    return this.withAuthRefresh(() => this.downloadOnce(path, timeoutMs));
+  }
+  async downloadOnce(path, timeoutMs = 60_000) {
     const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
     const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
-    const authError = () => {
+    const authError = (message = 'Login is required or expired; run edgessh login --url <site>') => {
       this.stepUpToken = null;
-      return cliError('auth', 'Login is required or expired; run edgessh login --url <site>');
+      return cliError('auth', message, { authRefreshable: true });
     };
     let response = await this.send(path, undefined, null, timeoutMs);
     if (isAuthStatus(response) || isNonJSONAuth(response)) {
@@ -201,16 +231,13 @@ export class Client {
         }
       } else {
         this.stepUpToken = null;
-        throw cliError('auth', typeof data.error === 'string' && data.error ? data.error : 'Access denied');
+        throw authError(typeof data.error === 'string' && data.error ? data.error : 'Access denied');
       }
     }
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       const message = typeof data.error === 'string' && data.error ? data.error : `HTTP ${response.status}`;
-      if (response.status === 401 || response.status === 403) {
-        this.stepUpToken = null;
-        throw cliError('auth', message);
-      }
+      if (response.status === 401 || response.status === 403) throw authError(message);
       throw cliError('remote', message);
     }
     this.stepUpToken = null;
@@ -223,6 +250,9 @@ export class Client {
     };
   }
   async open(path) {
+    return this.withAuthRefresh(() => this.openOnce(path));
+  }
+  async openOnce(path) {
     let url;
     try { url = new URL(path, this.origin); }
     catch (error) { throw withErrorKind(error, 'remote'); }
