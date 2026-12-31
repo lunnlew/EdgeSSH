@@ -1,7 +1,6 @@
 import WebSocket from 'ws';
-import http from 'node:http';
-import https from 'node:https';
 import { cliError, withErrorKind } from './errors.mjs';
+import { AGENT_SIGNAL_OPTION, originTransport } from './transport.mjs';
 
 /** 网络/WebSocket 传输中断可重新连接后继续；协议错误与认证失败不重试。 */
 function retryableError(message) {
@@ -100,6 +99,15 @@ export class Client {
     this.origin = origin;
     this.signal = signal;
     this.refreshAuth = typeof options.refreshAuth === 'function' ? options.refreshAuth : null;
+    this.transport = options.transport ?? originTransport(origin, {
+      ...(options.resolver !== undefined ? { resolver: options.resolver } : {}),
+      ...(options.connect !== undefined ? { connect: options.connect } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.execArgv !== undefined ? { execArgv: options.execArgv } : {}),
+      ...(options.delayMs !== undefined ? { delayMs: options.delayMs } : {}),
+      ...(options.timers !== undefined ? { timers: options.timers } : {}),
+      ...(options.agentOptions !== undefined ? { agentOptions: options.agentOptions } : {}),
+    });
     this.setAuth(mode, token);
     this.stepUpToken = null;
     this.channels = [];
@@ -127,7 +135,7 @@ export class Client {
     const headers = { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
     if (stepUpToken) headers['X-Step-Up-Token'] = stepUpToken;
     try {
-      return await fetch(`${this.origin}${path}`, {
+      return await this.transport.request(path, {
         method: body === undefined ? 'GET' : 'POST', headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(timeoutMs)]),
@@ -257,12 +265,15 @@ export class Client {
     try { url = new URL(path, this.origin); }
     catch (error) { throw withErrorKind(error, 'remote'); }
     if (url.origin !== this.origin || !['/api/ssh', '/api/sftp'].includes(url.pathname)) throw cliError('remote', 'Invalid WebSocket attachment URL');
-    // ws 自带 createConnection；显式使用全局 Agent，才能沿用 Node 配置的环境代理。
-    const agent = url.protocol === 'https:' ? https.globalAgent : http.globalAgent;
+    // 有 DNS 缓存/IP 优先时使用带自定义连接的 Agent；IP 字面量、代理或禁用开关沿用全局 Agent。
+    const agent = this.transport.wsAgent(url.protocol);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws;
     try {
-      ws = new WebSocket(url, { agent, headers: this.headers, followRedirects: false, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
+      ws = new WebSocket(url, {
+        agent, headers: this.headers, followRedirects: false, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024,
+        [AGENT_SIGNAL_OPTION]: this.signal,
+      });
     } catch (error) {
       throw withErrorKind(error, 'remote');
     }

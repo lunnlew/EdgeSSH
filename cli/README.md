@@ -26,6 +26,8 @@ GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health
 
 需要 HTTP(S) 环境代理时，使用 Node.js 24.5+，设置 `HTTPS_PROXY`（以及按需设置 `HTTP_PROXY`、`NO_PROXY`），再启用 `NODE_USE_ENV_PROXY=1`。也可从源码运行 `node --use-env-proxy cli/bin.mjs <命令>`；HTTP 和 WebSocket 均沿用 Node 全局代理，不会自行改变系统网络配置。只使用可信代理。
 
+入口网络默认「解析一次、优先 IP、双栈竞速、失败回退」：对站点 origin 的主机名，CLI 每个进程解析一次并按 origin 缓存 IPv4/IPv6 列表，同时写入 0600 的 `<配置文件>.dns-cache.json` 短时持久化缓存（10 分钟 TTL；`EDGESSH_DNS_CACHE=0` 可关闭缓存与 IP 优先直连，恢复系统默认解析与全局 Agent）。解析失败时回退系统默认解析。连接时优先 IPv4、IPv6 作为后备，采用 250ms 错峰的 Happy Eyeballs 竞速：首选地址超时未连通或失败后立即/错峰尝试下一候选，取最先成功的连接；全部候选失败时再以原主机名通过系统解析回退一次，仍失败则报告原错误。HTTP JSON 请求与 WebSocket 共用这套逻辑（HTTP 改用内置 `http(s).request` + 自定义 `Agent`，WebSocket 传入同款 `Agent` 的 `lookup`/连接实现；不新增运行时依赖），直连候选 IP 时 TLS `servername` 仍为 origin 主机名、HTTP `Host` 头保持原主机，证书校验与错误分类不变。IP 字面量、`EDGESSH_DNS_CACHE=0`，或启用 Node 环境代理（`NODE_USE_ENV_PROXY=1` / `--use-env-proxy` 且对应代理变量生效、未被 `NO_PROXY` 排除）时不做直连 IP 优先，交由系统解析或代理解析。
+
 ## 常用命令
 
 主机参数可以是完整 ID 或唯一的主机名；重名时必须使用 ID。
@@ -335,9 +337,9 @@ edgessh hosts
 edgessh exec "内网 NAS" --jump-fingerprint 'SHA256:跳板机指纹' --fingerprint 'SHA256:目标指纹' -- 'hostname'
 ```
 
-CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的登录令牌、主机/跳板机指纹、`forward save` 保存的命名转发配置（`forwards` 映射，仅主机选择器/回环监听/远端目标，不含任何凭据）以及按 origin 缓存认证模式的 `authCache` 映射（仅 `provider` 与 `checkedAt` 时间戳，24 小时 TTL，不含凭据），文件权限为 0600（Unix）。Access token 缓存单独保存在同目录的 `<配置文件>.access-token-cache.json`（权限 0600，按 origin 绑定，默认最长 5 分钟或到 JWT `exp` 前 30 秒，可用 `EDGESSH_ACCESS_TOKEN_TTL_SECONDS` 设为 0..3600 调整，`0` 表示禁用），`logout` 会一并删除。`logout` 会清除整个本地配置（包括已保存的转发配置）；可用 `EDGESSH_CONFIG` 指定路径。
+CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的登录令牌、主机/跳板机指纹、`forward save` 保存的命名转发配置（`forwards` 映射，仅主机选择器/回环监听/远端目标，不含任何凭据）以及按 origin 缓存认证模式的 `authCache` 映射（仅 `provider` 与 `checkedAt` 时间戳，24 小时 TTL，不含凭据），文件权限为 0600（Unix）。Access token 缓存单独保存在同目录的 `<配置文件>.access-token-cache.json`（权限 0600，按 origin 绑定，默认最长 5 分钟或到 JWT `exp` 前 30 秒，可用 `EDGESSH_ACCESS_TOKEN_TTL_SECONDS` 设为 0..3600 调整，`0` 表示禁用）；DNS 结果缓存单独保存在同目录的 `<配置文件>.dns-cache.json`（权限 0600，按 origin 保存 IPv4/IPv6 地址与解析时间，10 分钟 TTL，可用 `EDGESSH_DNS_CACHE=0` 禁用）。`logout` 会一并删除这些缓存文件。`logout` 会清除整个本地配置（包括已保存的转发配置）；可用 `EDGESSH_CONFIG` 指定路径。
 
-`edgessh logout` 清除 CLI 站点、令牌、指纹、认证模式缓存和本地 Access token 缓存文件，**不撤销服务端令牌，也不删除 cloudflared 的共享令牌缓存或撤销 Access 令牌**。GitHub 模式下撤销单个令牌到网页「安全与审计 → CLI 令牌」，撤销立即生效；要作废全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。
+`edgessh logout` 清除 CLI 站点、令牌、指纹、认证模式缓存、本地 Access token 缓存文件和 DNS 缓存文件，**不撤销服务端令牌，也不删除 cloudflared 的共享令牌缓存或撤销 Access 令牌**。GitHub 模式下撤销单个令牌到网页「安全与审计 → CLI 令牌」，撤销立即生效；要作废全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。
 
 ## Shell 补全（completions）
 

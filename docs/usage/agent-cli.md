@@ -113,6 +113,15 @@ CLI 自身失败（`--json` 时 stderr，非 JSON 时为 `edgessh: [kind] ...`�
 - `--json` 需要等命令结束后输出完整结果；不用 `--json` 时 stdout/stderr 流式输出；`--json-stream` 以 NDJSON 逐行输出开始/数据/结束事件（失败时以 stdout 末行 `error` 事件代替 stderr 错误行）。进度、登录浏览器 URL、重试提示和错误只写 stderr；stdout 只写结果/远程输出。`exec --json` 本地失败时不写结果对象，远端（即使退出码非零）仍写出完整结果对象；`exec --json-stream` 本地失败前可能已输出部分事件；`get ... -` 的 stdout 只写文件字节。远端 `exec` 退出码 0..255 可与 CLI 类别码 2/3/4/5 数值重合，以 stderr/结果对象判断。
 - 除 `login` 与交互式 `connect` 外，非交互命令不会提示读取终端输入；SIGINT/SIGTERM 返回 130/143，并关闭本地连接。
 
+### 网络连接、IP 优先与 DNS 缓存
+
+CLI 入口默认采用「解析一次、优先 IP、双栈竞速、失败回退」，HTTP JSON 请求（`/api/*`）与 SSH/SFTP WebSocket 共用同一套逻辑，不新增运行时依赖（使用 Node 内置 `dns`/`net`/`tls`/`http`/`https`）：
+
+- 每个 origin 的主机名在进程内解析一次并缓存（并发请求复用同一次 `dns.promises.lookup(host, { all: true })`），同时写入 0600 的 `<配置文件>.dns-cache.json` 短时持久化缓存（10 分钟 TTL，按 origin 隔离，`logout` 会删除）；解析失败时不缓存并回退系统默认解析。
+- 候选地址排序 IPv4 优先、IPv6 后备（各自保持系统返回顺序并去重）；采用 Happy Eyeballs 风格 250ms 错峰竞速：首选地址 250ms 未连通则同时尝试下一候选，任一候选失败立即尝试下一个，最先成功连接者胜出并取消其余尝试；全部候选失败时以原主机名经系统解析再回退一次，仍失败则报告原错误。
+- 直连候选 IP 时 TLS `servername` 仍设置为 origin 主机名、HTTP `Host` 头保持原主机，继续按原主机名校验证书（不关闭 TLS 校验），状态码、重定向、超时/中断与错误分类保持原有语义。
+- `EDGESSH_DNS_CACHE=0` 可关闭缓存与 IP 优先直连，恢复系统默认解析和 Node 全局 Agent。IP 字面量站点、或启用 Node 环境代理（`NODE_USE_ENV_PROXY=1` / `--use-env-proxy` 且对应代理环境变量生效、未被 `NO_PROXY` 排除）时也会跳过 IP 优先，交由系统或代理解析，不会绕过代理。
+
 ### 连接计时（`--timings` / `EDGESSH_TIMING=1`）
 
 排查连接慢在哪里时，可给 `connect`、`exec`、`git-ssh`、`get`/`put`、`ls` 等需要建立 SSH 会话的命令加 `--timings`，或设置环境变量 `EDGESSH_TIMING=1`（二者任一开启即可）。默认关闭；开启后只在 stderr 追加一行阶段耗时，stdout 仍保持原样（`--json`/`--json-stream` 输出可直接解析）：
@@ -443,11 +452,11 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 支持网页保存的密码、OpenSSH / PEM / PKCS#8 私钥、可选 OpenSSH 用户证书与密钥链引用；主机或跳板机保存的主机 CA 公钥也会自动用于验证 OpenSSH 主机证书（通过 CA 验证的首次连接无需 `--accept-new`，且不会自动写入本地固定指纹）。主机凭据仍经 Worker 解密并用于 SSH 认证，不落 CLI 配置；这不是端到端加密，安全边界见[架构与安全边界](../reference/security)。
 
-配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的 CLI 令牌、主机/跳板机指纹（主机与每一跳跳板机分别固化）以及按 origin 缓存认证模式的 `authCache` 映射（仅 `provider` 与 `checkedAt` 时间戳，24 小时 TTL，不含任何令牌）；可用 `EDGESSH_CONFIG` 指定独立配置。Access token 不保存在该主配置中：cloudflared 维护自己的共享缓存，CLI 另在 0600 的同目录 `<配置文件>.access-token-cache.json` 中按 origin 短时缓存 `cloudflared access token` 结果（默认最长 5 分钟且不超过 JWT `exp` 提前 30 秒，可用 `EDGESSH_ACCESS_TOKEN_TTL_SECONDS` 设 0..3600 调整，`0` 表示禁用），命中时不再启动 `cloudflared`，令牌不输出、不写日志；GitHub 模式存放的是不透明 CLI 令牌而非旧版签名 JWT。
+配置默认在 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 `~/.config/edgessh/config.json`，保存站点、按 origin 隔离的 CLI 令牌、主机/跳板机指纹（主机与每一跳跳板机分别固化）以及按 origin 缓存认证模式的 `authCache` 映射（仅 `provider` 与 `checkedAt` 时间戳，24 小时 TTL，不含任何令牌）；可用 `EDGESSH_CONFIG` 指定独立配置。Access token 不保存在该主配置中：cloudflared 维护自己的共享缓存，CLI 另在 0600 的同目录 `<配置文件>.access-token-cache.json` 中按 origin 短时缓存 `cloudflared access token` 结果（默认最长 5 分钟且不超过 JWT `exp` 提前 30 秒，可用 `EDGESSH_ACCESS_TOKEN_TTL_SECONDS` 设 0..3600 调整，`0` 表示禁用），命中时不再启动 `cloudflared`，令牌不输出、不写日志；GitHub 模式存放的是不透明 CLI 令牌而非旧版签名 JWT。DNS 解析缓存单独保存在同目录的 `<配置文件>.dns-cache.json`（权限 0600，按 origin 保存 IPv4/IPv6 地址与解析时间，10 分钟 TTL，不含凭据；可用 `EDGESSH_DNS_CACHE=0` 禁用），`logout` 会一并删除。
 
 认证缓存与强制刷新：普通命令首次探测 `/api/health` 后缓存 `authProvider` 24 小时，后续命令直接复用，省去每次 `/api/health` 请求与 `cloudflared access token` 进程开销；旧版无 `authCache` 的配置可直接兼容读取。`login` 会刷新该 origin 的认证模式并清除旧 Access token 缓存，`logout` 会清除主配置（含 `authCache`）和本地 Access token 缓存文件；显式 `--url` 以及 `EDGESSH_TOKEN` / `EDGESSH_ACCESS_TOKEN` 环境变量覆盖不会信任旧的 provider 缓存（同时存在两个环境变量或使用 `--url` 时先探测 `/api/health`）。当实际请求返回 401/403/3xx（包括被重定向到 HTML 登录页）或 Access 认证失败时，CLI 清除该 origin 的缓存并回退探测 `/api/health` 一次；若 provider 或令牌发生变化，则按新认证重试当前 HTTP 请求一次，否则按原错误报错，不会静默重新登录或重放远端命令。需要强制刷新时执行 `edgessh logout` 后重新 `edgessh login --url <站点>`，或删除配置中的对应 `authCache` 项 / 本地 Access token 缓存文件。
 
-`edgessh logout` 仅清理 CLI 的站点、令牌、指纹、认证模式缓存和本地 Access token 缓存，**不撤销服务端令牌，也不删除 cloudflared 共享缓存或撤销已签发 Access 令牌**。GitHub 模式需要立即撤销单个令牌时，在网页「安全与审计 → CLI 令牌」撤销；撤销全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。撤销、令牌过期或退出登录后，新请求与新连接立即被拒绝，已建立的活动会话会在约 30–60 秒内由服务端周期检查关闭。Access 模式使用 Cloudflare Access 会话撤销。
+`edgessh logout` 仅清理 CLI 的站点、令牌、指纹、认证模式缓存、本地 Access token 缓存和 DNS 缓存文件，**不撤销服务端令牌，也不删除 cloudflared 共享缓存或撤销已签发 Access 令牌**。GitHub 模式需要立即撤销单个令牌时，在网页「安全与审计 → CLI 令牌」撤销；撤销全部 CLI 令牌可在网页退出登录（提升 `authRevision`）。撤销、令牌过期或退出登录后，新请求与新连接立即被拒绝，已建立的活动会话会在约 30–60 秒内由服务端周期检查关闭。Access 模式使用 Cloudflare Access 会话撤销。
 
 ## 限制与资源
 
@@ -484,7 +493,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 ### 使用代理时 HTTP 成功、WebSocket 失败
 
-使用 Node.js 24.5+，显式启用 Node 环境代理支持，HTTP 和 WebSocket 会共同使用全局 Agent。代理必须可信，按需配置 `NO_PROXY`。
+使用 Node.js 24.5+，显式启用 Node 环境代理支持，HTTP 和 WebSocket 会共同使用全局 Agent。启用该代理模式后 CLI 会自动跳过 IP 优先/直连解析，交由代理解析（`NO_PROXY` 命中的主机仍按直连处理，可继续使用 IP 优先）；如需彻底关闭缓存与 IP 优先，设置 `EDGESSH_DNS_CACHE=0`。代理必须可信，按需配置 `NO_PROXY`。
 
 ::: code-group
 ```sh [POSIX Shell]
