@@ -19,7 +19,8 @@ const bundle = await build({
       export { SSHSessionDO } from './src/backend/durable-object.ts';
       export { validateSnippet } from './src/accounts/snippets.ts';
       export { normalizeHostTags } from './src/accounts/host-payload.ts';
-      export { apiFailure } from './src/accounts/http.ts';`,
+      export { apiFailure } from './src/accounts/http.ts';
+      export { resetAuditChainFallbackForTests } from './src/accounts/audit-chain.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -39,6 +40,7 @@ const {
   queryScheduledJobRunStats, BATCH_HISTORY_CSV_HEADER, createCliToken, enableOtp, issueStepUpToken,
   createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey,
   generateTotpSecret, totpCode, SSHSessionDO, validateSnippet, normalizeHostTags, apiFailure,
+  resetAuditChainFallbackForTests,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -66,6 +68,7 @@ const hostPayloads: Record<string, Record<string, unknown>> = {
 };
 
 function fixture() {
+  resetAuditChainFallbackForTests();
   const sqlite = new DatabaseSync(':memory:');
   const migrations = readdirSync(new URL('../migrations', import.meta.url))
     .filter((name) => name.endsWith('.sql')).sort();
@@ -168,8 +171,11 @@ function fixture() {
     }), env);
   };
   const auditRows = () => sqlite.prepare(
-    "SELECT action, target_type, target_id, source FROM audit_log WHERE action IN ('batch.exec','batch.exec.host_ok','batch.exec.host_failed','dangerous_command') ORDER BY rowid",
-  ).all() as Array<{ action: string; target_type: string; target_id: string | null; source: string | null }>;
+    "SELECT seq, prev_hash, hash, key_id, action, target_type, target_id, source FROM audit_log WHERE action IN ('batch.exec','batch.exec.host_ok','batch.exec.host_failed','dangerous_command') ORDER BY rowid",
+  ).all() as Array<{
+    seq: number | null; prev_hash: string | null; hash: string | null; key_id: string | null;
+    action: string; target_type: string; target_id: string | null; source: string | null;
+  }>;
   return {
     sqlite, env, prepare, batchCalls, doCalls, insertHost, insertSnippet, createToken, workerCall, auditRows,
     setDoHandler(handler: typeof doHandler) { doHandler = handler; },
@@ -236,6 +242,23 @@ test('CLI 令牌批量命令：主机范围校验、单 DO 调用、按主机输
     ['batch.exec.host_ok', 'host', hostA, 'cli:CI Bot'],
     ['batch.exec.host_ok', 'host', hostB, 'cli:CI Bot'],
   ]);
+  // 批量审计全部上链：连续 seq/prev_hash/hash，且链校验通过。
+  assert.deepEqual(audit.map((row) => row.seq), [1, 2, 3]);
+  assert.equal(audit[0]!.prev_hash, '0'.repeat(64));
+  assert.equal(audit[1]!.prev_hash, audit[0]!.hash);
+  assert.equal(audit[2]!.prev_hash, audit[1]!.hash);
+  assert.ok(audit.every((row) => typeof row.hash === 'string' && row.hash.length > 0));
+  assert.ok(audit.every((row) => typeof row.key_id === 'string' && row.key_id.length > 0));
+  const auditor = await f.createToken({ actions: ['manage'], name: 'Auditor' });
+  const verifyResponse = await f.workerCall('GET', '/api/audit/verify', { token: auditor });
+  assert.equal(verifyResponse.status, 200);
+  const verification = await verifyResponse.json() as any;
+  assert.equal(verification.valid, true);
+  assert.equal(verification.needsAttention, false);
+  assert.equal(verification.checked, 3);
+  assert.equal(verification.chained, 3);
+  assert.equal(verification.legacy, 0);
+  assert.equal(verification.endSeq, 3);
   assert.equal(f.batchCalls.some((statements) => statements.length === 3), true);
 });
 
@@ -276,6 +299,8 @@ test('CLI 令牌权限与主机范围：缺少 exec 拒绝，范围外主机不�
   const failedBody = await failed.json() as any;
   assert.deepEqual(failedBody.summary, { total: 1, ok: 0, failed: 1, skipped: 0 });
   assert.deepEqual(f.auditRows().map((row) => row.action), ['batch.exec', 'batch.exec.host_failed']);
+  assert.deepEqual(f.auditRows().map((row) => row.seq), [1, 2]);
+  assert.ok(f.auditRows().every((row) => typeof row.hash === 'string' && row.hash.length > 0));
 });
 
 test('hostIds 字段与 hosts 等价：MCP runbook 工具复用的主机选择键', async (context) => {
@@ -381,6 +406,14 @@ test('危险命令默认拒绝：未确认时 403 且不调用 DO，确认后执
   assert.deepEqual(f.auditRows().map((row) => row.action), [
     'dangerous_command', 'dangerous_command', 'batch.exec', 'batch.exec.host_ok',
   ]);
+  // 单条 recordAudit（危险命令）与批量 recordAuditBatch 混写同一连续哈希链。
+  const confirmedAudit = f.auditRows();
+  assert.deepEqual(confirmedAudit.map((row) => row.seq), [1, 2, 3, 4]);
+  assert.equal(confirmedAudit[0]!.prev_hash, '0'.repeat(64));
+  for (let index = 1; index < confirmedAudit.length; index++) {
+    assert.equal(confirmedAudit[index]!.prev_hash, confirmedAudit[index - 1]!.hash);
+  }
+  assert.ok(confirmedAudit.every((row) => typeof row.hash === 'string' && row.hash.length > 0));
 
   const badConfirm = await f.workerCall('POST', '/api/batch/exec', {
     token, body: { hosts: [hostA], command: 'uptime', confirmDangerous: 'yes' },

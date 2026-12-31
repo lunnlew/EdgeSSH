@@ -155,7 +155,7 @@ edgessh runbook --command 'uptime' --hosts HOST_ID_1,HOST_ID_2,HOST_ID_3 \
 - `runbook` 始终向 stdout 输出 JSON 结果对象；任一主机失败或总超时时退出码为 `4`，stderr 写 `edgessh: [remote] ...`。
 - `--hosts` 必填，逗号分隔且可重复，最多 **20** 台；支持主机 ID 或唯一名称（重名返回 409 并要求 ID）。CLI 令牌必须具有 `exec` 操作权限且目标主机在令牌的主机范围内；不在范围内的主机按不存在处理。
 - `--concurrency` 为 1..5（默认 4），是单个 Durable Object 内全局并发命令上限；`--task-timeout` 为单条命令超时 1..300 秒（默认 30）；`--timeout` 为整批总超时 1..600 秒（默认 120）；`--max-output` 为每台主机聚合输出上限，默认 64 KiB、最大 256 KiB（超出按 UTF-8 截断并标记 `truncated`，优先保留 stdout）。
-- 所有主机通过**一个**新 Durable Object 的内存执行，不按主机新建 DO；每台主机按计划建立独立 SSH 连接（不保留上次状态）。D1 只批量写入聚合审计（`batch.exec` 与每主机 `batch.exec.host_ok` / `batch.exec.host_failed`），不存储每主机输出。
+- 所有主机通过**一个**新 Durable Object 的内存执行，不按主机新建 DO；每台主机按计划建立独立 SSH 连接（不保留上次状态）。D1 只批量写入聚合审计（`batch.exec` 与每主机 `batch.exec.host_ok` / `batch.exec.host_failed`），不存储每主机输出；这些批量审计与单条审计共用同一防篡改哈希链（`AUDIT_CHAIN` 原子批量追加，`edgessh audit verify` 可校验）。
 - 响应包含 `jobId`、`results`（每台主机 `hostId`/`name`/`ok`/`exitCode`/`stdout`/`stderr`/`durationMs`/`steps`/`skipped`/`timedOut`/`error`）、`timedOut`、`durationMs` 与 `summary`（`total`/`ok`/`failed`/`skipped`）。每个步骤结果含 `id`、`kind`、`command`、`dangerous`、`ok`、`exitCode`、`stdout`、`stderr`、`durationMs`、`truncated`，并行步骤在 `children` 中保留各子命令结果。
 - 除 `--command` 内联命令外，可从代码片段库的 runbook（通过 `POST/PUT /api/runbooks` 或兼容的片段 API 保存，需 `manage` 权限）按名称或 ID 运行；未定义 `runbook` 字段的旧片段按单条 `command` 运行。
 - `--file <path>`（CLI **0.28.0+**）把本地 YAML/JSON Runbook 文件内容作为内联 runbook 文本随请求的 `runbook` 字段提交，无需先在网页保存；与已保存 runbook 名称/ID、`--command` 三者互斥。CLI 只做本地预检（路径有效、必须是普通文件、UTF-8 文本 ≤ 64 KiB），**不在本地解析**：语法与结构错误由服务端 `parseRunbook` 返回 `runbook 格式无效：…` 消息并原样透传（`[remote]`，退出码 4），不引入新依赖；文件读取失败、路径不是普通文件或超过 64 KiB 时在联网前以 `usage`（退出码 2）拒绝。步骤、并行、变量、占位符、`when` 条件跳过与危险命令门禁与同内容的已保存 Runbook 完全一致（同一服务端解析与执行路径），历史来源记为内联 Runbook（`source: "runbook"`）。
@@ -459,7 +459,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
 | 命令输出 | 默认 1 MiB；`--max-output` 最高 64 MiB（服务端硬上限同为 64 MiB）；原始二进制帧按 512 KiB 流控确认；超限报错而非成功截断 |
-| 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；`--file` 本地预检 ≤64 KiB 且不在本地解析（服务端仍按 32 KiB 文本上限校验）；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入 |
+| 批量 Runbook（`runbook`） | 最多 20 台主机；并发 1..5（默认 4）；单命令超时默认 30 秒、最高 300 秒；总超时默认 120 秒、最高 600 秒；每主机输出默认 64 KiB、最高 256 KiB（超限截断并标记）；runbook ≤32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；`--file` 本地预检 ≤64 KiB 且不在本地解析（服务端仍按 32 KiB 文本上限校验）；危险命令需 step-up 或 `--confirm-dangerous`；批量审计聚合写入并上链 |
 | 定时批量任务（`scheduled`） | CLI 0.28.0+；`list`/`show`/`toggle`/`run` 复用 `/api/scheduled/jobs`，服务端统一要求 `manage` 令牌（只读令牌 403 → `auth` 3）；`toggle` 需显式 `--enable`/`--disable`；`run` 同步执行并返回摘要，非 `ok` 状态退出码 4；创建/编辑/删除仅网页；审计来源 `cli:<令牌名>` |
 | 批量执行历史（`history`） | CLI 0.28.0+；只读 `GET /api/batch/history`（`--limit` 1..50，默认 20）与 `GET /api/batch/history/<id>`；需 `read` 令牌，范围令牌越权任务 403 → `auth` 3、未知/过期 404 → `remote` 4；每主机输出为截断摘要（单流 ≤32 KiB，`truncated` 标记）；保留期默认 30 天 |
 | 会话录制导出（`record export`） | `GET /api/recording/<id>/export`；需 `read` 令牌并按主机范围过滤，跨账号/不存在/过期 404 → `remote` 4、越权 403 → `auth` 3；启用 MFA 时要求 step-up（`EDGESSH_STEP_UP_CODE`）；`-o/--output` 必填（`-` 写 stdout，与 `--json` 互斥），文件摘要为 `{ ok, file, bytes, filename, contentType }`；导出 asciicast v2（`version:2`、80×24、`[time,"o",data]`），写 `recording.export` 审计 |

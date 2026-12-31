@@ -46,6 +46,10 @@ export interface AuditLogRow {
 
 export interface AuditChainVerification {
   valid: boolean;
+  /** 校验未完全通过（存在篡改/断链或未上链的 legacy 行）时为 true，便于 UI/CLI 统一展示告警。 */
+  needsAttention: boolean;
+  /** 非空时说明未通过原因：`tampered:<n>`、`legacy_rows:<n>` 或两者以分号组合。 */
+  reason: string | null;
   checked: number;
   chained: number;
   legacy: number;
@@ -107,10 +111,34 @@ export async function computeAuditChainFields(
 }
 
 /**
+ * 一次为多条记录分配连续 seq 并串联计算 HMAC（同一密钥/账号链），供 DO 批量 append 使用。
+ * 输入记录顺序即链上顺序；返回链尾链头供 DO storage 提交。
+ */
+export async function computeAuditChainFieldsBatch(
+  env: AuditChainEnv,
+  records: readonly AuditChainRecordInput[],
+  head: AuditChainHead,
+): Promise<{ fields: AuditChainFields[]; head: AuditChainHead }> {
+  if (records.length === 0) return { fields: [], head: { seq: head.seq, hash: head.hash, keyId: head.keyId } };
+  const { keyId, secret } = await resolveAuditChainKey(env);
+  const fields: AuditChainFields[] = [];
+  let seq = head.seq;
+  let prevHash = head.hash;
+  for (const record of records) {
+    seq += 1;
+    const hash = await computeAuditHash(secret, { ...record, seq, prevHash });
+    fields.push({ seq, prevHash, hash, keyId });
+    prevHash = hash;
+  }
+  return { fields, head: { seq, hash: prevHash, keyId } };
+}
+
+/**
  * 无 AUDIT_CHAIN 绑定（单元测试或未配置 DO 的兼容路径）时的 isolate 内单写者回退。
  * 以账号为键保持单调序号；生产环境必须配置 AUDIT_CHAIN DO 以获得跨 isolate 串行化。
  */
 const fallbackHeads = new Map<string, AuditChainHead>();
+const fallbackQueues = new Map<string, Promise<void>>();
 
 export function fallbackAuditChainHead(accountId: string): AuditChainHead {
   return fallbackHeads.get(accountId) ?? { seq: 0, hash: GENESIS_HASH, keyId: null };
@@ -120,8 +148,21 @@ export function commitFallbackAuditChainHead(accountId: string, fields: AuditCha
   fallbackHeads.set(accountId, { seq: fields.seq, hash: fields.hash, keyId: fields.keyId });
 }
 
+/** 串行化 isolate 回退链的读取链头 → 计算字段 → 写入 → 提交链头，避免同账号单条/批量并发重复 seq。 */
+export function runFallbackAuditChainAppend<T>(accountId: string, task: () => Promise<T>): Promise<T> {
+  const previous = fallbackQueues.get(accountId) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(() => undefined, () => undefined);
+  fallbackQueues.set(accountId, tail);
+  void tail.then(() => {
+    if (fallbackQueues.get(accountId) === tail) fallbackQueues.delete(accountId);
+  });
+  return run;
+}
+
 export function resetAuditChainFallbackForTests(): void {
   fallbackHeads.clear();
+  fallbackQueues.clear();
 }
 
 export const INSERT_CHAINED_AUDIT_SQL =
@@ -134,6 +175,25 @@ export async function insertChainedAudit(
     record.id, record.accountId, record.action, record.targetType, record.targetId, record.createdAt,
     record.source, fields.seq, fields.prevHash, fields.hash, fields.keyId,
   ).run();
+}
+
+/** 一次 D1 batch（不可用时回退逐条）原子写入同一批带链审计记录；失败时抛错由调用方 fail-safe 处理。 */
+export async function insertChainedAuditBatch(
+  env: Pick<Env, 'DB'>,
+  records: readonly AuditChainRecordInput[],
+  fields: readonly AuditChainFields[],
+): Promise<void> {
+  if (records.length !== fields.length) throw new Error('Audit chain batch size mismatch');
+  if (records.length === 0) return;
+  const statements = records.map((record, index) => {
+    const entry = fields[index]!;
+    return env.DB.prepare(INSERT_CHAINED_AUDIT_SQL).bind(
+      record.id, record.accountId, record.action, record.targetType, record.targetId, record.createdAt,
+      record.source, entry.seq, entry.prevHash, entry.hash, entry.keyId,
+    );
+  });
+  if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
+  else for (const statement of statements) await statement.run();
 }
 
 /**
@@ -222,8 +282,15 @@ export async function verifyAuditChain(
     tampered.push({ id: 'head', seq: head.seq, reason: 'missing_chain_rows' });
   }
 
+  const reason = [
+    tampered.length > 0 ? `tampered:${tampered.length}` : null,
+    legacy > 0 ? `legacy_rows:${legacy}` : null,
+  ].filter((value): value is string => value !== null).join(';');
+  const valid = reason.length === 0;
   return {
-    valid: tampered.length === 0,
+    valid,
+    needsAttention: !valid,
+    reason: valid ? null : reason,
     checked: list.length,
     chained: list.length,
     legacy,

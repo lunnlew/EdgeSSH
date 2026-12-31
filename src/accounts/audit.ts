@@ -6,8 +6,9 @@ import { logObservabilityEvent, resetObservabilitySamplingForTests, shouldSample
 import { auditCsv } from './audit-csv.ts';
 import { AUDIT_ACTIONS, type AuditAction } from '../shared/audit-actions.ts';
 import {
-  commitFallbackAuditChainHead, computeAuditChainFields, fallbackAuditChainHead, insertChainedAudit,
-  verifyAuditChain, type AuditChainFields, type AuditChainRecordInput,
+  commitFallbackAuditChainHead, computeAuditChainFields, computeAuditChainFieldsBatch, fallbackAuditChainHead,
+  insertChainedAudit, insertChainedAuditBatch, runFallbackAuditChainAppend, verifyAuditChain,
+  type AuditChainFields, type AuditChainRecordInput,
 } from './audit-chain.ts';
 
 export { AUDIT_ACTIONS, type AuditAction };
@@ -133,7 +134,8 @@ export type AuditRecordEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'AUDIT_CHAIN' |
  * audit_retention 中同步的保留上限（缺省 1000）条件裁剪，不在写入路径附带 DELETE。
  *
  * 防篡改哈希链（N-4）：配置 AUDIT_CHAIN DO 时由每账户单写者 DO 串行计算 seq/prev_hash/HMAC
- * 并执行单条 INSERT（不在请求内重算整链）；未绑定 DO 的测试/兼容路径使用 isolate 内回退链头。
+ * 并执行单条 INSERT（不在请求内重算整链）；未绑定 DO 的测试/兼容路径使用 isolate 内按账户回退链头。
+ * 单条写入与批量写入共用同一账号链，回退路径同样按账号串行化，避免并发重复 seq。
  */
 export async function recordAudit(
   env: AuditRecordEnv,
@@ -164,9 +166,11 @@ export async function recordAudit(
       if (!response.ok) throw new Error('Audit chain append failed');
       return;
     }
-    const fields: AuditChainFields = await computeAuditChainFields(env, record, fallbackAuditChainHead(accountId));
-    await insertChainedAudit(env, record, fields);
-    commitFallbackAuditChainHead(accountId, fields);
+    await runFallbackAuditChainAppend(accountId, async () => {
+      const fields: AuditChainFields = await computeAuditChainFields(env, record, fallbackAuditChainHead(accountId));
+      await insertChainedAudit(env, record, fields);
+      commitFallbackAuditChainHead(accountId, fields);
+    });
   } catch {
     logObservabilityEvent({
       event: 'audit.write_failed',
@@ -186,12 +190,17 @@ export interface AuditBatchEntry {
   targetId?: string;
 }
 
+/** 单次 DO/DB.batch 追加的最大条数（批量执行实际最多 21 条，留出余量并避免超大 D1 batch）。 */
+const AUDIT_BATCH_CHUNK_SIZE = 40;
+
 /**
  * 批量写入审计（批量执行：批次来源 + 每主机结果 + 危险命令）：
- * 单次 D1 batch 聚合写入，避免每条结果一次往返；失败只记录服务端日志，不破坏主操作。
+ * 与单条写入共用同一账号哈希链，经 `AUDIT_CHAIN` 的 `/append-batch` 一次分配连续 seq 并串联 hash，
+ * 由 DO 串行化后在单次 D1 batch 中原子写入（未绑定 DO 时使用按账号串行化的 isolate 回退链）；
+ * 失败只记录服务端日志，不破坏主操作。
  */
 export async function recordAuditBatch(
-  env: Pick<Env, 'DB'>,
+  env: AuditRecordEnv,
   accountId: string,
   entries: readonly AuditBatchEntry[],
   source?: string | null,
@@ -199,16 +208,38 @@ export async function recordAuditBatch(
   if (entries.length === 0) return;
   const now = Date.now();
   const normalizedSource = normalizeAuditSource(source);
+  const records: AuditChainRecordInput[] = entries.map((entry) => {
+    const safeTargetId = typeof entry.targetId === 'string' && entry.targetId.length > 0 && entry.targetId.length <= 128
+      ? entry.targetId : null;
+    return {
+      id: crypto.randomUUID(),
+      accountId,
+      action: entry.action,
+      targetType: entry.targetType.slice(0, 32),
+      targetId: safeTargetId,
+      createdAt: now,
+      source: normalizedSource,
+    };
+  });
   try {
-    const statements = entries.map((entry) => {
-      const safeTargetId = typeof entry.targetId === 'string' && entry.targetId.length > 0 && entry.targetId.length <= 128
-        ? entry.targetId : null;
-      return env.DB.prepare(
-        'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      ).bind(crypto.randomUUID(), accountId, entry.action, entry.targetType.slice(0, 32), safeTargetId, now, normalizedSource);
-    });
-    if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
-    else for (const statement of statements) await statement.run();
+    for (let offset = 0; offset < records.length; offset += AUDIT_BATCH_CHUNK_SIZE) {
+      const chunk = records.slice(offset, offset + AUDIT_BATCH_CHUNK_SIZE);
+      if (env.AUDIT_CHAIN) {
+        const id = env.AUDIT_CHAIN.idFromName(accountId);
+        const response = await env.AUDIT_CHAIN.get(id).fetch(new Request('https://audit-chain.internal/append-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId, records: chunk }),
+        }));
+        if (!response.ok) throw new Error('Audit chain batch append failed');
+        continue;
+      }
+      await runFallbackAuditChainAppend(accountId, async () => {
+        const result = await computeAuditChainFieldsBatch(env, chunk, fallbackAuditChainHead(accountId));
+        await insertChainedAuditBatch(env, chunk, result.fields);
+        commitFallbackAuditChainHead(accountId, result.fields[result.fields.length - 1]!);
+      });
+    }
   } catch {
     logObservabilityEvent({
       event: 'audit.write_failed',

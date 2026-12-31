@@ -15,7 +15,7 @@
 
 ## 写入路径
 
-- 结果校验后与 `recordAuditBatch` 同路径：单次 D1 batch 聚合写入（1 条任务行 + ≤20 条主机行，按 40 条语句分批），失败只记录服务端日志（`batch_history.write_failed`），不破坏已完成的执行结果；
+- 结果校验后单次 D1 batch 聚合写入（1 条任务行 + ≤20 条主机行，按 40 条语句分批），失败只记录服务端日志（`batch_history.write_failed`），不破坏已完成的执行结果；批量审计本身由 `recordAuditBatch` 在同一路径上经审计链 `/append-batch` 上链（历史表不参与哈希链）；
 - 危险命令拒绝、step-up 中断与 DO 执行失败路径不落历史。
 
 ## 接口

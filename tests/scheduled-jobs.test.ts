@@ -16,7 +16,8 @@ const bundle = await build({
       export { encryptHost } from './src/accounts/crypto.ts';
       export { createCliToken } from './src/accounts/cli-tokens.ts';
       export { enableOtp, issueStepUpToken, createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey } from './src/accounts/security.ts';
-      export { generateTotpSecret, totpCode } from './src/accounts/totp.ts';`,
+      export { generateTotpSecret, totpCode } from './src/accounts/totp.ts';
+      export { resetAuditChainFallbackForTests } from './src/accounts/audit-chain.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -36,7 +37,7 @@ const {
   SCHEDULED_RETRY_LIMIT, runScheduledDispatch, parseCronExpression, computeNextRunAt, parseScheduleSpec,
   describeSchedule, SCHEDULE_ONCE_MAX_FUTURE_DAYS, encryptHost, createCliToken, enableOtp, issueStepUpToken,
   createPasskeyRegistrationOptions, registerPasskey, createStepUpPasskeyOptions, issueStepUpTokenWithPasskey,
-  generateTotpSecret, totpCode,
+  generateTotpSecret, totpCode, resetAuditChainFallbackForTests,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -180,6 +181,7 @@ interface Fixture {
 }
 
 function fixture(overrides: Partial<Env> = {}): Fixture {
+  resetAuditChainFallbackForTests();
   const sqlite = new DatabaseSync(':memory:');
   const migrations = readdirSync(new URL('../migrations', import.meta.url))
     .filter((name) => name.endsWith('.sql')).sort();
@@ -649,6 +651,27 @@ test('调度 DO alarm：到期认领执行、审计与 C2 历史落库、cron_st
   ).all() as any[];
   assert.deepEqual(auditActions.map((r: any) => r.action), ['batch.exec', 'batch.exec.host_ok', 'batch.exec.host_ok']);
   assert.ok(auditActions.every((r: any) => r.source === 'scheduled'));
+  // 定时批量审计同样上链：与任务创建等单条审计连续，verify 通过。
+  const chainedAudit = f.sqlite.prepare(
+    'SELECT seq, prev_hash, hash, key_id, action FROM audit_log ORDER BY seq ASC',
+  ).all() as any[];
+  assert.ok(chainedAudit.length >= 4);
+  assert.equal(chainedAudit[0].seq, 1);
+  assert.equal(chainedAudit[0].prev_hash, '0'.repeat(64));
+  chainedAudit.forEach((row: any, index: number) => {
+    assert.equal(row.seq, index + 1);
+    assert.ok(typeof row.hash === 'string' && row.hash.length > 0);
+    assert.ok(typeof row.key_id === 'string' && row.key_id.length > 0);
+    if (index > 0) assert.equal(row.prev_hash, chainedAudit[index - 1].hash);
+  });
+  assert.equal(chainedAudit.filter((row: any) => row.action === 'batch.exec').length, 1);
+  const verifyResponse = await f.workerCall('GET', '/api/audit/verify', { token });
+  assert.equal(verifyResponse.status, 200);
+  const verification = await verifyResponse.json() as any;
+  assert.equal(verification.valid, true);
+  assert.equal(verification.needsAttention, false);
+  assert.equal(verification.legacy, 0);
+  assert.equal(verification.checked, chainedAudit.length);
   const state = f.sqlite.prepare('SELECT last_status, last_summary FROM cron_state WHERE task = ?')
     .get(scheduledCronStateTask(created.jobId)) as any;
   assert.equal(state.last_status, 'ok');

@@ -203,7 +203,7 @@ curl -sS "$SITE/mcp" \
 ## 会话模型与 Free 套餐
 
 - Remote MCP 是无状态的：每次 `exec` 或 SFTP 工具调用在服务端按需创建一个一次性 Durable Object 会话，复用现有 `ConnectionPipeline`、`SSHSession` 与 SFTP 控制器，调用结束即清理，不保持交互终端或长连接；每次调用都会新建一次 SSH 连接，不跨请求复用。需要持久终端、交互式会话或长期本地隧道时请使用网页工作台或 CLI。
-- `runbook` 工具把多台主机的执行计划交给单个 Durable Object 的 `/batch-exec` 入口并行执行（与网页批量控制台同一条路径），D1 只聚合写入 `batch.exec` / `batch.exec.host_ok` / `batch.exec.host_failed` / `dangerous_command` 审计。
+- `runbook` 工具把多台主机的执行计划交给单个 Durable Object 的 `/batch-exec` 入口并行执行（与网页批量控制台同一条路径），D1 只聚合写入 `batch.exec` / `batch.exec.host_ok` / `batch.exec.host_failed` / `dangerous_command` 审计；批量审计经 `AUDIT_CHAIN` 原子批量追加进入账号防篡改哈希链。
 - `forward` 工具只保存转发规则，不建立活隧道。
 - 令牌校验复用现有 `workspace_state` 与 `cli_tokens`（2 次 D1 读，`last_used_at` 沿用 60 秒节流写）；`hosts` 只解密账户级加密元数据索引，MCP 只读模式不会回填缺失索引；`exec`/SFTP 每次按需读取目标主机密文 1 次，会话内不逐帧查 D1；`history`/`scheduled`/`ops`/`backups` 均为既有 SELECT 族查询；不新增后台任务、cron、存储表或持久化 MCP 会话。
 - `scheduled_run` 复用定时任务 REST 路由，经 `ScheduledJobsDO /run` 同步执行并返回摘要，不在 MCP 层新增执行内核；需要下载备份或触发备份时请使用 REST/网页。

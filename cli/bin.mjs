@@ -471,8 +471,15 @@ try {
         } else if (command === 'audit') {
           const result = await client.request('/api/audit/verify');
           process.stdout.write(`${JSON.stringify(result)}\n`);
-          if (!result.valid) {
-            process.stderr.write('edgessh: [remote] Audit chain verification failed\n');
+          if (!result.valid || result.needsAttention === true) {
+            const details = [];
+            if (typeof result.reason === 'string' && result.reason) details.push(result.reason);
+            const legacy = typeof result.legacy === 'number' ? result.legacy : 0;
+            if (legacy > 0 && !details.some((part) => part.includes('legacy'))) details.push(`legacy_rows:${legacy}`);
+            const tampered = Array.isArray(result.tampered) ? result.tampered.length : 0;
+            if (tampered > 0 && !details.some((part) => part.includes('tampered'))) details.push(`tampered:${tampered}`);
+            const suffix = details.length > 0 ? ` (${details.join('; ')})` : '';
+            process.stderr.write(`edgessh: [remote] Audit chain verification failed${suffix}\n`);
             process.exitCode ||= 4;
           }
         } else if (command === 'hosts') {

@@ -7,10 +7,10 @@ import { build } from 'esbuild';
 import type { Env } from '../src/types.ts';
 
 import {
-  GENESIS_HASH, canonicalAuditRecord, commitFallbackAuditChainHead, computeAuditChainFields, computeAuditHash,
-  fallbackAuditChainHead, resetAuditChainFallbackForTests, resolveAuditChainKey, verifyAuditChain,
+  GENESIS_HASH, canonicalAuditRecord, commitFallbackAuditChainHead, computeAuditChainFields, computeAuditChainFieldsBatch,
+  computeAuditHash, fallbackAuditChainHead, resetAuditChainFallbackForTests, resolveAuditChainKey, verifyAuditChain,
 } from '../src/accounts/audit-chain.ts';
-import { recordAudit } from '../src/accounts/audit.ts';
+import { recordAudit, recordAuditBatch } from '../src/accounts/audit.ts';
 import { createCliToken } from '../src/accounts/cli-tokens.ts';
 import { AuditChainDO } from '../src/backend/audit-chain-do.ts';
 
@@ -38,6 +38,7 @@ const keyA = Buffer.alloc(32, 21).toString('base64');
 const keyB = Buffer.alloc(32, 22).toString('base64');
 
 function fixture(overrides: Partial<Env> = {}) {
+  resetAuditChainFallbackForTests();
   const sqlite = new DatabaseSync(':memory:');
   for (const name of [
     '0001_accounts.sql', '0002_workspace_state.sql', '0005_keychain.sql', '0006_security_audit.sql',
@@ -113,6 +114,8 @@ test('recordAudit 生成单调哈希链，verify 校验通过并维护链头', a
 
   const verification = await verifyAuditChain(f.env, 'owner');
   assert.equal(verification.valid, true);
+  assert.equal(verification.needsAttention, false);
+  assert.equal(verification.reason, null);
   assert.equal(verification.checked, 3);
   assert.equal(verification.chained, 3);
   assert.equal(verification.legacy, 0);
@@ -128,17 +131,44 @@ test('recordAudit 生成单调哈希链，verify 校验通过并维护链头', a
   assert.equal(head.key_id, list[2].key_id);
 });
 
-test('旧的无链审计记录标记为 legacy，不阻塞新链校验', async (context) => {
+test('旧的无链审计记录标记为 legacy，并使校验明确失败/告警', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
-  resetAuditChainFallbackForTests();
   f.sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
     VALUES ('legacy', 'owner', 'auth.login', 'auth', 'github', 500, 'web')`).run();
   await recordAudit(f.env, 'owner', 'host.create', 'host', 'h1', 'web');
   const verification = await verifyAuditChain(f.env, 'owner');
-  assert.equal(verification.valid, true);
+  assert.equal(verification.valid, false);
+  assert.equal(verification.needsAttention, true);
+  assert.equal(verification.reason, 'legacy_rows:1');
   assert.equal(verification.chained, 1);
   assert.equal(verification.legacy, 1);
   assert.equal(verification.startSeq, 1);
+  assert.deepEqual(verification.tampered, []);
+});
+
+test('仅有 legacy 行时校验同样失败并报告数量；同时存在篡改时 reason 列出两类问题', async (context) => {
+  const onlyLegacy = fixture(); context.after(() => onlyLegacy.sqlite.close());
+  onlyLegacy.sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
+    VALUES ('legacy-1', 'owner', 'auth.login', 'auth', 'github', 500, 'web'),
+           ('legacy-2', 'owner', 'auth.logout', 'auth', 'github', 600, 'web')`).run();
+  const legacyOnly = await verifyAuditChain(onlyLegacy.env, 'owner');
+  assert.equal(legacyOnly.valid, false);
+  assert.equal(legacyOnly.needsAttention, true);
+  assert.equal(legacyOnly.reason, 'legacy_rows:2');
+  assert.equal(legacyOnly.checked, 0);
+  assert.equal(legacyOnly.legacy, 2);
+
+  const mixed = fixture(); context.after(() => mixed.sqlite.close());
+  mixed.sqlite.prepare(`INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source)
+    VALUES ('legacy', 'owner', 'auth.login', 'auth', 'github', 500, 'web')`).run();
+  await recordAudit(mixed.env, 'owner', 'host.create', 'host', 'h1', 'web');
+  mixed.sqlite.prepare('UPDATE audit_log SET action = ? WHERE seq = 1').run('host.delete');
+  const both = await verifyAuditChain(mixed.env, 'owner');
+  assert.equal(both.valid, false);
+  assert.equal(both.needsAttention, true);
+  assert.equal(both.reason, 'tampered:1;legacy_rows:1');
+  assert.equal(both.tampered.length, 1);
+  assert.equal(both.legacy, 1);
 });
 
 test('篡改检测：改写字段、删除中间/末尾记录、改链头、缺失哈希与未知密钥', async (context) => {
@@ -363,6 +393,254 @@ test('AuditChainDO 写入失败返回 500 且不推进链头，后续追加可�
   const fields = await ok.json() as any;
   assert.equal(fields.seq, 1);
   assert.equal((await verifyAuditChain(f.env, 'owner')).valid, true);
+});
+
+test('recordAuditBatch 与单条写入共用同一哈希链，字段语义不变且校验通过', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await recordAudit(f.env, 'owner', 'host.update', 'host', 'h0', 'web');
+  await recordAuditBatch(f.env, 'owner', [
+    { action: 'batch.exec', targetType: 'batch', targetId: 'job-1' },
+    { action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h1' },
+    { action: 'dangerous_command', targetType: 'batch', targetId: 'job-2' },
+  ], 'cli:CI');
+  await recordAudit(f.env, 'owner', 'host.delete', 'host', 'h1', 'web');
+
+  const list = rows(f.sqlite);
+  assert.deepEqual(list.map((row) => row.seq), [1, 2, 3, 4, 5]);
+  assert.equal(new Set(list.map((row) => row.id)).size, 5);
+  assert.equal(list[0]!.prev_hash, GENESIS_HASH);
+  for (let index = 1; index < list.length; index++) {
+    assert.equal(list[index]!.prev_hash, list[index - 1]!.hash);
+  }
+  assert.equal(list.every((row) => typeof row.hash === 'string' && row.hash.length > 0), true);
+  assert.equal(list.every((row) => typeof row.key_id === 'string' && row.key_id.length > 0), true);
+  assert.deepEqual(list.slice(1, 4).map((row) => [row.action, row.target_type, row.target_id, row.source]), [
+    ['batch.exec', 'batch', 'job-1', 'cli:CI'],
+    ['batch.exec.host_ok', 'host', 'h1', 'cli:CI'],
+    ['dangerous_command', 'batch', 'job-2', 'cli:CI'],
+  ]);
+  assert.equal(new Set(list.slice(1, 4).map((row) => row.created_at)).size, 1, '同批记录共享同一 created_at');
+
+  const verification = await verifyAuditChain(f.env, 'owner');
+  assert.equal(verification.valid, true);
+  assert.equal(verification.needsAttention, false);
+  assert.equal(verification.reason, null);
+  assert.equal(verification.checked, 5);
+  assert.equal(verification.chained, 5);
+  assert.equal(verification.legacy, 0);
+  assert.equal(verification.endSeq, 5);
+
+  // 篡改批量写入的任一链上行可被检出。
+  const tamperedTarget = list[2]!;
+  f.sqlite.prepare('UPDATE audit_log SET action = ? WHERE id = ?').run('batch.exec.host_failed', tamperedTarget.id);
+  const tampered = await verifyAuditChain(f.env, 'owner');
+  assert.equal(tampered.valid, false);
+  assert.equal(tampered.needsAttention, true);
+  assert.equal(tampered.reason, 'tampered:1');
+  assert.ok(tampered.tampered.some((item) => item.id === tamperedTarget.id && /hash_mismatch/.test(item.reason)));
+});
+
+test('无 DO 绑定回退链并发单条/批量追加同样串行连续，超 40 条分段仍连续上链', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await Promise.all([
+    recordAudit(f.env, 'owner', 'host.update', 'host', 'h1', 'web'),
+    recordAuditBatch(f.env, 'owner', [
+      { action: 'batch.exec', targetType: 'batch', targetId: 'j1' },
+      { action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h2' },
+    ], 'cli:CI'),
+    recordAudit(f.env, 'owner', 'host.delete', 'host', 'h3', 'web'),
+  ]);
+  const concurrent = rows(f.sqlite);
+  assert.equal(concurrent.length, 4);
+  assert.deepEqual(concurrent.map((row) => row.seq), [1, 2, 3, 4]);
+  assert.equal(concurrent[0]!.prev_hash, GENESIS_HASH);
+  for (let index = 1; index < concurrent.length; index++) {
+    assert.equal(concurrent[index]!.prev_hash, concurrent[index - 1]!.hash);
+  }
+  assert.equal((await verifyAuditChain(f.env, 'owner')).valid, true);
+
+  const entries = Array.from({ length: 45 }, (_, index) => ({
+    action: 'batch.exec.host_ok' as const,
+    targetType: 'host',
+    targetId: `h-${index}`,
+  }));
+  await recordAuditBatch(f.env, 'owner', entries, 'scheduled');
+  const chained = rows(f.sqlite);
+  assert.equal(chained.length, 49);
+  assert.deepEqual(chained.map((row) => row.seq), Array.from({ length: 49 }, (_, index) => index + 1));
+  const verification = await verifyAuditChain(f.env, 'owner');
+  assert.equal(verification.valid, true);
+  assert.equal(verification.chained, 49);
+  assert.equal(verification.endSeq, 49);
+});
+
+test('recordAudit/recordAuditBatch 经 AuditChainDO 并发混写仍保持链连续', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const store = new Map<string, unknown>();
+  const state = {
+    storage: {
+      async get(key: string) { return store.get(key); },
+      async put(key: string, value: unknown) { store.set(key, value); },
+    },
+  };
+  const object = new AuditChainDO(state as unknown as DurableObjectState, f.env);
+  const namespace = {
+    idFromName: (name: string) => name,
+    get: () => ({ fetch: (request: Request) => object.fetch(request) }),
+  };
+  const env = { ...f.env, AUDIT_CHAIN: namespace } as unknown as Env;
+  await Promise.all([
+    recordAuditBatch(env, 'owner', [
+      { action: 'batch.exec', targetType: 'batch', targetId: 'j1' },
+      { action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h1' },
+    ], 'cli:CI'),
+    recordAudit(env, 'owner', 'host.update', 'host', 'h2', 'web'),
+    recordAuditBatch(env, 'owner', [
+      { action: 'dangerous_command', targetType: 'batch', targetId: 'j2' },
+    ], 'scheduled'),
+    recordAudit(env, 'owner', 'host.delete', 'host', 'h3', 'web'),
+  ]);
+  const list = rows(f.sqlite);
+  assert.equal(list.length, 5);
+  assert.deepEqual(list.map((row) => row.seq), [1, 2, 3, 4, 5]);
+  for (let index = 1; index < list.length; index++) {
+    assert.equal(list[index]!.prev_hash, list[index - 1]!.hash);
+  }
+  const verification = await verifyAuditChain(env, 'owner');
+  assert.equal(verification.valid, true);
+  assert.equal(verification.checked, 5);
+  assert.equal(verification.endSeq, 5);
+});
+
+test('AuditChainDO /append-batch 原子分配连续序号，失败不推进链头且非法批次返回 400', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const makeState = () => {
+    const store = new Map<string, unknown>();
+    return {
+      storage: {
+        async get(key: string) { return store.get(key); },
+        async put(key: string, value: unknown) { store.set(key, value); },
+      },
+      store,
+    };
+  };
+  const state = makeState();
+  const object = new AuditChainDO(state as unknown as DurableObjectState, f.env);
+  const appendBatch = (body: unknown) => new Request('https://audit-chain.internal/append-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+  const batch = await object.fetch(appendBatch({
+    accountId: 'owner',
+    records: [
+      { id: 'b1', accountId: 'owner', action: 'batch.exec', targetType: 'batch', targetId: 'j1', createdAt: 1000, source: 'web' },
+      { id: 'b2', accountId: 'owner', action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h1', createdAt: 1000, source: 'web' },
+    ],
+  }));
+  assert.equal(batch.status, 200);
+  const body = await batch.json() as any;
+  assert.equal(body.appended, 2);
+  assert.deepEqual(body.fields.map((field: any) => field.seq), [1, 2]);
+  assert.equal(body.fields[0].prevHash, GENESIS_HASH);
+  assert.equal(body.fields[1].prevHash, body.fields[0].hash);
+  assert.equal(body.head.seq, 2);
+  assert.equal(body.head.hash, body.fields[1].hash);
+  assert.deepEqual(rows(f.sqlite).map((row) => row.seq), [1, 2]);
+  assert.equal((await verifyAuditChain(f.env, 'owner')).valid, true);
+
+  // 并发单条与批量追加由 DO 队列串行化，序号连续且链头最终一致。
+  const [single, concurrentBatch] = await Promise.all([
+    object.fetch(new Request('https://audit-chain.internal/append', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 's3', accountId: 'owner', action: 'host.update', targetType: 'host', targetId: 'h2',
+        createdAt: 2000, source: 'web',
+      }),
+    })),
+    object.fetch(appendBatch({
+      accountId: 'owner',
+      records: [
+        { id: 'b4', accountId: 'owner', action: 'batch.exec', targetType: 'batch', targetId: 'j2', createdAt: 3000, source: 'cli:CI' },
+        { id: 'b5', accountId: 'owner', action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h3', createdAt: 3000, source: 'cli:CI' },
+      ],
+    })),
+  ]);
+  assert.equal(single.status, 200);
+  assert.equal(concurrentBatch.status, 200);
+  const after = rows(f.sqlite);
+  assert.deepEqual(after.map((row) => row.seq), [1, 2, 3, 4, 5]);
+  assert.equal(after[0]!.prev_hash, GENESIS_HASH);
+  const afterVerification = await verifyAuditChain(f.env, 'owner');
+  assert.equal(afterVerification.valid, true);
+  assert.equal(afterVerification.head!.seq, 5);
+
+  for (const payload of [
+    '{bad',
+    { accountId: 'owner', records: [] },
+    { accountId: 'owner', records: [{ id: 'x' }] },
+    { accountId: 'owner', records: [{ id: 'x', accountId: 'other', action: 'host.update', targetType: 'host', createdAt: 1, targetId: null, source: null }] },
+    { accountId: 'owner', records: [{ id: 'x', accountId: 'owner', action: 'host.update', targetType: 'host', createdAt: 1, targetId: 9, source: null }] },
+  ]) {
+    const invalid = await object.fetch(appendBatch(payload));
+    assert.equal(invalid.status, 400, JSON.stringify(payload));
+  }
+  assert.equal(rows(f.sqlite).length, 5);
+
+  // 批量 D1 写入失败：返回 500，不推进 DO 链头也不留下部分行；恢复后从 seq=6 继续。
+  let fail = true;
+  const brokenEnv = {
+    ...f.env,
+    DB: {
+      prepare(sql: string) { return f.env.DB.prepare(sql); },
+      async batch(statements: any[]) {
+        if (fail) throw new Error('D1 unavailable');
+        return Promise.all(statements.map((statement) => statement.run()));
+      },
+    },
+  } as unknown as Env;
+  const brokenObject = new AuditChainDO(makeState() as unknown as DurableObjectState, brokenEnv);
+  const brokenRecords = [
+    { id: 'b6', accountId: 'owner', action: 'batch.exec', targetType: 'batch', targetId: 'j3', createdAt: 4000, source: 'web' },
+    { id: 'b7', accountId: 'owner', action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h4', createdAt: 4000, source: 'web' },
+  ];
+  const failed = await brokenObject.fetch(appendBatch({ accountId: 'owner', records: brokenRecords }));
+  assert.equal(failed.status, 500);
+  assert.equal(rows(f.sqlite).length, 5);
+  fail = false;
+  const recovered = await brokenObject.fetch(appendBatch({ accountId: 'owner', records: brokenRecords }));
+  assert.equal(recovered.status, 200);
+  const recoveredBody = await recovered.json() as any;
+  assert.deepEqual(recoveredBody.fields.map((field: any) => field.seq), [6, 7]);
+  assert.equal((await verifyAuditChain(f.env, 'owner')).valid, true);
+});
+
+test('recordAuditBatch 链写入失败保持 fail-safe：不抛出且不写入半截记录', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const requests: string[] = [];
+  const env = {
+    ...f.env,
+    AUDIT_CHAIN: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        async fetch(request: Request) {
+          const body = await request.json() as any;
+          requests.push(`${new URL(request.url).pathname}:${body.records.length}`);
+          return Response.json({ error: 'audit chain unavailable' }, { status: 500 });
+        },
+      }),
+    },
+  } as unknown as Env;
+  await recordAuditBatch(env, 'owner', [
+    { action: 'batch.exec', targetType: 'batch', targetId: 'j1' },
+    { action: 'batch.exec.host_ok', targetType: 'host', targetId: 'h1' },
+  ], 'web');
+  assert.deepEqual(requests, ['/append-batch:2']);
+  assert.equal(rows(f.sqlite).length, 0);
+  const verification = await verifyAuditChain(f.env, 'owner');
+  assert.equal(verification.valid, true);
+  assert.equal(verification.checked, 0);
 });
 
 test('GET /api/audit/verify 需要 manage 令牌，返回链校验结果', async (context) => {
