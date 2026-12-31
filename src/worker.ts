@@ -19,7 +19,7 @@ import { folderExportRoute } from './exports/folder-export';
 import { assertCliTokenAction, assertCliTokenConnection, cliTokensRoute } from './accounts/cli-tokens';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
-import { clientAddress, issueSessionTicket } from './backend/session-ticket';
+import { clientAddress, issueSessionTicket, resolveConnectSession } from './backend/session-ticket';
 import { DOWNLOAD_REQUEST_ID_PATTERN } from './backend/download-response';
 import { authRateLimitRule, guardRateLimit, protectedRateLimit } from './rate-limit';
 import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observability/log';
@@ -299,6 +299,10 @@ async function handleRequest(
   if (url.pathname === '/api/forwarding') {
     assertCliTokenAction(cliToken, 'manage');
     return await forwardingRoute(request, env, account!.id);
+  }
+  if (url.pathname === '/api/connect') {
+    if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));
+    return corsResponse(await resolveConnectSession(request, env, account!.id, cliToken, account?.session?.jti));
   }
   if (url.pathname === '/api/session') {
     if (request.method !== 'POST') return corsResponse(jsonError('Method not allowed', 405));

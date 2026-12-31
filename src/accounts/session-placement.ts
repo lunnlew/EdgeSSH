@@ -43,7 +43,7 @@ export function sessionPlacementHint(placement: SessionPlacement | undefined,
   return placement && placement !== 'auto' ? placement : regionForHostLocation(location);
 }
 
-interface HostPlacementRow { encrypted_payload: string }
+interface HostPlacementRow { encrypted_payload: string; updated_at: number }
 type HostSessionPayload = Record<string, unknown> & {
   sessionPlacement?: SessionPlacement;
   location?: HostLocation | null;
@@ -52,6 +52,7 @@ type HostSessionPayload = Record<string, unknown> & {
 export interface HostSessionContext {
   placementHint?: SessionPlacementRegion;
   payload: HostSessionPayload;
+  updatedAt: number;
 }
 
 /**
@@ -60,12 +61,13 @@ export interface HostSessionContext {
  */
 export async function hostSessionContext(env: Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>,
   accountId: string, hostId: string): Promise<HostSessionContext | null> {
-  const row = await env.DB.prepare('SELECT encrypted_payload FROM hosts WHERE id = ? AND account_id = ?')
+  const row = await env.DB.prepare('SELECT encrypted_payload, updated_at FROM hosts WHERE id = ? AND account_id = ?')
     .bind(hostId, accountId).first<HostPlacementRow>();
   if (!row) return null;
   const payload = await decryptHost<HostSessionPayload>(row.encrypted_payload, env, accountId, hostId);
   return {
     placementHint: sessionPlacementHint(payload.sessionPlacement, payload.location),
     payload,
+    updatedAt: row.updated_at,
   };
 }

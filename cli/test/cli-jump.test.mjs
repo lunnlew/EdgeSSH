@@ -25,34 +25,49 @@ async function fixture(run, options = {}) {
   const requests = [];
   const certificateHost = options.certificate === true;
   const caKey = options.hostCaKey ?? 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEdgeSSHTestOnlyhostca';
+  const hostMetadata = {
+    id: 'h1', name: 'internal', host: '172.30.0.50', port: 2222, username: 'root', authMethod: 'publickey',
+    termType: 'xterm-256color',
+    fingerprint: certificateHost ? '' : targetFingerprint,
+    ...(certificateHost ? { hostCaKey: caKey } : {}),
+    hasCredential: true,
+    jump: {
+      host: '47.109.159.161', port: 22, username: 'root', authMethod: 'password',
+      fingerprint: certificateHost ? '' : jumpFingerprint, hasCredential: true,
+      ...(certificateHost ? { hostCaKey: caKey } : {}),
+      ...(options.multiHop ? {
+        jump: {
+          host: '10.0.0.9', port: 2223, username: 'inner', authMethod: 'password',
+          fingerprint: innerJumpFingerprint, hasCredential: true,
+        },
+      } : {}),
+    },
+  };
   const listener = createServer((request, response) => {
     requests.push(request.url);
     const json = value => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
-    if (request.url === '/api/hosts') return json({ hosts: [{
-      id: 'h1', name: 'internal', host: '172.30.0.50', port: 2222, username: 'root', authMethod: 'publickey',
-      fingerprint: certificateHost ? '' : targetFingerprint,
-      ...(certificateHost ? { hostCaKey: caKey } : {}),
-      jump: {
-        host: '47.109.159.161', port: 22, username: 'root', authMethod: 'password',
-        fingerprint: certificateHost ? '' : jumpFingerprint, hasCredential: true,
-        ...(certificateHost ? { hostCaKey: caKey } : {}),
-        ...(options.multiHop ? {
-          jump: {
-            host: '10.0.0.9', port: 2223, username: 'inner', authMethod: 'password',
-            fingerprint: innerJumpFingerprint, hasCredential: true,
-          },
-        } : {}),
-      },
-    }] });
-    if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'target-key' });
-    if (request.url === '/api/hosts/h1/jump-credentials') return json({ password: 'jump-secret' });
-    if (request.url === '/api/hosts/h1/jump-credentials?hop=1') return json({ password: 'inner-hop-secret' });
-    if (request.url === '/api/session') {
+    if (request.url === '/api/hosts') return json({ hosts: [hostMetadata] });
+    if (request.url === '/api/connect') {
       let body = '';
       request.on('data', chunk => { body += chunk; });
       request.on('end', () => {
-        seen.sessionRequest = JSON.parse(body);
-        json({ ticket: 'ticket', sessionId: 'session' });
+        const parsed = JSON.parse(body);
+        seen.connectRequests = [...(seen.connectRequests ?? []), parsed];
+        if (options.stepUp === true && request.headers['x-step-up-token'] !== 'stepup-token') {
+          response.writeHead(403, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ error: '此操作需要二次验证码。', code: 'step_up_required', stepUp: 'otp' }));
+          return;
+        }
+        json({ ticket: 'ticket', sessionId: 'session', host: hostMetadata });
+      });
+      return;
+    }
+    if (request.url === '/api/security/step-up') {
+      let body = '';
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        seen.stepUpRequest = JSON.parse(body);
+        json({ token: 'stepup-token', expiresIn: 300 });
       });
       return;
     }
@@ -136,21 +151,20 @@ test('Bearer mode attaches Authorization header instead of Access cookies', asyn
   });
 });
 
-test('ProxyJump host fetches jump credentials, confirms both host keys and pins them separately', async () => {
-  await fixture(async ({ origin, seen, configPath }) => {
+test('ProxyJump connect uses one /api/connect request, sends no credentials and pins host keys separately', async () => {
+  await fixture(async ({ origin, seen, requests, configPath }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
-    const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
+    const channel = await connect(client, 'internal', { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
     try {
-      assert.deepEqual(seen.sessionRequest, { hostId: 'h1', mode: 'exec' });
-      assert.equal(seen.connect.host, '172.30.0.50');
-      assert.equal(seen.connect.port, 2222);
-      assert.equal(seen.connect.privateKey, 'target-key');
-      assert.equal(seen.connect.jump.host, '47.109.159.161');
-      assert.equal(seen.connect.jump.port, 22);
-      assert.equal(seen.connect.jump.password, 'jump-secret');
-      assert.equal(seen.connect.jump.expectedFingerprint, jumpFingerprint);
+      assert.deepEqual(seen.connectRequests, [{ host: 'internal', mode: 'exec' }]);
+      assert.equal(requests.some((url) => url.includes('/credentials') || url === '/api/session'), false);
+      assert.equal(seen.connect.hostId, 'h1');
+      assert.equal(seen.connect.host, undefined);
+      assert.equal(seen.connect.privateKey, undefined);
+      assert.equal(seen.connect.password, undefined);
+      assert.equal(seen.connect.jump, undefined);
       assert.equal(seen.connect.expectedFingerprint, targetFingerprint);
+      assert.deepEqual(seen.connect.jumpFingerprints, [jumpFingerprint]);
       assert.deepEqual(seen.decisions, [
         { type: 'host_key_decision', accept: true, fingerprint: jumpFingerprint },
         { type: 'host_key_decision', accept: true, fingerprint: targetFingerprint },
@@ -165,8 +179,7 @@ test('ProxyJump host fetches jump credentials, confirms both host keys and pins 
 test('connect sends exec limits, env, and stdin opt-in only for exec', async () => {
   await fixture(async ({ origin, seen }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
-    const channel = await connect(client, host, {
+    const channel = await connect(client, 'internal', {
       timeout: 10, 'accept-new': true, 'max-output': 5_000_000, stdin: true, 'max-stdin': 6_000_000, env: { LANG: 'C.UTF-8' },
     }, 'exec', 'cat');
     try {
@@ -180,30 +193,25 @@ test('connect sends exec limits, env, and stdin opt-in only for exec', async () 
 test('connect requests explicit session modes for terminal and file transfer', async () => {
   await fixture(async ({ origin, seen }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
     try {
       for (const [mode, expected] of [[undefined, 'connect'], ['sftp', 'sftp'], ['forward', 'forward']]) {
-        const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, mode);
+        const channel = await connect(client, 'internal', { timeout: 10, 'accept-new': true }, mode);
         channel.close();
-        assert.deepEqual(seen.sessionRequest, { hostId: 'h1', mode: expected });
+        assert.deepEqual(seen.connectRequests.at(-1), { host: 'internal', mode: expected });
+        assert.equal(seen.connect.mode, mode);
       }
     } finally { client.close(); }
   });
 });
 
-test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins each hop', async () => {
+test('multi-hop ProxyJump sends per-hop fingerprints without credentials and pins each hop', async () => {
   await fixture(async ({ origin, seen, configPath }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
-    const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
+    const channel = await connect(client, 'internal', { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
     try {
-      assert.equal(seen.connect.jump.host, '47.109.159.161');
-      assert.equal(seen.connect.jump.port, 22);
-      assert.equal(seen.connect.jump.password, 'jump-secret');
-      assert.equal(seen.connect.jump.jump.host, '10.0.0.9');
-      assert.equal(seen.connect.jump.jump.port, 2223);
-      assert.equal(seen.connect.jump.jump.password, 'inner-hop-secret');
-      assert.equal(seen.connect.jump.jump.jump, undefined);
+      assert.equal(seen.connect.hostId, 'h1');
+      assert.equal(seen.connect.jump, undefined);
+      assert.deepEqual(seen.connect.jumpFingerprints, [jumpFingerprint, innerJumpFingerprint]);
       assert.equal(seen.decisions.length, 3);
       assert.deepEqual(seen.decisions.map(decision => decision.fingerprint), [jumpFingerprint, innerJumpFingerprint, targetFingerprint]);
       const known = JSON.parse(await readFile(configPath, 'utf8')).knownHosts;
@@ -214,25 +222,23 @@ test('multi-hop ProxyJump fetches per-hop credentials, tracks hopIndex and pins 
   }, { multiHop: true });
 });
 
-test('ProxyJump target can use local SSH agent while jumps keep saved credentials', async () => {
+test('ProxyJump target can use local SSH agent while server handles jump credentials', async () => {
   await fixture(async ({ origin, seen, requests }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
     const publicKey = Buffer.from('agent-public-key-blob').toString('base64');
     const agentIdentity = {
       publicKey, blob: Buffer.from('agent-public-key-blob'), keyType: 'ssh-ed25519', fingerprint: 'SHA256:test',
       client: { sign: async () => { throw new Error('unexpected sign'); }, close() {} },
     };
-    const channel = await connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname', agentIdentity);
+    const channel = await connect(client, 'internal', { timeout: 10, 'accept-new': true }, 'exec', 'hostname', agentIdentity);
     try {
       assert.equal(seen.connect.authMethod, 'agent');
       assert.equal(seen.connect.agentPublicKey, publicKey);
       assert.equal(seen.connect.password, undefined);
       assert.equal(seen.connect.privateKey, undefined);
-      assert.equal(seen.connect.jump.authMethod, 'password');
-      assert.equal(seen.connect.jump.password, 'jump-secret');
-      assert.equal(requests.some((url) => url === '/api/hosts/h1/credentials'), false);
-      assert.equal(requests.some((url) => url === '/api/hosts/h1/jump-credentials'), true);
+      assert.equal(seen.connect.jump, undefined);
+      assert.equal(requests.some((url) => url.includes('/credentials')), false);
+      assert.equal(requests.some((url) => url === '/api/session'), false);
     } finally { channel.close(); client.close(); }
   });
 });
@@ -240,9 +246,8 @@ test('ProxyJump target can use local SSH agent while jumps keep saved credential
 test('non-interactive CLI operations reject keyboard-interactive prompts with actionable guidance', async () => {
   await fixture(async ({ origin }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
     await assert.rejects(
-      connect(client, host, { timeout: 10, 'accept-new': true }, 'exec', 'hostname'),
+      connect(client, 'internal', { timeout: 10, 'accept-new': true }, 'exec', 'hostname'),
       error => error.kind === 'auth' && /Interactive SSH authentication is required by internal; use "edgessh connect" in a terminal or the web terminal/.test(error.message),
     );
     client.close();
@@ -252,9 +257,8 @@ test('non-interactive CLI operations reject keyboard-interactive prompts with ac
 test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
   await fixture(async ({ origin }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
     await assert.rejects(
-      connect(client, host, { timeout: 10, 'jump-fingerprint': `SHA256:${'C'.repeat(43)}`, 'accept-new': true }, 'exec', 'hostname'),
+      connect(client, 'internal', { timeout: 10, 'jump-fingerprint': `SHA256:${'C'.repeat(43)}`, 'accept-new': true }, 'exec', 'hostname'),
       error => error.kind === 'auth' && /Host key changed for 跳板机/.test(error.message),
     );
     client.close();
@@ -264,18 +268,35 @@ test('a mismatched --jump-fingerprint rejects the jump host key', async () => {
 test('CA-verified host certificates connect without accept-new and are not auto-pinned', async () => {
   await fixture(async ({ origin, seen, configPath }) => {
     const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
-    const host = (await client.request('/api/hosts')).hosts[0];
-    const channel = await connect(client, host, { timeout: 10 }, 'exec', 'hostname');
+    const channel = await connect(client, 'internal', { timeout: 10 }, 'exec', 'hostname');
     try {
-      assert.equal(seen.connect.hostCaKey, host.hostCaKey);
-      assert.equal(seen.connect.jump.hostCaKey, host.jump.hostCaKey);
       assert.equal(seen.connect.expectedFingerprint, undefined);
-      assert.equal(seen.connect.jump.expectedFingerprint, undefined);
+      assert.equal(seen.connect.jumpFingerprints, undefined);
+      assert.equal(seen.connect.hostCaKey, undefined);
       assert.equal(seen.decisions, undefined);
       const stored = JSON.parse(await readFile(configPath, 'utf8').catch(() => '{}'));
       assert.deepEqual(stored.knownHosts ?? {}, {});
     } finally { channel.close(); client.close(); }
   }, { certificate: true });
+});
+
+test('step-up verification on /api/connect retries once without reading credentials', async () => {
+  const previous = process.env.EDGESSH_STEP_UP_CODE;
+  process.env.EDGESSH_STEP_UP_CODE = '123456';
+  try {
+    await fixture(async ({ origin, seen, requests }) => {
+      const client = new Client(origin, cliToken, new AbortController().signal, 'bearer');
+      const channel = await connect(client, 'internal', { timeout: 10, 'accept-new': true }, 'exec', 'hostname');
+      try {
+        assert.deepEqual(seen.stepUpRequest, { code: '123456' });
+        assert.equal(seen.connectRequests.length, 2);
+        assert.equal(requests.some((url) => url.includes('/credentials')), false);
+        assert.equal(requests.some((url) => url === '/api/hosts'), false);
+      } finally { channel.close(); client.close(); }
+    }, { stepUp: true });
+  } finally {
+    if (previous === undefined) delete process.env.EDGESSH_STEP_UP_CODE; else process.env.EDGESSH_STEP_UP_CODE = previous;
+  }
 });
 
 test('GitHub browser login exchanges a one-time code with a local PKCE verifier', async () => {

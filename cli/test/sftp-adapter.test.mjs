@@ -146,12 +146,16 @@ test('edgessh-sftp executable streams a raw SFTP subsystem session end to end', 
     request.on('end', () => {
       const json = (value) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
       if (request.url === '/api/health') return json({ authProvider: 'github' });
-      if (request.url === '/api/hosts') return json({ hosts: [{
-        id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'root', authMethod: 'publickey',
-        fingerprint, hasCredential: true,
-      }] });
-      if (request.url === '/api/hosts/h1/credentials') return json({ privateKey: 'test-key' });
-      if (request.url === '/api/session') { seen.sessionRequest = JSON.parse(body); return json({ sessionId: 's1', ticket: 't1' }); }
+      if (request.url === '/api/connect') {
+        seen.sessionRequest = JSON.parse(body);
+        return json({
+          sessionId: 's1', ticket: 't1', mode: 'sftp',
+          host: {
+            id: 'h1', name: 'prod', host: '127.0.0.1', port: 22, username: 'root', authMethod: 'publickey',
+            termType: 'xterm-256color', fingerprint, hasCredential: true,
+          },
+        });
+      }
       response.writeHead(404); response.end();
     });
   });
@@ -207,9 +211,11 @@ test('edgessh-sftp executable streams a raw SFTP subsystem session end to end', 
     const [code] = await once(child, 'close');
     assert.equal(code, 9, stderr);
     assert.deepEqual(Buffer.concat(stdoutChunks), output);
-    assert.equal(seen.sessionRequest.mode, 'sftp');
+    assert.deepEqual(seen.sessionRequest, { host: 'prod', mode: 'sftp' });
     assert.equal(seen.connect.mode, 'sftp');
-    assert.equal(seen.connect.host, '127.0.0.1');
+    assert.equal(seen.connect.hostId, 'h1');
+    assert.equal(seen.connect.privateKey, undefined);
+    assert.equal(seen.connect.host, undefined);
     assert.deepEqual(Buffer.concat(seen.input), input);
     assert.ok(seen.input.every((chunk) => chunk.length <= 64 * 1024));
     assert.deepEqual(seen.controls.map((message) => message.type), ['sftp_raw_init', 'sftp_raw_eof']);

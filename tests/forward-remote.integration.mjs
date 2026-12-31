@@ -149,6 +149,7 @@ test('edgessh forward --remote reaches a local target through real OpenSSH sshd'
       assert.equal(request.headers.origin, origin);
       assert.equal(request.headers.cookie, 'CF_Authorization=test.token.value');
       const value = request.url === '/api/hosts' ? { hosts: [host] }
+        : request.url === '/api/connect' ? { sessionId: 'test', ticket: 'test', host }
         : request.url === `/api/hosts/${id}/credentials` ? { privateKey }
         : request.url === '/api/session' ? { sessionId: 'test', ticket: 'test' }
         : { account: { id: 'test', username: 'test@example.com' }, provider: 'cloudflare' };
@@ -161,7 +162,13 @@ test('edgessh forward --remote reaches a local target through real OpenSSH sshd'
       ws.on('message', async (value, binary) => {
         try {
           if (session) return await session.handleClientMessage(binary ? Uint8Array.from(value).buffer : value.toString());
-          const config = parseConnectMessage(JSON.parse(value.toString()));
+          const frame = JSON.parse(value.toString());
+          const { type: _type, hostId: _hostId, ...options } = frame;
+          const config = parseConnectMessage({
+            type: 'connect', host: host.host, port: host.port, username: host.username,
+            ...(options.authMethod === 'agent' ? {} : { authMethod: host.authMethod, privateKey }),
+            ...options,
+          });
           assert.equal(config.mode, 'forward');
           const connection = createConnection(sshServer.port, '127.0.0.1'); tcp.add(connection); connection.on('close', () => tcp.delete(connection));
           await once(connection, 'connect');
@@ -273,6 +280,7 @@ test('edgessh forward --remote reaches a local target through real OpenSSH sshd'
           if (request.url === '/api/health') return response.end(JSON.stringify({ authProvider: 'cloudflare' }));
           assert.equal(request.headers.cookie, 'CF_Authorization=test.token.value');
           const value = request.url === '/api/hosts' ? { hosts: [deniedHost] }
+            : request.url === '/api/connect' ? { sessionId: 'test', ticket: 'test', host: deniedHost }
             : request.url === `/api/hosts/${id}/credentials` ? { privateKey }
             : request.url === '/api/session' ? { sessionId: 'test', ticket: 'test' }
             : { account: { id: 'test' }, provider: 'cloudflare' };
@@ -284,7 +292,13 @@ test('edgessh forward --remote reaches a local target through real OpenSSH sshd'
           ws.on('message', async (value, binary) => {
             try {
               if (session) return await session.handleClientMessage(binary ? Uint8Array.from(value).buffer : value.toString());
-              const config = parseConnectMessage(JSON.parse(value.toString()));
+              const frame = JSON.parse(value.toString());
+              const { type: _type, hostId: _hostId, ...options } = frame;
+              const config = parseConnectMessage({
+                type: 'connect', host: deniedHost.host, port: deniedHost.port, username: deniedHost.username,
+                ...(options.authMethod === 'agent' ? {} : { authMethod: deniedHost.authMethod, privateKey }),
+                ...options,
+              });
               const connection = createConnection(denied.port, '127.0.0.1'); tcp.add(connection); connection.on('close', () => tcp.delete(connection));
               await once(connection, 'connect');
               session = new SSHSession(ws, { readable: Readable.toWeb(connection), writable: Writable.toWeb(connection), close() { connection.destroy(); } }, config);

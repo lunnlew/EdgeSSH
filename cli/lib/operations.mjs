@@ -180,9 +180,22 @@ async function answerAgentSign(channel, message, agentIdentity, username) {
   }
 }
 
-export async function connect(client, host, options, mode, command, agentIdentity = null, timing = null) {
-  const key = `${client.origin}|${host.host}:${host.port}`;
+export async function connect(client, target, options, mode, command, agentIdentity = null, timing = null) {
   const config = await loadConfig();
+  const targetObject = typeof target === 'string' ? null : target;
+  const selector = typeof target === 'string' ? target : target?.id;
+  const requestBody = {
+    ...(targetObject?.id ? { hostId: targetObject.id } : { host: typeof target === 'string' ? target : targetObject?.name }),
+    mode: mode ?? 'connect',
+  };
+  if (!requestBody.hostId && !requestBody.host) throw usageError('Host ID or name is required');
+  timing?.begin('connect');
+  const session = await client.request('/api/connect', requestBody);
+  timing?.end('connect');
+  const host = { ...(session.host ?? (targetObject ?? { id: session.hostId, name: selector ?? requestBody.host })) };
+  if (!host.id && session.hostId) host.id = session.hostId;
+  if (!host.name) host.name = selector ?? requestBody.host ?? host.id ?? host.host;
+  const key = `${client.origin}|${host.host}:${host.port}`;
   const pinned = options.fingerprint || config.knownHosts?.[key] || host.fingerprint || undefined;
   const jumpHops = [];
   for (let hop = host.jump, hopIndex = 1; hop; hop = hop.jump, hopIndex++) {
@@ -193,42 +206,23 @@ export async function connect(client, host, options, mode, command, agentIdentit
     const known = config.knownHosts?.[entry.knownKey];
     entry.pinned = (entry.hopIndex === 1 ? options['jump-fingerprint'] : undefined) || known || entry.hop.fingerprint || undefined;
   }
-  // With --agent only the target uses the local agent; jump hops keep their saved credentials.
-  timing?.begin('credentials');
-  const [credential, ...jumpCredentials] = await Promise.all([
-    agentIdentity ? Promise.resolve(null) : client.request(`/api/hosts/${host.id}/credentials`, {}),
-    ...jumpHops.map(entry => client.request(`/api/hosts/${host.id}/jump-credentials${entry.hopIndex > 1 ? `?hop=${entry.hopIndex - 1}` : ''}`, {})),
-  ]);
-  timing?.end('credentials');
-  let wireJump;
-  for (let index = jumpHops.length - 1; index >= 0; index--) {
-    const { hop, pinned: hopPinned, credential: jumpCredential } = {
-      ...jumpHops[index], credential: jumpCredentials[index],
-    };
-    wireJump = {
-      host: hop.host, port: hop.port, username: hop.username, authMethod: hop.authMethod,
-      ...jumpCredential, ...(hopPinned ? { expectedFingerprint: hopPinned } : {}),
-      ...(hop.hostCaKey ? { hostCaKey: hop.hostCaKey } : {}),
-      ...(wireJump ? { jump: wireJump } : {}),
-    };
-  }
+  const jumpFingerprints = jumpHops.some(entry => entry.pinned) ? jumpHops.map(entry => entry.pinned ?? null) : undefined;
   const wantsExecInput = mode === 'exec' && (options.stdin === true || options['stdin-file'] !== undefined);
   const execEnv = mode === 'exec' && options.env && Object.keys(options.env).length ? options.env : undefined;
-  timing?.begin('session ticket');
-  const ticket = await client.request('/api/session', { hostId: host.id, mode: mode ?? 'connect' });
-  timing?.end('session ticket');
   timing?.begin('WS open');
-  const channel = await client.open(`/api/ssh?session=${encodeURIComponent(ticket.sessionId)}&ticket=${encodeURIComponent(ticket.ticket)}`);
+  const channel = await client.open(`/api/ssh?session=${encodeURIComponent(session.sessionId)}&ticket=${encodeURIComponent(session.ticket)}`);
   timing?.end('WS open');
+  channel.host = host;
+  // 新流程使用轻量 connect 报文：只发送主机引用与客户端选项，凭据由服务端/DO 解析。
+  // 旧版完整报文路径仍由服务端保留以兼容旧 CLI 与 Web 前端。
   channel.send({
-    type: 'connect', host: host.host, port: host.port, username: host.username,
-    ...(agentIdentity
-      ? { authMethod: 'agent', agentPublicKey: agentIdentity.publicKey }
-      : { authMethod: host.authMethod, ...credential }),
+    type: 'connect',
+    ...(host.id ? { hostId: host.id } : { host: host.name }),
+    ...(agentIdentity ? { authMethod: 'agent', agentPublicKey: agentIdentity.publicKey } : {}),
     cols: Math.max(10, Math.min(1000, process.stdout.columns || 120)), rows: Math.max(5, Math.min(1000, process.stdout.rows || 40)),
-    term: host.termType || 'xterm-256color', expectedFingerprint: pinned,
-    ...(host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
-    ...(wireJump ? { jump: wireJump } : {}),
+    term: host.termType || 'xterm-256color',
+    ...(pinned ? { expectedFingerprint: pinned } : {}),
+    ...(jumpFingerprints ? { jumpFingerprints } : {}),
     ...(mode ? { mode } : {}), ...(command ? { command } : {}),
     ...(options.record === true && (mode === undefined || mode === 'exec') ? { record: true } : {}),
     ...(wantsExecInput ? { stdin: true } : {}),
