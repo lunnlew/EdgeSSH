@@ -136,6 +136,11 @@ test('限流 key 包含规则与维度，入口策略映射到对应规则', () 
   }
   assert.equal(protectedRateLimit('POST', '/api/security/otp/setup'), null);
   assert.equal(protectedRateLimit('GET', '/api/hosts'), null);
+  assert.deepEqual(protectedRateLimit('POST', '/api/security/push/subscriptions'),
+    { rule: RATE_LIMIT_RULES.pushSubscribe, dimensions: ['account'] });
+  assert.deepEqual(protectedRateLimit('DELETE', '/api/security/push/subscriptions/abc'),
+    { rule: RATE_LIMIT_RULES.pushSubscribe, dimensions: ['account'] });
+  assert.equal(protectedRateLimit('GET', '/api/security/push'), null);
 });
 
 test('D1 固定窗口累计、跨窗口重置、按维度隔离并清理过期行', async (context) => {

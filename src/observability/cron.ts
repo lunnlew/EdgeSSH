@@ -10,6 +10,7 @@ import { RATE_LIMIT_RULES } from '../rate-limit.ts';
 import { backupEnabled, runBackupTask, type BackupSnapshotSummary } from '../backups/snapshot.ts';
 import { hostHash, logObservabilityEvent } from './log.ts';
 import { jsonError, secureResponse } from '../http-security.ts';
+import { isWebPushEnabled, notifyWebPush, type WebPushNotifyResult } from '../notifications/webpush.ts';
 
 /**
  * 定时任务与告警（N-1）+ 云端加密备份（C5）：
@@ -40,7 +41,7 @@ export interface CronRunOptions {
   now?: number;
   /** 测试注入：替换真实 TCP 探测。 */
   probe?: (env: Env, target: HostProbeTarget, timeoutMs: number) => Promise<HostStatusResult>;
-  /** 测试注入：替换 Webhook fetch。 */
+  /** 测试注入：替换 Webhook 与 Web Push fetch。 */
   fetchImpl?: typeof fetch;
   /** 测试注入：替换重试退避等待。 */
   sleep?: (ms: number) => Promise<void>;
@@ -111,6 +112,7 @@ export interface NotificationResult {
   skipped?: string;
   webhook?: WebhookResult;
   email?: boolean;
+  push?: WebPushNotifyResult;
 }
 
 export interface CronSummary {
@@ -664,12 +666,46 @@ export function buildCronNotification(env: Pick<Env, 'CRON_WEBHOOK_TEMPLATE'>, s
   return { title, text: text.slice(0, 4000), counts, timestamp: now };
 }
 
+export interface CronPushPayload {
+  source: 'edgessh';
+  event: 'cron.summary';
+  title: string;
+  body: string;
+  counts: Record<string, number>;
+  /** 仅主机标识的 16 位不可逆哈希（与 Webhook/摘要同隐私口径）。 */
+  hosts: string[];
+  timestamp: number;
+  url: string;
+}
+
+/** 构造 Web Push 告警载荷：只含计数与主机哈希，不含主机名、地址、凭据或原始限流键。 */
+export function buildWebPushPayload(
+  notification: CronNotification,
+  summary?: Pick<CronSummary, 'offline' | 'certificates'>,
+): CronPushPayload {
+  const hosts = [...new Set([
+    ...(summary?.offline.hosts ?? []),
+    ...(summary?.certificates.hosts ?? []),
+  ])].sort().slice(0, 32);
+  return {
+    source: 'edgessh',
+    event: 'cron.summary',
+    title: notification.title,
+    body: notification.text,
+    counts: notification.counts,
+    hosts,
+    timestamp: notification.timestamp,
+    url: '/',
+  };
+}
+
 async function notifyCron(
-  env: Env, notification: CronNotification, options: CronRunOptions,
+  env: Env, notification: CronNotification, summary: CronSummary, options: CronRunOptions,
 ): Promise<NotificationResult> {
   const webhookConfigured = Boolean(env.CRON_WEBHOOK_URL?.trim());
   const emailConfigured = Boolean(env.EMAIL && env.CRON_EMAIL_TO?.trim() && env.CRON_EMAIL_FROM?.trim());
-  if (!webhookConfigured && !emailConfigured) return { notified: false, skipped: 'not_configured' };
+  const pushConfigured = isWebPushEnabled(env);
+  if (!webhookConfigured && !emailConfigured && !pushConfigured) return { notified: false, skipped: 'not_configured' };
   const result: NotificationResult = { notified: false };
   if (webhookConfigured) {
     const webhook = await sendWebhook(env, notification, options);
@@ -680,6 +716,14 @@ async function notifyCron(
     const email = await sendEmailNotification(env, notification);
     result.email = email;
     if (email === true) result.notified = true;
+  }
+  if (pushConfigured) {
+    const push = await notifyWebPush(env, buildWebPushPayload(notification, summary), {
+      fetchImpl: options.fetchImpl,
+      now: options.now ?? notification.timestamp,
+    });
+    result.push = push;
+    if (push.sent > 0) result.notified = true;
   }
   return result;
 }
@@ -827,7 +871,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
   const notifyEmpty = boolEnv(env.CRON_NOTIFY_EMPTY, false);
   if (hasAlerts || notifyEmpty) {
     const notification = buildCronNotification(env, summary, now);
-    const result = await notifyCron(env, notification, options);
+    const result = await notifyCron(env, notification, summary, options);
     summary.notified = result.notified;
     summary.notification = result;
   }

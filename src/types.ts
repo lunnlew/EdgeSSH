@@ -209,6 +209,11 @@ export interface Env {
   CRON_SCHEDULED_MAX_DISPATCH?: string;
   /** 定时任务运行成功时也发送 Webhook 通知（默认仅失败/拒绝时发送）。 */
   CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS?: string;
+  /** Web Push（Q6）VAPID 密钥（部署 Secret）；任一缺失或格式无效时功能整体静默关闭。 */
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  /** VAPID 联系主体（可选，mailto: 或 https:；缺省回退 APP_ORIGIN 或默认 mailto）。 */
+  VAPID_SUBJECT?: string;
   /** 可选 Workers 邮件发送绑定（send_email）。 */
   EMAIL?: {
     send(message: {

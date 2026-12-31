@@ -135,6 +135,32 @@ function handleFetch(event) {
   event.respondWith(cacheFirstAsset(request));
 }
 
+function parsePushPayload(event) {
+  const fallback = { title: 'EdgeSSH 告警', body: '', url: '/', tag: 'edgessh-alert' };
+  const raw = event.data ? event.data.text() : '';
+  let data = null;
+  try { data = raw ? JSON.parse(raw) : null; } catch { data = null; }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ...fallback, body: typeof raw === 'string' ? raw.slice(0, 2000) : '' };
+  }
+  const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim().slice(0, 120) : fallback.title;
+  const body = typeof data.body === 'string' ? data.body.slice(0, 2000) : '';
+  const url = typeof data.url === 'string' && data.url.startsWith('/') && !data.url.startsWith('//') ? data.url : '/';
+  const tag = typeof data.tag === 'string' && data.tag ? data.tag.slice(0, 64) : fallback.tag;
+  return { title, body, url, tag };
+}
+
+async function focusOrOpenApp(target) {
+  const windows = await scope.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  for (const client of windows) {
+    if ('focus' in client) {
+      await client.focus();
+      return;
+    }
+  }
+  if (scope.clients.openWindow) await scope.clients.openWindow(target);
+}
+
 if (scope) {
   scope.addEventListener('install', (event) => {
     // 不自动 skipWaiting：已打开页面由用户点击「更新」后切换新版本，避免后台刷新打断会话。
@@ -145,4 +171,21 @@ if (scope) {
     if (event.data?.type === 'SKIP_WAITING') void scope.skipWaiting();
   });
   scope.addEventListener('fetch', handleFetch);
+  scope.addEventListener('push', (event) => {
+    if (!scope.registration) return;
+    const payload = parsePushPayload(event);
+    event.waitUntil(scope.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: payload.tag,
+      data: { url: payload.url },
+    }));
+  });
+  scope.addEventListener('notificationclick', (event) => {
+    event.notification.close();
+    const data = event.notification.data ?? {};
+    const target = typeof data.url === 'string' && data.url.startsWith('/') && !data.url.startsWith('//') ? data.url : '/';
+    event.waitUntil(focusOrOpenApp(target));
+  });
 }

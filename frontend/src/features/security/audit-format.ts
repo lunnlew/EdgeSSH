@@ -26,6 +26,8 @@ export const AUDIT_ACTIONS = [
   'security.passkey.remove',
   'security.recovery.generate',
   'security.recovery.use',
+  'push.subscribe',
+  'push.unsubscribe',
   'cli_token.create',
   'cli_token.revoke',
   'mcp.tool.call',
@@ -63,6 +65,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'security.passkey.remove': '移除 Passkey',
   'security.recovery.generate': '生成恢复码',
   'security.recovery.use': '使用恢复码',
+  'push.subscribe': '登记 Web Push 订阅',
+  'push.unsubscribe': '解除 Web Push 订阅',
   'cli_token.create': '创建 CLI 令牌',
   'cli_token.revoke': '撤销 CLI 令牌',
   'mcp.tool.call': 'MCP 工具调用',
@@ -84,6 +88,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   mcp: 'MCP',
   backup: '云端备份',
   scheduled: '定时任务',
+  push: 'Web Push',
 };
 
 export function auditActionLabel(action: string): string {

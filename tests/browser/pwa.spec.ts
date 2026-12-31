@@ -77,6 +77,68 @@ test('PWA 元数据可读取，安装提示与离线横幅在首页和工作台�
   await expect(page.locator('#toast-region')).toContainText('网络已恢复。');
 });
 
+test('安全面板 Web Push 区块展示订阅状态与设备行，并可从服务端移除', { tag: ['@pwa', '@security'] }, async ({ page }) => {
+  await page.addInitScript(() => {
+    if (!('PushManager' in window)) {
+      Object.defineProperty(window, 'PushManager', { value: class PushManager {}, configurable: true });
+    }
+    if (!('Notification' in window)) {
+      Object.defineProperty(window, 'Notification', {
+        value: { permission: 'default', requestPermission: async () => 'granted' },
+        configurable: true,
+      });
+    } else {
+      Object.defineProperty(Notification, 'requestPermission', { value: async () => 'granted', configurable: true });
+    }
+  });
+  let rows = [{
+    id: 'sub-1', endpointHash: '0123456789abcdef', endpointHost: 'push.example',
+    createdAt: Date.now() - 60_000, lastSeenAt: Date.now() - 1_000,
+  }];
+  const removed: string[] = [];
+  const publicKey = 'BPv_EAB4bX1L6Y2n8wZcQmHs4rCq3d8a1e5f7g9h2j4k6m8n0p2r4s6t8u0v2w4x6y8z0a2b4c6d8e0f2g4h6i8j0k2m4n6o8p0q2r4s6t8u0v2w4x6y8z0a2b4c6d8';
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+    if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
+    if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
+    if (path === `/api/hosts/${host.id}/status`) return route.fulfill({ json: { status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12 } });
+    if (path === '/api/security/push' && method === 'GET') {
+      return route.fulfill({ json: { enabled: true, publicKey, maxSubscriptions: 5, subscriptions: rows } });
+    }
+    if (path === '/api/security/push/subscriptions/sub-1' && method === 'DELETE') {
+      removed.push(path);
+      rows = [];
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (path === '/api/security/otp') return route.fulfill({ json: { enabled: false } });
+    if (path === '/api/audit') return route.fulfill({ json: { entries: [], total: 0, hasMore: false, nextOffset: null } });
+    if (path === '/api/cli-tokens') return route.fulfill({ json: { tokens: [] } });
+    if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
+    if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
+    if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
+    if (path === '/api/forwarding') return route.fulfill({ json: { previewAvailable: false } });
+    if (path === '/api/mesh/config') return route.fulfill({ json: { enabled: false } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto('/');
+  await expect(page.locator('#host-list')).toContainText(host.name);
+  await page.locator('#open-security').click();
+  const dialog = page.getByRole('dialog', { name: '安全与审计' });
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('#push-status')).toContainText('未订阅 · 已登记 1/5 个设备订阅。');
+  await expect(page.locator('#push-list')).toContainText('push.example');
+  await expect(page.locator('#push-subscribe-button')).toBeVisible();
+  await expect(page.locator('#push-unsubscribe-button')).toBeHidden();
+  page.once('dialog', (confirm) => void confirm.accept());
+  await page.locator('#push-list .push-remove').click();
+  await expect(page.locator('#push-message')).toContainText('推送订阅已移除。');
+  await expect(page.locator('#push-list')).toContainText('还没有登记任何设备订阅。');
+  await expect(page.locator('#push-status')).toContainText('未订阅 · 已登记 0/5 个设备订阅。');
+  expect(removed).toEqual(['/api/security/push/subscriptions/sub-1']);
+});
+
 test.describe('PWA 离线外壳（生产构建）', () => {
   test.use({ baseURL: 'http://127.0.0.1:4173' });
 

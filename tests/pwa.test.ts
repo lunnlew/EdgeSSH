@@ -15,7 +15,9 @@ import {
   isStaticAssetPath,
   parsePrecacheManifest,
 } from '../frontend/public/pwa-sw-policy.js';
-import { setupServiceWorker } from '../frontend/src/app/pwa.ts';
+import {
+  bytesToBase64Url, pushEndpointHash, pushSupported, setupServiceWorker, urlBase64ToUint8Array,
+} from '../frontend/src/app/pwa.ts';
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
 
@@ -134,6 +136,31 @@ test('Service Worker 策略只缓存同源静态资源，跳过 API、认证、�
   assert.match(sw, /request\.headers\.has\('Authorization'\)/);
   assert.match(sw, /request\.headers\.has\('Range'\)/);
   assert.doesNotMatch(sw, /\/api\/|\/api'/);
+  // Web Push 事件：展示系统通知并支持点击聚焦应用；不改变 /api 绕过缓存的 fetch 边界。
+  assert.match(sw, /addEventListener\('push'/);
+  assert.match(sw, /addEventListener\('notificationclick'/);
+  assert.match(sw, /showNotification\(/);
+  assert.match(sw, /notification\.close\(\)/);
+  assert.match(sw, /clients\.matchAll/);
+  assert.match(sw, /openWindow\(/);
+  assert.match(sw, /data\.url\.startsWith\('\/'\)/);
+  assert.match(sw, /isBypassedPath\(url\.pathname\)/);
+});
+
+test('Web Push 客户端辅助：VAPID 公钥解码、base64url 编码与 endpoint 摘要稳定', async () => {
+  const bytes = new Uint8Array([0x04, 0xfb, 0xff, 0x10, 0x00, 0x7f]);
+  const encoded = bytesToBase64Url(bytes);
+  assert.equal(encoded, 'BPv_EAB_');
+  assert.deepEqual([...urlBase64ToUint8Array(encoded)], [...bytes]);
+  assert.deepEqual([...urlBase64ToUint8Array('AQI')], [1, 2]);
+  assert.deepEqual([...urlBase64ToUint8Array('AQI=')], [1, 2]);
+  assert.throws(() => urlBase64ToUint8Array('not base64!'));
+  const hash = await pushEndpointHash('https://fcm.googleapis.com/fcm/send/abc');
+  assert.match(hash, /^[a-f0-9]{16}$/);
+  assert.equal(hash, await pushEndpointHash('https://fcm.googleapis.com/fcm/send/abc'));
+  assert.notEqual(hash, await pushEndpointHash('https://fcm.googleapis.com/fcm/send/def'));
+  // Node 环境无浏览器 Service Worker / 通知 API：需报告不支持而非抛错。
+  assert.equal(pushSupported(), false);
 });
 
 class FakeButton extends EventTarget {

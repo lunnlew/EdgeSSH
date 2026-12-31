@@ -17,6 +17,7 @@ import {
   consumeChallenge, countPasskeys, createChallenge, deletePasskey, getPasskey, insertPasskey, listPasskeys,
   updatePasskeyCounter,
 } from './webauthn-store.ts';
+import { pushSecurityRoute } from '../notifications/push-subscriptions.ts';
 
 const STEP_UP_SECONDS = 300;
 const MAX_OTP_FAILURES = 5;
@@ -643,6 +644,9 @@ export async function securityRoute(
   const now = Date.now();
   const origin = requestOrigin(request, env);
   const rpId = new URL(origin).hostname;
+  if (pathname === '/api/security/push' || pathname.startsWith('/api/security/push/')) {
+    return pushSecurityRoute(request, env, accountId, pathname, auditSource, now);
+  }
   if (pathname === '/api/security/otp') {
     if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
     if (new URL(request.url).searchParams.get('full') === '1') return json(await securityOverview(env, accountId));

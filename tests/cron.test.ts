@@ -12,7 +12,8 @@ const bundle = await build({
     contents: `export { default as worker } from './src/worker.ts';
       export * from './src/observability/cron.ts';
       export { runScheduledDispatch } from './src/schedule/scheduled-cron.ts';
-      export { encryptHost } from './src/accounts/crypto.ts';`,
+      export { encryptHost } from './src/accounts/crypto.ts';
+      export { base64UrlEncode, base64UrlDecode, concatBytes, toBytes, utf8, decodeUtf8, parseVapidConfig, notifyWebPush } from './src/notifications/webpush.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -31,7 +32,8 @@ const {
   worker, runCron, cronEnabled, cronTaskIntervalMs, authorizeCronRequest,
   runCertificateTask, runAnomalyTask, runCleanupTask,
   resolveWebhookType, buildWebhookPayload, buildCronNotification, sendWebhook, encryptHost,
-  runScheduledDispatch,
+  runScheduledDispatch, buildWebPushPayload,
+  base64UrlEncode, base64UrlDecode, concatBytes, toBytes, utf8, decodeUtf8, notifyWebPush,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -46,6 +48,7 @@ const MIGRATIONS = [
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql', '0021_batch_jobs.sql',
   '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
+  '0025_push_subscriptions.sql',
 ];
 
 function fixture(overrides: Partial<Env> = {}) {
@@ -517,6 +520,202 @@ test('可选 send_email 绑定作为通知补充', async () => {
   assert.equal(summary.notified, true);
   assert.equal(summary.notification.email, true);
   assert.equal(sentMessages, 1);
+});
+
+async function generateVapidEnv() {
+  const pair = (await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'],
+  )) as CryptoKeyPair;
+  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  return {
+    VAPID_PUBLIC_KEY: base64UrlEncode(concatBytes(
+      new Uint8Array([0x04]), base64UrlDecode(publicJwk.x!), base64UrlDecode(publicJwk.y!),
+    )),
+    VAPID_PRIVATE_KEY: privateJwk.d!,
+    VAPID_SUBJECT: 'mailto:ops@example.com',
+  };
+}
+
+interface TestSubscriber {
+  p256dh: string;
+  auth: string;
+  publicRaw: Uint8Array;
+  privateJwk: JsonWebKey;
+}
+
+async function createPushSubscriber(): Promise<TestSubscriber> {
+  const pair = (await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'],
+  )) as CryptoKeyPair;
+  const publicRaw = toBytes(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+  const auth = crypto.getRandomValues(new Uint8Array(16));
+  return {
+    p256dh: base64UrlEncode(publicRaw),
+    auth: base64UrlEncode(auth),
+    publicRaw,
+    privateJwk,
+  };
+}
+
+function insertPushRow(
+  sqlite: DatabaseSync, id: string, endpoint: string, subscriber: TestSubscriber,
+  accountId = 'owner', createdAt = base, lastSeenAt = base,
+) {
+  sqlite.prepare(
+    `INSERT INTO push_subscriptions (id, account_id, endpoint, p256dh, auth, created_at, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, accountId, endpoint, subscriber.p256dh, subscriber.auth, createdAt, lastSeenAt);
+}
+
+async function decryptPushPayload(body: Uint8Array, subscriber: TestSubscriber): Promise<any> {
+  assert.equal(body[20], 65);
+  const salt = body.slice(0, 16);
+  const senderPublic = body.slice(21, 86);
+  const ciphertext = body.slice(86);
+  const privateKey = await crypto.subtle.importKey(
+    'jwk', subscriber.privateJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits'],
+  );
+  const senderKey = await crypto.subtle.importKey(
+    'raw', senderPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, [],
+  );
+  const ecdhSecret = toBytes(await crypto.subtle.deriveBits({ name: 'ECDH', public: senderKey }, privateKey, 256));
+  const hmac = async (key: Uint8Array, data: Uint8Array) => {
+    const cryptoKey = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return toBytes(await crypto.subtle.sign('HMAC', cryptoKey, data));
+  };
+  const expand = async (prk: Uint8Array, info: Uint8Array, length: number) =>
+    (await hmac(prk, concatBytes(info, new Uint8Array([1])))).slice(0, length);
+  const prkKey = await hmac(base64UrlDecode(subscriber.auth), ecdhSecret);
+  const ikm = await expand(prkKey, concatBytes(utf8('WebPush: info\0'), subscriber.publicRaw, senderPublic), 32);
+  const prk = await hmac(salt, ikm);
+  const cek = await expand(prk, utf8('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await expand(prk, utf8('Content-Encoding: nonce\0'), 12);
+  const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['decrypt']);
+  const record = toBytes(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, aesKey, ciphertext));
+  assert.equal(record[record.length - 1], 0x02);
+  return JSON.parse(decodeUtf8(record.slice(0, -1)));
+}
+
+test('Web Push 未配置 VAPID 时整体静默关闭：不查 D1、不发起请求', async (context) => {
+  // 直接调用 notifyWebPush：DB 不可用也必须在读取前返回 not_configured。
+  const silent = await notifyWebPush({
+    DB: { prepare() { throw new Error('DB must not be touched'); } },
+  } as any, { title: 'x' });
+  assert.equal(silent.enabled, false);
+  assert.equal(silent.skipped, 'not_configured');
+
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true' });
+  context.after(() => sqlite.close());
+  const subscriber = await createPushSubscriber();
+  insertPushRow(sqlite, 'sub-off', 'https://fcm.googleapis.com/fcm/send/off-not-config', subscriber);
+  insertRateLimit(sqlite, 'auth:ip:203.0.113.9', 25);
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return new Response('ok', { status: 201 });
+  }) as typeof fetch;
+  const summary = await runCron(env, { now: base, fetchImpl, sleep: async () => undefined });
+  assert.equal(summary.hasAlerts, true);
+  assert.equal(calls, 0);
+  assert.equal(summary.notified, false);
+  assert.equal(summary.notification.skipped, 'not_configured');
+  assert.equal(summary.notification.push, undefined);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS total FROM push_subscriptions').get() as any).total, 1);
+});
+
+test('Web Push 配置后随告警发送加密推送：载荷仅含主机哈希与计数，端点 410/404 有界清理', async (context) => {
+  const vapid = await generateVapidEnv();
+  const { sqlite, env } = fixture({
+    CRON_ENABLED: 'true', CRON_OFFLINE_THRESHOLD: '1', CRON_MAX_PROBES: '5', ...vapid,
+  });
+  context.after(() => sqlite.close());
+  insertHost(sqlite, { id: 'host-a', name: 'secret-host-a', host: '10.9.8.7', port: 22 });
+  const subscriber = await createPushSubscriber();
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/alert-device-1';
+  insertPushRow(sqlite, 'sub-1', endpoint, subscriber);
+  const requests: Array<{ url: string; init: any }> = [];
+  const fetchImpl = (async (url: any, init: any) => {
+    requests.push({ url: String(url), init });
+    return new Response(null, { status: 201 });
+  }) as typeof fetch;
+  const probe = async (_env: Env, target: any) => ({
+    status: 'offline', scope: target.scope, host: target.host, port: target.port, checkedAt: base,
+  });
+  const summary = await runCron(env, { now: base, probe, fetchImpl });
+  assert.equal(summary.hasAlerts, true);
+  assert.equal(summary.notified, true);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, endpoint);
+  assert.equal(requests[0].init.method, 'POST');
+  const headers = requests[0].init.headers as Record<string, string>;
+  assert.equal(headers['Content-Encoding'], 'aes128gcm');
+  assert.equal(headers.TTL, '86400');
+  assert.equal(headers['Content-Type'], 'application/octet-stream');
+  const authMatch = /^vapid t=([^,]+), k=(.+)$/.exec(headers.Authorization);
+  assert.ok(authMatch);
+  assert.equal(authMatch![2], vapid.VAPID_PUBLIC_KEY);
+  const jwtParts = authMatch![1].split('.');
+  assert.equal(jwtParts.length, 3);
+  const jwtHeader = JSON.parse(decodeUtf8(base64UrlDecode(jwtParts[0])));
+  const jwtPayload = JSON.parse(decodeUtf8(base64UrlDecode(jwtParts[1])));
+  assert.deepEqual(jwtHeader, { typ: 'JWT', alg: 'ES256' });
+  assert.equal(jwtPayload.aud, 'https://fcm.googleapis.com');
+  assert.equal(jwtPayload.sub, 'mailto:ops@example.com');
+  assert.ok(jwtPayload.exp <= Math.floor(base / 1000) + 24 * 3600);
+
+  const body = requests[0].init.body as Uint8Array;
+  const payload = await decryptPushPayload(body, subscriber);
+  assert.equal(payload.source, 'edgessh');
+  assert.equal(payload.event, 'cron.summary');
+  assert.equal(payload.counts.offline, 1);
+  assert.deepEqual(payload.hosts, summary.offline.hosts);
+  assert.equal(payload.hosts.length, 1);
+  assert.match(payload.hosts[0], /^[a-f0-9]{16}$/);
+  assert.equal(payload.url, '/');
+  const serialized = JSON.stringify(payload);
+  for (const secret of ['secret-host-a', '10.9.8.7', 'root', 'password', 'host-a']) {
+    assert.equal(serialized.includes(secret), false, `push payload leaked ${secret}`);
+  }
+  assert.deepEqual(summary.notification.push, {
+    enabled: true, attempted: 1, sent: 1, failed: 0, removed: 0, gone: 0,
+  });
+  assert.equal(summary.notification.webhook, undefined);
+
+  // 失效端点清理：7 条均返回 410/404，单轮最多删除 5 条，剩余 2 条下一轮清理。
+  const cleanup = fixture({ CRON_ENABLED: 'true', ...vapid });
+  context.after(() => cleanup.sqlite.close());
+  for (let index = 0; index < 7; index++) {
+    const item = await createPushSubscriber();
+    insertPushRow(
+      cleanup.sqlite, `gone-${index}`,
+      `https://updates.push.services.mozilla.com/wpush/v2/gone-${index}`, item,
+      'owner', base + index,
+    );
+  }
+  insertRateLimit(cleanup.sqlite, 'auth:ip:203.0.113.9', 25, base - 1000, base + 60_000);
+  let goneCalls = 0;
+  const goneFetch = (async () => {
+    const status = goneCalls % 2 === 0 ? 410 : 404;
+    goneCalls += 1;
+    return new Response(null, { status });
+  }) as typeof fetch;
+  const firstRun = await runCron(cleanup.env, { now: base, fetchImpl: goneFetch, sleep: async () => undefined });
+  assert.equal(goneCalls, 7);
+  assert.deepEqual(firstRun.notification.push, {
+    enabled: true, attempted: 7, sent: 0, failed: 0, removed: 5, gone: 7,
+  });
+  assert.equal((cleanup.sqlite.prepare('SELECT COUNT(*) AS total FROM push_subscriptions').get() as any).total, 2);
+
+  const secondNow = base + 61 * 60_000;
+  insertRateLimit(cleanup.sqlite, 'auth:ip:203.0.113.10', 25, secondNow - 1000, secondNow + 60_000);
+  const secondRun = await runCron(cleanup.env, { now: secondNow, fetchImpl: goneFetch, sleep: async () => undefined });
+  assert.equal(goneCalls, 9);
+  assert.deepEqual(secondRun.notification.push, {
+    enabled: true, attempted: 2, sent: 0, failed: 0, removed: 2, gone: 2,
+  });
+  assert.equal((cleanup.sqlite.prepare('SELECT COUNT(*) AS total FROM push_subscriptions').get() as any).total, 0);
 });
 
 function backupBucket() {
