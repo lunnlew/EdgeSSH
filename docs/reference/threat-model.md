@@ -54,6 +54,7 @@ Durable Object（隔离每 SSH 会话）
 - **D1 数据库**：存储加密密文与元数据；D1 管理面有写入权限的任何人（包括运维）可读写表数据。
 - **Cloudflare Access / GitHub OAuth**：外部身份提供商；EdgeSSH 不信任 Access Cookie 或 GitHub access token，仅验证 JWT 签名、issuer/audience/exp 与管理员固定值。
 - **本地 CLI**：信任本机环境（`SSH_AUTH_SOCK`、`ENCRYPTION_KEY`、用户口令），私钥始终留在本地；`--agent` 使用本机 SSH agent 公钥，私钥不离开本机。
+- **本地 CLI daemon（S18）**：同一用户的常驻进程，只在内存持有到 Worker 边缘的传输层连接池（keep-alive/TLS 会话/DNS 缓存），不落盘凭据或令牌；通过本机 IPC（Unix 0700 目录 + 0600 socket / Windows 命名管道）与 0600 随机 token 鉴权，WS 中继只监听 `127.0.0.1` 并要求同一 token；上游认证头仅随请求在内存中透传，不写日志。
 - **SSH 远端主机**：被连接的目标服务器；其 `AllowTcpForwarding`、`PermitOpen` 与文件系统权限决定转发与文件操作范围，不受 EdgeSSH Worker 直接控制。
 
 ## 4. 攻击面与已实施控制
@@ -73,6 +74,7 @@ Durable Object（隔离每 SSH 会话）
 | **审计被篡改 / 删除** | 每账户 HMAC-SHA256 哈希链（`seq`/`prev_hash`/`hash`/`key_id`，`ENCRYPTION_KEY` 经 HKDF 派生链密钥）：`AuditChainDO` 单写者串行化单条 `/append` 与原子批量 `/append-batch`（批量执行/危险命令/定时批量均上链，无 D1 直写旁路）；D1 `AFTER INSERT` 触发器同步 `audit_chain_heads`；超出保留窗口的行由归档任务先加密写入 R2、写 `audit_archives` 清单成功后再删除 D1 行（任何一步失败都不删 D1 行，无 R2 绑定时安全降级）；归档对象与清单锚点（首行前驱/首行/末行哈希）使链可跨 D1 与归档衔接，`GET /api/audit/verify` 校验序号连续、前驱哈希、逐条 HMAC、链头与跨归档锚点，归档缺失/篡改/断链以 `archive_missing`/`archive_tampered`/`archive_chain_broken` 报告，legacy（`seq IS NULL`）行会使 `valid=false` 且 `reason` 报告 `legacy_rows:<n>`；`source` 只保存类别，不保存 Cookie/令牌/IP；写入路径不附加 DELETE 子查询，仅触发器按保留上限条件裁剪 | `src/accounts/audit-chain.ts`、`src/accounts/audit-archive.ts`、`src/backend/audit-chain-do.ts`、`src/accounts/audit.ts`、`migrations/0020_audit_chain_and_recordings.sql`、`migrations/0030_audit_archives.sql`；`tests/audit-chain.test.ts`（含批量/并发混写/legacy）、`tests/audit-archive.test.ts`（含归档原子性/篡改/断链/隔离/降级）、`tests/batch-route.test.ts`、`tests/scheduled-jobs.test.ts`、`tests/audit.test.ts` |
 | **供应链 / 依赖风险** | `package-lock.json` 锁定版本；Dependabot（npm + github-actions）每周扫描更新；CodeQL（javascript-typescript）安全查询；CI 门禁 `npm audit --omit=dev --audit-level=high` | `.github/dependabot.yml`、`.github/workflows/codeql.yml`、`.github/workflows/audit.yml`、`package.json#audit:ci` |
 | **Worker 结构化日志** | 默认关闭 Observability（`OBSERVABILITY_ENABLED`）；开启时仅输出脱敏元数据（事件、阶段、错误分类、主机标识哈希、协商算法、耗时、关闭码），不包含密码/私钥/令牌/命令/文件路径/主机地址/Cookie | `src/observability`、配置 `OBSERVABILITY_ENABLED` 环境变量；`docs/deploy/logs-billing.md` |
+| **本地 daemon 滥用 / 跨用户访问 / 令牌泄露** | 每用户按需拉起常驻 daemon（`EDGESSH_NO_DAEMON=1` / `--no-daemon` 可关闭，测试默认关闭）；IPC 仅本机：Unix 域套接字（运行时目录 0700、socket/token/port 文件 0600）或 Windows 命名管道 `\\.\pipe\edgessh-<hash>`（按用户名 + 配置路径 hash 派生，token/port 文件位于用户目录 0600，依赖用户目录 ACL）；每个连接/WS 升级以 0600 随机 token 头鉴权（缺失或错误返回 401 / 拒绝升级，SHA-256 摘要 timing-safe 比较）；WS 中继仅监听 `127.0.0.1` 并要求同一 token；daemon 不落盘明文凭据/令牌，上游 Cookie/Authorization/step-up 头仅随请求在内存中保留并在请求结束丢弃，日志不打印 token/凭据；客户端遇到 daemon 不可用、IPC 报错、启动超时或版本/配置指纹不匹配自动回退直连；空闲超时退出，退出/崩溃时清理 socket 与 token 文件，Unix 崩溃残留 socket 下次启动清理 | `cli/lib/daemon.mjs`、`cli/lib/daemon-client.mjs`、`cli/lib/client.mjs`；`cli/test/daemon.test.mjs`、`cli/test/daemon-e2e.test.mjs` |
 
 ## 4.1 供应链与持续安全扫描
 
@@ -108,6 +110,7 @@ Durable Object（隔离每 SSH 会话）
 | 批量历史加密与 D1 行级密文同属服务端密钥保护：持有 `ENCRYPTION_KEY` / Worker Secret 者可解密未过期历史；若在保留期内轮换并移除旧密钥，旧密文将无法解密（读取返回空值 + `corrupted: true`） | S7 | 已接受；与 S3/C5 同一信任模型，密钥轮换期间在 `ENCRYPTION_KEYS` 保留旧密钥直至历史保留期结束 |
 | 云端备份快照一键恢复（C1）会把五张覆盖表回滚到所选快照状态（破坏性）；跨表写入为按表 `DB.batch()`，表间失败不自动回滚（已提交的前置表保留） | C1 | 预检失败不写 D1；每表批内原子；提供 `dryRun`/`preview-restore` 先核对各表增删改计数；写入阶段失败会追加 `backup.restore` 失败审计；恢复范围严格限定在快照覆盖表，审计日志、会话、令牌与安全设置绝不回滚。若需回滚到另一份快照，可重新执行恢复 |
 | 云端备份快照与 D1 同属服务端密钥保护：持有 `ENCRYPTION_KEY`/`ENCRYPTION_KEYS` 者可解密并恢复快照；轮换时若从 `ENCRYPTION_KEYS` 移除旧 kid，旧快照将无法读取/恢复 | C5 / C1 | 已接受；轮换期间在 `ENCRYPTION_KEYS` 保留旧密钥（第一项为新写密钥），确认旧快照处理完毕后再移除；恢复时写回 D1 的密文自动用当前写密钥重新加密，测试见 `tests/backup-restore.test.ts`（`ENCRYPTION_KEYS` 轮换） |
+| 本地 daemon 与 CLI 同用户进程可读取 daemon token 并复用其连接池/中继；daemon 内存中暂存当前请求的上游认证头，但不落盘、不写日志 | S18 | 已接受；与现有 CLI 本地信任模型一致（同用户进程本就可读取 CLI 配置、S12 Access token 缓存与 `EDGESSH_TOKEN`）；daemon 按用户隔离且空闲退出，不跨用户暴露；跨命令复用 SSH 会话未实现 |
 
 ## 6. 运维安全 runbook
 

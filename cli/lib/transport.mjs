@@ -254,7 +254,7 @@ export function connectionOptionsFor(baseOptions, candidate, hostname, port, use
   return options;
 }
 
-export function createSocketAttempt({ tls: useTls, options }) {
+export function createSocketAttempt({ tls: useTls, options, onSocket }) {
   let socket = null;
   let settled = false;
   let resolvePromise;
@@ -290,6 +290,9 @@ export function createSocketAttempt({ tls: useTls, options }) {
   } catch (error) {
     fail(error);
     return { promise, cancel() {} };
+  }
+  if (typeof onSocket === 'function') {
+    try { onSocket(socket); } catch (error) { fail(error); return { promise, cancel() {} }; }
   }
   socket.once(useTls ? 'secureConnect' : 'connect', onConnect);
   socket.once('error', onError);

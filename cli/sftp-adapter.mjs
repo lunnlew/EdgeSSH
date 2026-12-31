@@ -3,6 +3,8 @@ import { loadConfig, openAuthSession, siteOrigin } from './lib/config.mjs';
 import { Client } from './lib/client.mjs';
 import { connect } from './lib/operations.mjs';
 import { openRawSftp, parseSftpAdapterArgs, runRawSftp, SFTP_ADAPTER_TIMEOUT_SECONDS } from './lib/sftp-adapter.mjs';
+import { DaemonClient } from './lib/daemon-client.mjs';
+import { daemonCliVersion } from './lib/daemon.mjs';
 import { cliError, exitCodeForKind, hasErrorKind } from './lib/errors.mjs';
 
 const controller = new AbortController();
@@ -17,7 +19,8 @@ try {
   const origin = siteOrigin(config.origin || (() => { throw cliError('auth', 'Run edgessh login --url https://ssh.example.com first'); })());
   timer = setTimeout(() => controller.abort(new Error('CLI operation timed out')), SFTP_ADAPTER_TIMEOUT_SECONDS * 1000);
   const session = await openAuthSession(origin, controller.signal, { config });
-  client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth });
+  const daemon = await DaemonClient.ensure(process.env, { cliVersion: await daemonCliVersion() });
+  client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth, daemon });
   const main = await connect(client, selector, { timeout: SFTP_ADAPTER_TIMEOUT_SECONDS }, 'sftp');
   const { channel, initialCredit } = await openRawSftp(client, main);
   const exitCode = await runRawSftp(channel, initialCredit, {

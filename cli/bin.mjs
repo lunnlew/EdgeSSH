@@ -22,6 +22,8 @@ import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
 import { parseRecordArgs } from './lib/record.mjs';
 import { CliTiming, timingEnabled } from './lib/timing.mjs';
 import { clearDnsCache } from './lib/transport.mjs';
+import { DaemonClient } from './lib/daemon-client.mjs';
+import { daemonCliVersion } from './lib/daemon.mjs';
 import { cliError, commandErrorKind, exitCodeForKind, usageError, withErrorKind } from './lib/errors.mjs';
 
 const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudflare Access mode)
@@ -73,6 +75,8 @@ Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
 Options:
   --record                 Record terminal or exec output (encrypted, redacted, bounded)
   --timings                Print connection phase timings to stderr (or set EDGESSH_TIMING=1)
+  --no-daemon              Disable the local connection-pool daemon and dial directly
+                            (or set EDGESSH_NO_DAEMON=1)
   --json                   Exec: one JSON object with stdout/stderr/exitCode
   --json-stream            Exec: NDJSON events on stdout (start/stdout/stderr/exit/error; data is base64)
   --stdin                  Exec: stream local stdin to the remote command (16 MiB default max)
@@ -116,7 +120,7 @@ Options:
                            target, like ssh -R (repeatable; target IPv6 in brackets; bind address in
                            brackets, default 127.0.0.1; remote port 0 = server-assigned)
 
-No daemon or polling. Remote commands are not retried; get/put transfers reconnect and resume automatically.
+No remote polling or background retries. An optional local connection-pool daemon (reuses TLS/HTTP/DNS and relays WebSockets across CLI invocations) starts on demand; disable it with --no-daemon or EDGESSH_NO_DAEMON=1. Remote commands are not retried; get/put transfers reconnect and resume automatically.
 git-ssh is meant for GIT_SSH_COMMAND or core.sshCommand with GIT_SSH_VARIANT=simple (or git config ssh.variant simple):
   GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='edgessh git-ssh --host HOST_ID' git clone git@github.com:org/repo.git
 Git's remote host/user/port are ignored; only git-upload-pack and git-receive-pack run over raw binary exec.
@@ -207,6 +211,7 @@ try {
   try {
     parsed = parseArgs({ allowPositionals: true, options: {
       url: { type: 'string' }, json: { type: 'boolean' }, 'json-stream': { type: 'boolean' }, record: { type: 'boolean' }, timings: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+      'no-daemon': { type: 'boolean' },
       timeout: { type: 'string' }, 'max-output': { type: 'string' }, 'max-stdin': { type: 'string' }, stdin: { type: 'boolean' }, 'stdin-file': { type: 'string' }, env: { type: 'string', multiple: true }, fingerprint: { type: 'string' },
       'jump-fingerprint': { type: 'string' }, token: { type: 'string' }, name: { type: 'string' },
       agent: { type: 'boolean' }, 'agent-socket': { type: 'string' }, 'agent-key': { type: 'string' },
@@ -435,7 +440,8 @@ try {
         process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
       } else {
         const session = await openAuthSession(origin, controller.signal, { config, forceProbe: options.url !== undefined });
-        client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth });
+        const daemon = await DaemonClient.ensure(process.env, { cliVersion: await daemonCliVersion(), noDaemon: options['no-daemon'] === true });
+        client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth, daemon });
         timing?.end('auth discover');
         if (command === 'runbook') {
           const result = await client.request('/api/batch/exec', runbookRequest, (options.timeout + 5) * 1000);

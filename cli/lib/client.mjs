@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import { cliError, withErrorKind } from './errors.mjs';
 import { AGENT_SIGNAL_OPTION, originTransport } from './transport.mjs';
+import { DaemonResponse } from './daemon-client.mjs';
 
 /** 网络/WebSocket 传输中断可重新连接后继续；协议错误与认证失败不重试。 */
 function retryableError(message) {
@@ -111,6 +112,7 @@ export class Client {
     this.setAuth(mode, token);
     this.stepUpToken = null;
     this.channels = [];
+    this.daemon = options.daemon ?? null;
   }
   setAuth(mode, token) {
     this.mode = mode;
@@ -131,15 +133,30 @@ export class Client {
       return this.withAuthRefresh(operation, false);
     }
   }
-  async send(path, body, stepUpToken = null, timeoutMs = 15_000) {
+  async send(path, body, stepUpToken = null, timeoutMs = 15_000, options = {}) {
     const headers = { ...this.headers, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
     if (stepUpToken) headers['X-Step-Up-Token'] = stepUpToken;
+    const direct = () => this.transport.request(path, {
+      method: body === undefined ? 'GET' : 'POST', headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(timeoutMs)]),
+    });
+    if (this.daemon && !options.direct) {
+      try {
+        const result = await this.daemon.request({
+          origin: this.origin, path, method: body === undefined ? 'GET' : 'POST', headers,
+          body: body === undefined ? undefined : JSON.stringify(body), timeoutMs,
+        });
+        return new DaemonResponse(result, new URL(path, this.origin).href, this.signal);
+      } catch (error) {
+        // daemon 已把请求发给上游：这是真实结果，按直连语义分类，不回退以免重复执行。
+        if (error?.daemonError === true) throw withErrorKind(error, 'remote');
+        if (!(error?.daemonUnavailable === true)) throw withErrorKind(error, 'remote');
+        // daemon 不可用：无缝回退直连。
+      }
+    }
     try {
-      return await this.transport.request(path, {
-        method: body === undefined ? 'GET' : 'POST', headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: 'manual', signal: AbortSignal.any([this.signal, AbortSignal.timeout(timeoutMs)]),
-      });
+      return await direct();
     } catch (error) {
       // 超时/中断由调用方的信号处理决定最终退出码；网络失败仍归为 remote。
       throw withErrorKind(error, 'remote');
@@ -223,7 +240,7 @@ export class Client {
       this.stepUpToken = null;
       return cliError('auth', message, { authRefreshable: true });
     };
-    let response = await this.send(path, undefined, null, timeoutMs);
+    let response = await this.send(path, undefined, null, timeoutMs, { direct: true });
     if (isAuthStatus(response) || isNonJSONAuth(response)) {
       await response.body?.cancel();
       throw authError();
@@ -265,6 +282,23 @@ export class Client {
     try { url = new URL(path, this.origin); }
     catch (error) { throw withErrorKind(error, 'remote'); }
     if (url.origin !== this.origin || !['/api/ssh', '/api/sftp'].includes(url.pathname)) throw cliError('remote', 'Invalid WebSocket attachment URL');
+    if (this.daemon) {
+      let relay = null;
+      try { relay = this.daemon.openWs(this.origin, url, this.headers); } catch { relay = null; }
+      if (relay) {
+        const channel = new Channel(relay.ws, this.signal);
+        this.channels.push(channel);
+        try {
+          await relay.ready;
+          return channel;
+        } catch (error) {
+          this.channels = this.channels.filter(item => item !== channel);
+          try { channel.close(); } catch { /* already closed */ }
+          if (!(error?.daemonUnavailable === true)) throw error;
+          // daemon 中继不可用：无缝回退直连。
+        }
+      }
+    }
     // 有 DNS 缓存/IP 优先时使用带自定义连接的 Agent；IP 字面量、代理或禁用开关沿用全局 Agent。
     const agent = this.transport.wsAgent(url.protocol);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
