@@ -60,6 +60,28 @@ async function initializeLibrary(env: Env, accountId: string): Promise<void> {
   ]);
 }
 
+/**
+ * 纯只读片段列表：不初始化默认片段库、不写 D1，供 Remote MCP snippets 工具使用。
+ * 单行密文损坏时跳过该行并计入 unreadable，不阻断其余片段读取。
+ */
+export async function listSnippetsReadOnly(
+  env: Env, accountId: string,
+): Promise<{ snippets: Array<SnippetInput & { id: string; updatedAt: number }>; unreadable: number }> {
+  const rows = await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM snippets WHERE account_id = ? ORDER BY updated_at DESC, id')
+    .bind(accountId).all<SnippetRow>();
+  const snippets: Array<SnippetInput & { id: string; updatedAt: number }> = [];
+  let unreadable = 0;
+  for (const row of rows.results) {
+    try {
+      const payload = await decryptHost<SnippetInput>(row.encrypted_payload, env, accountId, `snippet:${row.id}`);
+      snippets.push({ ...payload, id: row.id, updatedAt: row.updated_at });
+    } catch {
+      unreadable += 1;
+    }
+  }
+  return { snippets, unreadable };
+}
+
 export async function listSnippets(env: Env, accountId: string): Promise<Array<SnippetInput & { id: string; updatedAt: number }>> {
   await initializeLibrary(env, accountId);
   const rows = await env.DB.prepare('SELECT id, encrypted_payload, updated_at FROM snippets WHERE account_id = ? ORDER BY updated_at DESC, id')

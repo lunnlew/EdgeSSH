@@ -156,3 +156,21 @@ Token 只选择实际部署账户。默认需要 Account Settings Read 来自动
 - GitHub access token 只用于当前身份验证，不写数据库、Cookie 或日志。
 - 更新 OAuth Client Secret 后，在 Actions 更新 `GH_CLIENT_SECRET` 并重跑 Deploy；不要更换 `ENCRYPTION_KEY`。
 - **CLI 登录（CLI 0.25.0+）**：`edgessh login` 识别 GitHub 模式后打开 `${origin}/cli-auth`，经本机 `127.0.0.1`/`localhost` 回环回调下发 60 秒有效的一次性授权码，CLI 用本地 PKCE verifier 兑换不透明 CLI 令牌（默认 30 天、全部主机与操作，可用 `--name` 命名）。服务端仅保存 SHA-256 摘要；也可在网页「安全与审计 → CLI 令牌」创建命名、可按主机/操作限制、独立 1–365 天有效期的令牌，每账号最多 50 个有效令牌，撤销立即生效。读取主机/跳板机保存凭据的 `credentials` 操作需显式勾选（`manage` 覆盖，浏览器登录默认令牌自动包含；迁移 `0028_cli_token_credentials.sql` 为含 `connect`/`exec`/`sftp` 的旧令牌回填）。新版 CLI 的 `connect`/`exec`/`sftp`/`forward` 改用 `POST /api/connect` 由服务端解析主机/跳板机凭据并签发绑定票据，`connect`/`exec`/`sftp` 操作即可连接且无需 `credentials`（启用 MFA 时仍要求 step-up 并审计），旧版 CLI 与网页端继续使用 `/api/session` + 完整 `connect` 报文路径。旧版 CLI 0.24.0 及更早的签名 JWT 不再接受；`GET /api/cli-token` 不再签发令牌，管理接口拒绝 CLI bearer 令牌。
+
+## Remote MCP 与发现元数据（C3）
+
+GitHub 模式部署完成后即可使用 Remote MCP，不需要新增任何 Secret、Actions Variable 或 Cloudflare 资源；MCP 仅在该模式下可用（Cloudflare Access 模式不创建 CLI 令牌，`/mcp` 返回 401）。
+
+- **配置依据**：MCP 沿用网页「安全与审计 → CLI 令牌」创建的不透明 Bearer 令牌，以及现有 `APP_ORIGIN`（部署脚本按正式入口自动写入，例如 `https://ssh.example.com`）。发现元数据 `GET /.well-known/oauth-protected-resource` 与 `GET /.well-known/oauth-protected-resource/mcp` 的 `resource` 为 `<origin>/mcp`，origin 优先取 `APP_ORIGIN`、未配置时回退请求 URL 的 origin，不信任请求的 `Host`/`Origin` 头。常规部署无需手工设置；若入口域名改变，请修改 `CUSTOM_DOMAIN` 后重新运行 **Deploy**，不要手工覆盖 `APP_ORIGIN`。
+- **传输与协议版本**：`POST /mcp` 按 `Accept` 协商 JSON 或单事件 `text/event-stream`（返回 `event: message` + `data: {...}` 后立即结束，不保持长连接），支持 `MCP-Protocol-Version`（`2025-06-18`/`2025-03-26`/`2024-11-05`），`GET`/`DELETE` 返回 405 + `Allow: POST`；请求体上限 8 MiB，沿用 IP 120 次/分钟 + 账号 60 次/分钟的 MCP 限流与 `mcp.tool.call` 审计。
+- **发现元数据诚实性**：EdgeSSH 不提供 MCP 专用 OAuth 授权服务器、动态客户端注册（DCR）或授权/令牌端点，因此 `authorization_servers` 为空数组；`bearer_methods_supported` 为 `["header"]`，`scopes_supported` 列出实际生效的 CLI 令牌操作名。401 响应带 `WWW-Authenticate: Bearer realm="edgessh-mcp", resource_metadata="<origin>/.well-known/oauth-protected-resource"`，便于客户端定位公开元数据。
+- **部署后检查**（无需登录）：
+
+```sh
+SITE='https://ssh.example.com'
+curl -sS "$SITE/.well-known/oauth-protected-resource"
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST "$SITE/mcp" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+# 第二条应返回 401，并带 WWW-Authenticate: Bearer ... resource_metadata=...
+```
+
+- **客户端接入**：见[Remote MCP](/usage/mcp)（`Authorization: Bearer edgessh_cli_<...>`，`Accept` 可含 `application/json, text/event-stream`）。不要把令牌写入仓库、日志或截图。

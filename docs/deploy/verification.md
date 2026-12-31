@@ -140,7 +140,15 @@ https://ssh.example.com/api/auth/me
 - 验证 `edgessh-sftp` 拒绝 `-i`、旧式 `scp -O`、exec/其它子系统与未知参数（`usage` 退出码 2）；超过 600 秒、断线或 Ctrl+C 时关闭通道与会话；不自动重试、不续传；受限令牌缺少 `sftp` 操作或主机范围不符时被拒。
 - 确认 CLI 与服务端版本不匹配或使用旧签名令牌时给出明确认证/协议错误，不静默降级。
 
-## 14. 清理测试数据
+## 14. Remote MCP 传输与发现元数据（C3）
+
+- 未登录请求 `GET https://<正式入口>/.well-known/oauth-protected-resource`（以及 `/.well-known/oauth-protected-resource/mcp`）返回 200 JSON，`resource` 为 `https://<正式入口>/mcp`、`bearer_methods_supported` 含 `header`、`authorization_servers` 为空数组、`scopes_supported` 为 CLI 令牌操作名，且带安全响应头与 `Cache-Control: no-store`；响应不包含任何账号、令牌或密钥。
+- 未携带令牌 `POST /mcp` 返回 401，`WWW-Authenticate` 为 `Bearer realm="edgessh-mcp", resource_metadata="https://<正式入口>/.well-known/oauth-protected-resource"`；Cloudflare Access 模式同样返回 401。
+- 使用 GitHub 模式创建的 CLI 令牌：`Accept: application/json` 或省略 Accept 返回 JSON；`Accept: text/event-stream` 返回 `Content-Type: text/event-stream` 与单条 `event: message` + `data: {...}` 事件后结束；`Accept: text/plain` 返回 406；`notifications/initialized` 在两种 Accept 下都返回 202 空响应体。
+- `MCP-Protocol-Version` 传 `2025-06-18` 时响应头回显；传非法值返回 400；`GET /mcp` 与 `DELETE /mcp` 返回 405 + `Allow: POST`。
+- 用只读 CLI 令牌验证 `snippets` 列表/按 id 读取（超长内容有 `truncated` 标记、不初始化默认片段库）与 `keychain` 元数据概览（不返回私钥/口令，公钥/证书超限有截断标记）；确认审计只记录 `mcp.tool.call` 与工具名。
+
+## 15. 清理测试数据
 
 删除本次创建的临时主机记录和目标服务器上的测试文件。不要清空整个 D1，也不要删除 `d1_migrations` 表。
 

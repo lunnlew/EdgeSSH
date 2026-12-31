@@ -28,6 +28,7 @@ import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from './observabili
 import { classifyWorkerError } from './observability/classify';
 import { ApiTiming, attachServerTiming, withD1Timing } from './observability/timing';
 import { mcpRoute } from './mcp/server';
+import { MCP_DISCOVERY_PATHS, mcpDiscoveryRoute } from './mcp/discovery';
 import { HostHealthDO } from './health/host-health-do';
 import { hostHealthRoute } from './health/host-health-route';
 import { opsStatusRoute } from './ops/ops-status';
@@ -205,6 +206,7 @@ async function handleRequest(
   const isApiRequest = url.pathname.startsWith('/api/');
   const isForwardRequest = url.pathname.startsWith('/_forward/');
   const isMcpRequest = url.pathname === '/mcp';
+  const isMcpDiscoveryRequest = MCP_DISCOVERY_PATHS.has(url.pathname);
   if (isProductionHttp(request)) {
     if (isApiRequest) return corsResponse(jsonError('HTTPS is required', 403));
     if (request.method === 'GET' || request.method === 'HEAD') return httpsRedirect(request);
@@ -229,6 +231,8 @@ async function handleRequest(
   }
   // Remote MCP 独立命名空间：POST + JSON-RPC，使用 CLI 令牌 Bearer 鉴权，不经过 Cookie / CORS 流程。
   if (isMcpRequest) return await mcpRoute(request, env);
+  // RFC 9728 资源发现元数据（公开、无需账号认证）：与 /mcp 同属 MCP 命名空间，响应带安全头但无缓存。
+  if (isMcpDiscoveryRequest) return await mcpDiscoveryRoute(request, env);
   const clientIp = clientAddress(request);
   const protectedLimit = protectedRateLimit(request.method, url.pathname);
   // 限流发生在鉴权、解密与 Durable Object 调用之前，避免被刷请求消耗昂贵资源。
