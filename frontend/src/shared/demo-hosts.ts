@@ -79,7 +79,25 @@ function demoHealthHistory(hostId: string, range: HostHealthRange): HostHealthHi
   };
 }
 
-export function demoApiResult(path: string, method: string): unknown | undefined {
+function demoHostStatus(host: CloudHost): HostStatusResult {
+  const offline = host.id === 'demo-sydney';
+  return {
+    status: offline ? 'offline' : 'online', scope: 'target', host: host.host, port: host.port,
+    checkedAt: Date.now(), ...(offline ? { detail: '连接超时' } : { latencyMs: 24 }),
+  };
+}
+
+export function demoApiResult(path: string, method: string, body?: unknown): unknown | undefined {
+  if (method === 'POST' && path === '/api/hosts/status') {
+    const ids: unknown[] = body && typeof body === 'object' && Array.isArray((body as { ids?: unknown }).ids)
+      ? (body as { ids: unknown[] }).ids : [];
+    const results: Record<string, HostStatusResult> = {};
+    for (const id of ids) {
+      const host = typeof id === 'string' ? DEMO_HOSTS.find((item) => item.id === id.toLowerCase()) : undefined;
+      if (host) results[host.id] = demoHostStatus(host);
+    }
+    return { results };
+  }
   if (method !== 'GET') return undefined;
   if (path === '/api/auth/me') return { account: { username: 'Demo Admin' } };
   if (path === '/api/hosts') return { hosts: DEMO_HOSTS };
@@ -94,12 +112,7 @@ export function demoApiResult(path: string, method: string): unknown | undefined
   const statusMatch = /^\/api\/hosts\/([^/]+)\/status$/.exec(path);
   if (statusMatch) {
     const host = DEMO_HOSTS.find((item) => item.id === statusMatch[1]);
-    if (!host) return undefined;
-    const offline = host.id === 'demo-sydney';
-    return {
-      status: offline ? 'offline' : 'online', scope: 'target', host: host.host, port: host.port,
-      checkedAt: Date.now(), ...(offline ? { detail: '连接超时' } : { latencyMs: 24 }),
-    } satisfies HostStatusResult;
+    return host ? demoHostStatus(host) : undefined;
   }
   if (path === '/api/forward-rules') return { rules: [] };
   return undefined;

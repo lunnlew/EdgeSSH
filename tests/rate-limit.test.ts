@@ -175,6 +175,10 @@ test('限流 key 包含规则与维度，入口策略映射到对应规则', () 
     { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
   assert.deepEqual(protectedRateLimit('POST', '/api/hosts/import'),
     { rule: RATE_LIMIT_RULES.hostWrite, dimensions: ['ip', 'account'] });
+  // 批量状态探测使用独立规则，不共享 hostWrite 额度。
+  assert.deepEqual(protectedRateLimit('POST', '/api/hosts/status'),
+    { rule: RATE_LIMIT_RULES.hostStatusBatch, dimensions: ['ip', 'account'] });
+  assert.equal(protectedRateLimit('GET', '/api/hosts/status'), null);
   assert.equal(protectedRateLimit('GET', '/api/hosts'), null);
   assert.equal(protectedRateLimit('GET', '/api/hosts/export'), null);
   assert.equal(protectedRateLimit('GET', '/api/hosts/11111111-1111-4111-8111-111111111111'), null);
@@ -456,6 +460,7 @@ test('新增限流规则 key 前缀按规则名与维度隔离', () => {
   assert.equal(rateLimitKey(RATE_LIMIT_RULES.mcpToken, 'account', 'owner'), 'mcp-token:account:owner');
   assert.equal(rateLimitKey(RATE_LIMIT_RULES.hostCredentialRead, 'account', 'owner'), 'host-credential-read:account:owner');
   assert.equal(rateLimitKey(RATE_LIMIT_RULES.hostWrite, 'ip', '203.0.113.60'), 'host-write:ip:203.0.113.60');
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.hostStatusBatch, 'account', 'owner'), 'host-status-batch:account:owner');
   assert.notEqual(rateLimitKey(RATE_LIMIT_RULES.hostWrite, 'account', 'owner'), rateLimitKey(RATE_LIMIT_RULES.hostWrite, 'ip', 'owner'));
 });
 
@@ -511,4 +516,40 @@ test('主机写操作入口按账号维度限流，超限 429 + Retry-After，�
   const reset = await f.workerCall('POST', '/api/hosts', { token, body: {}, headers: { 'CF-Connecting-IP': ip } });
   assert.equal(reset.status, 400);
   assert.equal(reset.headers.get('Retry-After'), null);
+});
+
+test('批量状态探测入口按账号与 IP 双维度限流，超限 429 + Retry-After，窗口重置后放行', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: base });
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = (await f.createToken('owner', ['read'])).token;
+  const ip = '203.0.113.70';
+  for (let i = 0; i < RATE_LIMIT_RULES.hostStatusBatch.limit; i++) {
+    await consumeRateLimit(f.env, RATE_LIMIT_RULES.hostStatusBatch, 'account', 'owner', base);
+  }
+  const limited = await f.workerCall('POST', '/api/hosts/status', {
+    token, body: { ids: [] }, headers: { 'CF-Connecting-IP': ip },
+  });
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('Retry-After')) >= 1);
+  assert.deepEqual(await limited.json(), { error: '请求过于频繁，请稍后再试。', code: 'rate_limited' });
+  // 账号维度耗尽：换 IP 仍被拦截；未认证请求不消耗账号额度（返回 401）。
+  const otherIp = await f.workerCall('POST', '/api/hosts/status', {
+    token, body: { ids: [] }, headers: { 'CF-Connecting-IP': '203.0.113.71' },
+  });
+  assert.equal(otherIp.status, 429);
+  assert.equal((await f.workerCall('POST', '/api/hosts/status', {
+    body: { ids: [] }, headers: { 'CF-Connecting-IP': '203.0.113.72' },
+  })).status, 401);
+  // 该规则不占用主机写额度：同一账号仍可正常写入主机（进入校验而非 429）。
+  const write = await f.workerCall('POST', '/api/hosts', {
+    token: (await f.createToken('owner', ['manage'])).token, body: {}, headers: { 'CF-Connecting-IP': ip },
+  });
+  assert.equal(write.status, 400);
+  assert.equal(write.headers.get('Retry-After'), null);
+  context.mock.timers.setTime(base + RATE_LIMIT_RULES.hostStatusBatch.windowMs);
+  const reset = await f.workerCall('POST', '/api/hosts/status', {
+    token, body: { ids: [] }, headers: { 'CF-Connecting-IP': ip },
+  });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(await reset.json(), { results: {} });
 });

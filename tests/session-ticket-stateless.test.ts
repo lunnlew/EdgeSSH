@@ -213,7 +213,9 @@ test('票据校验拒绝过期、篡改、伪造、错误密钥/用途域、未�
   tamperedPayload.accountId = 'other';
   const tampered = `${headerPart}.${Buffer.from(JSON.stringify(tamperedPayload)).toString('base64url')}.${signaturePart}`;
   assert.equal(await verify(tampered), null);
-  assert.equal(await verify(`${headerPart}.${payloadPart}.${signaturePart.slice(0, -1)}A`), null);
+  const tamperedSignature = `${signaturePart.slice(0, -1)}${signaturePart.endsWith('A') ? 'B' : 'A'}`;
+  assert.notEqual(tamperedSignature, signaturePart);
+  assert.equal(await verify(`${headerPart}.${payloadPart}.${tamperedSignature}`), null);
   assert.equal(await verify('not-a-ticket'), null);
   assert.equal(await verify(`${'a'.repeat(9000)}`), null);
   assert.equal(await verify(''), null);

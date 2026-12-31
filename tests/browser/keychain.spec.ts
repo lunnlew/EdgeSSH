@@ -18,7 +18,7 @@ async function fixture(page: Page, empty = false) {
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
     const body = route.request().postDataJSON();
-    if (method !== 'GET') writes.push({ path, method, body });
+    if (method !== 'GET' && path !== '/api/hosts/status') writes.push({ path, method, body });
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/keychain' && method === 'GET') return route.fulfill({ json: { keys } });
     if (path === '/api/keychain/generate') return route.fulfill({ json: generated });
@@ -29,6 +29,7 @@ async function fixture(page: Page, empty = false) {
     }
     if (path.endsWith('/credentials')) return route.fulfill({ json: { keychainId: keyId } });
     if (path === '/api/hosts' && method === 'GET') return route.fulfill({ json: { hosts } });
+    if (path === '/api/hosts/status' && method === 'POST') return route.fulfill({ json: { results: {} } });
     if (path.startsWith('/api/hosts') && body) { const host = { ...savedHost, ...body }; hosts = [host]; return route.fulfill({ json: { host } }); }
     if (path === '/api/session') return route.fulfill({ json: { ticket: 'test-ticket', sessionId: crypto.randomUUID() } });
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });

@@ -35,6 +35,9 @@ async function dashboardFixture(page: Page, options: { hosts?: FixtureHost[] } =
     if (path === '/api/hosts' && route.request().method() === 'GET') {
       return route.fulfill({ json: { hosts: list } });
     }
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') {
+      return route.fulfill({ json: { results: {} } });
+    }
     const statusMatch = /^\/api\/hosts\/([^/]+)\/status$/.exec(path);
     if (statusMatch) return route.fulfill({ json: {} });
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });

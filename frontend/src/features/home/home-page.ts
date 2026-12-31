@@ -1,7 +1,7 @@
 import { api } from '../../shared/cloud-api';
 import { applyLanguageAttributes } from '../../app/language';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
-import { HostStatusController, HOST_STATUS_POLL_MS } from '../hosts/status';
+import { HostStatusController } from '../hosts/status';
 import type { HostGlobe } from './globe';
 import type { Keychain } from '../keychain/page';
 import { LazyHostEditor, type HostEditorHandle } from '../hosts/editor-loader';
@@ -124,9 +124,9 @@ export class HomePage {
     this.get('#host-search').addEventListener('input', () => this.list.renderList());
     this.get('#host-list').addEventListener('scroll', () => this.statusController.scheduleRefresh());
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) this.statusController.refresh();
+      if (document.hidden) this.statusController.pause();
+      else void this.statusController.refresh(true);
     });
-    window.setInterval(() => this.statusController.refresh(), HOST_STATUS_POLL_MS);
     this.get('#refresh-hosts').addEventListener('click', () => void this.refresh(true));
     this.get('#rail-overview').addEventListener('click', () => { void this.actions.navigate('home'); });
     this.get('#rail-files').addEventListener('click', () => { void this.actions.navigate('files'); });
@@ -234,7 +234,7 @@ export class HomePage {
       this.preferences.prune(hosts.map((host) => host.id));
       this.setHosts(hosts);
       this.get('#home-notice').hidden = true;
-      if (forceStatus) this.statusController.refresh(true);
+      if (forceStatus) void this.statusController.refresh(true);
     }
     catch (error) { this.notice(error instanceof Error ? error.message : '主机加载失败，请重试。'); }
     finally { button.disabled = false; }
@@ -247,11 +247,12 @@ export class HomePage {
     this.globe?.refreshColors();
     this.updateGlobeRotation();
     if (this.authenticated && !this.globe) void this.mountGlobe();
-    this.statusController.refresh();
+    void this.statusController.refresh();
   }
 
   deactivateHome(): void {
     this.isHome = false;
+    this.statusController.pause();
     this.globe?.setActive(false);
   }
 

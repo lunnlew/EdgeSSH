@@ -12,6 +12,11 @@ async function mockApi(page: Page) {
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
     if (path === `/api/hosts/${host.id}/status`) return route.fulfill({ json: { status: 'online', scope: 'target', host: host.host, port: host.port, latencyMs: 12, checkedAt: Date.now() } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') {
+      const ids = (route.request().postDataJSON() as { ids?: string[] } | null)?.ids ?? [];
+      const status = { status: 'online', scope: 'target', host: host.host, port: host.port, latencyMs: 12, checkedAt: Date.now() };
+      return route.fulfill({ json: { results: Object.fromEntries(ids.map((id) => [id, status])) } });
+    }
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
     if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
@@ -104,6 +109,11 @@ test('安全面板 Web Push 区块展示订阅状态与设备行，并可从服�
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
     if (path === `/api/hosts/${host.id}/status`) return route.fulfill({ json: { status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12 } });
+    if (path === '/api/hosts/status' && method === 'POST') {
+      const ids = (request.postDataJSON() as { ids?: string[] } | null)?.ids ?? [];
+      const status = { status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12 };
+      return route.fulfill({ json: { results: Object.fromEntries(ids.map((id) => [id, status])) } });
+    }
     if (path === '/api/security/push' && method === 'GET') {
       return route.fulfill({ json: { enabled: true, publicKey, maxSubscriptions: 5, subscriptions: rows } });
     }

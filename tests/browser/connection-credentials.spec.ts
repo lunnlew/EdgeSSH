@@ -29,6 +29,13 @@ async function fixture(page: Page, credentials: Credentials = { keychainId: keyI
     const method = route.request().method();
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts' && method === 'GET') return route.fulfill({ json: { hosts: [host] } });
+    if (path === '/api/hosts/status' && method === 'POST') {
+      const ids = (route.request().postDataJSON() as { ids?: string[] } | null)?.ids ?? [];
+      const results = Object.fromEntries(ids.map((id) => [id, {
+        status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12,
+      }]));
+      return route.fulfill({ json: { results } });
+    }
     if (path.endsWith('/jump-credentials')) {
       const hop = Number(url.searchParams.get('hop') ?? 0);
       return route.fulfill({ json: hop === 0 ? { password: 'outer-jump-pass' } : { password: 'inner-jump-pass' } });

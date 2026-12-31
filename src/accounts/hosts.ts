@@ -24,6 +24,8 @@ import { requireStepUp } from './security';
 import { recordAudit, requestAuditSource } from './audit';
 import { assertCliTokenAction, cliTokenAllowsHost, type CliTokenContext } from './cli-tokens';
 import { secureResponse } from '../http-security';
+import { computeHostListEtag, ifNoneMatchMatches } from './host-etag';
+import { HOST_STATUS_BATCH_CONCURRENCY, HOST_STATUS_BATCH_MAX } from '../shared/host-status-limits';
 
 interface HostRow { id: string; encrypted_payload: string; updated_at: number }
 interface HostListRow { id: string; updated_at: number }
@@ -196,6 +198,10 @@ export async function hostsRoute(
     if (request.method === 'DELETE') return await bulkDeleteHosts(request, env, accountId, cliToken, auditSource);
     throw new APIError('不支持的请求方法。', 405);
   }
+  if (pathname === '/api/hosts/status') {
+    if (request.method !== 'POST') throw new APIError('不支持的请求方法。', 405);
+    return await batchHostStatus(request, env, accountId, cliToken);
+  }
   const match = /^\/api\/hosts(?:\/([a-f0-9-]{36})(?:\/(credentials|jump-credentials|location|system|status|host-key))?)?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const [, id, action] = match;
@@ -215,7 +221,15 @@ export async function hostsRoute(
       if (ctx?.waitUntil) ctx.waitUntil(task);
       else await task;
     }
-    return json({ hosts: records.map(({ row, metadata }) => ({ ...metadata, id: row.id, updatedAt: row.updated_at })) });
+    const hosts = records.map(({ row, metadata }) => ({ ...metadata, id: row.id, updatedAt: row.updated_at }));
+    // 条件请求：ETag 覆盖账户与完整主机集合（含元数据字段），304 时不传输 JSON 正文。
+    const etag = await computeHostListEtag(accountId, hosts);
+    const headers = new Headers({ ETag: etag, 'Cache-Control': 'private, no-cache' });
+    if (ifNoneMatchMatches(request.headers.get('If-None-Match'), etag)) {
+      return secureResponse(new Response(null, { status: 304, headers }));
+    }
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    return secureResponse(Response.json({ hosts }, { status: 200, headers }));
   }
   let previous: HostPayload | undefined;
   let previousRow: HostRow | undefined;
@@ -389,6 +403,62 @@ function validateImportRow(row: HostCsvRow): { payload: HostPayload } | { error:
   } catch (error) {
     return { error: error instanceof APIError ? error.message : '主机信息格式无效。' };
   }
+}
+
+/**
+ * POST /api/hosts/status：批量 TCP 状态探测。
+ * 请求体仅允许 `{ ids: string[] }`（UUID，去重，最多 50 个；空数组直接返回空 results）。
+ * 与单主机状态接口相同的认证与 CLI `read` 动作；按令牌主机范围过滤；
+ * 不存在、无权、解密失败或探测异常的主机在 results 中省略（不泄露存在性），
+ * 单台失败不影响其余主机；内部并行探测受 HOST_STATUS_BATCH_CONCURRENCY 限制，单台沿用现有探测超时。
+ */
+export async function batchHostStatus(
+  request: Request, env: Env, accountId: string, cliToken?: CliTokenContext,
+): Promise<Response> {
+  assertCliTokenAction(cliToken, 'read');
+  const body = await readJSON(request, 16 * 1024);
+  for (const key of Object.keys(body)) {
+    if (key !== 'ids') throw new APIError('请求包含不支持的字段。');
+  }
+  if (!Array.isArray(body.ids)) throw new APIError('请提供主机 ID 列表。');
+  if (body.ids.length > HOST_STATUS_BATCH_MAX) {
+    throw new APIError(`单次最多探测 ${HOST_STATUS_BATCH_MAX} 台主机。`);
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of body.ids) {
+    if (typeof item !== 'string' || !BULK_HOST_ID_PATTERN.test(item)) throw new APIError('主机 ID 格式无效。');
+    const id = item.toLowerCase();
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  if (ids.length === 0) return json({ results: {} });
+  // 范围外 ID 与不存在 ID 一样静默跳过，避免 CLI 令牌借批量接口探测主机是否存在。
+  const scopedIds = ids.filter((id) => !cliToken || cliTokenAllowsHost(cliToken, id));
+  if (scopedIds.length === 0) return json({ results: {} });
+  const rows = await fetchHostPayloads(env, accountId, scopedIds);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const candidates = scopedIds.flatMap((id) => {
+    const row = byId.get(id);
+    return row ? [{ id, row }] : [];
+  });
+  const results: Record<string, Awaited<ReturnType<typeof probeHostTarget>>> = {};
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < candidates.length) {
+      const { id, row } = candidates[cursor++]!;
+      try {
+        const payload = await decryptHost<HostPayload>(row.encrypted_payload, env, accountId, id);
+        results[id] = await probeHostTarget(env, hostProbeTarget(payload));
+      } catch {
+        // 单台解密或探测异常不影响其余主机，也不在结果中泄露该主机存在。
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HOST_STATUS_BATCH_CONCURRENCY, candidates.length) }, () => worker()));
+  return json({ results });
 }
 
 /**

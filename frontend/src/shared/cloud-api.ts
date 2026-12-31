@@ -20,8 +20,10 @@ export class APIError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string) { super(message); }
 }
 
-async function performRequest(path: string, method: string, body: unknown, withStepUp: boolean): Promise<Response> {
-  const headers: Record<string, string> = {};
+async function performRequest(
+  path: string, method: string, body: unknown, withStepUp: boolean, extraHeaders?: Record<string, string>,
+): Promise<Response> {
+  const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const stepUpToken = withStepUp ? cachedStepUpToken() : null;
   if (stepUpToken) headers[STEP_UP_HEADER] = stepUpToken;
@@ -44,17 +46,42 @@ async function readAPIResponse(response: Response): Promise<Record<string, unkno
   return await response.json() as Record<string, unknown>;
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export interface ApiRequestOptions {
+  /** 附加请求头（例如条件请求的 If-None-Match）。 */
+  headers?: Record<string, string>;
+}
+
+export interface ApiResponse<T> {
+  /** 200 等正常响应体；304 时为 null。 */
+  data: T | null;
+  /** 服务端返回 304 Not Modified（条件请求命中）。 */
+  notModified: boolean;
+  etag: string | null;
+}
+
+/**
+ * 带自定义头与 304 识别的基础请求函数；常规调用方继续使用 `api<T>()`。
+ * 304 不解析正文，返回 `{ notModified: true, etag }`。
+ */
+export async function apiRequest<T>(
+  path: string, method = 'GET', body?: unknown, options: ApiRequestOptions = {},
+): Promise<ApiResponse<T>> {
   if (import.meta.env.DEV && new URLSearchParams(location.search).has('demo')) {
-    const result = demoApiResult(path, method);
-    if (result !== undefined) return result as T;
+    const result = demoApiResult(path, method, body);
+    if (result !== undefined) return { data: result as T, notModified: false, etag: null };
   }
-  let response = await performRequest(path, method, body, true);
+  const notModified = (response: Response): ApiResponse<T> => ({
+    data: null, notModified: true, etag: response.headers.get('ETag'),
+  });
+  const send = () => performRequest(path, method, body, true, options.headers);
+  let response = await send();
+  if (response.status === 304) return notModified(response);
   let data = await readAPIResponse(response);
   if (response.status === 403 && (data.code === 'step_up_required' || data.stepUp === 'otp')) {
     const token = await requestStepUpToken();
     if (!token) throw new APIError('已取消二次验证，请在需要时重试。', 403);
-    response = await performRequest(path, method, body, true);
+    response = await send();
+    if (response.status === 304) return notModified(response);
     data = await readAPIResponse(response);
   }
   if (!response.ok) {
@@ -68,10 +95,48 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
       typeof data.code === 'string' ? data.code : undefined,
     );
   }
-  return data as T;
+  return { data: data as T, notModified: false, etag: response.headers.get('ETag') };
 }
 
-export const listHosts = async (): Promise<CloudHost[]> => (await api<{ hosts: CloudHost[] }>('/api/hosts')).hosts;
+export async function api<T>(
+  path: string, method = 'GET', body?: unknown, options?: ApiRequestOptions,
+): Promise<T> {
+  const result = await apiRequest<T>(path, method, body, options);
+  if (result.notModified || result.data === null) throw new APIError('请求未修改。', 304);
+  return result.data;
+}
+
+interface HostListCache {
+  etag: string;
+  hosts: CloudHost[];
+}
+let hostListCache: HostListCache | null = null;
+
+/** 测试隔离：清空主机列表的 ETag/数据缓存。 */
+export function resetHostListCacheForTests(): void {
+  hostListCache = null;
+}
+
+/**
+ * 主机列表：保存上次 ETag 与数据，后续请求携带 If-None-Match；
+ * 服务端返回 304 时复用内存中的旧列表（不闪屏、不重复解析 JSON），200 时更新缓存与 ETag。
+ */
+export const listHosts = async (): Promise<CloudHost[]> => {
+  const cached = hostListCache;
+  const headers = cached ? { 'If-None-Match': cached.etag } : undefined;
+  const result = await apiRequest<{ hosts: CloudHost[] }>('/api/hosts', 'GET', undefined, headers ? { headers } : {});
+  if (result.notModified) {
+    if (cached) {
+      if (result.etag) cached.etag = result.etag;
+      return cached.hosts;
+    }
+    // 缓存丢失但服务端仍返回 304：退化为一次无条件拉取。
+    return listHosts();
+  }
+  const data = result.data!;
+  hostListCache = result.etag ? { etag: result.etag, hosts: data.hosts } : null;
+  return data.hosts;
+};
 export const getHost = async (id: string): Promise<CloudHost> =>
   (await api<{ host: CloudHost }>(`/api/hosts/${encodeURIComponent(id)}`)).host;
 export const hostCredentials = (id: string): Promise<Credentials> => api(`/api/hosts/${id}/credentials`, 'POST');
@@ -113,6 +178,14 @@ export async function probeHostStatus(id: string): Promise<HostStatusResult> {
   const result = await api<unknown>(`/api/hosts/${id}/status`);
   if (!isHostStatusResult(result)) throw new APIError('在线状态检测暂不可用。', 502);
   return result;
+}
+
+/**
+ * 批量探测主机端口状态（调用方按单次上限 50 台分批）；实现放在按需加载的独立 chunk 中，
+ * 结果以主机 ID（小写）为键，服务端省略的主机（不存在/无权/单台失败）不会出现在返回对象中。
+ */
+export async function probeHostStatusBatch(ids: readonly string[]): Promise<Record<string, HostStatusResult>> {
+  return (await import('./host-status-batch')).probeHostStatusBatch(ids);
 }
 
 /** 读取主机健康历史（在线率、延迟分位、离线事件）；只读 D1 索引。 */

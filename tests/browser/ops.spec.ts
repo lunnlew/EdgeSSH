@@ -63,6 +63,7 @@ async function opsFixture(page: Page, overrides: Record<string, unknown> = {}) {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: HOSTS } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') return route.fulfill({ json: { results: {} } });
     if (path === '/api/ops/status') return route.fulfill({ json: { ...opsStatus, ...overrides } });
     return route.fulfill({ json: {} });
   });

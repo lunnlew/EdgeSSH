@@ -29,13 +29,16 @@ async function backupFixture(page: Page, writes: WriteCapture[], requests: strin
     const path = url.pathname;
     const method = request.method();
     requests.push(`${method} ${path}${url.search}`);
-    if (method !== 'GET' && method !== 'HEAD') {
+    if (method !== 'GET' && method !== 'HEAD' && path !== '/api/hosts/status') {
       let body: Record<string, unknown> | null = null;
       try { body = request.postDataJSON() as Record<string, unknown>; } catch { body = null; }
       writes.push({ method, path, search: url.search, body });
     }
     if (path === '/api/auth/me') {
       return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
+    }
+    if (path === '/api/hosts/status' && method === 'POST') {
+      return route.fulfill({ json: { results: {} } });
     }
     if (path === '/api/hosts' && method === 'GET') {
       const restored = writes.some((write) => write.path === '/api/hosts' && write.method === 'POST');
