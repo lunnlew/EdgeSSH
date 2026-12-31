@@ -26,7 +26,7 @@ const BUDGETS = {
   // 实测总 JS 2035.63 KiB（+3.63 KiB），按先例上调 8 KiB 至 2040 KiB。
   // B2 大目录后台导出：文件管理器新增 folder-export-controller（约 8.5 KiB，位于 manager
   // chunk）与懒加载 folder-export-api（约 2.2 KiB），加工具栏/队列模板与控件约 15.6 KiB；
-  // 在 B3 基础上实测总 JS 约 2051 KiB、manager chunk 111.94 KiB（无新增首屏/入口代码），
+  // 在 B3 基础上实测总 JS 2046.64 KiB、manager chunk 111.94 KiB（无新增首屏/入口代码），
   // 按先例上调 totalJs 16 KiB 至 2056 KiB、defaultJsChunk 12 KiB 至 116 KiB。
   totalJs: 2056,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
@@ -34,7 +34,7 @@ const BUDGETS = {
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
   // C3 定时任务页新增约 2.5 KiB 总 CSS，预算上调 3 KiB。
   // B3 存储水位新增约 0.26 KiB 总 CSS（实测 161.26 KiB），预算按先例上调 2 KiB 至 163 KiB。
-  // B2 大目录后台导出新增导出队列行与操作按钮样式约 0.21 KiB（实测合计约 161.47 KiB），仍在 163 KiB 预算内。
+  // B2 大目录后台导出新增导出队列行与操作按钮样式约 0.21 KiB（实测合计 161.50 KiB），仍在 163 KiB 预算内。
   totalCss: 163,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
   // C3 定时任务路由/壳层接线再增加约 0.7 KiB。
