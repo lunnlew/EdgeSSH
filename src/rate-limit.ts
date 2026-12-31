@@ -29,6 +29,8 @@ export const RATE_LIMIT_RULES = {
   // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度。
   // 额度放行备份恢复的顺序逐台创建（最多 200 台），避免误伤正常使用。
   hostWrite: { name: 'host-write', limit: 600, windowMs: 60_000 },
+  // 云端快照恢复（C1）：破坏性替换整库数据，账号 + IP 双维度收紧，避免误触发或刷请求。
+  backupRestore: { name: 'backup-restore', limit: 10, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 export type RateLimitRuleName = keyof typeof RATE_LIMIT_RULES;
@@ -307,6 +309,10 @@ const SECURITY_VERIFY_PATHS = new Set([
 /** 主机凭据读取（含跳板机逐跳）路由：POST /api/hosts/<uuid>/credentials|jump-credentials。 */
 const HOST_CREDENTIAL_READ_PATH = /^\/api\/hosts\/[a-f0-9-]{36}\/(credentials|jump-credentials)$/;
 
+/** 云端快照恢复路由：POST /api/backups/<uuid>/restore（含 dryRun）与 GET preview-restore。 */
+const BACKUP_RESTORE_PATH = /^\/api\/backups\/[a-f0-9-]{36}\/restore$/;
+const BACKUP_PREVIEW_RESTORE_PATH = /^\/api\/backups\/[a-f0-9-]{36}\/preview-restore$/;
+
 /** 需要账号建立后继续校验 account 维度的受保护入口。 */
 export function protectedRateLimit(method: string, pathname: string): ProtectedRateLimit | null {
   if (method === 'POST' && (pathname === '/api/session' || pathname === '/api/connect')) {
@@ -321,6 +327,13 @@ export function protectedRateLimit(method: string, pathname: string): ProtectedR
   // 主机凭据读取（含跳板机逐跳）：账号 + IP 双维度，在解密/step-up/审计之前检查。
   if (method === 'POST' && HOST_CREDENTIAL_READ_PATH.test(pathname)) {
     return { rule: RATE_LIMIT_RULES.hostCredentialRead, dimensions: ['ip', 'account'] };
+  }
+  // 云端快照恢复（含 dryRun 预览）：账号 + IP 双维度，在解密/step-up/审计之前检查。
+  if (method === 'POST' && BACKUP_RESTORE_PATH.test(pathname)) {
+    return { rule: RATE_LIMIT_RULES.backupRestore, dimensions: ['ip', 'account'] };
+  }
+  if (method === 'GET' && BACKUP_PREVIEW_RESTORE_PATH.test(pathname)) {
+    return { rule: RATE_LIMIT_RULES.backupRestore, dimensions: ['ip', 'account'] };
   }
   // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度，在 D1 写/加密之前检查。
   if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && pathname.startsWith('/api/hosts')) {

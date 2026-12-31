@@ -1,7 +1,11 @@
 import type { Env } from '../types.ts';
-import { decryptHost, decryptBytes, encryptBytes } from '../accounts/crypto.ts';
+import { decryptHost, decryptBytes, encryptBytes, encryptHost } from '../accounts/crypto.ts';
 import { APIError } from '../accounts/http.ts';
 import type { HostPayload, JumpPayload } from '../accounts/host-payload.ts';
+import { isSessionPlacement } from '../accounts/session-placement.ts';
+import { SSHAuth } from '../ssh/auth.ts';
+import { computeNextRunAt, type ScheduleSpec } from '../schedule/schedule-time.ts';
+import type { ScheduledJobPayload } from '../schedule/scheduled-jobs-do.ts';
 import { scheduledJobPayloadContext } from '../schedule/scheduled-context.ts';
 
 /**
@@ -29,6 +33,8 @@ export const BACKUP_DATA_VERSION = 1;
 export const BACKUP_SNAPSHOT_CONTEXT = 'backup:snapshot:v1';
 /** 单份快照明文上限，与 CLI/网页备份文件的 32 MiB 上限一致；超限直接失败，不静默截断。 */
 export const MAX_BACKUP_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+/** R2 快照信封对象上限（外层 JSON + base64 密文，约 4/3 倍明文），超限拒绝读取/恢复。 */
+export const MAX_BACKUP_SNAPSHOT_ENVELOPE_BYTES = 48 * 1024 * 1024;
 export const MAX_BACKUP_SNAPSHOT_HOSTS = 200;
 export const MAX_BACKUP_SNAPSHOT_KEYCHAIN = 100;
 /** 片段/Runbook 库上限：与 /api/snippets 的 200 条配额一致。 */
@@ -547,13 +553,23 @@ export async function encryptSnapshot(env: Env, accountId: string, data: BackupS
 
 /** 解开 R2 快照对象：校验 wrapper 格式并用 v2 envelope 解密，返回恢复流程兼容的数据 JSON。 */
 export async function decryptSnapshotEnvelope(env: Env, accountId: string, body: string): Promise<BackupSnapshotData> {
+  if (body.length > MAX_BACKUP_SNAPSHOT_ENVELOPE_BYTES) {
+    throw new APIError('备份快照对象超过 48 MiB 大小上限，已拒绝读取。', 413, 'backup_too_large');
+  }
   let envelope: unknown;
   try { envelope = JSON.parse(body); } catch {
     throw new APIError('备份快照对象损坏（不是有效的 JSON）。', 500, 'backup_corrupted');
   }
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)
-    || (envelope as Record<string, unknown>).format !== BACKUP_SNAPSHOT_FORMAT
-    || (envelope as Record<string, unknown>).version !== BACKUP_SNAPSHOT_VERSION) {
+    || (envelope as Record<string, unknown>).format !== BACKUP_SNAPSHOT_FORMAT) {
+    throw new APIError('不支持的备份快照格式。', 500, 'backup_unsupported');
+  }
+  const envelopeRecord = envelope as Record<string, unknown>;
+  if (envelopeRecord.version !== BACKUP_SNAPSHOT_VERSION) {
+    if (typeof envelopeRecord.version === 'number' && Number.isInteger(envelopeRecord.version)
+      && envelopeRecord.version > BACKUP_SNAPSHOT_VERSION) {
+      throw new APIError(`备份快照版本过新（版本 ${envelopeRecord.version}，当前仅支持版本 ${BACKUP_SNAPSHOT_VERSION}），请升级后再恢复。`, 400, 'backup_unsupported_version');
+    }
     throw new APIError('不支持的备份快照格式。', 500, 'backup_unsupported');
   }
   const wrapper = envelope as { accountId?: unknown; payload?: unknown };
@@ -567,12 +583,21 @@ export async function decryptSnapshotEnvelope(env: Env, accountId: string, body:
   } catch {
     throw new APIError('备份快照密文无法解密：密钥不匹配或对象已损坏。', 500, 'backup_decrypt_failed');
   }
+  if (plaintext.length > MAX_BACKUP_SNAPSHOT_BYTES) {
+    throw new APIError('备份快照明文超过 32 MiB 大小上限，已拒绝恢复。', 413, 'backup_too_large');
+  }
   let data: unknown;
   try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext)); } catch {
     throw new APIError('备份快照明文不是有效的 JSON。', 500, 'backup_corrupted');
   }
   const record = data as Record<string, unknown>;
-  if (!record || record.format !== BACKUP_DATA_FORMAT || record.version !== BACKUP_DATA_VERSION) {
+  if (!record || typeof record !== 'object' || Array.isArray(record) || record.format !== BACKUP_DATA_FORMAT) {
+    throw new APIError('备份快照数据格式无效。', 500, 'backup_invalid_data');
+  }
+  if (record.version !== BACKUP_DATA_VERSION) {
+    if (typeof record.version === 'number' && Number.isInteger(record.version) && record.version > BACKUP_DATA_VERSION) {
+      throw new APIError(`备份快照数据版本过新（版本 ${record.version}，当前仅支持版本 ${BACKUP_DATA_VERSION}），请升级后再恢复。`, 400, 'backup_unsupported_version');
+    }
     throw new APIError('备份快照数据格式无效。', 500, 'backup_invalid_data');
   }
   if (!Array.isArray(record.hosts) || record.hosts.length > MAX_BACKUP_SNAPSHOT_HOSTS
@@ -768,9 +793,471 @@ export async function readBackupSnapshot(env: Env, accountId: string, jobId: str
   if (!bucket) throw new APIError('未配置备份存储桶。', 409, 'backup_not_configured');
   const object = await bucket.get(row.object_key);
   if (!object) throw new APIError('备份快照对象不存在（可能已被清理）。', 404, 'backup_object_missing');
+  const objectSize = (object as { size?: unknown }).size;
+  if (typeof objectSize === 'number' && Number.isFinite(objectSize) && objectSize > MAX_BACKUP_SNAPSHOT_ENVELOPE_BYTES) {
+    throw new APIError('备份快照对象超过 48 MiB 大小上限，已拒绝读取。', 413, 'backup_too_large');
+  }
   const body = await object.text();
   const data = await decryptSnapshotEnvelope(env, accountId, body);
   return { job: row, data };
+}
+
+// ---------------------------------------------------------------------------
+// C1：云端快照一键恢复
+// ---------------------------------------------------------------------------
+
+/** 恢复覆盖的表（与快照内容一致）；audit_log / 会话 / 令牌 / 安全设置等不在快照内的表绝不回滚或删除。 */
+export const RESTORE_TABLES = ['hosts', 'keychain', 'snippets', 'forwardRules', 'scheduledJobs'] as const;
+export type RestoreTableName = typeof RESTORE_TABLES[number];
+
+export interface RestoreTableDelta {
+  /** 恢复前当前账户该表的行数。 */
+  current: number;
+  /** 快照中该表的条目数。 */
+  snapshot: number;
+  /** 将新增的行数。 */
+  toAdd: number;
+  /** 将就地更新的行数。 */
+  toUpdate: number;
+  /** 将删除的行数（当前有而快照没有）。 */
+  toDelete: number;
+}
+
+export type RestorePreview = Record<RestoreTableName, RestoreTableDelta>;
+
+export interface RestoreResult {
+  ok: boolean;
+  dryRun: boolean;
+  snapshotId: string;
+  restoredAt: number;
+  tables: RestorePreview;
+  /** 实际应用的表（dryRun 为空数组；成功恢复为 RESTORE_TABLES 全量）。 */
+  applied: RestoreTableName[];
+}
+
+/** 恢复执行时的单条 D1 语句（构建期不绑定环境，apply 时统一 prepare + batch）。 */
+interface RestoreStatement {
+  sql: string;
+  params: unknown[];
+}
+
+interface RestorePlan {
+  preview: RestorePreview;
+  /** 快照实际覆盖的表（旧格式快照缺少自动化三段时只覆盖 hosts/keychain，其余表保持不动）。 */
+  coveredTables: RestoreTableName[];
+  /** 按外键依赖顺序分组的语句：keychain → hosts → snippets → forward_rules → scheduled_jobs。 */
+  groups: Array<{ table: RestoreDbTable; statements: RestoreStatement[] }>;
+  /** 派生数据清理（主机证书观测 / 账户元数据索引），失败不影响恢复结果，读取路径会自愈。 */
+  post: RestoreStatement[];
+}
+
+type RestoreDbTable = 'keychain' | 'hosts' | 'snippets' | 'forward_rules' | 'scheduled_jobs';
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function restoreDataError(): APIError {
+  return new APIError('备份快照数据无效，无法恢复。', 500, 'backup_invalid_data');
+}
+
+function validateRestoreJump(jump: unknown, depth = 0): void {
+  if (jump === undefined || jump === null) return;
+  if (depth >= MAX_BACKUP_SNAPSHOT_JUMP_HOPS) throw restoreDataError();
+  if (!jump || typeof jump !== 'object' || Array.isArray(jump)) throw restoreDataError();
+  const record = jump as Record<string, unknown>;
+  if (!isNonEmptyString(record.host) || typeof record.port !== 'number' || !Number.isInteger(record.port)
+    || record.port < 1 || record.port > 65535 || !isNonEmptyString(record.username)
+    || (record.authMethod !== 'password' && record.authMethod !== 'publickey')) {
+    throw restoreDataError();
+  }
+  validateRestoreJump(record.jump, depth + 1);
+}
+
+/**
+ * 恢复前的完整字段校验（防御性）：快照在收集时已做字段白名单，但恢复是破坏性操作，
+ * 解密成功后仍需逐条复核，避免损坏/异常数据被写回 D1；任何一条非法都整体拒绝，不写 D1。
+ */
+export function validateRestoreData(data: BackupSnapshotData): void {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw restoreDataError();
+  if (data.format !== BACKUP_DATA_FORMAT || data.version !== BACKUP_DATA_VERSION) throw restoreDataError();
+  const hosts = data.hosts ?? [];
+  if (!Array.isArray(hosts) || hosts.length > MAX_BACKUP_SNAPSHOT_HOSTS) throw restoreDataError();
+  for (const host of hosts) {
+    if (!host || typeof host !== 'object') throw restoreDataError();
+    if ((host.id !== undefined && !isNonEmptyString(host.id)) || !isNonEmptyString(host.name) || !isNonEmptyString(host.host)
+      || typeof host.port !== 'number' || !Number.isInteger(host.port) || host.port < 1 || host.port > 65535
+      || !isNonEmptyString(host.username) || (host.authMethod !== 'password' && host.authMethod !== 'publickey')) {
+      throw restoreDataError();
+    }
+    validateRestoreJump(host.jump);
+  }
+  const keychain = data.keychain ?? [];
+  if (!Array.isArray(keychain) || keychain.length > MAX_BACKUP_SNAPSHOT_KEYCHAIN) throw restoreDataError();
+  for (const entry of keychain) {
+    if (!entry || typeof entry !== 'object' || !isNonEmptyString(entry.id) || !isNonEmptyString(entry.name)
+      || !isNonEmptyString(entry.privateKey)) throw restoreDataError();
+  }
+  const snippets = data.snippets ?? [];
+  if (!Array.isArray(snippets) || snippets.length > MAX_BACKUP_SNAPSHOT_SNIPPETS) throw restoreDataError();
+  for (const snippet of snippets) {
+    if (!snippet || typeof snippet !== 'object' || !isNonEmptyString(snippet.id) || !isNonEmptyString(snippet.name)
+      || typeof snippet.command !== 'string' || (snippet.runbook !== undefined && typeof snippet.runbook !== 'string')) {
+      throw restoreDataError();
+    }
+  }
+  const rules = data.forwardRules ?? [];
+  if (!Array.isArray(rules) || rules.length > MAX_BACKUP_SNAPSHOT_FORWARD_RULES) throw restoreDataError();
+  for (const rule of rules) {
+    if (!rule || typeof rule !== 'object' || !isNonEmptyString(rule.name) || !isNonEmptyString(rule.hostId)
+      || typeof rule.port !== 'number' || !Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535
+      || (rule.mode !== 'trusted' && rule.mode !== 'isolated')) throw restoreDataError();
+  }
+  const jobs = data.scheduledJobs ?? [];
+  if (!Array.isArray(jobs) || jobs.length > MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS) throw restoreDataError();
+  for (const job of jobs) {
+    if (!job || typeof job !== 'object' || !isNonEmptyString(job.name)
+      || (job.scheduleType !== 'interval' && job.scheduleType !== 'cron' && job.scheduleType !== 'once')
+      || !Array.isArray(job.hostIds) || job.hostIds.some((id) => !isNonEmptyString(id))
+      || typeof job.enabled !== 'boolean' || typeof job.concurrency !== 'number' || typeof job.timeoutMs !== 'number'
+      || typeof job.taskTimeoutMs !== 'number' || typeof job.maxOutputBytes !== 'number') {
+      throw restoreDataError();
+    }
+    const hasCommand = typeof job.command === 'string' && job.command.length > 0;
+    const hasRunbook = isNonEmptyString(job.runbookId);
+    if (hasCommand === hasRunbook) throw restoreDataError();
+    if (job.scheduleType === 'interval' && (typeof job.intervalMinutes !== 'number' || !Number.isInteger(job.intervalMinutes) || job.intervalMinutes < 1)) throw restoreDataError();
+    if (job.scheduleType === 'cron' && !isNonEmptyString(job.cronExpr)) throw restoreDataError();
+    if (job.scheduleType === 'once' && (typeof job.runAt !== 'number' || !Number.isSafeInteger(job.runAt) || job.runAt <= 0)) throw restoreDataError();
+    if (job.params !== undefined && (typeof job.params !== 'object' || Array.isArray(job.params)
+      || Object.entries(job.params).some(([key, value]) => !SCHEDULED_PARAM_KEY.test(key) || typeof value !== 'string'))) {
+      throw restoreDataError();
+    }
+  }
+}
+
+/** 重建主机加密载荷（快照字段白名单之外的可选字段以默认值回填；位置/系统信息由读取路径重新探测）。 */
+function buildHostPayloadForRestore(host: BackupSnapshotHost): HostPayload {
+  const toJump = (jump: BackupSnapshotJump): JumpPayload => ({
+    host: jump.host,
+    port: jump.port,
+    username: jump.username,
+    authMethod: jump.authMethod,
+    ...(typeof jump.password === 'string' ? { password: jump.password } : {}),
+    ...(typeof jump.privateKey === 'string' ? { privateKey: jump.privateKey } : {}),
+    ...(typeof jump.certificate === 'string' && jump.certificate ? { certificate: jump.certificate } : {}),
+    ...(typeof jump.keychainId === 'string' ? { keychainId: jump.keychainId } : {}),
+    ...(typeof jump.keyPassphrase === 'string' ? { keyPassphrase: jump.keyPassphrase } : {}),
+    ...(typeof jump.fingerprint === 'string' && jump.fingerprint ? { fingerprint: jump.fingerprint } : {}),
+    ...(typeof jump.hostCaKey === 'string' && jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
+    ...(jump.jump ? { jump: toJump(jump.jump) } : {}),
+  });
+  return {
+    name: host.name,
+    group: host.group ?? '',
+    host: host.host,
+    port: host.port,
+    username: host.username,
+    authMethod: host.authMethod,
+    ...(typeof host.password === 'string' ? { password: host.password } : {}),
+    ...(typeof host.privateKey === 'string' ? { privateKey: host.privateKey } : {}),
+    ...(typeof host.certificate === 'string' && host.certificate ? { certificate: host.certificate } : {}),
+    ...(typeof host.keychainId === 'string' ? { keychainId: host.keychainId } : {}),
+    ...(typeof host.keyPassphrase === 'string' ? { keyPassphrase: host.keyPassphrase } : {}),
+    initialCommand: typeof host.initialCommand === 'string' ? host.initialCommand : '',
+    termType: typeof host.termType === 'string' && host.termType ? host.termType : 'xterm-256color',
+    encoding: typeof host.encoding === 'string' && host.encoding ? host.encoding : 'utf-8',
+    fingerprint: typeof host.fingerprint === 'string' ? host.fingerprint : '',
+    ...(typeof host.hostCaKey === 'string' && host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
+    ...(typeof host.sessionPlacement === 'string' && isSessionPlacement(host.sessionPlacement) ? { sessionPlacement: host.sessionPlacement } : {}),
+    location: null,
+    ...(host.jump ? { jump: toJump(host.jump) } : {}),
+  };
+}
+
+/**
+ * 重算密钥链公钥/指纹：快照只保存私钥（不含派生公钥），恢复时必须重建，
+ * 否则列表/元数据索引缺字段。带口令的密钥沿用保存路径的 DO 校验（bcrypt 派生不在普通 Worker 执行）。
+ */
+async function deriveKeyPublicInfo(
+  env: Env, accountId: string, privateKey: string, passphrase: string | undefined, certificate: string | undefined,
+): Promise<{ publicKey: string; fingerprint: string }> {
+  try {
+    let info: { publicKey: string; fingerprint: string };
+    if (passphrase && env.SSH_SESSIONS) {
+      const object = env.SSH_SESSIONS.get(env.SSH_SESSIONS.idFromName(`keychain-validation:${accountId}`));
+      const response = await object.fetch(new Request('https://session.internal/keychain-key-info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-account-id': accountId },
+        body: JSON.stringify({ privateKey, passphrase, ...(certificate ? { certificate } : {}) }),
+      }));
+      if (!response.ok) {
+        const message = (await response.json<{ error?: string }>().catch(() => ({}) as { error?: string })).error ?? '密钥无效。';
+        throw new Error(message);
+      }
+      info = await response.json<{ publicKey: string; fingerprint: string }>();
+    } else {
+      info = await SSHAuth.publicKeyInfo(privateKey, passphrase, certificate);
+    }
+    if (typeof info.publicKey !== 'string' || typeof info.fingerprint !== 'string') throw new Error('密钥解析结果无效。');
+    return info;
+  } catch {
+    throw new APIError('快照中的密钥无法解析（可能已损坏、口令错误或格式不支持），恢复已中止。', 400, 'backup_restore_invalid_key');
+  }
+}
+
+/**
+ * 构建恢复执行计划（不写库）：读取当前账户各行，按 id 对 hosts/keychain/snippets 做增改删，
+ * 对无稳定 id 的 forward_rules / scheduled_jobs 做「全删 + 重建」；返回各表增量摘要与分组语句。
+ * 只影响当前账户行；快照外表的行（audit_log、会话/令牌、安全设置等）一律不触碰。
+ */
+export async function buildRestorePlan(env: Env, accountId: string, data: BackupSnapshotData, now: number): Promise<RestorePlan> {
+  validateRestoreData(data);
+  const hostRows = (await env.DB.prepare('SELECT id FROM hosts WHERE account_id = ?').bind(accountId).all<{ id: string }>()).results;
+  const keyRows = (await env.DB.prepare('SELECT id FROM keychain WHERE account_id = ?').bind(accountId).all<{ id: string }>()).results;
+  const snippetRows = (await env.DB.prepare('SELECT id FROM snippets WHERE account_id = ?').bind(accountId).all<{ id: string }>()).results;
+  const ruleCount = Number((await env.DB.prepare('SELECT COUNT(*) AS total FROM forward_rules WHERE account_id = ?').bind(accountId).first<{ total: number }>())?.total ?? 0);
+  const jobCount = Number((await env.DB.prepare('SELECT COUNT(*) AS total FROM scheduled_jobs WHERE account_id = ?').bind(accountId).first<{ total: number }>())?.total ?? 0);
+
+  const currentHosts = new Set(hostRows.map((row) => row.id));
+  const currentKeys = new Set(keyRows.map((row) => row.id));
+  const currentSnippets = new Set(snippetRows.map((row) => row.id));
+  const snapshotHosts = data.hosts;
+  const snapshotKeys = data.keychain;
+  // 旧格式快照（Q1 之前）没有自动化三段：缺省表格保持现状、不删除；显式为空数组才按空表恢复。
+  const coveredSnippets = Array.isArray(data.snippets);
+  const coveredRules = Array.isArray(data.forwardRules);
+  const coveredJobs = Array.isArray(data.scheduledJobs);
+  const snapshotSnippets = coveredSnippets ? data.snippets as BackupSnapshotSnippet[] : [];
+  const snapshotRules = coveredRules ? data.forwardRules as BackupSnapshotForwardRule[] : [];
+  const snapshotJobs = coveredJobs ? data.scheduledJobs as BackupSnapshotScheduledJob[] : [];
+
+  // ---- keychain（有稳定 id，按 id 增改删；先恢复以便主机引用可解析） ----
+  const keychainStatements: RestoreStatement[] = [];
+  const snapshotKeyIds = new Set(snapshotKeys.map((entry) => entry.id));
+  let keyAdd = 0;
+  let keyUpdate = 0;
+  let keyDelete = 0;
+  for (const entry of snapshotKeys) {
+    const info = await deriveKeyPublicInfo(env, accountId, entry.privateKey, entry.passphrase, entry.certificate);
+    const payload = {
+      name: entry.name,
+      privateKey: entry.privateKey,
+      publicKey: info.publicKey,
+      fingerprint: info.fingerprint,
+      ...(typeof entry.passphrase === 'string' && entry.passphrase ? { passphrase: entry.passphrase } : {}),
+      ...(typeof entry.certificate === 'string' && entry.certificate ? { certificate: entry.certificate } : {}),
+    };
+    const encrypted = await encryptHost(payload, env, accountId, `keychain:${entry.id}`);
+    if (currentKeys.has(entry.id)) {
+      keyUpdate += 1;
+      keychainStatements.push({ sql: 'UPDATE keychain SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?', params: [encrypted, now, entry.id, accountId] });
+    } else {
+      keyAdd += 1;
+      keychainStatements.push({ sql: 'INSERT INTO keychain(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)', params: [entry.id, accountId, encrypted, now] });
+    }
+  }
+  for (const id of currentKeys) {
+    if (!snapshotKeyIds.has(id)) {
+      keyDelete += 1;
+      keychainStatements.push({ sql: 'DELETE FROM keychain WHERE id = ? AND account_id = ?', params: [id, accountId] });
+    }
+  }
+
+  // ---- hosts（有稳定 id，按 id 增改删；旧格式快照缺 id 时生成新 id 作为新增） ----
+  const hostStatements: RestoreStatement[] = [];
+  const snapshotHostIds = new Set<string>();
+  const deletedHostIds: string[] = [];
+  let hostAdd = 0;
+  let hostUpdate = 0;
+  let hostDelete = 0;
+  for (const host of snapshotHosts) {
+    const hostId = isNonEmptyString(host.id) ? host.id : crypto.randomUUID();
+    snapshotHostIds.add(hostId);
+    const encrypted = await encryptHost(buildHostPayloadForRestore(host), env, accountId, hostId);
+    if (currentHosts.has(hostId)) {
+      hostUpdate += 1;
+      hostStatements.push({ sql: 'UPDATE hosts SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?', params: [encrypted, now, hostId, accountId] });
+    } else {
+      hostAdd += 1;
+      hostStatements.push({ sql: 'INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)', params: [hostId, accountId, encrypted, now] });
+    }
+  }
+  for (const id of currentHosts) {
+    if (!snapshotHostIds.has(id)) {
+      hostDelete += 1;
+      deletedHostIds.push(id);
+      hostStatements.push({ sql: 'DELETE FROM hosts WHERE id = ? AND account_id = ?', params: [id, accountId] });
+    }
+  }
+
+  // ---- snippets（有稳定 id，按 id 增改删；旧快照无该段时保持现状） ----
+  const snippetStatements: RestoreStatement[] = [];
+  let snippetAdd = 0;
+  let snippetUpdate = 0;
+  let snippetDelete = 0;
+  if (coveredSnippets) {
+    const snapshotSnippetIds = new Set(snapshotSnippets.map((snippet) => snippet.id));
+    for (const snippet of snapshotSnippets) {
+      const payload = { name: snippet.name, command: snippet.command, ...(snippet.runbook ? { runbook: snippet.runbook } : {}) };
+      const encrypted = await encryptHost(payload, env, accountId, `snippet:${snippet.id}`);
+      if (currentSnippets.has(snippet.id)) {
+        snippetUpdate += 1;
+        snippetStatements.push({ sql: 'UPDATE snippets SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?', params: [encrypted, now, snippet.id, accountId] });
+      } else {
+        snippetAdd += 1;
+        snippetStatements.push({ sql: 'INSERT INTO snippets(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)', params: [snippet.id, accountId, encrypted, now] });
+      }
+    }
+    for (const id of currentSnippets) {
+      if (!snapshotSnippetIds.has(id)) {
+        snippetDelete += 1;
+        snippetStatements.push({ sql: 'DELETE FROM snippets WHERE id = ? AND account_id = ?', params: [id, accountId] });
+      }
+    }
+    // 恢复片段后确保片段库标记存在，避免下次列表再补默认片段（重复）。
+    if (snapshotSnippets.length > 0 || currentSnippets.size > 0) {
+      snippetStatements.push({ sql: 'INSERT INTO snippet_libraries(account_id) VALUES (?) ON CONFLICT DO NOTHING', params: [accountId] });
+    }
+  }
+
+  // ---- forward_rules（快照不含 id，全删 + 重建；hostId 引用的是被保留的快照主机 id；旧快照无该段时保持现状） ----
+  const ruleStatements: RestoreStatement[] = [];
+  if (coveredRules) {
+    if (ruleCount > 0 || snapshotRules.length > 0) {
+      ruleStatements.push({ sql: 'DELETE FROM forward_rules WHERE account_id = ?', params: [accountId] });
+    }
+    for (const rule of snapshotRules) {
+      const ruleId = crypto.randomUUID();
+      const encrypted = await encryptHost({ name: rule.name, hostId: rule.hostId, port: rule.port, mode: rule.mode }, env, accountId, `forward-rule:${ruleId}`);
+      ruleStatements.push({ sql: 'INSERT INTO forward_rules(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)', params: [ruleId, accountId, encrypted, now] });
+    }
+  }
+
+  // ---- scheduled_jobs（快照不含 id，全删 + 重建；旧快照无该段时保持现状） ----
+  const jobStatements: RestoreStatement[] = [];
+  if (coveredJobs) {
+    if (jobCount > 0 || snapshotJobs.length > 0) {
+      jobStatements.push({ sql: 'DELETE FROM scheduled_jobs WHERE account_id = ?', params: [accountId] });
+    }
+  }
+  const restoredSnippetNames = new Map(snapshotSnippets.map((snippet) => [snippet.id, snippet.name]));
+  for (const job of snapshotJobs) {
+    const jobId = crypto.randomUUID();
+    const payload: ScheduledJobPayload = typeof job.command === 'string' && job.command.length > 0
+      ? { command: job.command, params: job.params ?? {} }
+      : { runbookId: job.runbookId as string, params: job.params ?? {} };
+    const encrypted = await encryptHost(payload, env, accountId, scheduledJobPayloadContext(jobId));
+    const schedule: ScheduleSpec = job.scheduleType === 'interval'
+      ? { type: 'interval', minutes: job.intervalMinutes as number }
+      : job.scheduleType === 'cron'
+        ? { type: 'cron', expr: job.cronExpr as string }
+        : { type: 'once', runAt: job.runAt as number };
+    const nextRunAt = computeNextRunAt(schedule, now);
+    // once 调度已过执行时刻（或调度无法计算下一次触发）时按禁用恢复，绝不产生会立即触发/非法排程。
+    const enabled = job.enabled && nextRunAt !== null;
+    const commandName = typeof job.command === 'string' && job.command.length > 0
+      ? job.command
+      : job.runbookName ?? restoredSnippetNames.get(job.runbookId as string) ?? '(Runbook)';
+    jobStatements.push({
+      sql: `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr, run_at,
+           enabled, host_ids, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes,
+           dangerous_confirmed, retry_count, next_run_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      params: [
+        jobId, accountId, job.name, commandName, job.scheduleType,
+        job.scheduleType === 'interval' ? job.intervalMinutes : null,
+        job.scheduleType === 'cron' ? job.cronExpr : null,
+        job.scheduleType === 'once' ? job.runAt : null,
+        enabled ? 1 : 0,
+        JSON.stringify(job.hostIds), encrypted,
+        job.concurrency, job.timeoutMs, job.taskTimeoutMs, job.maxOutputBytes,
+        job.dangerousConfirmed ? 1 : 0,
+        enabled ? nextRunAt : null,
+        now, now,
+      ],
+    });
+  }
+
+  const post: RestoreStatement[] = [];
+  for (const id of deletedHostIds) {
+    post.push({ sql: 'DELETE FROM host_certificates WHERE account_id = ? AND host_id = ?', params: [accountId, id.toLowerCase()] });
+  }
+  // 账户元数据索引是派生数据：恢复后清除，读取路径按行 updated_at 自愈重建。
+  post.push({ sql: 'DELETE FROM account_metadata_index WHERE account_id = ?', params: [accountId] });
+
+  const preview: RestorePreview = {
+    hosts: { current: currentHosts.size, snapshot: snapshotHosts.length, toAdd: hostAdd, toUpdate: hostUpdate, toDelete: hostDelete },
+    keychain: { current: currentKeys.size, snapshot: snapshotKeys.length, toAdd: keyAdd, toUpdate: keyUpdate, toDelete: keyDelete },
+    snippets: coveredSnippets
+      ? { current: currentSnippets.size, snapshot: snapshotSnippets.length, toAdd: snippetAdd, toUpdate: snippetUpdate, toDelete: snippetDelete }
+      : { current: currentSnippets.size, snapshot: currentSnippets.size, toAdd: 0, toUpdate: 0, toDelete: 0 },
+    forwardRules: coveredRules
+      ? { current: ruleCount, snapshot: snapshotRules.length, toAdd: snapshotRules.length, toUpdate: 0, toDelete: ruleCount }
+      : { current: ruleCount, snapshot: ruleCount, toAdd: 0, toUpdate: 0, toDelete: 0 },
+    scheduledJobs: coveredJobs
+      ? { current: jobCount, snapshot: snapshotJobs.length, toAdd: snapshotJobs.length, toUpdate: 0, toDelete: jobCount }
+      : { current: jobCount, snapshot: jobCount, toAdd: 0, toUpdate: 0, toDelete: 0 },
+  };
+
+  const coveredTables: RestoreTableName[] = [
+    'hosts',
+    'keychain',
+    ...(coveredSnippets ? ['snippets' as const] : []),
+    ...(coveredRules ? ['forwardRules' as const] : []),
+    ...(coveredJobs ? ['scheduledJobs' as const] : []),
+  ];
+
+  return {
+    preview,
+    coveredTables,
+    groups: [
+      { table: 'keychain', statements: keychainStatements },
+      { table: 'hosts', statements: hostStatements },
+      { table: 'snippets', statements: snippetStatements },
+      { table: 'forward_rules', statements: ruleStatements },
+      { table: 'scheduled_jobs', statements: jobStatements },
+    ],
+    post,
+  };
+}
+
+/**
+ * 执行恢复计划：按外键顺序分表调用 D1 batch（每表原子），表间失败会留下已恢复的前置表并抛错，
+ * 由路由记录失败审计；派生数据（主机证书观测 / 元数据索引）清理尽力而为，失败由读取路径自愈。
+ * 恢复只影响当前账户行，且不触碰 audit_log 等快照外表的既有行。
+ */
+export async function applyRestorePlan(env: Env, plan: RestorePlan): Promise<void> {
+  for (const group of plan.groups) {
+    if (group.statements.length === 0) continue;
+    const prepared = group.statements.map((statement) => env.DB.prepare(statement.sql).bind(...statement.params));
+    if (typeof env.DB.batch === 'function') await env.DB.batch(prepared);
+    else for (const statement of prepared) await statement.run();
+  }
+  for (const step of plan.post) {
+    try {
+      await env.DB.prepare(step.sql).bind(...step.params).run();
+    } catch {
+      // 派生数据清理失败不影响恢复结果；读取路径/后台孤儿清理会自愈。
+    }
+  }
+}
+
+/**
+ * 读取并恢复一份快照（dryRun 只构建摘要不写库）。
+ * 只影响当前账户；审计写入由调用方（路由）负责，此函数不触碰 audit_log。
+ */
+export async function restoreBackupSnapshot(
+  env: Env, accountId: string, jobId: string, dryRun: boolean,
+): Promise<RestoreResult> {
+  const { data } = await readBackupSnapshot(env, accountId, jobId);
+  const now = Date.now();
+  const plan = await buildRestorePlan(env, accountId, data, now);
+  if (dryRun) {
+    return { ok: true, dryRun: true, snapshotId: jobId, restoredAt: now, tables: plan.preview, applied: [] };
+  }
+  await applyRestorePlan(env, plan);
+  return { ok: true, dryRun: false, snapshotId: jobId, restoredAt: now, tables: plan.preview, applied: plan.coveredTables };
 }
 
 /** 定时备份入口：对持有任一资产（主机/密钥链/片段/转发规则/定时任务）的每个账户执行一次快照（单管理员实例通常只有 1 个账户）。 */
