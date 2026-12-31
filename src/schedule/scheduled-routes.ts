@@ -162,6 +162,29 @@ function parseHostIds(value: string): string[] {
   return [];
 }
 
+/** 令牌主机范围过滤：只有主机集完全落在范围内的定时任务可见（与批量历史语义一致）。 */
+function jobScopeFilter(cliToken: CliTokenContext | undefined, alias: string): { clause: string; binds: string[] } {
+  if (!cliToken || cliToken.hostIds === null) return { clause: '', binds: [] };
+  const hostIds = [...cliToken.hostIds];
+  if (hostIds.length === 0) return { clause: ' AND 1 = 0', binds: [] };
+  const placeholders = hostIds.map(() => '?').join(', ');
+  return {
+    clause: ` AND NOT EXISTS (
+      SELECT 1 FROM json_each(${alias}.host_ids) AS scoped_host
+      WHERE CAST(scoped_host.value AS TEXT) NOT IN (${placeholders})
+    )`,
+    binds: hostIds,
+  };
+}
+
+function assertJobScope(cliToken: CliTokenContext | undefined, hostIds: readonly string[]): void {
+  if (!cliToken || cliToken.hostIds === null) return;
+  const allowed = new Set(cliToken.hostIds);
+  if (hostIds.some((hostId) => !allowed.has(hostId.toLowerCase()))) {
+    throw new APIError('CLI 令牌无权访问此定时任务。', 403);
+  }
+}
+
 function jobView(row: ScheduledJobListRow) {
   const schedule = resolveScheduleFromRow(row);
   return {
@@ -192,7 +215,9 @@ async function decryptScheduledPayload(env: Env, accountId: string, jobId: strin
 }
 
 /** 单任务详情（编辑回填）：解密来源与参数，返回主机集与全部表单字段。 */
-async function jobDetail(env: Env, accountId: string, jobId: string): Promise<Response> {
+async function jobDetail(
+  env: Env, accountId: string, jobId: string, cliToken?: CliTokenContext,
+): Promise<Response> {
   const row = await env.DB.prepare(
     `SELECT id, name, command_name, schedule_type, interval_minutes, cron_expr, enabled, host_ids,
        dangerous_confirmed, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes
@@ -201,6 +226,8 @@ async function jobDetail(env: Env, accountId: string, jobId: string): Promise<Re
   if (!row) throw new APIError('定时任务不存在。', 404);
   const payload = await decryptScheduledPayload(env, accountId, jobId, row.encrypted_payload);
   const schedule = resolveScheduleFromRow(row);
+  const hostIds = parseHostIds(row.host_ids);
+  assertJobScope(cliToken, hostIds);
   return json({
     id: row.id,
     name: row.name,
@@ -208,7 +235,7 @@ async function jobDetail(env: Env, accountId: string, jobId: string): Promise<Re
     schedule,
     scheduleLabel: describeSchedule(schedule),
     enabled: row.enabled === 1,
-    hostIds: parseHostIds(row.host_ids),
+    hostIds,
     command: payload.command,
     runbookId: payload.runbookId,
     params: payload.params ?? {},
@@ -292,16 +319,17 @@ export async function scheduledRoute(
   if (pathname === '/api/scheduled/jobs') {
     if (request.method === 'GET') {
       const pagination = parseBatchHistoryPagination(new URL(request.url).searchParams);
+      const scope = jobScopeFilter(cliToken, 'j');
       const rows = (await env.DB.prepare(
-        `SELECT id, name, command_name, schedule_type, interval_minutes, cron_expr, enabled, host_ids,
-           dangerous_confirmed, last_run_at, last_job_id, last_status, last_error, next_run_at,
-           concurrency, timeout_ms, task_timeout_ms, max_output_bytes, created_at, updated_at
-         FROM scheduled_jobs WHERE account_id = ?
-         ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-      ).bind(accountId, pagination.limit, pagination.offset).all<ScheduledJobListRow>()).results ?? [];
+        `SELECT j.id, j.name, j.command_name, j.schedule_type, j.interval_minutes, j.cron_expr, j.enabled, j.host_ids,
+           j.dangerous_confirmed, j.last_run_at, j.last_job_id, j.last_status, j.last_error, j.next_run_at,
+           j.concurrency, j.timeout_ms, j.task_timeout_ms, j.max_output_bytes, j.created_at, j.updated_at
+         FROM scheduled_jobs j WHERE j.account_id = ?${scope.clause}
+         ORDER BY j.updated_at DESC, j.rowid DESC LIMIT ? OFFSET ?`,
+      ).bind(accountId, ...scope.binds, pagination.limit, pagination.offset).all<ScheduledJobListRow>()).results ?? [];
       const countRow = await env.DB.prepare(
-        'SELECT COUNT(*) AS total FROM scheduled_jobs WHERE account_id = ?',
-      ).bind(accountId).first<{ total: number }>();
+        `SELECT COUNT(*) AS total FROM scheduled_jobs j WHERE j.account_id = ?${scope.clause}`,
+      ).bind(accountId, ...scope.binds).first<{ total: number }>();
       const total = Number(countRow?.total ?? 0);
       const nextOffset = pagination.offset + rows.length < total ? pagination.offset + rows.length : null;
       return json({
@@ -320,7 +348,7 @@ export async function scheduledRoute(
   const jobId = rest.replace(/\/(toggle|run)$/, '');
   if (!jobId || !JOB_ID_PATTERN.test(jobId)) throw new APIError('定时任务不存在。', 404);
   // 编辑表单回填：返回解密后的来源/参数与主机集（不含任何凭据）。
-  if (rest === jobId && request.method === 'GET') return jobDetail(env, accountId, jobId);
+  if (rest === jobId && request.method === 'GET') return jobDetail(env, accountId, jobId, cliToken);
   if (rest.endsWith('/toggle')) {
     if (request.method !== 'POST') throw new APIError('不支持此请求方法。', 405);
     return toggleJob(request, env, accountId, jobId, auditSource, now);

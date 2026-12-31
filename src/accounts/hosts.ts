@@ -9,7 +9,7 @@ import {
 } from './host-payload';
 import type { StoredHostMetadata } from './host-metadata';
 import {
-  ensureMetadataIndex, hostIndexEntry, removeHostIndexEntry, syncHostIndexEntry, updateMetadataIndex,
+  ensureMetadataIndex, hostIndexEntry, readMetadataIndex, removeHostIndexEntry, syncHostIndexEntry, updateMetadataIndex,
   type AccountMetadataIndex,
 } from './metadata-index';
 import { hostCsvIdentityKey, parseHostCsv, type HostCsvRow } from '../shared/host-csv';
@@ -80,10 +80,17 @@ async function selectHostListRows(env: Env, accountId: string, allowedHosts: rea
 
 /**
  * 列表读取：只解密一份账户级加密元数据索引（一次 AES-GCM），不逐条解密凭据载荷、
- * 也不读取任何明文元数据列。索引缺失或某主机条目过期时，才回退解密对应主机一次并同步索引。
+ * 也不读取任何明文元数据列。索引缺失或某主机条目过期时，才回退解密对应主机一次；
+ * 默认同步索引，只读模式则只在内存中重建。
  */
+export interface HostMetadataReadOptions {
+  /** 默认 true；false 时索引缺失/过期只在内存中重建，保证只读入口不写 D1。 */
+  syncIndex?: boolean;
+}
+
 async function loadHostRecords(
   env: Env, accountId: string, rows: HostListRow[], index: AccountMetadataIndex,
+  options: HostMetadataReadOptions = {},
 ): Promise<HostRecord[]> {
   const records: (HostRecord | null)[] = rows.map((row) => {
     const entry = index.hosts[row.id];
@@ -101,7 +108,7 @@ async function loadHostRecords(
           .bind(row.id, accountId).first<{ encrypted_payload: string }>();
         if (!payloadRow) return;
         const payload = await decryptHost<HostPayload>(payloadRow.encrypted_payload, env, accountId, row.id);
-        await syncHostIndexEntry(env, accountId, row.id, payload, row.updated_at);
+        if (options.syncIndex !== false) await syncHostIndexEntry(env, accountId, row.id, payload, row.updated_at);
         const entry = hostIndexEntry(payload, row.updated_at);
         records[indexOffset] = { row, metadata: entry.metadata, locationCheckedAt: entry.locationCheckedAt, payload };
       } catch {
@@ -115,10 +122,15 @@ async function loadHostRecords(
 /**
  * 供 Remote MCP 等内部调用复用的主机列表：只解密账户级元数据索引，按令牌允许的主机过滤。
  */
-export async function listHostMetadata(env: Env, accountId: string, allowedHosts: readonly string[] | null) {
+export async function listHostMetadata(
+  env: Env, accountId: string, allowedHosts: readonly string[] | null,
+  options: HostMetadataReadOptions = {},
+) {
   const rows = await selectHostListRows(env, accountId, allowedHosts);
-  const index = await ensureMetadataIndex(env, accountId);
-  const records = await loadHostRecords(env, accountId, rows, index);
+  const index = options.syncIndex === false
+    ? await readMetadataIndex(env, accountId)
+    : await ensureMetadataIndex(env, accountId);
+  const records = await loadHostRecords(env, accountId, rows, index, options);
   return records.map(({ row, metadata }) => ({ ...metadata, id: row.id, updatedAt: row.updated_at }));
 }
 

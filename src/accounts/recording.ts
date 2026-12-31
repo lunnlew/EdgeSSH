@@ -466,9 +466,9 @@ export async function purgeExpiredRecordings(
 }
 
 export async function listRecordings(
-  env: RecordingEnv, accountId: string, now = Date.now(),
+  env: RecordingEnv, accountId: string, now = Date.now(), options: { purgeExpired?: boolean } = {},
 ): Promise<RecordingMetadata[]> {
-  await purgeExpiredRecordings(env, now, accountId);
+  if (options.purgeExpired !== false) await purgeExpiredRecordings(env, now, accountId);
   const rows = await env.DB.prepare(
     `SELECT id, account_id, host_id, session_id, mode, storage, status, size_bytes, chunk_count,
       started_at, ended_at, expires_at, redacted_count, truncated
@@ -493,6 +493,7 @@ async function readEncryptedChunk(env: RecordingEnv, row: RecordingRow, index: n
 
 export async function getRecording(
   env: RecordingEnv, accountId: string, id: string, now = Date.now(),
+  options: { purgeExpired?: boolean } = {},
 ): Promise<RecordingDetail | null> {
   if (!RECORDING_ID_PATTERN.test(id)) return null;
   const row = await env.DB.prepare(
@@ -502,7 +503,7 @@ export async function getRecording(
   ).bind(id, accountId).first<RecordingRow>();
   if (!row) return null;
   if (Number(row.expires_at) <= now) {
-    await purgeExpiredRecordings(env, now, accountId);
+    if (options.purgeExpired !== false) await purgeExpiredRecordings(env, now, accountId);
     return null;
   }
   const events: RecordingEvent[] = [];
@@ -537,17 +538,18 @@ function canAccessRecording(cliToken: CliTokenContext | undefined, recording: Re
  */
 export async function recordingRoute(
   request: Request, env: RecordingEnv, accountId: string, pathname: string, cliToken?: CliTokenContext,
+  options: { purgeExpired?: boolean } = {},
 ): Promise<Response> {
   if (pathname !== '/api/recordings' && !pathname.startsWith('/api/recording/')) throw new APIError('接口不存在。', 404);
   if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
   assertCliTokenAction(cliToken, 'read');
   if (pathname === '/api/recordings') {
-    const recordings = (await listRecordings(env, accountId)).filter((item) => canAccessRecording(cliToken, item));
+    const recordings = (await listRecordings(env, accountId, Date.now(), options)).filter((item) => canAccessRecording(cliToken, item));
     return json({ recordings });
   }
   const id = pathname.slice('/api/recording/'.length);
   if (!RECORDING_ID_PATTERN.test(id)) throw new APIError('录制不存在或已过期。', 404);
-  const detail = await getRecording(env, accountId, id);
+  const detail = await getRecording(env, accountId, id, Date.now(), options);
   if (!detail) throw new APIError('录制不存在或已过期。', 404);
   if (!canAccessRecording(cliToken, detail.recording)) throw new APIError('CLI 令牌无权访问此录制。', 403);
   return json(detail);

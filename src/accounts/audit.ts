@@ -267,8 +267,11 @@ function buildFilter(filter: AuditFilter): { where: string; binds: Array<string 
 
 export async function queryAudit(
   env: Pick<Env, 'DB' | 'AUDIT_LIMIT'>, accountId: string, query: AuditQuery = {},
+  options: { syncRetention?: boolean } = {},
 ): Promise<AuditPage> {
-  const retentionLimit = await syncAuditRetention(env, accountId);
+  const retentionLimit = options.syncRetention === false
+    ? auditRetentionLimit(env)
+    : await syncAuditRetention(env, accountId);
   const pageSize = Math.min(Math.max(query.limit ?? retentionLimit, 1), AUDIT_HARD_LIMIT);
   const offset = Math.max(query.offset ?? 0, 0);
   const filter: AuditFilter = {
@@ -365,7 +368,10 @@ export function parseAuditPagination(params: URLSearchParams): { limit: number; 
  * GET /api/audit/export?format=json|csv：复用相同筛选条件，导出当前窗口内全部匹配记录。
  * GET /api/audit/verify：校验当前账户审计哈希链，返回被篡改记录与链头信息。
  */
-export async function auditRoute(request: Request, env: Env, accountId: string, pathname: string): Promise<Response> {
+export async function auditRoute(
+  request: Request, env: Env, accountId: string, pathname: string,
+  options: { syncRetention?: boolean } = {},
+): Promise<Response> {
   if (pathname !== '/api/audit' && pathname !== '/api/audit/export' && pathname !== '/api/audit/verify') {
     throw new APIError('接口不存在。', 404);
   }
@@ -376,7 +382,7 @@ export async function auditRoute(request: Request, env: Env, accountId: string, 
   if (pathname === '/api/audit/export') {
     const format = params.get('format') ?? 'json';
     if (format !== 'json' && format !== 'csv') throw new APIError('导出格式仅支持 json 或 csv。', 400);
-    const page = await queryAudit(env, accountId, { ...filter, limit: AUDIT_HARD_LIMIT, offset: 0 });
+    const page = await queryAudit(env, accountId, { ...filter, limit: AUDIT_HARD_LIMIT, offset: 0 }, options);
     const headers = new Headers({
       'Cache-Control': 'no-store',
       'Content-Disposition': `attachment; filename="edgessh-audit.${format}"`,
@@ -395,7 +401,7 @@ export async function auditRoute(request: Request, env: Env, accountId: string, 
     return secureResponse(new Response(document, { headers }));
   }
   const pagination = parseAuditPagination(params);
-  const page = await queryAudit(env, accountId, { ...filter, ...pagination });
+  const page = await queryAudit(env, accountId, { ...filter, ...pagination }, options);
   return json({
     entries: page.entries,
     limit: page.retentionLimit,

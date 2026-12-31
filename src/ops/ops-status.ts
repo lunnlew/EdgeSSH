@@ -285,7 +285,7 @@ export async function loadOpsStatus(
   env: Env, accountId: string, allowedHosts: readonly string[] | null = null, now = Date.now(),
 ): Promise<OpsStatusResponse> {
   const config = hostHealthConfigFromEnv(env);
-  const hosts = await listHostMetadata(env, accountId, allowedHosts);
+  const hosts = await listHostMetadata(env, accountId, allowedHosts, { syncIndex: false });
   const from = now - OPS_HEALTH_WINDOW_MS;
   const fromDay = dayKey(from);
 

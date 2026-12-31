@@ -51,7 +51,9 @@ const migrationNames = [
   '0005_keychain.sql', '0006_security_audit.sql', '0007_access_admin.sql', '0008_cli_auth_codes.sql',
   '0009_cli_tokens.sql', '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
-  '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_host_health.sql', '0020_audit_chain_and_recordings.sql',
+  '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql', '0018_host_health.sql',
+  '0018_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
+  '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql',
 ];
 
 const hostAConfig = {
@@ -96,10 +98,15 @@ function fixture() {
       bind(...values: any[]) { params = values; return statement; },
       async first() { return query.get(...params) ?? null; },
       async all() { return { results: query.all(...params) }; },
-      async run() { return { meta: { changes: Number(query.run(...params).changes) } }; },
+      async run() {
+        const result = query.run(...params);
+        if (Number(result.changes) > 0) writes.push(sql);
+        return { meta: { changes: Number(result.changes) } };
+      },
     };
     return statement;
   };
+  const writes: string[] = [];
   const insertHost = async (id: string, payload: Record<string, unknown>, accountId = 'owner') => {
     sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
       .run(id, accountId, await encryptHost(payload, encryptionKey, accountId, id), Date.now());
@@ -178,7 +185,7 @@ function fixture() {
     return { response, body, result: body.result };
   };
   return {
-    sqlite, env, insertHost, insertSnippet, sessionCalls, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
+    sqlite, env, insertHost, insertSnippet, sessionCalls, writes, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
     create, callMcp, callTool,
   };
 }
@@ -235,8 +242,10 @@ test('Remote MCP：端点协议约束、initialize/tools/list、令牌校验与 
   const listed = await f.callMcp({ jsonrpc: '2.0', id: 4, method: 'tools/list' }, { token: token.token });
   assert.equal(listed.status, 200);
   const tools = (await listed.json() as any).result.tools as any[];
-  assert.deepEqual(tools.map((tool) => tool.name).sort(),
-    ['audit', 'exec', 'forward', 'get', 'health', 'hosts', 'ls', 'put', 'read', 'recordings', 'runbook', 'session']);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+    'audit', 'backups', 'exec', 'forward', 'get', 'health', 'history', 'hosts', 'ls', 'ops', 'put', 'read',
+    'recordings', 'runbook', 'scheduled', 'scheduled_run', 'session',
+  ]);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object');
     assert.equal(typeof tool.description, 'string');
@@ -255,6 +264,18 @@ test('Remote MCP：端点协议约束、initialize/tools/list、令牌校验与 
   assert.deepEqual(healthSchema.inputSchema.properties.range.enum, ['24h', '7d', '30d', '90d']);
   const auditSchema = tools.find((tool) => tool.name === 'audit');
   assert.equal(auditSchema.inputSchema.properties.limit.maximum, 200);
+  const historySchema = tools.find((tool) => tool.name === 'history');
+  assert.equal(historySchema.inputSchema.properties.limit.maximum, 50);
+  assert.equal(historySchema.inputSchema.properties.offset.maximum, 10_000);
+  assert.equal(historySchema.inputSchema.properties.jobId.pattern,
+    '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$');
+  assert.match(historySchema.description, /262144 bytes/);
+  assert.deepEqual(tools.find((tool) => tool.name === 'scheduled').inputSchema.required, undefined);
+  assert.deepEqual(tools.find((tool) => tool.name === 'scheduled_run').inputSchema.required, ['jobId']);
+  for (const name of ['ops', 'backups']) {
+    assert.deepEqual(tools.find((tool) => tool.name === name).inputSchema.properties, {});
+  }
+  assert.match(tools.find((tool) => tool.name === 'backups').description, /no download or manual-trigger/);
 
   const unknownMethod = await f.callMcp({ jsonrpc: '2.0', id: 5, method: 'resources/list' }, { token: token.token });
   assert.equal(unknownMethod.status, 200);
@@ -824,6 +845,322 @@ test('Remote MCP health/recordings/audit 只读工具与越权/跨账号语义',
      AND target_id IN ('health', 'recordings', 'audit') AND source = 'cli:Ops Reader' ORDER BY rowid`,
   ).all() as any[];
   assert.equal(toolCallAudit.length, 10);
+  assert.deepEqual(applicationWrites(f.writes), [], '只读工具除审计与令牌使用时间外不写 D1');
+});
+
+function insertHistoryJob(
+  sqlite: DatabaseSync,
+  options: {
+    id: string; hosts: string[]; accountId?: string; createdAt?: number; expiresAt?: number;
+    stdout?: string; stderr?: string; truncated?: number;
+  },
+): void {
+  const now = Date.now();
+  const accountId = options.accountId ?? 'owner';
+  sqlite.prepare(
+    `INSERT INTO batch_jobs(id, account_id, source, command_name, host_count, ok_count, failed_count,
+       skipped_count, timed_out, duration_ms, created_at, expires_at)
+     VALUES (?, ?, 'command', 'uptime', ?, ?, 0, 0, 0, 5, ?, ?)`,
+  ).run(
+    options.id, accountId, options.hosts.length, options.hosts.length,
+    options.createdAt ?? now, options.expiresAt ?? now + 30 * 86_400_000,
+  );
+  for (const hostId of options.hosts) {
+    sqlite.prepare(
+      `INSERT INTO batch_job_hosts(job_id, account_id, host_id, host_name, ok, exit_code, duration_ms,
+         error, stdout, stderr, truncated, skipped, timed_out, created_at)
+       VALUES (?, ?, ?, ?, 1, 0, 5, NULL, ?, ?, ?, NULL, 0, ?)`,
+    ).run(
+      options.id, accountId, hostId, `host-${hostId.slice(0, 1)}`, options.stdout ?? 'ok', options.stderr ?? '',
+      options.truncated ?? 0, options.createdAt ?? now,
+    );
+  }
+}
+
+async function insertScheduledJob(
+  sqlite: DatabaseSync, id: string, hostIds: string[], accountId = 'owner', command = 'echo scheduled',
+): Promise<void> {
+  const now = Date.now();
+  sqlite.prepare(
+    `INSERT INTO scheduled_jobs(id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr,
+       enabled, host_ids, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes,
+       dangerous_confirmed, retry_count, next_run_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'interval', 15, NULL, 1, ?, ?, 4, 120000, 30000, 65536, 0, 0, ?, ?, ?)`,
+  ).run(
+    id, accountId, `job-${id.slice(0, 4)}`, command, JSON.stringify(hostIds),
+    await encryptHost({ command, params: { path: '/tmp' } }, encryptionKey, accountId, `scheduled:${id}`),
+    now + 60_000, now, now,
+  );
+}
+
+function applicationWrites(writes: readonly string[]): string[] {
+  return writes.filter((sql) => !/\b(?:audit_log|cli_tokens)\b/i.test(sql));
+}
+
+test('Remote MCP history：令牌范围、越权/跨账号、限幅、只读与分页边界', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const scopedJob = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const mixedJob = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const expiredJob = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const otherJob = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const largeJob = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const now = Date.now();
+  insertHistoryJob(f.sqlite, { id: scopedJob, hosts: [hostA], createdAt: now - 3_000 });
+  insertHistoryJob(f.sqlite, { id: mixedJob, hosts: [hostA, hostB], createdAt: now - 2_000 });
+  insertHistoryJob(f.sqlite, { id: expiredJob, hosts: [hostA], createdAt: now - 1_000, expiresAt: now - 1 });
+  insertHistoryJob(f.sqlite, { id: otherJob, hosts: [hostA], accountId: 'someone-else' });
+  insertHistoryJob(f.sqlite, {
+    id: largeJob, hosts: [hostA], createdAt: now - 4_000,
+    stdout: `start-${'x'.repeat(40 * 1024)}`, stderr: `error-${'e'.repeat(40 * 1024)}`, truncated: 1,
+  });
+  const scoped = await f.create(['read'], [hostA], 'History Reader');
+  const all = await f.create(['read'], null, 'History All');
+
+  const list = await f.callTool(scoped.token, 'history', {});
+  assert.equal(list.response.status, 200);
+  const page = JSON.parse(list.result.content[0].text);
+  assert.deepEqual(page.jobs.map((job: any) => job.jobId), [scopedJob, largeJob]);
+  assert.equal(page.total, 2);
+  assert.equal(page.limit, 20);
+  assert.equal(page.offset, 0);
+  assert.equal(page.hasMore, false);
+  assert.equal(page.retentionDays, 30);
+
+  const paged = JSON.parse((await f.callTool(scoped.token, 'history', { limit: 1, offset: 1 })).result.content[0].text);
+  assert.deepEqual(paged.jobs.map((job: any) => job.jobId), [largeJob]);
+  assert.equal(paged.hasMore, false);
+  const empty = JSON.parse((await f.callTool(scoped.token, 'history', { limit: 1, offset: 2 })).result.content[0].text);
+  assert.deepEqual(empty.jobs, []);
+  assert.equal(empty.total, 2);
+
+  const detail = JSON.parse((await f.callTool(scoped.token, 'history', { jobId: scopedJob })).result.content[0].text);
+  assert.equal(detail.job.jobId, scopedJob);
+  assert.deepEqual(detail.hosts.map((host: any) => host.hostId), [hostA]);
+  assert.deepEqual(detail.mcpResponse, { maxBytes: 256 * 1024, hostOutputBytes: 8 * 1024, truncated: false });
+  assert.equal(detail.hosts[0].mcpTruncated, false);
+
+  const limited = await f.callTool(scoped.token, 'history', { jobId: largeJob });
+  assert.equal(limited.response.status, 200);
+  assert.ok(Buffer.byteLength(limited.result.content[0].text) <= 256 * 1024);
+  const limitedDetail = JSON.parse(limited.result.content[0].text);
+  assert.equal(limitedDetail.job.jobId, largeJob);
+  assert.equal(limitedDetail.hosts[0].truncated, true, '保留 C2 存储截断标记');
+  assert.equal(limitedDetail.hosts[0].mcpTruncated, true, '显式标记 MCP 额外限幅');
+  assert.equal(limitedDetail.mcpResponse.truncated, true);
+  assert.ok(limitedDetail.hosts[0].stdout.length < 40 * 1024);
+  assert.ok(Buffer.byteLength(limitedDetail.hosts[0].stdout) <= limitedDetail.mcpResponse.hostOutputBytes);
+  assert.ok(Buffer.byteLength(limitedDetail.hosts[0].stderr) <= limitedDetail.mcpResponse.hostOutputBytes);
+  assert.ok(limitedDetail.hosts[0].stdout.endsWith('…[输出已截断]'));
+
+  const forbidden = await f.callTool(scoped.token, 'history', { jobId: mixedJob });
+  assert.equal(forbidden.response.status, 403);
+  assert.equal(forbidden.body.error.code, -32003);
+  const unknown = await f.callTool(scoped.token, 'history', { jobId: unknownHost });
+  assert.equal(unknown.response.status, 404);
+  assert.equal(unknown.body.error.code, -32004);
+  const crossAccount = await f.callTool(all.token, 'history', { jobId: otherJob });
+  assert.equal(crossAccount.response.status, 404);
+  assert.equal(crossAccount.body.error.code, -32004);
+  const allPage = JSON.parse((await f.callTool(all.token, 'history', {})).result.content[0].text);
+  assert.deepEqual(allPage.jobs.map((job: any) => job.jobId), [mixedJob, scopedJob, largeJob]);
+
+  for (const args of [
+    { limit: 51 }, { offset: 10_001 }, { jobId: scopedJob, limit: 1 }, { jobId: 'not-a-uuid' },
+    { jobId: scopedJob, extra: true },
+  ]) {
+    const invalid = await f.callTool(scoped.token, 'history', args);
+    assert.equal(invalid.body.error.code, -32602, JSON.stringify(args));
+  }
+  const missingJobId = await f.callTool(scoped.token, 'history', { jobId: undefined });
+  assert.equal(missingJobId.response.status, 200);
+
+  // 只读语义：过期任务仍返回 404，但 MCP 不执行 REST 读取路径的过期 DELETE。
+  const expired = await f.callTool(scoped.token, 'history', { jobId: expiredJob });
+  assert.equal(expired.response.status, 404);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS count FROM batch_jobs WHERE id = ?').get(expiredJob) as any).count, 1);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS count FROM batch_job_hosts WHERE job_id = ?').get(expiredJob) as any).count, 1);
+  assert.deepEqual(applicationWrites(f.writes), []);
+
+  const audits = f.sqlite.prepare(
+    `SELECT target_id FROM audit_log WHERE action = 'mcp.tool.call'
+       AND target_id = 'history' AND source = 'cli:History Reader' ORDER BY rowid`,
+  ).all() as any[];
+  assert.deepEqual(audits.map((row) => row.target_id), Array(9).fill('history'));
+});
+
+test('Remote MCP scheduled/scheduled_run：只读范围过滤与 manage 手动触发边界', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const scopedJob = '11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const mixedJob = '22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const otherJob = '33333333-cccc-4ccc-8ccc-cccccccccccc';
+  await insertScheduledJob(f.sqlite, scopedJob, [hostA]);
+  await insertScheduledJob(f.sqlite, mixedJob, [hostA, hostB]);
+  await insertScheduledJob(f.sqlite, otherJob, [hostA], 'someone-else');
+  const scoped = await f.create(['read'], [hostA], 'Schedule Reader');
+  const all = await f.create(['read'], null, 'Schedule All');
+  const manager = await f.create(['manage'], null, 'Schedule Manager');
+
+  const list = JSON.parse((await f.callTool(scoped.token, 'scheduled', {})).result.content[0].text);
+  assert.deepEqual(list.jobs.map((job: any) => job.id), [scopedJob]);
+  assert.equal(list.total, 1);
+  assert.equal(list.jobs[0].hostCount, 1);
+  const detail = JSON.parse((await f.callTool(scoped.token, 'scheduled', { jobId: scopedJob })).result.content[0].text);
+  assert.equal(detail.command, 'echo scheduled');
+  assert.deepEqual(detail.params, { path: '/tmp' });
+  assert.deepEqual(detail.hostIds, [hostA]);
+  assert.equal(detail.scheduleLabel, '每 15 分钟');
+
+  const forbidden = await f.callTool(scoped.token, 'scheduled', { jobId: mixedJob });
+  assert.equal(forbidden.response.status, 403);
+  assert.equal(forbidden.body.error.code, -32003);
+  const unknown = await f.callTool(all.token, 'scheduled', { jobId: unknownHost });
+  assert.equal(unknown.response.status, 404);
+  const crossAccount = await f.callTool(all.token, 'scheduled', { jobId: otherJob });
+  assert.equal(crossAccount.response.status, 404);
+  const allList = JSON.parse((await f.callTool(all.token, 'scheduled', { limit: 1, offset: 1 })).result.content[0].text);
+  assert.equal(allList.total, 2);
+  assert.equal(allList.jobs.length, 1);
+  assert.equal(allList.hasMore, false);
+  const empty = JSON.parse((await f.callTool(all.token, 'scheduled', { limit: 1, offset: 2 })).result.content[0].text);
+  assert.deepEqual(empty.jobs, []);
+
+  const runCalls: Array<{ url: string; body: any }> = [];
+  (f.env as any).SCHEDULED_JOBS = {
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (request: Request) => {
+        runCalls.push({ url: request.url, body: await request.json() });
+        return Response.json({ status: 'ok', runJobId: '99999999-9999-4999-8999-999999999999', total: 1, ok: 1 });
+      },
+    }),
+  };
+  const denied = await f.callTool(scoped.token, 'scheduled_run', { jobId: scopedJob });
+  assert.equal(denied.response.status, 403);
+  assert.equal(denied.body.error.code, -32003);
+  assert.equal(runCalls.length, 0);
+  const missing = await f.callTool(manager.token, 'scheduled_run', { jobId: otherJob });
+  assert.equal(missing.response.status, 404);
+  assert.equal(runCalls.length, 0);
+  const run = await f.callTool(manager.token, 'scheduled_run', { jobId: scopedJob });
+  assert.equal(run.response.status, 200);
+  assert.deepEqual(JSON.parse(run.result.content[0].text), {
+    status: 'ok', runJobId: '99999999-9999-4999-8999-999999999999', total: 1, ok: 1,
+  });
+  assert.equal(runCalls.length, 1);
+  assert.equal(new URL(runCalls[0].url).pathname, '/run');
+  assert.equal(runCalls[0].body.jobId, scopedJob);
+  assert.equal(runCalls[0].body.accountId, 'owner');
+  assert.equal(runCalls[0].body.force, true);
+
+  for (const args of [{ limit: 51 }, { offset: 10_001 }, { jobId: scopedJob, offset: 1 }, { jobId: 'bad' }]) {
+    const invalid = await f.callTool(scoped.token, 'scheduled', args);
+    assert.equal(invalid.body.error.code, -32602, JSON.stringify(args));
+  }
+  assert.equal((await f.callTool(manager.token, 'scheduled_run', {})).body.error.code, -32602);
+  assert.equal((await f.callTool(manager.token, 'scheduled_run', { jobId: scopedJob, extra: true })).body.error.code, -32602);
+
+  const audits = f.sqlite.prepare(
+    `SELECT target_id, source FROM audit_log WHERE action = 'mcp.tool.call'
+       AND target_id IN ('scheduled', 'scheduled_run') ORDER BY rowid`,
+  ).all() as any[];
+  assert.deepEqual(audits.map((row) => [row.target_id, row.source]), [
+    ['scheduled', 'cli:Schedule Reader'], ['scheduled', 'cli:Schedule Reader'], ['scheduled', 'cli:Schedule Reader'],
+    ['scheduled', 'cli:Schedule All'], ['scheduled', 'cli:Schedule All'], ['scheduled', 'cli:Schedule All'],
+    ['scheduled', 'cli:Schedule All'], ['scheduled_run', 'cli:Schedule Reader'],
+    ['scheduled_run', 'cli:Schedule Manager'], ['scheduled_run', 'cli:Schedule Manager'],
+  ]);
+});
+
+test('Remote MCP ops/backups：范围汇总、配置摘要、空结果与只读边界', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  await f.insertHost(hostB, hostBConfig);
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  f.sqlite.prepare(
+    `INSERT INTO host_health_daily(host_id, account_id, day, samples, online_samples, offline_samples,
+       unknown_samples, latency_count, latency_sum, latency_min, latency_max, latency_hist, offline_events,
+       offline_ms, updated_at) VALUES (?, 'owner', ?, 10, 8, 2, 0, 8, 800, 80, 120, '[80,100,120]', 1, 5000, ?)`,
+  ).run(hostA, day, now);
+  f.sqlite.prepare(
+    `INSERT INTO host_health_state(host_id, account_id, status, consecutive_offline, last_checked_at, updated_at)
+     VALUES (?, 'owner', 'online', 0, ?, ?)`,
+  ).run(hostA, now, now);
+  const insertBackup = (id: string, createdAt: number, accountId = 'owner') => {
+    f.sqlite.prepare(
+      `INSERT INTO backup_jobs(id, account_id, object_key, trigger_type, status, size_bytes, host_count,
+         keychain_count, error, created_at) VALUES (?, ?, ?, 'cron', 'ok', 1024, 2, 1, NULL, ?)`,
+    ).run(id, accountId, `backups/${accountId}/${id}.json`, createdAt);
+  };
+  for (let index = 0; index < 21; index++) {
+    insertBackup(`00000000-0000-4000-8000-${String(index).padStart(12, '0')}`, now + index);
+  }
+  insertBackup('99999999-9999-4999-8999-999999999999', now + 100, 'someone-else');
+  const scoped = await f.create(['read'], [hostA], 'Ops Reader');
+  const all = await f.create(['read'], null, 'Ops All');
+  (f.env as any).CRON_BACKUP_ENABLED = 'true';
+  (f.env as any).CRON_BACKUP_INTERVAL_MINUTES = '360';
+  (f.env as any).CRON_BACKUP_RETENTION = '3';
+  (f.env as any).BACKUPS = {};
+
+  const ops = JSON.parse((await f.callTool(scoped.token, 'ops', {})).result.content[0].text);
+  assert.deepEqual(ops.hosts.map((host: any) => host.id), [hostA]);
+  assert.equal(ops.hosts[0].onlineRate, 80);
+  assert.equal(ops.hosts[0].status, 'online');
+  assert.equal(ops.hostHealthEnabled, false);
+  assert.equal(ops.cronEnabled, false);
+  assert.equal(ops.cronTasks.length, 4);
+  assert.deepEqual(ops.offlineEvents, []);
+  assert.deepEqual(ops.certificates, { checked: 1, expiring: 0, expired: 0, invalid: 0, flagged: [] });
+  const allOps = JSON.parse((await f.callTool(all.token, 'ops', {})).result.content[0].text);
+  assert.deepEqual(allOps.hosts.map((host: any) => host.id).sort(), [hostA, hostB]);
+
+  const backups = JSON.parse((await f.callTool(scoped.token, 'backups', {})).result.content[0].text);
+  assert.equal(backups.enabled, true);
+  assert.equal(backups.configured, true);
+  assert.equal(backups.intervalMinutes, 360);
+  assert.equal(backups.retention, 3);
+  assert.equal(backups.backups.length, 20, 'MCP 只返回 REST 默认的最近 20 条');
+  assert.equal(backups.backups[0].createdAt, now + 20);
+  assert.ok(backups.backups.every((backup: any) => !String(backup.id).startsWith('99999999')));
+
+  const invalidOps = await f.callTool(scoped.token, 'ops', { limit: 1 });
+  assert.equal(invalidOps.body.error.code, -32602);
+  const invalidBackups = await f.callTool(scoped.token, 'backups', { download: true });
+  assert.equal(invalidBackups.body.error.code, -32602);
+  const manager = await f.create(['manage'], null, 'Backup Manager');
+  const noTrigger = await f.callTool(manager.token, 'backups', { trigger: true });
+  assert.equal(noTrigger.body.error.code, -32602, 'MCP backups 不暴露手动触发参数');
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS count FROM backup_jobs WHERE account_id = ?').get('owner') as any).count, 21);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS count FROM batch_jobs').get() as any).count, 0);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS count FROM scheduled_jobs').get() as any).count, 0);
+  assert.deepEqual(applicationWrites(f.writes), []);
+
+  const audits = f.sqlite.prepare(
+    `SELECT target_id, source FROM audit_log WHERE action = 'mcp.tool.call'
+       AND target_id IN ('ops', 'backups') ORDER BY rowid`,
+  ).all() as any[];
+  assert.deepEqual(audits.map((row) => [row.target_id, row.source]), [
+    ['ops', 'cli:Ops Reader'], ['ops', 'cli:Ops All'], ['backups', 'cli:Ops Reader'],
+  ]);
+});
+
+test('Remote MCP 新查询工具空结果：空历史、无定时任务、无主机与无备份', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const token = await f.create(['read', 'manage'], null, 'Empty Reader');
+  const history = JSON.parse((await f.callTool(token.token, 'history', {})).result.content[0].text);
+  assert.deepEqual(history.jobs, []);
+  assert.equal(history.total, 0);
+  const scheduled = JSON.parse((await f.callTool(token.token, 'scheduled', {})).result.content[0].text);
+  assert.deepEqual(scheduled.jobs, []);
+  assert.equal(scheduled.total, 0);
+  const ops = JSON.parse((await f.callTool(token.token, 'ops', {})).result.content[0].text);
+  assert.deepEqual(ops.hosts, []);
+  assert.deepEqual(ops.offlineEvents, []);
+  const backups = JSON.parse((await f.callTool(token.token, 'backups', {})).result.content[0].text);
+  assert.deepEqual(backups.backups, []);
+  assert.equal(backups.enabled, false);
+  assert.equal(backups.configured, false);
 });
 
 // ---- mcp-driver：虚拟 WebSocket 与 exec/SFTP 驱动 ----

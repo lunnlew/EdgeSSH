@@ -28,3 +28,14 @@ export const MCP_AUDIT_MAX_LIMIT = 200;
 export const MCP_AUDIT_DEFAULT_LIMIT = 20;
 export const MCP_AUDIT_MAX_OFFSET = 100_000;
 export const MCP_AUDIT_MAX_ACTIONS = 20;
+
+/** history 工具与 REST 一致的分页边界。 */
+export const MCP_HISTORY_DEFAULT_LIMIT = 20;
+export const MCP_HISTORY_MAX_LIMIT = 50;
+export const MCP_HISTORY_MAX_OFFSET = 10_000;
+/**
+ * 历史详情在 C2 每流 32 KiB 持久化摘要之上再做 MCP 传输限幅。
+ * 每流先降至 8 KiB；若转义后的完整 JSON 仍超过 256 KiB，适配层会继续收紧并显式标记。
+ */
+export const MCP_HISTORY_HOST_OUTPUT_BYTES = 8 * 1024;
+export const MCP_HISTORY_DETAIL_MAX_BYTES = 256 * 1024;
