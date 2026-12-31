@@ -270,6 +270,20 @@ export async function clearPlaintextMetadataColumns(env: Env, accountId: string)
 }
 
 /**
+ * 纯读取索引：缺失或损坏时仅在内存中从现有行重建，不持久化索引、不清理旧明文列。
+ * 供明确要求不写 D1 的只读入口（如 Remote MCP ops/hosts）使用。
+ */
+export async function readMetadataIndex(env: Env, accountId: string): Promise<AccountMetadataIndex> {
+  try {
+    const state = await loadMetadataIndex(env, accountId);
+    if (state) return state.index;
+  } catch {
+    // 索引损坏或密钥不匹配：继续从行数据只读重建。
+  }
+  return await buildMetadataIndexFromRows(env, accountId);
+}
+
+/**
  * 读取索引；缺失、损坏或不可解密时从行数据惰性回填（旧明文列优先、旧行回退解密一次），
  * 回填持久化成功后清空旧明文元数据列。并发的写入/回填互不覆盖：仅补齐缺失条目。
  */

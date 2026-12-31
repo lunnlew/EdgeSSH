@@ -11,8 +11,14 @@ import {
 import { hostSessionContext } from '../accounts/session-placement';
 import { listHostMetadata } from '../accounts/hosts';
 import { batchRoute } from '../accounts/batch';
+import {
+  BATCH_HISTORY_TRUNCATION_MARKER, truncateHistoryOutput, type BatchJobDetail,
+} from '../accounts/batch-history';
 import { recordingRoute } from '../accounts/recording';
 import { forwardRulesRoute } from '../accounts/forward-rules';
+import { scheduledRoute } from '../schedule/scheduled-routes';
+import { opsStatusRoute } from '../ops/ops-status';
+import { backupsRoute } from '../backups/route';
 import { hostHealthRoute } from '../health/host-health-route';
 import { clientAddress } from '../backend/session-ticket';
 import { guardRateLimit, RATE_LIMIT_RULES } from '../rate-limit';
@@ -27,7 +33,8 @@ import { decodeBase64, encodeBase64 } from './encoding';
 import {
   MCP_AUDIT_DEFAULT_LIMIT, MCP_AUDIT_MAX_ACTIONS, MCP_AUDIT_MAX_LIMIT, MCP_AUDIT_MAX_OFFSET,
   MCP_DEFAULT_EXEC_TIMEOUT_MS, MCP_DEFAULT_SFTP_TIMEOUT_MS, MCP_EXEC_MAX_OUTPUT_BYTES, MCP_EXEC_MAX_STDIN_BYTES,
-  MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS,
+  MCP_HISTORY_DEFAULT_LIMIT, MCP_HISTORY_DETAIL_MAX_BYTES, MCP_HISTORY_HOST_OUTPUT_BYTES, MCP_HISTORY_MAX_LIMIT,
+  MCP_HISTORY_MAX_OFFSET, MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS,
   MCP_RUNBOOK_DEFAULT_CONCURRENCY, MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS,
   MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS, MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS,
   MCP_RUNBOOK_MAX_OUTPUT_BYTES, MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS, MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS,
@@ -55,6 +62,11 @@ const TOOL_ACTIONS: Record<string, CliTokenAction> = {
   health: 'read',
   recordings: 'read',
   audit: 'read',
+  history: 'read',
+  scheduled: 'read',
+  scheduled_run: 'manage',
+  ops: 'read',
+  backups: 'read',
   session: 'manage',
 };
 
@@ -80,7 +92,12 @@ type ToolArguments =
   }
   | { tool: 'health'; hostId: string; range: HostHealthRange }
   | { tool: 'recordings'; hostId?: string }
-  | { tool: 'audit'; actions: string[]; from?: string; to?: string; limit: number; offset: number };
+  | { tool: 'audit'; actions: string[]; from?: string; to?: string; limit: number; offset: number }
+  | { tool: 'history'; jobId?: string; limit: number; offset: number }
+  | { tool: 'scheduled'; jobId?: string; limit: number; offset: number }
+  | { tool: 'scheduled_run'; jobId: string }
+  | { tool: 'ops' }
+  | { tool: 'backups' };
 
 interface AuditRow {
   id: string;
@@ -208,6 +225,18 @@ function readHostId(record: Record<string, unknown>, required: boolean): string 
   }
   if (typeof value !== 'string' || !HOST_ID_PATTERN.test(value)) {
     throw new McpInvalidParams('hostId 必须是已保存主机的 UUID。');
+  }
+  return value.toLowerCase();
+}
+
+function readJobId(record: Record<string, unknown>, required: boolean): string | undefined {
+  const value = record.jobId;
+  if (value === undefined) {
+    if (required) throw new McpInvalidParams('jobId 不能为空。');
+    return undefined;
+  }
+  if (typeof value !== 'string' || !HOST_ID_PATTERN.test(value)) {
+    throw new McpInvalidParams('jobId 必须是任务 UUID。');
   }
   return value.toLowerCase();
 }
@@ -417,6 +446,24 @@ function parseToolArguments(name: string, raw: Record<string, unknown>): ToolArg
       ...(to !== undefined ? { to } : {}),
     };
   }
+  if (name === 'history' || name === 'scheduled') {
+    ensureAllowed(raw, ['jobId', 'limit', 'offset']);
+    const jobId = readJobId(raw, false);
+    const limit = readInteger(raw, 'limit', 1, MCP_HISTORY_MAX_LIMIT) ?? MCP_HISTORY_DEFAULT_LIMIT;
+    const offset = readInteger(raw, 'offset', 0, MCP_HISTORY_MAX_OFFSET) ?? 0;
+    if (jobId !== undefined && (raw.limit !== undefined || raw.offset !== undefined)) {
+      throw new McpInvalidParams('提供 jobId 查询详情时不能同时传入 limit 或 offset。');
+    }
+    return { tool: name, limit, offset, ...(jobId !== undefined ? { jobId } : {}) };
+  }
+  if (name === 'scheduled_run') {
+    ensureAllowed(raw, ['jobId']);
+    return { tool: 'scheduled_run', jobId: readJobId(raw, true)! };
+  }
+  if (name === 'ops' || name === 'backups') {
+    ensureAllowed(raw, []);
+    return { tool: name };
+  }
   throw new McpInvalidParams(`未知工具：${name}`);
 }
 
@@ -560,7 +607,7 @@ async function runHostsTool(
   env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'hosts' }>,
 ): Promise<McpToolResult> {
   if (args.hostId) assertHostScope(token, args.hostId);
-  const hosts = await listHostMetadata(env, accountId, args.hostId ? [args.hostId] : token.hostIds);
+  const hosts = await listHostMetadata(env, accountId, args.hostId ? [args.hostId] : token.hostIds, { syncIndex: false });
   if (args.hostId && hosts.length === 0) throw new APIError('主机不存在。', 404);
   if (!args.probe) return textResult({ hosts, total: hosts.length });
   const probeCount = Math.min(hosts.length, MCP_MAX_HOSTS_PROBE);
@@ -680,6 +727,7 @@ async function runRecordingsTool(
   if (args.hostId) assertHostScope(token, args.hostId);
   const response = await recordingRoute(
     new Request('https://edgessh.internal/api/recordings'), env, accountId, '/api/recordings', token,
+    { purgeExpired: false },
   );
   const data = await response.json() as { recordings?: Array<{ hostId?: string | null }> };
   const recordings = Array.isArray(data.recordings) ? data.recordings : [];
@@ -699,6 +747,124 @@ async function runAuditTool(
   if (args.offset > 0) query.set('offset', String(args.offset));
   const response = await auditRoute(
     new Request(`https://edgessh.internal/api/audit?${query.toString()}`), env, accountId, '/api/audit',
+    { syncRetention: false },
+  );
+  return textResult(await response.json());
+}
+
+function toolResultBytes(value: unknown): number {
+  return encoder.encode(JSON.stringify(value, null, 2)).byteLength;
+}
+
+/**
+ * history 详情：C2 已把每主机输出截为持久化摘要；MCP 再限制每流与整个序列化响应。
+ * 原 truncated 字段继续表示 C2 存储截断，mcpTruncated / mcpResponse.truncated 仅表示 MCP 额外限幅。
+ */
+function historyDetailResult(detail: BatchJobDetail): McpToolResult {
+  let outputBytes = MCP_HISTORY_HOST_OUTPUT_BYTES;
+  const markerBytes = encoder.encode(BATCH_HISTORY_TRUNCATION_MARKER).byteLength;
+  for (;;) {
+    // 截断标记计入每流上限，保证返回的 stdout/stderr 不超过声明的 hostOutputBytes。
+    const contentBytes = Math.max(0, outputBytes - markerBytes);
+    let truncated = false;
+    const hosts = detail.hosts.map((host) => {
+      const stdout = truncateHistoryOutput(host.stdout, contentBytes);
+      const stderr = truncateHistoryOutput(host.stderr, contentBytes);
+      const mcpTruncated = stdout !== host.stdout || stderr !== host.stderr;
+      if (mcpTruncated) truncated = true;
+      return { ...host, stdout, stderr, mcpTruncated };
+    });
+    const result = {
+      job: detail.job,
+      hosts,
+      mcpResponse: {
+        maxBytes: MCP_HISTORY_DETAIL_MAX_BYTES,
+        hostOutputBytes: outputBytes,
+        truncated,
+      },
+    };
+    if (toolResultBytes(result) <= MCP_HISTORY_DETAIL_MAX_BYTES) return textResult(result);
+    if (outputBytes === 0) {
+      // 极端情况下元数据本身超限：不返回不完整的主机数组，而是显式声明已省略并给出任务摘要。
+      const omitted = {
+        job: detail.job,
+        hosts: [],
+        mcpResponse: {
+          maxBytes: MCP_HISTORY_DETAIL_MAX_BYTES,
+          hostOutputBytes: 0,
+          truncated: true,
+          omittedHosts: detail.hosts.length,
+          reason: 'response_limit',
+        },
+      };
+      if (toolResultBytes(omitted) <= MCP_HISTORY_DETAIL_MAX_BYTES) return textResult(omitted);
+      throw new Error('历史任务摘要超过 MCP 响应上限。');
+    }
+    outputBytes = Math.floor(outputBytes / 2);
+  }
+}
+
+/** history 工具：复用 batchRoute 的列表/详情语义，但关闭读取时过期清理，保证工具只读。 */
+async function runHistoryTool(
+  env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'history' }>,
+): Promise<McpToolResult> {
+  const query = new URLSearchParams();
+  if (args.jobId === undefined) {
+    query.set('limit', String(args.limit));
+    if (args.offset > 0) query.set('offset', String(args.offset));
+  }
+  const pathname = args.jobId === undefined ? '/api/batch/history' : `/api/batch/history/${args.jobId}`;
+  const response = await batchRoute(
+    new Request(`https://edgessh.internal${pathname}${query.size > 0 ? `?${query.toString()}` : ''}`),
+    env, accountId, pathname, token, { purgeExpiredHistory: false },
+  );
+  const data = await response.json();
+  return args.jobId === undefined ? textResult(data) : historyDetailResult(data as BatchJobDetail);
+}
+
+/** scheduled 工具：只读复用定时任务列表/详情；令牌主机范围过滤与详情越权由路由内统一处理。 */
+async function runScheduledTool(
+  env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'scheduled' }>,
+): Promise<McpToolResult> {
+  const query = new URLSearchParams();
+  if (args.jobId === undefined) {
+    query.set('limit', String(args.limit));
+    if (args.offset > 0) query.set('offset', String(args.offset));
+  }
+  const pathname = args.jobId === undefined ? '/api/scheduled/jobs' : `/api/scheduled/jobs/${args.jobId}`;
+  const response = await scheduledRoute(
+    new Request(`https://edgessh.internal${pathname}${query.size > 0 ? `?${query.toString()}` : ''}`),
+    env, accountId, pathname, token,
+  );
+  return textResult(await response.json());
+}
+
+/** scheduled_run 工具：复用 REST 的手动立即执行入口；manage 权限由 MCP 令牌动作检查保证。 */
+async function runScheduledRunTool(
+  env: Env, accountId: string, token: CliTokenContext, args: Extract<ToolArguments, { tool: 'scheduled_run' }>,
+): Promise<McpToolResult> {
+  const pathname = `/api/scheduled/jobs/${args.jobId}/run`;
+  const response = await scheduledRoute(
+    new Request(`https://edgessh.internal${pathname}`, { method: 'POST' }), env, accountId, pathname, token,
+  );
+  return textResult(await response.json());
+}
+
+async function runOpsTool(
+  env: Env, accountId: string, token: CliTokenContext,
+): Promise<McpToolResult> {
+  const response = await opsStatusRoute(
+    new Request('https://edgessh.internal/api/ops/status'), env, accountId, token,
+  );
+  return textResult(await response.json());
+}
+
+/** backups 工具固定只调用 GET 列表；触发与下载留在 REST/网页的 manage + step-up 边界。 */
+async function runBackupsTool(
+  env: Env, accountId: string, token: CliTokenContext,
+): Promise<McpToolResult> {
+  const response = await backupsRoute(
+    new Request('https://edgessh.internal/api/backups'), env, accountId, '/api/backups', token,
   );
   return textResult(await response.json());
 }
@@ -712,6 +878,11 @@ async function runTool(
   if (args.tool === 'health') return await runHealthTool(env, accountId, token, args);
   if (args.tool === 'recordings') return await runRecordingsTool(env, accountId, token, args);
   if (args.tool === 'audit') return await runAuditTool(env, accountId, args);
+  if (args.tool === 'history') return await runHistoryTool(env, accountId, token, args);
+  if (args.tool === 'scheduled') return await runScheduledTool(env, accountId, token, args);
+  if (args.tool === 'scheduled_run') return await runScheduledRunTool(env, accountId, token, args);
+  if (args.tool === 'ops') return await runOpsTool(env, accountId, token);
+  if (args.tool === 'backups') return await runBackupsTool(env, accountId, token);
 
   assertHostScope(token, args.hostId);
 
@@ -838,7 +1009,7 @@ function initializeResult(params: unknown): Record<string, unknown> {
     protocolVersion: selectProtocolVersion(record.protocolVersion),
     capabilities: { tools: { listChanged: false } },
     serverInfo: MCP_SERVER_INFO,
-    instructions: 'EdgeSSH Remote MCP：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、session。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认），health/recordings/audit 为只读运维查询；每次调用写入 mcp.tool.call 审计。',
+    instructions: 'EdgeSSH Remote MCP：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、history、scheduled、ops、backups、session；scheduled_run 需要 manage。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认），history/scheduled/ops/backups 为只读查询，history 详情额外受 MCP 响应限幅；每次调用写入 mcp.tool.call 审计。',
   };
 }
 

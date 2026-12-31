@@ -281,6 +281,7 @@ export function validateDoResponse(value: unknown): BatchExecResponse {
 
 export async function batchRoute(
   request: Request, env: Env, accountId: string, pathname: string, cliToken?: CliTokenContext,
+  options: { purgeExpiredHistory?: boolean } = {},
 ): Promise<Response> {
   if (pathname === '/api/batch/history' || pathname.startsWith('/api/batch/history/')) {
     if (request.method !== 'GET') throw new APIError('不支持此请求方法。', 405);
@@ -288,7 +289,9 @@ export async function batchRoute(
     if (pathname === '/api/batch/history') {
       const params = new URL(request.url).searchParams;
       const pagination = parseBatchHistoryPagination(params);
-      const page = await queryBatchJobHistory(env, accountId, pagination, cliToken);
+      const page = await queryBatchJobHistory(env, accountId, pagination, cliToken, {
+        purgeExpired: options.purgeExpiredHistory,
+      });
       return json({
         jobs: page.jobs,
         total: page.total,
@@ -300,7 +303,9 @@ export async function batchRoute(
       });
     }
     const jobId = pathname.slice('/api/batch/history/'.length);
-    const detail = await getBatchJobDetail(env, accountId, jobId, cliToken);
+    const detail = await getBatchJobDetail(env, accountId, jobId, cliToken, {
+      purgeExpired: options.purgeExpiredHistory,
+    });
     return json(detail);
   }
   if (pathname !== '/api/batch/exec') throw new APIError('接口不存在。', 404);

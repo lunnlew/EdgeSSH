@@ -28,7 +28,7 @@ export const BATCH_HISTORY_PURGE_LIMIT = 50;
 /** 单次 D1 batch 写入的语句数上限：1 条任务行 + ≤20 条主机行远低于该值。 */
 export const BATCH_HISTORY_WRITE_CHUNK = 40;
 const COMMAND_NAME_MAX_CHARS = 200;
-const TRUNCATION_MARKER = '…[输出已截断]';
+export const BATCH_HISTORY_TRUNCATION_MARKER = '…[输出已截断]';
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const encoder = new TextEncoder();
 
@@ -67,7 +67,7 @@ export function truncateHistoryOutput(text: string, maxBytes = BATCH_HISTORY_OUT
     if (size > 0 && bytes + size > maxBytes) { cut = index; break; }
     bytes += size;
   }
-  return `${text.slice(0, cut)}${TRUNCATION_MARKER}`;
+  return `${text.slice(0, cut)}${BATCH_HISTORY_TRUNCATION_MARKER}`;
 }
 
 /** 单行摘要文本：去掉控制字符与换行，限制长度，避免命令内容多行刷屏。 */
@@ -339,14 +339,20 @@ export interface BatchHistoryPage {
   nextOffset: number | null;
 }
 
+export interface BatchHistoryReadOptions {
+  /** 默认 true；只读调用（如 MCP）可关闭过期清理，保证读取路径不写 D1。 */
+  purgeExpired?: boolean;
+}
+
 /** 分页列出保留窗口内的任务摘要；CLI 令牌按主机范围过滤（包含范围外主机的任务不出现）。 */
 export async function queryBatchJobHistory(
   env: BatchHistoryEnv, accountId: string,
   pagination: { limit: number; offset: number },
   cliToken?: CliTokenContext,
+  options: BatchHistoryReadOptions = {},
 ): Promise<BatchHistoryPage> {
   const now = Date.now();
-  await purgeExpiredBatchJobs(env, now, accountId);
+  if (options.purgeExpired !== false) await purgeExpiredBatchJobs(env, now, accountId);
   const scope = scopeFilter(cliToken);
   const where = `WHERE j.account_id = ? AND j.expires_at > ?${scope.clause}`;
   const listBinds: Array<string | number> = [accountId, now, ...scope.binds];
@@ -371,6 +377,7 @@ export async function queryBatchJobHistory(
  */
 export async function getBatchJobDetail(
   env: BatchHistoryEnv, accountId: string, jobId: string, cliToken?: CliTokenContext,
+  options: BatchHistoryReadOptions = {},
 ): Promise<BatchJobDetail> {
   if (!JOB_ID_PATTERN.test(jobId)) throw new APIError('批量任务不存在。', 404);
   const now = Date.now();
@@ -381,7 +388,7 @@ export async function getBatchJobDetail(
   ).bind(jobId, accountId).first<BatchJobRow>();
   if (!row) throw new APIError('批量任务不存在。', 404);
   if (Number(row.expires_at) <= now) {
-    await purgeExpiredBatchJobs(env, now, accountId);
+    if (options.purgeExpired !== false) await purgeExpiredBatchJobs(env, now, accountId);
     throw new APIError('批量任务不存在或已过期。', 404);
   }
   const hostRows = (await env.DB.prepare(

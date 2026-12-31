@@ -1,6 +1,8 @@
 import {
   MCP_AUDIT_DEFAULT_LIMIT, MCP_AUDIT_MAX_ACTIONS, MCP_AUDIT_MAX_LIMIT, MCP_AUDIT_MAX_OFFSET,
   MCP_DEFAULT_EXEC_TIMEOUT_MS, MCP_DEFAULT_SFTP_TIMEOUT_MS, MCP_EXEC_MAX_STDIN_BYTES, MCP_MAX_HOSTS_PROBE,
+  MCP_HISTORY_DEFAULT_LIMIT, MCP_HISTORY_DETAIL_MAX_BYTES, MCP_HISTORY_HOST_OUTPUT_BYTES, MCP_HISTORY_MAX_LIMIT,
+  MCP_HISTORY_MAX_OFFSET,
   MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_CONCURRENCY,
   MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS,
   MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS, MCP_RUNBOOK_MAX_OUTPUT_BYTES,
@@ -253,9 +255,62 @@ const auditTool: McpToolDefinition = {
   },
 };
 
+const historyTool: McpToolDefinition = {
+  name: 'history',
+  description: `Read batch execution history (GET /api/batch/history). Without jobId, list jobs with limit/offset; with jobId, return its per-host results. Scoped tokens only see jobs whose hosts are all in scope; mixed-scope details return 403 and unknown/cross-account jobs return 404. Stored stdout/stderr already use C2 truncated summaries. MCP further caps each stream at ${MCP_HISTORY_HOST_OUTPUT_BYTES} bytes initially and the serialized detail at ${MCP_HISTORY_DETAIL_MAX_BYTES} bytes; mcpResponse and per-host mcpTruncated explicitly report additional truncation. This tool never purges expired rows.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      jobId: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', description: 'Optional batch job UUID. Omit to list; provide to inspect one job (limit/offset are list-only).' },
+      limit: { type: 'integer', minimum: 1, maximum: MCP_HISTORY_MAX_LIMIT, description: `List page size, 1-${MCP_HISTORY_MAX_LIMIT} (default ${MCP_HISTORY_DEFAULT_LIMIT}).` },
+      offset: { type: 'integer', minimum: 0, maximum: MCP_HISTORY_MAX_OFFSET, description: 'List pagination offset (default 0).' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const scheduledTool: McpToolDefinition = {
+  name: 'scheduled',
+  description: 'Read scheduled batch jobs (GET /api/scheduled/jobs). Without jobId, list jobs with limit/offset; with jobId, return its schedule, hostIds and decrypted command/runbook parameters. Scoped tokens only see jobs whose hosts are all in scope; mixed-scope details return 403 and unknown/cross-account jobs return 404. This tool is read-only and never creates, updates, toggles or runs a job.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      jobId: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', description: 'Optional scheduled job UUID. Omit to list; provide to inspect one job (limit/offset are list-only).' },
+      limit: { type: 'integer', minimum: 1, maximum: MCP_HISTORY_MAX_LIMIT, description: `List page size, 1-${MCP_HISTORY_MAX_LIMIT} (default ${MCP_HISTORY_DEFAULT_LIMIT}).` },
+      offset: { type: 'integer', minimum: 0, maximum: MCP_HISTORY_MAX_OFFSET, description: 'List pagination offset (default 0).' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const scheduledRunTool: McpToolDefinition = {
+  name: 'scheduled_run',
+  description: 'Manually run one existing scheduled batch job now (POST /api/scheduled/jobs/<jobId>/run), returning its status and runJobId for the history tool. Requires the manage action (an all-host token), exactly like REST. Unknown or cross-account jobs return 404.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      jobId: { type: 'string', pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', description: 'Scheduled job UUID to run immediately.' },
+    },
+    required: ['jobId'],
+    additionalProperties: false,
+  },
+};
+
+const opsTool: McpToolDefinition = {
+  name: 'ops',
+  description: 'Read the operations status summary (GET /api/ops/status): token-scoped host health, recent offline events, certificate expiry counts and cron task state. Takes no arguments; does not probe hosts, call a Durable Object or write application data.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+};
+
+const backupsTool: McpToolDefinition = {
+  name: 'backups',
+  description: 'Read cloud backup status (GET /api/backups): enabled/configured flags, interval/retention configuration summary and the 20 most recent backup metadata records (including failures). Takes no arguments. Deliberately has no download or manual-trigger operation; those large-response and step-up/manage boundaries remain in REST/web.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+};
+
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   execTool, lsTool, readTool, getTool, putTool, forwardTool, hostsTool, sessionTool,
-  runbookTool, healthTool, recordingsTool, auditTool,
+  runbookTool, healthTool, recordingsTool, auditTool, historyTool, scheduledTool, scheduledRunTool, opsTool, backupsTool,
 ];
 
 export const MCP_TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
@@ -273,6 +328,10 @@ export const MCP_TOOL_LIMITS = {
   runbookMaxTotalTimeoutMs: MCP_RUNBOOK_MAX_TOTAL_TIMEOUT_MS,
   runbookMaxTaskTimeoutMs: MCP_RUNBOOK_MAX_TASK_TIMEOUT_MS,
   auditMaxLimit: MCP_AUDIT_MAX_LIMIT,
+  historyMaxLimit: MCP_HISTORY_MAX_LIMIT,
+  historyMaxOffset: MCP_HISTORY_MAX_OFFSET,
+  historyHostOutputBytes: MCP_HISTORY_HOST_OUTPUT_BYTES,
+  historyDetailMaxBytes: MCP_HISTORY_DETAIL_MAX_BYTES,
 } as const;
 
 export function rpcResult(id: JsonRpcId | null, result: unknown): Record<string, unknown> {
