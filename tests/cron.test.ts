@@ -48,7 +48,7 @@ const MIGRATIONS = [
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql', '0021_batch_jobs.sql',
   '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
-  '0025_push_subscriptions.sql',
+  '0025_push_subscriptions.sql', '0026_host_certificates.sql',
 ];
 
 function fixture(overrides: Partial<Env> = {}) {
@@ -374,9 +374,16 @@ test('过期数据清理删除各表过期行并保留有效行', async () => {
     VALUES ('orphan', 'owner', 'offline', 3, ?)`).run(base);
   sqlite.prepare(`INSERT INTO cron_host_status(host_id, account_id, status, consecutive_failures, last_checked_at)
     VALUES ('host-live', 'owner', 'online', 0, ?)`).run(base);
+  const insertCertificate = sqlite.prepare(`INSERT INTO host_certificates
+      (account_id, host_id, fingerprint, ca_fingerprint, key_type, cert_type, serial, valid_after, valid_before, observed_at, updated_at)
+    VALUES ('owner', ?, 'SHA256:f', 'SHA256:ca', 'ssh-ed25519', 'ssh-ed25519-cert-v01@openssh.com', '1', '1', '2', ?, ?)`);
+  insertCertificate.run('host-live', base, base);
+  insertCertificate.run('host-orphan', base, base);
+  insertCertificate.run('host-other-account', base, base);
   const summary = await runCleanupTask(env, base);
   assert.deepEqual(summary, {
-    rateLimits: 1, stepUpUses: 1, revokedSessions: 1, cliAuthCodes: 1, cliTokens: 1, auditLog: 1, orphanHostStatus: 1,
+    rateLimits: 1, stepUpUses: 1, revokedSessions: 1, cliAuthCodes: 1, cliTokens: 1, auditLog: 1,
+    orphanHostStatus: 1, orphanHostCertificates: 2,
   });
   assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM rate_limits WHERE key = 'live'").get() as any).total, 1);
   assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM step_up_uses WHERE jti = 'live'").get() as any).total, 1);
@@ -385,6 +392,8 @@ test('过期数据清理删除各表过期行并保留有效行', async () => {
   assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cli_tokens WHERE token_hash = 'live'").get() as any).total, 1);
   assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM audit_log WHERE id = 'audit-live'").get() as any).total, 1);
   assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cron_host_status WHERE host_id = 'host-live'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM host_certificates WHERE host_id = 'host-live' AND account_id = 'owner'").get() as any).total, 1);
+  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM host_certificates").get() as any).total, 1);
 });
 
 test('webhook 类型推断、模板渲染与各平台载荷', async () => {

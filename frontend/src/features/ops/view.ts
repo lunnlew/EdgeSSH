@@ -33,6 +33,12 @@ export function opsStatusPageTemplate(): string {
       </div>
       <div class="ops-stat-grid" id="ops-cert-stats"></div>
       <p class="ops-flagged" id="ops-cert-flagged"></p>
+      <div class="ops-subheading">
+        <h3>主机证书到期</h3>
+        <span class="ops-count" id="ops-host-cert-count"></span>
+      </div>
+      <div class="ops-stat-grid" id="ops-host-cert-stats"></div>
+      <ul class="ops-event-list ops-host-cert-list" id="ops-host-cert-list" aria-label="主机证书到期信息"></ul>
     </section>
     <section class="ops-section" aria-labelledby="ops-cron-heading">
       <div class="ops-section-heading">

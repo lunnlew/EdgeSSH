@@ -24,10 +24,17 @@ const opsStatus = {
       { id: 'alpha', name: 'Tokyo production', group: 'prod' },
       { id: 'beta', name: 'Singapore backup', group: 'backup' },
     ],
+    hostCertificates: {
+      checked: 2, expiring: 1, expired: 1,
+      items: [
+        { hostId: 'beta', hostName: 'Singapore backup', group: 'backup', keyType: 'ssh-ed25519', state: 'expired', validBeforeMs: base - 86_400_000, daysRemaining: 0, observedAt: base - 3_600_000 },
+        { hostId: 'alpha', hostName: 'Tokyo production', group: 'prod', keyType: 'ecdsa-sha2-nistp256', state: 'expiring', validBeforeMs: base + 3 * 86_400_000, daysRemaining: 3, observedAt: base - 3_600_000 },
+      ],
+    },
   },
   cronTasks: [
     { task: 'offline', lastRunAt: base - 3_600_000, lastStatus: 'ok', counts: { offline: 1, offlineCheckedAt: base - 60_000 } },
-    { task: 'cert', lastRunAt: base - 3_600_000, lastStatus: 'ok', counts: { certChecked: 3, certExpiring: 1, certExpired: 1 } },
+    { task: 'cert', lastRunAt: base - 3_600_000, lastStatus: 'ok', counts: { certChecked: 3, certExpiring: 1, certExpired: 1, hostCertChecked: 2, hostCertExpiring: 1, hostCertExpired: 1 } },
     { task: 'anomaly', lastRunAt: base - 3_600_000, lastStatus: 'failed' },
     { task: 'cleanup', lastRunAt: null, lastStatus: null },
   ],
@@ -83,6 +90,14 @@ test('运维状态中心按需加载并集中展示健康总览、离线事件�
   await expect(page.locator('#ops-cert-stats')).toContainText('临期');
   await expect(page.locator('#ops-cert-stats')).toContainText('过期');
   await expect(page.locator('#ops-cert-flagged')).toContainText('Tokyo production、Singapore backup');
+  // 主机证书到期信息（B1）：计数与到期列表。
+  await expect(page.locator('#ops-host-cert-count')).toContainText('2 项观测 · 2 项需关注');
+  await expect(page.locator('#ops-host-cert-stats')).toContainText('主机证书临期');
+  const hostCertList = page.locator('#ops-host-cert-list');
+  await expect(hostCertList.locator('li[data-host-id="alpha"]')).toContainText('Tokyo production');
+  await expect(hostCertList.locator('li[data-host-id="alpha"]')).toContainText('临期');
+  await expect(hostCertList.locator('li[data-host-id="alpha"]')).toContainText('剩余 3 天');
+  await expect(hostCertList.locator('li[data-host-id="beta"]')).toContainText('已过期');
 
   // 四个巡检任务最近运行时间与状态。
   const cronCards = page.locator('.ops-cron-card');
@@ -91,6 +106,7 @@ test('运维状态中心按需加载并集中展示健康总览、离线事件�
   await expect(page.locator('.ops-cron-card[data-task="offline"] .ops-cron-status')).toHaveText('正常');
   await expect(page.locator('.ops-cron-card[data-task="offline"]')).toContainText('当前离线 1 台');
   await expect(page.locator('.ops-cron-card[data-task="cert"]')).toContainText('临期 1 · 过期 1');
+  await expect(page.locator('.ops-cron-card[data-task="cert"]')).toContainText('主机证书 临期 1 · 过期 1');
   await expect(page.locator('.ops-cron-card[data-task="anomaly"] .ops-cron-status')).toHaveText('失败');
   await expect(page.locator('.ops-cron-card[data-task="cleanup"]')).toContainText('从未运行');
 

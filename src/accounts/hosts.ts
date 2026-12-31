@@ -469,7 +469,15 @@ export async function importHosts(request: Request, env: Env, accountId: string,
 /** 删除单台主机记录（凭据随加密载荷一并清除）：单主机删除与批量删除共用同一清理路径。 */
 async function deleteHostRow(env: Env, accountId: string, id: string): Promise<boolean> {
   const result = await env.DB.prepare('DELETE FROM hosts WHERE id = ? AND account_id = ?').bind(id, accountId).run();
-  return result.meta.changes > 0;
+  if (!result.meta.changes) return false;
+  // 主机证书观测属于派生的主机关联数据：与主机一起清理，旧库缺表或失败由 cleanup 孤儿清理兜底。
+  try {
+    await env.DB.prepare('DELETE FROM host_certificates WHERE account_id = ? AND host_id = ?')
+      .bind(accountId, id.toLowerCase()).run();
+  } catch {
+    // 清理失败不影响主机删除结果。
+  }
+  return true;
 }
 
 /** 主机库导出格式：CSV（元数据清单）与 SSH config（连接配置）。 */

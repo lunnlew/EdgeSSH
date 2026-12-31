@@ -6,6 +6,7 @@ import { decryptHost } from '../accounts/crypto.ts';
 import { HOST_METADATA_SELECT, parseHostMetadataRow, type StoredHostMetadata } from '../accounts/host-metadata.ts';
 import { publicHostMetadata, type HostPayload } from '../accounts/host-payload.ts';
 import { inspectCertificate } from '../ssh/certificate-expiry.ts';
+import { inspectStoredHostCertificate, listHostCertificateRecordsForCron } from '../accounts/host-certificates.ts';
 import { RATE_LIMIT_RULES } from '../rate-limit.ts';
 import { backupEnabled, runBackupTask, type BackupSnapshotSummary } from '../backups/snapshot.ts';
 import { hostHash, logObservabilityEvent } from './log.ts';
@@ -62,13 +63,24 @@ export interface OfflineSummary {
   hosts: string[];
 }
 
+export interface HostCertificateSummary {
+  /** 已观测到的主机证书行数（每账号每主机一行）。 */
+  checked: number;
+  expiring: number;
+  expired: number;
+  /** 临期/过期主机证书所属主机标识的不可逆哈希。 */
+  hosts: string[];
+}
+
 export interface CertificateSummary {
   checked: number;
   expiring: number;
   expired: number;
   invalid: number;
-  /** 临期/过期证书所属主机标识的不可逆哈希。 */
+  /** 临期/过期证书所属主机标识的不可逆哈希（含用户证书与主机证书）。 */
   hosts: string[];
+  /** KEX 观测到的主机证书到期汇总（B1），与用户证书共用窗口与告警语义。 */
+  hostCertificates: HostCertificateSummary;
 }
 
 export interface RuleAnomaly {
@@ -97,6 +109,7 @@ export interface CleanupSummary {
   cliTokens: number;
   auditLog: number;
   orphanHostStatus: number;
+  orphanHostCertificates: number;
 }
 
 export interface WebhookResult {
@@ -265,7 +278,10 @@ function emptyOffline(): OfflineSummary {
 }
 
 function emptyCertificates(): CertificateSummary {
-  return { checked: 0, expiring: 0, expired: 0, invalid: 0, hosts: [] };
+  return {
+    checked: 0, expiring: 0, expired: 0, invalid: 0, hosts: [],
+    hostCertificates: { checked: 0, expiring: 0, expired: 0, hosts: [] },
+  };
 }
 
 function emptyAnomalies(windowMinutes = 60): AnomalySummary {
@@ -276,7 +292,10 @@ function emptyAnomalies(windowMinutes = 60): AnomalySummary {
 }
 
 function emptyCleanup(): CleanupSummary {
-  return { rateLimits: 0, stepUpUses: 0, revokedSessions: 0, cliAuthCodes: 0, cliTokens: 0, auditLog: 0, orphanHostStatus: 0 };
+  return {
+    rateLimits: 0, stepUpUses: 0, revokedSessions: 0, cliAuthCodes: 0, cliTokens: 0, auditLog: 0,
+    orphanHostStatus: 0, orphanHostCertificates: 0,
+  };
 }
 
 function emptyBackup(): BackupSnapshotSummary {
@@ -410,6 +429,26 @@ export async function runCertificateTask(env: Env, now: number): Promise<Certifi
       }
     }
   }
+  const hostCertificateFlags = new Set<string>();
+  const hostCertSummary: HostCertificateSummary = { checked: 0, expiring: 0, expired: 0, hosts: [] };
+  try {
+    for (const record of await listHostCertificateRecordsForCron(env)) {
+      const validity = inspectStoredHostCertificate(record, now, warningMs);
+      if (!validity) continue;
+      hostCertSummary.checked += 1;
+      if (validity.state === 'expired' || validity.state === 'expiring') {
+        if (validity.state === 'expired') hostCertSummary.expired += 1;
+        else hostCertSummary.expiring += 1;
+        const hash = hostHash(`${record.accountId}:${record.hostId}`);
+        flagged.add(hash);
+        hostCertificateFlags.add(hash);
+      }
+    }
+  } catch {
+    // 旧库尚无 host_certificates 表或读取失败时不影响用户证书检查。
+  }
+  hostCertSummary.hosts = [...hostCertificateFlags].sort();
+  summary.hostCertificates = hostCertSummary;
   summary.hosts = [...flagged].sort();
   return summary;
 }
@@ -483,6 +522,7 @@ export async function runCleanupTask(env: Env, now: number): Promise<CleanupSumm
     ['cliTokens', 'DELETE FROM cli_tokens WHERE token_hash IN (SELECT token_hash FROM cli_tokens WHERE expires_at <= ? LIMIT 500)', [now]],
     ['auditLog', 'DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE created_at < ? LIMIT 500)', [auditCutoff]],
     ['orphanHostStatus', 'DELETE FROM cron_host_status WHERE host_id IN (SELECT host_id FROM cron_host_status WHERE host_id NOT IN (SELECT id FROM hosts) LIMIT 500)', []],
+    ['orphanHostCertificates', `DELETE FROM host_certificates WHERE rowid IN (SELECT hc.rowid FROM host_certificates hc WHERE NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = hc.host_id AND h.account_id = hc.account_id) LIMIT 500)`, []],
   ];
   const summary = emptyCleanup();
   for (const [key, sql, binds] of deletes) {
@@ -630,7 +670,7 @@ async function sendEmailNotification(env: Env, notification: CronNotification): 
 
 function totalCleanup(cleanup: CleanupSummary): number {
   return cleanup.rateLimits + cleanup.stepUpUses + cleanup.revokedSessions + cleanup.cliAuthCodes
-    + cleanup.cliTokens + cleanup.auditLog + cleanup.orphanHostStatus;
+    + cleanup.cliTokens + cleanup.auditLog + cleanup.orphanHostStatus + cleanup.orphanHostCertificates;
 }
 
 export function buildCronNotification(env: Pick<Env, 'CRON_WEBHOOK_TEMPLATE'>, summary: CronSummary, now: number): CronNotification {
@@ -641,6 +681,9 @@ export function buildCronNotification(env: Pick<Env, 'CRON_WEBHOOK_TEMPLATE'>, s
   }
   if (summary.certificates.checked > 0) {
     lines.push(`证书：检查 ${summary.certificates.checked}，临期 ${summary.certificates.expiring}，过期 ${summary.certificates.expired}`);
+  }
+  if (summary.certificates.hostCertificates.checked > 0) {
+    lines.push(`主机证书：检查 ${summary.certificates.hostCertificates.checked}，临期 ${summary.certificates.hostCertificates.expiring}，过期 ${summary.certificates.hostCertificates.expired}`);
   }
   if (summary.anomalies.rateLimitWindows > 0 || summary.anomalies.loginEvents > 0) {
     lines.push(`异常：超限窗口 ${summary.anomalies.exceededWindows}，拒绝请求 ${summary.anomalies.rejectedRequests}，登录失败(限流) ${summary.anomalies.loginFailures}`);
@@ -653,6 +696,8 @@ export function buildCronNotification(env: Pick<Env, 'CRON_WEBHOOK_TEMPLATE'>, s
     newlyOffline: summary.offline.newlyOffline,
     certExpiring: summary.certificates.expiring,
     certExpired: summary.certificates.expired,
+    hostCertExpiring: summary.certificates.hostCertificates.expiring,
+    hostCertExpired: summary.certificates.hostCertificates.expired,
     rateLimitExceeded: summary.anomalies.exceededWindows,
     loginFailures: summary.anomalies.loginFailures,
     cleaned,
@@ -849,6 +894,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
   }
 
   const hasAlerts = offline.offline > 0 || certificates.expiring > 0 || certificates.expired > 0
+    || certificates.hostCertificates.expiring > 0 || certificates.hostCertificates.expired > 0
     || anomalies.exceededWindows > 0 || anomalies.loginFailures > 0;
   const summary: CronSummary = {
     // enabled 仍表示告警巡检（CRON_ENABLED）是否开启；只开备份时巡检任务全部跳过。

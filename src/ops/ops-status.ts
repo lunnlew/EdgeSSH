@@ -6,7 +6,10 @@ import { listHostMetadata } from '../accounts/hosts.ts';
 import type { StoredHostMetadata } from '../accounts/host-metadata.ts';
 import { hostHealthConfigFromEnv, intEnv } from '../health/host-health-config.ts';
 import { dayKey, onlineRate, type HostHealthStatus } from '../health/host-health.ts';
-import { inspectCertificate } from '../ssh/certificate-expiry.ts';
+import { inspectCertificate, type CertificateValidityState } from '../ssh/certificate-expiry.ts';
+import {
+  inspectStoredHostCertificate, listHostCertificateRecords, type StoredHostCertificate,
+} from '../accounts/host-certificates.ts';
 import { CRON_TASKS, cronEnabled, type CronTaskName } from '../observability/cron.ts';
 
 /**
@@ -60,6 +63,26 @@ export interface OpsFlaggedHost {
   group: string;
 }
 
+export interface OpsHostCertificateItem {
+  hostId: string;
+  hostName: string | null;
+  group: string | null;
+  keyType: string;
+  state: CertificateValidityState;
+  validBeforeMs?: number;
+  daysRemaining?: number;
+  observedAt: number;
+}
+
+export interface OpsHostCertificateSummary {
+  /** 账号内（或令牌主机范围内）已观测到的主机证书数量。 */
+  checked: number;
+  expiring: number;
+  expired: number;
+  /** 有界展示列表（仅按账号与令牌主机范围过滤后的主机）。 */
+  items: OpsHostCertificateItem[];
+}
+
 export interface OpsCertificateSummary {
   checked: number;
   expiring: number;
@@ -67,6 +90,8 @@ export interface OpsCertificateSummary {
   invalid: number;
   /** 临期/过期证书所属主机（账号内解析，仅名称/分组/ID）。 */
   flagged: OpsFlaggedHost[];
+  /** KEX 观测到的主机证书到期汇总（B1），只读有界。 */
+  hostCertificates: OpsHostCertificateSummary;
 }
 
 export interface OpsCronTaskCounts {
@@ -77,6 +102,10 @@ export interface OpsCronTaskCounts {
   certChecked?: number;
   certExpiring?: number;
   certExpired?: number;
+  /** 主机证书观测汇总计数（B1，与 certificates.hostCertificates 一致）。 */
+  hostCertChecked?: number;
+  hostCertExpiring?: number;
+  hostCertExpired?: number;
 }
 
 export interface OpsCronTaskState {
@@ -269,7 +298,10 @@ function scanCertificates(
   hosts: readonly (StoredHostMetadata & { id: string })[], now: number, warningDays: number,
 ): OpsCertificateSummary {
   const warningMs = warningDays * 86_400_000;
-  const summary: OpsCertificateSummary = { checked: 0, expiring: 0, expired: 0, invalid: 0, flagged: [] };
+  const summary: OpsCertificateSummary = {
+    checked: 0, expiring: 0, expired: 0, invalid: 0, flagged: [],
+    hostCertificates: { checked: 0, expiring: 0, expired: 0, items: [] },
+  };
   const flagged = new Set<string>();
   for (const host of hosts) {
     summary.checked += 1;
@@ -290,6 +322,39 @@ function scanCertificates(
   summary.flagged = hosts
     .filter((host) => flagged.has(host.id))
     .map((host) => ({ id: host.id, name: host.name, group: host.group }));
+  return summary;
+}
+
+/** 把已落库的主机证书观测整理成运维中心有界展示数据；只保留当前账号可见主机。 */
+function summarizeHostCertificates(
+  records: readonly StoredHostCertificate[],
+  hosts: readonly (StoredHostMetadata & { id: string })[],
+  now: number, warningDays: number,
+): OpsHostCertificateSummary {
+  const warningMs = warningDays * 86_400_000;
+  const hostById = new Map(hosts.map((host) => [host.id.toLowerCase(), host]));
+  const summary: OpsHostCertificateSummary = { checked: 0, expiring: 0, expired: 0, items: [] };
+  for (const record of records) {
+    const host = hostById.get(record.hostId.toLowerCase());
+    if (!host) continue;
+    const validity = inspectStoredHostCertificate(record, now, warningMs);
+    if (!validity) continue;
+    summary.checked += 1;
+    if (validity.state === 'expired') summary.expired += 1;
+    else if (validity.state === 'expiring') summary.expiring += 1;
+    summary.items.push({
+      hostId: host.id,
+      hostName: host.name ?? null,
+      group: host.group ?? null,
+      keyType: record.keyType,
+      state: validity.state,
+      ...(validity.validBeforeMs !== undefined ? { validBeforeMs: validity.validBeforeMs } : {}),
+      ...(validity.daysRemaining !== undefined ? { daysRemaining: validity.daysRemaining } : {}),
+      observedAt: record.observedAt,
+    });
+  }
+  summary.items.sort((left, right) => (left.validBeforeMs ?? Number.MAX_SAFE_INTEGER)
+    - (right.validBeforeMs ?? Number.MAX_SAFE_INTEGER) || left.hostId.localeCompare(right.hostId));
   return summary;
 }
 
@@ -382,7 +447,7 @@ export async function loadOpsStatus(
   const from = now - OPS_HEALTH_WINDOW_MS;
   const fromDay = dayKey(from);
 
-  const [dailyRows, stateRows, eventRows, cronStateRows, offlineCountRow, scheduledTasks] = await Promise.all([
+  const [dailyRows, stateRows, eventRows, cronStateRows, offlineCountRow, scheduledTasks, hostCertificateRecords] = await Promise.all([
     queryDailyAggregation(env, accountId, allowedHosts, fromDay),
     queryHealthStates(env, accountId, allowedHosts),
     queryOfflineEvents(env, accountId, allowedHosts, from),
@@ -390,6 +455,7 @@ export async function loadOpsStatus(
       .bind(...CRON_TASKS).all<CronStateRow>(),
     queryOfflineCount(env, accountId, allowedHosts),
     queryScheduledTasks(env, accountId, allowedHosts),
+    listHostCertificateRecords(env, accountId, allowedHosts).catch(() => []),
   ]);
   // 分批查询可能超过单批 LIMIT：合并后统一按开始时间倒序截断。
   eventRows.sort((left, right) => asNumber(right.started_at) - asNumber(left.started_at));
@@ -436,11 +502,9 @@ export async function loadOpsStatus(
     };
   });
 
-  const certificates = scanCertificates(
-    hosts,
-    now,
-    intEnv(env.CRON_CERT_WARNING_DAYS, OPS_CRON_CERT_WARNING_DAYS_DEFAULT, 1, 365),
-  );
+  const warningDays = intEnv(env.CRON_CERT_WARNING_DAYS, OPS_CRON_CERT_WARNING_DAYS_DEFAULT, 1, 365);
+  const certificates = scanCertificates(hosts, now, warningDays);
+  certificates.hostCertificates = summarizeHostCertificates(hostCertificateRecords, hosts, now, warningDays);
 
   const offlineTotal = asNumber(offlineCountRow?.total ?? 0);
   const offlineCheckedAt = asNullableNumber(offlineCountRow?.last_checked_at);
@@ -463,6 +527,9 @@ export async function loadOpsStatus(
         certChecked: certificates.checked,
         certExpiring: certificates.expiring,
         certExpired: certificates.expired,
+        hostCertChecked: certificates.hostCertificates.checked,
+        hostCertExpiring: certificates.hostCertificates.expiring,
+        hostCertExpired: certificates.hostCertificates.expired,
       };
     }
     return entry;
