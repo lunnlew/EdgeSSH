@@ -122,6 +122,16 @@ CLI 入口默认采用「解析一次、优先 IP、双栈竞速、失败回退�
 - 直连候选 IP 时 TLS `servername` 仍设置为 origin 主机名、HTTP `Host` 头保持原主机，继续按原主机名校验证书（不关闭 TLS 校验），状态码、重定向、超时/中断与错误分类保持原有语义。
 - `EDGESSH_DNS_CACHE=0` 可关闭缓存与 IP 优先直连，恢复系统默认解析和 Node 全局 Agent。IP 字面量站点、或启用 Node 环境代理（`NODE_USE_ENV_PROXY=1` / `--use-env-proxy` 且对应代理环境变量生效、未被 `NO_PROXY` 排除）时也会跳过 IP 优先，交由系统或代理解析，不会绕过代理。
 
+### 本地常驻连接池（可选 daemon，S18）
+
+CLI 默认在本机按需拉起一个每用户常驻 daemon（`cli/lib/daemon.mjs`），把到 Worker 边缘的传输层连接保留在 CLI 进程之外，跨命令复用：HTTP JSON 请求（`/api/connect`、`/api/hosts`、`/api/batch/exec` 等）经本地 IPC 交给 daemon 用 keep-alive `https.Agent` 发出，复用按 origin 的 TCP/TLS 连接、进程内 TLS 会话票据缓存与上文 S13 的 DNS 缓存；`/api/ssh`、`/api/sftp` WebSocket 经 daemon 的本地回环中继完成到上游的 TLS/WS 升级并双向转发帧（保留文本/二进制帧、关闭码、ping/pong、背压与 4 MiB 首帧/消息上限）。daemon 不可用、IPC 报错、启动超时或协议版本/配置指纹不匹配时自动回退到既有直连路径，输出、退出码与 `--timings` 阶段不退化。**不改变 Worker/DO 协议与 `/api/connect` 语义**；同一主机跨命令复用已建立的 WS+SSH 会话未实现，列为后续项。
+
+- **开关**：`EDGESSH_NO_DAEMON=1` 或 `--no-daemon` 完全走既有直连路径；测试环境（`NODE_TEST_CONTEXT`）默认关闭，可用 `EDGESSH_DAEMON=1` 显式启用。`EDGESSH_DAEMON_DIR` 可指定隔离的运行时目录（测试/多实例），`EDGESSH_DAEMON_IDLE_MS` 调整空闲退出时间（默认 5 分钟）。
+- **平台与文件**：Unix 使用 `$XDG_RUNTIME_DIR/edgessh-daemon`（未设置时为配置目录下的 `daemon/`）中的域套接字（目录 0700、socket 0600、token/端口文件 0600）；Windows 使用 `\\.\pipe\edgessh-<hash>` 命名管道，token/端口文件写在用户配置目录下的 `daemon/`（0600，依赖用户目录 ACL）。WS 中继仅监听 `127.0.0.1` 随机端口并同样要求 token。
+- **生命周期**：首次请求按需 detached 拉起（启动超时约 1 秒即回退直连，daemon 可在后台继续启动供下次复用）；单实例（IPC 端点占用检测）；空闲超时退出并删除 socket/token/端口文件；CLI 版本或影响传输的环境配置（DNS 缓存、环境代理等）变化时自动重启旧 daemon；Unix 崩溃残留的 socket 在下次启动时清理。运行时文件不含凭据或 CLI/Access 令牌。
+- **安全**：daemon 不落盘明文凭据/令牌；上游认证头（Cookie/Authorization/step-up 头）仅随请求在内存中保留，不写日志。IPC 每个连接以 0600 随机 token 文件鉴权（缺失/错误 token 返回 401 或拒绝 WS 升级），同机其他用户因权限（Unix）或用户目录 ACL + 用户名派生命名管道（Windows）无法使用；详见[威胁模型](../reference/threat-model)。
+- **回退与排错**：遇到 daemon 启动失败、IPC 断连、版本不匹配或中继拒绝时，本命令直接按直连路径重试当前请求（daemon 已把请求发给上游后的真实错误不会重复执行）；可用 `--no-daemon` 或 `EDGESSH_NO_DAEMON=1` 强制直连验证。daemon 不记录请求日志，排查连接复用可用 `--timings` 对比。
+
 ### 连接计时（`--timings` / `EDGESSH_TIMING=1`）
 
 排查连接慢在哪里时，可给 `connect`、`exec`、`git-ssh`、`get`/`put`、`ls` 等需要建立 SSH 会话的命令加 `--timings`，或设置环境变量 `EDGESSH_TIMING=1`（二者任一开启即可）。默认关闭；开启后只在 stderr 追加一行阶段耗时，stdout 仍保持原样（`--json`/`--json-stream` 输出可直接解析）：
@@ -478,6 +488,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放；`edgessh-sftp` 每次 OpenSSH 调用复用一条 sftp 模式会话与附件，退出/超时/断线释放 |
+| 本地连接池（daemon） | CLI 0.28.0+ 默认启用（`EDGESSH_NO_DAEMON=1` / `--no-daemon` 关闭；测试环境默认关闭）；daemon 空闲 5 分钟退出（`EDGESSH_DAEMON_IDLE_MS` 可调）、启动超时约 1 秒回退直连；单实例，按用户/配置隔离；IPC 仅本机（Unix 0700 目录 + 0600 socket / Windows 命名管道）+ 0600 token；WS 中继仅 `127.0.0.1`；IPC 请求体上限 16 MiB、WS 消息上限 4 MiB；不落盘凭据，不跨命令复用 SSH 会话 |
 | 后台任务 | 断开 SSH 不保证终止 `nohup`、systemd 等脱离会话的进程 |
 | 使用成本 | CLI 不调用模型 API；SSH 握手、加密、流量及 DO 仍消耗 Cloudflare 资源 |
 

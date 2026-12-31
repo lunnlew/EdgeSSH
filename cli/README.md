@@ -28,6 +28,15 @@ GitHub OAuth 模式（`AUTH_PROVIDER=github`）由 CLI 自动识别 `/api/health
 
 入口网络默认「解析一次、优先 IP、双栈竞速、失败回退」：对站点 origin 的主机名，CLI 每个进程解析一次并按 origin 缓存 IPv4/IPv6 列表，同时写入 0600 的 `<配置文件>.dns-cache.json` 短时持久化缓存（10 分钟 TTL；`EDGESSH_DNS_CACHE=0` 可关闭缓存与 IP 优先直连，恢复系统默认解析与全局 Agent）。解析失败时回退系统默认解析。连接时优先 IPv4、IPv6 作为后备，采用 250ms 错峰的 Happy Eyeballs 竞速：首选地址超时未连通或失败后立即/错峰尝试下一候选，取最先成功的连接；全部候选失败时再以原主机名通过系统解析回退一次，仍失败则报告原错误。HTTP JSON 请求与 WebSocket 共用这套逻辑（HTTP 改用内置 `http(s).request` + 自定义 `Agent`，WebSocket 传入同款 `Agent` 的 `lookup`/连接实现；不新增运行时依赖），直连候选 IP 时 TLS `servername` 仍为 origin 主机名、HTTP `Host` 头保持原主机，证书校验与错误分类不变。IP 字面量、`EDGESSH_DNS_CACHE=0`，或启用 Node 环境代理（`NODE_USE_ENV_PROXY=1` / `--use-env-proxy` 且对应代理变量生效、未被 `NO_PROXY` 排除）时不做直连 IP 优先，交由系统解析或代理解析。
 
+## 本地常驻连接池（可选 daemon，S18）
+
+CLI 默认在本机按需拉起一个每用户常驻 daemon（`cli/lib/daemon.mjs`），把到 Worker 边缘的传输层连接保留在 CLI 进程之外，跨进程复用：HTTP JSON 请求（`/api/connect`、`/api/hosts` 等）经本地 IPC 交给 daemon 用 keep-alive `https.Agent` 发出，复用按 origin 的 TCP/TLS 连接、进程内 TLS 会话票据缓存与 S13 的 DNS 缓存；`/api/ssh`、`/api/sftp` WebSocket 经 daemon 的本地回环中继完成到上游的 TLS/WS 升级并双向转发帧，保留文本/二进制帧、关闭码、ping/pong、背压与首帧大小限制。daemon 不可用、IPC 报错、启动超时或协议版本/配置指纹不匹配时自动回退到原有直连路径，输出、退出码与 `--timings` 阶段不退化。**不改变 Worker/DO 协议与 `/api/connect` 语义**；同一主机复用已建立的 WS+SSH 会话（跨命令的 SSH 会话复用）未实现，列为后续项。
+
+- 开关：`EDGESSH_NO_DAEMON=1` 或 `--no-daemon` 完全走既有直连路径；测试环境（`NODE_TEST_CONTEXT`）默认关闭，可用 `EDGESSH_DAEMON=1` 显式启用。`EDGESSH_DAEMON_DIR` 指定隔离的运行时目录（测试/多实例），`EDGESSH_DAEMON_IDLE_MS` 调整空闲退出时间（默认 5 分钟）。
+- 平台：Unix 使用 `$XDG_RUNTIME_DIR/edgessh-daemon`（未设置时为配置目录下的 `daemon/`）中的域套接字（目录 0700、socket 0600）；Windows 使用 `\\.\pipe\edgessh-<hash>` 命名管道（同一运行时目录写入 0600 token/端口文件）。WS 中继仅监听 `127.0.0.1` 随机端口并同样要求 token。Node.js 要求不变（>=22.12，仅用内置 `net`/`http`/`https`/`tls`/`child_process`/`fs`）。
+- 生命周期：首次请求按需 detached 拉起（启动超时约 1 秒即回退直连，daemon 可在后台继续启动供下次复用）；单实例（IPC 端点占用检测）；空闲超时退出并清理 socket/token/端口文件；CLI 版本或影响传输的环境配置变化时自动重启旧 daemon。Unix 上异常崩溃残留的 socket 在下次启动时清理。
+- 安全：daemon 不落盘明文凭据/令牌；上游认证头仅随请求在内存中保留，不写日志。IPC 每个连接以 0600 随机 token 文件鉴权（缺失/错误 token 返回 401 或拒绝升级），同机其他用户因目录/套接字/token 文件权限（Unix）或用户目录 ACL + 用户名派生命名管道（Windows）无法使用。详见 `docs/reference/threat-model.md` 的本地 daemon 条目。
+
 ## 常用命令
 
 主机参数可以是完整 ID 或唯一的主机名；重名时必须使用 ID。
