@@ -9,12 +9,15 @@ const bundle = await build({
   stdin: {
     contents: `export { regionForHostLocation, sessionPlacementHint } from './src/accounts/session-placement.ts';
       export { issueSessionTicket } from './src/backend/session-ticket.ts';
-      export { encryptHost } from './src/accounts/crypto.ts';`,
+      export { encryptHost } from './src/accounts/crypto.ts';
+      export { decodeJwt, decodeProtectedHeader } from 'jose';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts',
   },
   bundle: true, format: 'esm', platform: 'neutral', write: false,
 });
-const { regionForHostLocation, sessionPlacementHint, issueSessionTicket, encryptHost } =
+const {
+  regionForHostLocation, sessionPlacementHint, issueSessionTicket, encryptHost, decodeJwt, decodeProtectedHeader,
+} =
   await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const tokyo = { city: 'Tokyo', country: 'Japan', countryCode: 'JP', latitude: 35.6762, longitude: 139.6503 };
@@ -62,7 +65,7 @@ function fixture(envOverrides: Record<string, unknown> = {}) {
   };
   const secret = Buffer.alloc(32, 11).toString('base64');
   const placements: unknown[] = [];
-  const ticketHeaders: Record<string, string>[] = [];
+  const ticketFetches: string[] = [];
   let sequence = 0;
   const env = {
     ENCRYPTION_KEY: secret,
@@ -77,9 +80,8 @@ function fixture(envOverrides: Record<string, unknown> = {}) {
         placements.push(options);
         return {
           async fetch(request: Request) {
-            assert.equal(new URL(request.url).pathname, '/ticket');
-            ticketHeaders.push(Object.fromEntries(request.headers.entries()));
-            return Response.json({ ticket: `ticket-${sequence}`, expiresAt: Date.now() + 60_000 });
+            ticketFetches.push(new URL(request.url).pathname);
+            throw new Error('Stateless ticket issuance must not fetch the Durable Object');
           },
         };
       },
@@ -98,7 +100,7 @@ function fixture(envOverrides: Record<string, unknown> = {}) {
   const auditCount = () => Number(sqlite.prepare(
     'SELECT COUNT(*) AS n FROM audit_log WHERE action = ?',
   ).get('session.create')?.n ?? 0);
-  return { sqlite, placements, ticketHeaders, insertHost, issue, auditCount };
+  return { sqlite, placements, ticketFetches, insertHost, issue, auditCount };
 }
 
 const hostId = '11111111-1111-4111-8111-111111111111';
@@ -110,10 +112,21 @@ test('session ticket 使用主机位置作为首次 get 的 locationHint', async
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
   const body = await response.json() as any;
-  assert.equal(body.ticket, 'ticket-1');
+  assert.equal(typeof body.ticket, 'string');
+  assert.equal(body.ticket.split('.').length, 3);
+  const claims = decodeJwt(body.ticket);
+  assert.equal(claims.did, '00000000-0000-4000-8000-000000000001');
+  assert.equal(claims.accountId, 'owner');
+  assert.equal(claims.hostId, hostId);
+  assert.equal(claims.exp - claims.iat, 60);
+  const header = decodeProtectedHeader(body.ticket);
+  assert.equal(header.alg, 'HS256');
+  assert.equal(typeof header.kid, 'string');
   assert.equal(body.sessionId, '00000000-0000-4000-8000-000000000001');
   assert.equal(typeof body.expiresAt, 'number');
+  assert.ok(Math.abs(body.expiresAt - (claims.exp * 1000)) < 1000);
   assert.deepEqual(f.placements, [{ locationHint: 'apac-ne' }]);
+  assert.deepEqual(f.ticketFetches, []);
 });
 
 test('显式会话机房偏好覆盖定位结果，旧主机缺少偏好时按 auto 推导', async (context) => {
@@ -154,14 +167,22 @@ test('session ticket 拒绝未知字段和非法 hostId 且不创建会话', asy
   assert.deepEqual(f.placements, []);
 });
 
-test('session ticket 仅在提供 hostId 时附带可观测性主机标识头', async (context) => {
+test('session ticket 载荷包含主机标识与账户，且签票不 fetch DO', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
   await f.insertHost(hostId, { location: tokyo });
-  assert.equal((await f.issue({ hostId })).status, 200);
-  assert.equal((await f.issue({})).status, 200);
-  assert.equal(f.ticketHeaders[0]['x-host-id'], hostId);
-  assert.equal('x-host-id' in f.ticketHeaders[1], false);
-  assert.equal(f.ticketHeaders[1]['x-account-id'], 'owner');
+  const withHost = await f.issue({ hostId });
+  assert.equal(withHost.status, 200);
+  const withHostClaims = decodeJwt((await withHost.json() as any).ticket);
+  assert.equal(withHostClaims.hostId, hostId);
+  assert.equal(withHostClaims.accountId, 'owner');
+  const withoutHost = await f.issue({});
+  assert.equal(withoutHost.status, 200);
+  const withoutHostClaims = decodeJwt((await withoutHost.json() as any).ticket);
+  assert.equal('hostId' in withoutHostClaims, false);
+  assert.equal(withoutHostClaims.accountId, 'owner');
+  assert.deepEqual(f.ticketFetches, []);
+  // 签名密钥与用途域：票据由独立 session-ticket:v1 派生密钥签名并带 kid。
+  assert.equal(decodeProtectedHeader((await (await f.issue({})).json() as any).ticket).alg, 'HS256');
 });
 
 test('session.create 审计：缺省逐条记录（保持现有行为）', async (context) => {

@@ -21,12 +21,39 @@ export const SESSION_REVOKED_CLOSE_CODE = 4401;
  */
 export async function sessionRevokedInStore(
   env: Pick<Env, 'DB'>, jti: string, accountId: string, nowSeconds: number,
+  expectedAuthRevision?: number,
 ): Promise<boolean> {
   if (!isSessionJti(jti)) return false;
+  if (expectedAuthRevision === undefined) {
+    const row = await env.DB.prepare(
+      'SELECT 1 AS revoked FROM revoked_sessions WHERE jti = ? AND account_id = ? AND expires_at > ?',
+    ).bind(jti, accountId, nowSeconds).first<{ revoked: number }>();
+    return row !== null;
+  }
+  // 合并吊销表点查与 workspace_state.auth_revision 比对（S17 签名票据跳过 Worker 完整认证后，
+  // 全量退出/提升 authRevision 仍在新连接建立时立即被拒）。D1 不可用时抛错由调用方 fail-closed。
   const row = await env.DB.prepare(
-    'SELECT 1 AS revoked FROM revoked_sessions WHERE jti = ? AND account_id = ? AND expires_at > ?',
-  ).bind(jti, accountId, nowSeconds).first<{ revoked: number }>();
-  return row !== null;
+    `SELECT
+       CASE WHEN EXISTS (
+         SELECT 1 FROM revoked_sessions
+         WHERE jti = ? AND account_id = ? AND expires_at > ?
+       ) THEN 1 ELSE 0 END AS revoked,
+       (SELECT auth_revision FROM workspace_state WHERE id = 1 AND account_id = ?) AS revision`,
+  ).bind(jti, accountId, nowSeconds, accountId).first<{ revoked: number; revision: number | null }>();
+  return !row || Boolean(row.revoked) || row.revision !== expectedAuthRevision;
+}
+
+/**
+ * 旧版无 jti 浏览器 Cookie 票据的全量退出检查：仅比对当前 authRevision。
+ * D1 不可用时抛错，由调用方 fail-closed。
+ */
+export async function workspaceAuthRevisionRevokedInStore(
+  env: Pick<Env, 'DB'>, accountId: string, expectedAuthRevision: number,
+): Promise<boolean> {
+  const row = await env.DB.prepare(
+    'SELECT auth_revision FROM workspace_state WHERE id = 1 AND account_id = ?',
+  ).bind(accountId).first<{ auth_revision: number }>();
+  return !row || row.auth_revision !== expectedAuthRevision;
 }
 
 /**

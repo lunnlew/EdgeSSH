@@ -7,12 +7,18 @@ import { readMetadataIndex, type AccountMetadataIndex } from '../accounts/metada
 import { hostMetadata, type HostPayload } from '../accounts/host-payload';
 import { cliTokenAllows, cliTokenAllowsHost, isCliTokenId, type CliTokenContext } from '../accounts/cli-tokens';
 import { recordAudit, requestAuditSource, shouldAuditSessionCreate } from '../accounts/audit';
-import { isSessionJti } from '../accounts/sessions';
 import { requireStepUp } from '../accounts/security';
 import {
-  encodeSessionTargetBinding, isSessionMode, sessionTargetBinding,
+  isSessionMode, sessionTargetBinding,
   type SessionMode, type SessionTargetBinding,
 } from './session-target';
+import { signSessionTicket } from './session-ticket-signing';
+
+export {
+  SESSION_TICKET_AUDIENCE, SESSION_TICKET_ISSUER, SESSION_TICKET_SIGNING_INFO, SESSION_TICKET_TTL_MS,
+  SESSION_TICKET_VERSION, sessionTicketClientIpHash, signSessionTicket, verifySessionTicket,
+  type SessionTicketInput, type VerifiedSessionTicket, type VerifySessionTicketOptions,
+} from './session-ticket-signing';
 
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const BODY_MAX_BYTES = 8192;
@@ -47,34 +53,39 @@ interface TicketRequestOptions {
   sessionJti?: string | null;
   cliTokenId?: string;
   serverResolved?: boolean;
+  authRevision?: number;
 }
 
 async function createSessionTicket(
   env: Env, options: TicketRequestOptions,
 ): Promise<{ sessionId: string; ticket: string; expiresAt: number } | Response> {
   const id = env.SSH_SESSIONS.newUniqueId();
+  const sessionId = id.toString();
   // 这是该会话对象的首次 get()，locationHint 仅此时生效；实例创建后不能迁移机房。
-  const stub = env.SSH_SESSIONS.get(id, options.locationHint ? { locationHint: options.locationHint } : undefined);
-  const headers: Record<string, string> = { 'x-client-ip': options.clientIp, 'x-account-id': options.accountId };
-  // 仅用于可观测性日志的主机标识哈希，不参与授权校验。
-  if (options.hostId) headers['x-host-id'] = options.hostId;
-  if (options.mode) headers['x-session-mode'] = options.mode;
-  if (options.binding) headers['x-session-binding'] = encodeSessionTargetBinding(options.binding);
-  if (options.cliTokenId) headers['x-cli-token-id'] = options.cliTokenId;
-  if (options.serverResolved) headers['x-session-resolved'] = '1';
-  // 浏览器会话 jti 贯穿到 DO，供连接建立与已建立连接的定时吊销检查。
-  if (options.sessionJti && isSessionJti(options.sessionJti)) headers['x-session-jti'] = options.sessionJti;
-  const response = await stub.fetch(new Request('https://session.internal/ticket', {
-    method: 'POST',
-    headers,
-  }));
-  if (!response.ok) return jsonError('Unable to create a session ticket', 503);
-  const ticket = await response.json<{ ticket: string; expiresAt: number }>();
-  return { ...ticket, sessionId: id.toString() };
+  // S17：票据直接在 Worker 本地签名，不再为签票额外 fetch DO `/ticket`。
+  env.SSH_SESSIONS.get(id, options.locationHint ? { locationHint: options.locationHint } : undefined);
+  try {
+    const signed = await signSessionTicket(env, {
+      sessionId,
+      accountId: options.accountId,
+      clientIp: options.clientIp,
+      ...(options.hostId ? { hostId: options.hostId } : {}),
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.binding ? { binding: options.binding } : {}),
+      ...(options.sessionJti ? { sessionJti: options.sessionJti } : {}),
+      ...(options.cliTokenId ? { cliTokenId: options.cliTokenId } : {}),
+      ...(options.serverResolved ? { serverResolved: true } : {}),
+      ...(options.authRevision !== undefined ? { authRevision: options.authRevision } : {}),
+    });
+    return { sessionId, ticket: signed.ticket, expiresAt: signed.expiresAt };
+  } catch {
+    return jsonError('Unable to create a session ticket', 503);
+  }
 }
 
 export async function issueSessionTicket(
   request: Request, env: Env, accountId: string, cliToken?: CliTokenContext, sessionJti?: string | null,
+  authRevision?: number,
 ): Promise<Response> {
   const parsed = await readTicketBody(request);
   if (parsed instanceof Response) return parsed;
@@ -125,6 +136,7 @@ export async function issueSessionTicket(
     ...(cliToken && binding ? { binding } : {}),
     ...(cliToken ? { cliTokenId: cliToken.id.toLowerCase() } : {}),
     sessionJti,
+    ...(authRevision !== undefined ? { authRevision } : {}),
   });
   if (created instanceof Response) return created;
   if (shouldAuditSessionCreate(env)) {
@@ -194,6 +206,7 @@ async function resolveHostIdByName(
  */
 export async function resolveConnectSession(
   request: Request, env: Env, accountId: string, cliToken?: CliTokenContext, sessionJti?: string | null,
+  authRevision?: number,
 ): Promise<Response> {
   const parsed = await readTicketBody(request);
   if (parsed instanceof Response) return parsed;
@@ -262,6 +275,7 @@ export async function resolveConnectSession(
     ...(context.placementHint ? { locationHint: context.placementHint } : {}),
     hostId, mode, binding, sessionJti, serverResolved: true,
     ...(cliToken ? { cliTokenId: cliToken.id.toLowerCase() } : {}),
+    ...(authRevision !== undefined ? { authRevision } : {}),
   });
   if (created instanceof Response) return created;
   if (shouldAuditSessionCreate(env)) {

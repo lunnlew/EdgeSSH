@@ -24,7 +24,8 @@ const bundle = await build({
       } from './src/backend/session-target.ts';
       export { parseConnectMessage } from './src/types.ts';
       export { encryptHost, decryptHost } from './src/accounts/crypto.ts';
-      export { default as worker } from './src/worker.ts';`,
+      export { default as worker } from './src/worker.ts';
+      export { decodeJwt, decodeProtectedHeader } from 'jose';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -44,7 +45,7 @@ const {
   listCliTokens, revokeCliToken, cliTokenAllows, cliTokenAllowsHost, normalizeCliTokenName,
   AUDIT_ACTIONS, AUDIT_LIMIT, listAudit, recordAudit, currentAccount, apiFailure, issueSessionTicket,
   assertSessionAuthorized, decodeSessionTargetBinding, encodeSessionTargetBinding, sessionTargetBinding,
-  parseConnectMessage, encryptHost, decryptHost, worker,
+  parseConnectMessage, encryptHost, decryptHost, worker, decodeJwt,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -101,10 +102,8 @@ function fixture() {
   const sessionStub = {
     async fetch(request: Request) {
       const pathname = new URL(request.url).pathname;
-      if (pathname === '/ticket') {
-        ticketRequests.push(request);
-        return Response.json({ ticket: 'ticket-once', expiresAt: Date.now() + 60_000 });
-      }
+      ticketRequests.push(request);
+      if (pathname === '/ticket') throw new Error('Stateless ticket issuance must not fetch DO /ticket');
       return Response.json({ ok: true, path: pathname });
     },
   };
@@ -394,14 +393,17 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   const ticketCount = f.ticketRequests.length;
   const ticketResponse = await f.workerCall('POST', '/api/session', { token: execToken.token, body: { hostId: hostA, mode: 'exec' } });
   assert.equal(ticketResponse.status, 200);
-  assert.equal(f.ticketRequests.length, ticketCount + 1);
-  const ticketRequest = f.ticketRequests.at(-1)!;
-  assert.equal(ticketRequest.headers.get('x-session-mode'), 'exec');
+  // S17：签票不产生 Worker→DO `/ticket` 子请求，绑定信息进入签名票据载荷。
+  assert.equal(f.ticketRequests.length, ticketCount);
+  const ticketBody = await ticketResponse.json() as any;
+  const ticketClaims = decodeJwt(ticketBody.ticket);
+  assert.equal(ticketClaims.mode, 'exec');
+  assert.equal(ticketClaims.hostId, hostA);
   // 只绑定令牌行 id，不传明文令牌或哈希。
-  assert.equal(ticketRequest.headers.get('x-cli-token-id'), execToken.id);
-  assert.equal(ticketRequest.headers.get('x-cli-token-id'), ticketRequest.headers.get('x-cli-token-id')!.toLowerCase());
-  assert.notEqual(ticketRequest.headers.get('x-cli-token-id'), execToken.token);
-  const binding = decodeSessionTargetBinding(ticketRequest.headers.get('x-session-binding')!);
+  assert.equal(ticketClaims.cliTokenId, execToken.id);
+  assert.equal(ticketClaims.cliTokenId, ticketClaims.cliTokenId.toLowerCase());
+  assert.notEqual(ticketClaims.cliTokenId, execToken.token);
+  const binding = ticketClaims.binding;
   assert.deepEqual(binding, {
     host: '10.0.0.5', port: 2200, username: 'ops',
     jump: [{ host: '1.1.1.1', port: 2222, username: 'jumpuser' }],
@@ -411,21 +413,28 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
     encryptionKey, 'owner', hostA,
   ));
   assert.deepEqual(binding, expectedBinding);
-  assert.equal(encodeSessionTargetBinding(expectedBinding), ticketRequest.headers.get('x-session-binding'));
+  assert.equal(ticketClaims.serverResolved, undefined);
+  assert.equal(ticketClaims.accountId, 'owner');
 
-  // 无 CLI 令牌的浏览器/Access 会话保持原有行为且不携带绑定头；未认证请求仍被 Worker 拒绝。
+  // 无 CLI 令牌的浏览器/Access 会话保持原有行为且不携带绑定；未认证请求仍被 Worker 拒绝。
   assert.equal((await f.workerCall('POST', '/api/session', { body: { hostId: hostA } })).status, 401);
   const browserRequest = (body: unknown) => new Request(`${origin}/api/session`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   const browserTicket = await issueSessionTicket(browserRequest({ hostId: hostA }), f.env, 'owner');
   assert.equal(browserTicket.status, 200);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-mode'), null);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-binding'), null);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-cli-token-id'), null);
-  assert.equal((await issueSessionTicket(browserRequest({ hostId: hostA, mode: 'exec' }), f.env, 'owner')).status, 200);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-binding'), null);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-cli-token-id'), null);
+  const browserClaims = decodeJwt((await browserTicket.json() as any).ticket);
+  assert.equal(browserClaims.mode, undefined);
+  assert.equal(browserClaims.binding, undefined);
+  assert.equal(browserClaims.cliTokenId, undefined);
+  assert.equal(browserClaims.hostId, hostA);
+  const browserModeTicket = await issueSessionTicket(browserRequest({ hostId: hostA, mode: 'exec' }), f.env, 'owner');
+  assert.equal(browserModeTicket.status, 200);
+  const browserModeClaims = decodeJwt((await browserModeTicket.json() as any).ticket);
+  assert.equal(browserModeClaims.mode, undefined);
+  assert.equal(browserModeClaims.binding, undefined);
+  assert.equal(browserModeClaims.cliTokenId, undefined);
+  assert.equal(f.ticketRequests.length, ticketCount);
 
   // WebSocket 入口与辅助通道按动作再次门控（DO stub 仅用于观察是否放行）。
   const upgrade = { Upgrade: 'websocket', Origin: origin };
@@ -556,7 +565,9 @@ test('session ticket 在没有绑定要求的场景下仍接受合法 hostId 并
   assert.equal((await issue({}, 'owner', verified.token)).status, 400);
   assert.equal((await issue({ hostId: hostA }, 'owner', verified.token)).status, 400);
   assert.equal((await issue({ hostId: hostA, mode: 'exec' }, 'owner', verified.token)).status, 200);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-cli-token-id'), tokenContext.id);
+  const lastIssue = await issue({ hostId: hostA, mode: 'exec' }, 'owner', verified.token);
+  const lastClaims = decodeJwt((await lastIssue.json() as any).ticket);
+  assert.equal(lastClaims.cliTokenId, tokenContext.id);
 });
 
 test('CLI 令牌创建与撤销写入不含令牌或摘要的审计，并受 200 条保留上限约束', async (context) => {

@@ -10,6 +10,8 @@ import type { CliTokenContext } from './cli-tokens.ts';
 export interface WorkspaceAccount {
   id: string; username: string; cliToken?: CliTokenContext;
   session?: { jti: string | null; expiresAt: number };
+  /** 当前工作区 authRevision；随签名票据携带，供 DO 在连接建立时校验全量退出。 */
+  authRevision?: number;
   /** 浏览器会话滑动刷新时由中间件写回的完整 Set-Cookie 值。 */
   sessionCookie?: string;
 }
@@ -21,7 +23,7 @@ export async function currentAccount(request: Request, env: Env): Promise<Worksp
     // GitHub 模式由 githubAccountForRequest 在同一次查询中同时校验 workspace_state 与吊销表。
     const identity = await githubAccountForRequest(request, env);
     return {
-      id: identity.accountId, username: identity.username,
+      id: identity.accountId, username: identity.username, authRevision: identity.authRevision,
       ...(identity.cliToken ? { cliToken: identity.cliToken } : {}),
       ...(identity.session ? { session: identity.session } : {}),
       ...(identity.sessionCookie ? { sessionCookie: identity.sessionCookie } : {}),

@@ -14,6 +14,7 @@ const bundle = await build({
     contents: `export * from './src/backend/session-revocation.ts';
       export * from './src/backend/durable-object.ts';
       export * from './src/accounts/cli-tokens.ts';
+      export { signSessionTicket } from './src/backend/session-ticket-signing.ts';
       export { SSHSession } from './src/backend/session.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)), loader: 'ts',
   },
@@ -27,7 +28,7 @@ const bundle = await build({
 });
 const {
   SESSION_REVOKE_CHECK_INTERVAL_MS, SESSION_REVOKED_CLOSE_CODE,
-  cliTokenRevokedInStore, createCliToken, revokeCliToken, SSHSessionDO, SSHSession,
+  cliTokenRevokedInStore, createCliToken, revokeCliToken, signSessionTicket, SSHSessionDO, SSHSession,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 function fixture() {
@@ -81,6 +82,7 @@ function fakeDoState(initial: Record<string, unknown> = {}) {
     transaction: async (fn: (tx: any) => Promise<any>) => fn(storage),
   };
   const state = {
+    id: { toString: () => '00000000-0000-4000-8000-000000000001' },
     store,
     alarms,
     storage,
@@ -167,31 +169,52 @@ test('cliTokenRevokedInStore：D1 故障时抛错，由调用方按 fail-closed 
   await assert.rejects(cliTokenRevokedInStore(brokenEnv, token.id, 'owner', Date.now()), /D1 unavailable/);
 });
 
-test('DO /ticket 持久化 CLI 令牌 id（不含明文或摘要），非法 id 直接拒绝', async (context) => {
+test('无状态签名票据在 DO 本地验签并传递 CLI 令牌 id（不含明文或摘要），旧 /ticket 内部路径已移除', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
   const token = await createToken(f);
   const state = fakeDoState();
   const object = new SSHSessionDO(state, f.env);
-  const request = (headers: Record<string, string>) => new Request('https://session.internal/ticket', {
-    method: 'POST', headers: { 'x-account-id': 'owner', 'x-client-ip': '203.0.113.7', ...headers },
+  const sessionId = '00000000-0000-4000-8000-000000000001';
+  const binding = { host: '10.0.0.5', port: 2200, username: 'ops', jump: [] };
+  const signed = await signSessionTicket(f.env, {
+    sessionId, accountId: 'owner', clientIp: '203.0.113.7',
+    cliTokenId: token.id.toUpperCase(), mode: 'exec', binding, authRevision: 1,
   });
+  const authorization = await (object as any).consumeTicket(signed.ticket, '203.0.113.7', 'owner');
+  assert.equal(authorization.cliTokenId, token.id.toLowerCase());
+  assert.equal(authorization.allowedMode, 'exec');
+  assert.deepEqual(authorization.binding, binding);
+  assert.equal(authorization.authRevision, 1);
+  assert.equal(JSON.stringify(state.store).includes(token.token), false);
+  assert.equal(JSON.stringify(state.store).includes('token_hash'), false);
+  assert.equal(Object.keys((state.store.get('session-ticket-used') as Record<string, number>)).length, 1);
+  // 同一票据第二次消费一律拒绝。
+  assert.equal(await (object as any).consumeTicket(signed.ticket, '203.0.113.7', 'owner'), null);
 
-  const rejected = await object.fetch(request({ 'x-cli-token-id': token.token }));
-  assert.equal(rejected.status, 400);
-  assert.equal(state.store.has('session-ticket'), false);
-
-  const accepted = await object.fetch(request({ 'x-cli-token-id': token.id.toUpperCase() }));
-  assert.equal(accepted.status, 200);
-  const stored = state.store.get('session-ticket') as Record<string, unknown>;
-  assert.equal(stored.cliTokenId, token.id.toLowerCase());
-  assert.equal(JSON.stringify(stored).includes(token.token), false);
-  assert.equal(JSON.stringify(stored).includes('token_hash'), false);
+  // 非法 CLI 令牌 id（例如误传明文令牌）在签票阶段直接拒绝。
+  await assert.rejects(() => signSessionTicket(f.env, {
+    sessionId, accountId: 'owner', clientIp: '203.0.113.7', cliTokenId: token.token,
+    mode: 'exec', binding,
+  }), /CLI token identifier/);
 
   // 浏览器会话票据（无令牌 id）保持不绑定令牌。
   const browserState = fakeDoState();
   const browserObject = new SSHSessionDO(browserState, f.env);
-  assert.equal((await browserObject.fetch(request({}))).status, 200);
-  assert.equal((browserState.store.get('session-ticket') as Record<string, unknown>).cliTokenId, undefined);
+  const browserSigned = await signSessionTicket(f.env, {
+    sessionId, accountId: 'owner', clientIp: '203.0.113.7',
+  });
+  const browserAuthorization = await (browserObject as any).consumeTicket(browserSigned.ticket, '203.0.113.7', 'owner');
+  assert.equal(browserAuthorization.cliTokenId, undefined);
+  assert.equal(browserAuthorization.jti, undefined);
+
+  // 旧 DO `/ticket` 内部路径已移除（无调用方），不再保存 `session-ticket` 密文。
+  const legacyState = fakeDoState({ 'account-id': 'owner' });
+  const legacyObject = new SSHSessionDO(legacyState, f.env);
+  const legacyResponse = await legacyObject.fetch(new Request('https://session.internal/ticket', {
+    method: 'POST', headers: { 'x-account-id': 'owner', 'x-client-ip': '203.0.113.7' },
+  }));
+  assert.equal(legacyResponse.status, 404);
+  assert.equal(legacyState.store.has('session-ticket'), false);
 });
 
 test('DO 令牌会话 alarm：有效时不关闭并继续排程，撤销后下一次检查即关闭（4401）并清理', async (context) => {

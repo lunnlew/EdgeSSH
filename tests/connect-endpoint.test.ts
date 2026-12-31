@@ -11,6 +11,7 @@ const bundle = await build({
     contents: `export { createCliToken } from './src/accounts/cli-tokens.ts';
       export { listAudit } from './src/accounts/audit.ts';
       export { resolveConnectSession } from './src/backend/session-ticket.ts';
+      export { signSessionTicket, verifySessionTicket } from './src/backend/session-ticket-signing.ts';
       export { decodeSessionTargetBinding, sessionTargetBinding } from './src/backend/session-target.ts';
       export { encryptHost } from './src/accounts/crypto.ts';
       export { enableOtp, issueStepUpToken } from './src/accounts/security.ts';
@@ -37,7 +38,7 @@ const {
   createCliToken, listAudit, decodeSessionTargetBinding, sessionTargetBinding, encryptHost,
   enableOtp, issueStepUpToken, generateTotpSecret, totpCode,
   SSHSessionDO, SSHSession, isServerResolvedConnectFrame, parseServerConnectMessage, resolveStoredHostConnection,
-  worker,
+  verifySessionTicket, worker,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const origin = 'https://ssh.example.com';
@@ -88,12 +89,8 @@ function fixture() {
   let sequence = 0;
   const sessionStub = {
     async fetch(request: Request) {
-      const pathname = new URL(request.url).pathname;
-      if (pathname === '/ticket') {
-        ticketRequests.push(request);
-        return Response.json({ ticket: 'ticket-once', expiresAt: Date.now() + 60_000 });
-      }
-      return Response.json({ ok: true, path: pathname });
+      ticketRequests.push(request);
+      throw new Error(`Unexpected Durable Object fetch during ticket issuance: ${new URL(request.url).pathname}`);
     },
   };
   const env = {
@@ -145,7 +142,7 @@ test('POST /api/connect 允许无 credentials 作用域的令牌一次完成解�
   const response = await f.workerCall('POST', '/api/connect', { token: execToken.token, body: { host: '生产 A', mode: 'exec' } });
   assert.equal(response.status, 200);
   const body = await response.json() as any;
-  assert.equal(body.ticket, 'ticket-once');
+  assert.equal(typeof body.ticket, 'string');
   assert.equal(typeof body.sessionId, 'string');
   assert.equal(body.mode, 'exec');
   assert.equal(body.host.id, hostA);
@@ -161,13 +158,19 @@ test('POST /api/connect 允许无 credentials 作用域的令牌一次完成解�
   assert.equal(serialized.includes('target-secret-A'), false);
   assert.equal(serialized.includes('jump-secret-A'), false);
 
-  const ticketRequest = f.ticketRequests.at(-1)!;
-  assert.equal(ticketRequest.headers.get('x-session-mode'), 'exec');
-  assert.equal(ticketRequest.headers.get('x-session-resolved'), '1');
-  assert.equal(ticketRequest.headers.get('x-host-id'), hostA);
-  assert.equal(ticketRequest.headers.get('x-cli-token-id'), execToken.id);
-  const binding = decodeSessionTargetBinding(ticketRequest.headers.get('x-session-binding')!);
-  assert.deepEqual(binding, sessionTargetBinding(hostAConfig));
+  // S17：Worker 本地签名票据，不触发任何 Worker→DO `/ticket` 子请求。
+  assert.equal(f.ticketRequests.length, 0);
+  const claims = await verifySessionTicket(f.env, body.ticket, { sessionId: body.sessionId, clientIp: 'unknown' });
+  assert.ok(claims, 'signed ticket should verify locally');
+  assert.equal(claims.accountId, 'owner');
+  assert.equal(claims.mode, 'exec');
+  assert.equal(claims.serverResolved, true);
+  assert.equal(claims.hostId, hostA);
+  assert.equal(claims.cliTokenId, execToken.id);
+  assert.equal(claims.authRevision, 1);
+  assert.deepEqual(claims.binding, sessionTargetBinding(hostAConfig));
+  assert.equal(JSON.stringify(claims).includes('target-secret-A'), false);
+  assert.equal(JSON.stringify(claims).includes(execToken.token), false);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
 
   const audit = await listAudit(f.env, 'owner');
@@ -208,10 +211,18 @@ test('POST /api/connect 按主机 ID 解析并对越权主机、动作、模式�
   await f.insertHost('33333333-3333-4333-8333-333333333333', { ...hostBConfig });
   assert.equal((await f.workerCall('POST', '/api/connect', { token: manageToken.token, body: { host: '测试 B', mode: 'exec' } })).status, 400);
 
-  // 旧 /api/session 路径保持原行为且不携带服务端解析标记。
+  // 旧 /api/session 路径保持原行为且不携带服务端解析标记、签名票据不触发 DO 调用。
   const legacy = await f.workerCall('POST', '/api/session', { token: execToken.token, body: { hostId: hostA, mode: 'exec' } });
   assert.equal(legacy.status, 200);
-  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-resolved'), null);
+  const legacyBody = await legacy.json() as any;
+  const legacyClaims = await verifySessionTicket(f.env, legacyBody.ticket, {
+    sessionId: legacyBody.sessionId, clientIp: 'unknown',
+  });
+  assert.ok(legacyClaims);
+  assert.equal(legacyClaims.serverResolved, undefined);
+  assert.equal(legacyClaims.mode, 'exec');
+  assert.equal(legacyClaims.cliTokenId, execToken.id);
+  assert.equal(f.ticketRequests.length, 0);
 });
 
 test('启用 MFA 时 /api/connect 要求 step-up，验证后仅消费一次令牌并保留审计', async (context) => {
@@ -233,7 +244,9 @@ test('启用 MFA 时 /api/connect 要求 step-up，验证后仅消费一次令�
     token: token.token, body: { hostId: hostA, mode: 'exec' }, headers: { 'X-Step-Up-Token': stepUp.token },
   });
   assert.equal(allowed.status, 200);
-  assert.equal(f.ticketRequests.length, 1);
+  assert.equal(f.ticketRequests.length, 0);
+  const allowedBody = await allowed.json() as any;
+  assert.ok(await verifySessionTicket(f.env, allowedBody.ticket, { sessionId: allowedBody.sessionId, clientIp: 'unknown' }));
   const reused = await f.workerCall('POST', '/api/connect', {
     token: token.token, body: { hostId: hostA, mode: 'exec' }, headers: { 'X-Step-Up-Token': stepUp.token },
   });

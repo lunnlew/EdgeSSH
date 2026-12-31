@@ -13,6 +13,8 @@ export interface MainAttachment {
   hostId?: string;
   jti?: string;
   cliTokenId?: string;
+  /** 签发票据时的 workspace authRevision（S17 跳过 Worker 完整认证后用于全量退出判定）。 */
+  authRevision?: number;
   /** 票据由 /api/connect 签发：允许轻量 connect 报文由 DO 解析保存的主机与跳板机凭据。 */
   serverResolved?: boolean;
 }
