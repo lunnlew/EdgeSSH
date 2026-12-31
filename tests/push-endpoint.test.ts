@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  SUPPORTED_PUSH_ENDPOINT_HOSTS,
   isSupportedPushEndpointHost,
   validatePushEndpointValue,
 } from '../src/notifications/push-endpoint.ts';
@@ -25,14 +24,22 @@ test('推送端点校验：主流浏览器推送服务 HTTPS endpoint 通过', (
       assert.equal(result.url.protocol, 'https:');
     }
   }
-  assert.equal(SUPPORTED_PUSH_ENDPOINT_HOSTS.includes('fcm.googleapis.com'), true);
-  assert.equal(SUPPORTED_PUSH_ENDPOINT_HOSTS.includes('*.push.apple.com'), true);
-  assert.equal(SUPPORTED_PUSH_ENDPOINT_HOSTS.includes('*.push.services.mozilla.com'), true);
-  assert.equal(SUPPORTED_PUSH_ENDPOINT_HOSTS.includes('*.notify.windows.com'), true);
+  // 主机白名单判断基于 URL 解析后的精确 hostname（精确匹配或点边界后缀），避免子串误导。
+  for (const sample of [
+    'https://fcm.googleapis.com/fcm/send/abc123',
+    'https://android.googleapis.com/gcm/send/legacy-token',
+    'https://web.push.apple.com/QGx0ZXN0dG9rZW4',
+    'https://updates.push.services.mozilla.com/wpush/v2/token-1',
+    'https://wns2-bl2p.notify.windows.com/WNS/v3/abc',
+  ]) {
+    const parsedHost = new URL(sample).hostname;
+    assert.equal(isSupportedPushEndpointHost(parsedHost), true, `expected ${parsedHost} to be supported`);
+  }
   assert.equal(isSupportedPushEndpointHost('fcm.googleapis.com'), true);
   assert.equal(isSupportedPushEndpointHost('web.push.apple.com'), true);
   assert.equal(isSupportedPushEndpointHost('fcm.googleapis.com.'), false);
   assert.equal(isSupportedPushEndpointHost('evilpush.apple.com'), false);
+  assert.equal(isSupportedPushEndpointHost('push.apple.com.evil.example'), false);
   assert.equal(isSupportedPushEndpointHost('fcm.googleapis.com.evil.example'), false);
 });
 
