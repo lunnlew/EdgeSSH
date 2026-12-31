@@ -13,6 +13,7 @@ import {
   encryptWebPush,
   encryptWebPushPayload,
   isWebPushEnabled,
+  notifyWebPush,
   parseVapidConfig,
   sendWebPush,
   toBytes,
@@ -191,11 +192,95 @@ test('未配置 VAPID 时 sendWebPush 静默跳过且不发起请求', async () 
     return new Response('ok', { status: 201 });
   }) as typeof fetch;
   const result = await sendWebPush({}, {
-    endpoint: 'https://push.example.com/sub', p256dh: RFC8291.uaPublic, auth: RFC8291.authSecret,
+    endpoint: 'https://fcm.googleapis.com/fcm/send/not-configured', p256dh: RFC8291.uaPublic, auth: RFC8291.authSecret,
   }, '{"title":"x"}', { fetchImpl });
   assert.equal(result.sent, false);
   assert.equal(result.skipped, 'not_configured');
   assert.equal(calls, 0);
+});
+
+test('发送前校验端点：非法/内网地址跳过、重定向拒绝且使用 redirect manual', async () => {
+  const { env } = await generateVapidKeys();
+  const p256dh = RFC8291.uaPublic;
+  const auth = RFC8291.authSecret;
+
+  // 绕过创建接口写入的历史订阅行/非法地址：发送前再次校验并跳过，不发起请求。
+  for (const endpoint of [
+    'https://evil.example.com/push',
+    'https://127.0.0.1/push',
+    'https://[::1]/push',
+    'https://fcm.googleapis.com:8443/fcm/send/abc',
+    'http://fcm.googleapis.com/fcm/send/abc',
+  ]) {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return new Response('ok', { status: 201 });
+    }) as typeof fetch;
+    const result = await sendWebPush(env as any, { endpoint, p256dh, auth }, '{"title":"x"}', { fetchImpl });
+    assert.equal(result.sent, false, endpoint);
+    assert.equal(result.skipped, 'invalid_endpoint', endpoint);
+    assert.equal(calls, 0, endpoint);
+  }
+
+  // 合法主流端点：正常发送且禁止自动跟随重定向。
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/abc123';
+  const requests: Array<{ url: string; init: any }> = [];
+  const fetchImpl = (async (url: any, init: any) => {
+    requests.push({ url: String(url), init });
+    return new Response(null, { status: 201 });
+  }) as typeof fetch;
+  const sent = await sendWebPush(env as any, { endpoint, p256dh, auth }, '{"title":"x"}', { fetchImpl });
+  assert.equal(sent.sent, true);
+  assert.equal(sent.status, 201);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, endpoint);
+  assert.equal(requests[0].init.method, 'POST');
+  assert.equal(requests[0].init.redirect, 'manual');
+
+  // 3xx 不被跟随，也不视为成功或失效清理。
+  let redirectCalls = 0;
+  const redirectFetch = (async (_url: any, init: any) => {
+    redirectCalls += 1;
+    assert.equal(init.redirect, 'manual');
+    return new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data/' } });
+  }) as typeof fetch;
+  const redirected = await sendWebPush(env as any, { endpoint, p256dh, auth }, '{"title":"x"}', {
+    fetchImpl: redirectFetch,
+  });
+  assert.equal(redirected.sent, false);
+  assert.equal(redirected.status, 302);
+  assert.equal(redirected.gone, false);
+  assert.equal(redirected.skipped, 'redirect_blocked');
+  assert.equal(redirectCalls, 1);
+
+  // notifyWebPush 读取到历史非法端点时跳过该行，仅向合法端点发送且不抛出未捕获错误。
+  const rows = [
+    { id: 'bad', account_id: 'owner', endpoint: 'https://10.0.0.1/push', p256dh, auth },
+    { id: 'good', account_id: 'owner', endpoint, p256dh, auth },
+  ];
+  const envWithDb = {
+    ...env,
+    DB: {
+      prepare() {
+        return {
+          bind() { return this; },
+          async all() { return { results: rows }; },
+          async run() { return { meta: { changes: 0 } }; },
+        };
+      },
+    },
+  };
+  let notifyCalls = 0;
+  const notifyResult = await notifyWebPush(envWithDb as any, { title: 'x' }, {
+    fetchImpl: (async (url: any) => {
+      notifyCalls += 1;
+      assert.equal(String(url), endpoint);
+      return new Response(null, { status: 201 });
+    }) as typeof fetch,
+  });
+  assert.deepEqual(notifyResult, { enabled: true, attempted: 2, sent: 1, failed: 0, removed: 0, gone: 0 });
+  assert.equal(notifyCalls, 1);
 });
 
 test('encodeWebPushPayload 将超长正文截断到预算内，并保留计数与哈希字段', () => {

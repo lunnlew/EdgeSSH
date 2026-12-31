@@ -160,19 +160,28 @@ test('推送订阅接口：校验 HTTPS 与密钥格式、每账号上限并隔�
     securityRoute(jsonRequest(`https://ssh.example.com${path}`, method, body), f.env, accountId, path);
 
   // 端点与密钥校验。
-  const reject = async (body: unknown, pattern: RegExp) => {
+  const reject = async (body: unknown, pattern: RegExp, code = 'invalid_push_endpoint') => {
     await assert.rejects(
       () => call('POST', body),
-      (error: any) => error.status === 400 && pattern.test(error.message),
+      (error: any) => error.status === 400 && error.code === code && pattern.test(error.message),
     );
   };
   await reject({ ...payload, endpoint: 'http://fcm.googleapis.com/fcm/send/abc' }, /HTTPS/);
   await reject({ ...payload, endpoint: 'not a url' }, /推送订阅地址无效/);
-  await reject({ ...payload, endpoint: 'https://user:pass@fcm.googleapis.com/fcm/send/abc' }, /HTTPS/);
-  await reject({ ...payload, keys: { p256dh: 'bad!', auth: payload.keys.auth } }, /密钥格式无效/);
-  await reject({ ...payload, keys: { p256dh: payload.keys.auth, auth: payload.keys.auth } }, /公钥无效/);
-  await reject({ ...payload, keys: { p256dh: payload.keys.p256dh, auth: 'AAAA' } }, /认证密钥无效/);
-  await reject({ ...payload, keys: null }, /缺少推送订阅密钥/);
+  await reject({ ...payload, endpoint: 'https://user:pass@fcm.googleapis.com/fcm/send/abc' }, /用户信息/);
+  await reject({ ...payload, endpoint: 'https://fcm.googleapis.com:8443/fcm/send/abc' }, /443/);
+  await reject({ ...payload, endpoint: 'https://fcm.googleapis.com/fcm/send/abc#frag' }, /片段/);
+  await reject({ ...payload, endpoint: 'https://evil.example.com/push' }, /受支持的浏览器推送服务/);
+  await reject({ ...payload, endpoint: 'https://127.0.0.1/push' }, /内网、回环或保留地址/);
+  await reject({ ...payload, endpoint: 'https://10.0.0.1/push' }, /内网、回环或保留地址/);
+  await reject({ ...payload, endpoint: 'https://169.254.169.254/latest/meta-data/' }, /内网、回环或保留地址/);
+  await reject({ ...payload, endpoint: 'https://[::1]/push' }, /内网、回环或保留地址/);
+  await reject({ ...payload, endpoint: 'https://[fe80::1]/push' }, /内网、回环或保留地址/);
+  await reject({ ...payload, keys: { p256dh: 'bad!', auth: payload.keys.auth } }, /密钥格式无效/, 'invalid_push_keys');
+  await reject({ ...payload, keys: { p256dh: payload.keys.auth, auth: payload.keys.auth } }, /公钥无效/, 'invalid_push_keys');
+  await reject({ ...payload, keys: { p256dh: payload.keys.p256dh, auth: 'AAAA' } }, /认证密钥无效/, 'invalid_push_keys');
+  await reject({ ...payload, keys: null }, /缺少推送订阅密钥/, 'invalid_push_keys');
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS total FROM push_subscriptions').get() as any).total, 0);
 
   // 上限：每个账号最多 5 个不同 endpoint。
   for (let index = 0; index < WEBPUSH_MAX_SUBSCRIPTIONS_PER_ACCOUNT; index++) {
@@ -216,6 +225,32 @@ test('推送订阅接口：校验 HTTPS 与密钥格式、每账号上限并隔�
   );
   const audit = (await listAudit(f.env, 'owner')).map((entry: any) => entry.action);
   assert.ok(audit.includes('push.unsubscribe'));
+});
+
+test('推送订阅接口：接受 Apple、Mozilla、FCM 与 Windows WNS 等主流推送 endpoint', async (context) => {
+  const vapid = await generateVapid();
+  const f = fixture(vapid);
+  context.after(() => f.sqlite.close());
+  const endpoints = [
+    'https://fcm.googleapis.com/fcm/send/token-0',
+    'https://web.push.apple.com/QGx0ZXN0dG9rZW4',
+    'https://updates.push.services.mozilla.com/wpush/v2/token-1',
+    'https://wns2-bl2p.notify.windows.com/WNS/v3/token-2',
+    'https://db5p.notify.windows.com/w/?token=token-3',
+  ];
+  for (const endpoint of endpoints) {
+    const payload = await subscriptionPayload(endpoint);
+    const response = await securityRoute(
+      jsonRequest('https://ssh.example.com/api/security/push/subscriptions', 'POST', payload),
+      f.env, 'owner', '/api/security/push/subscriptions',
+    );
+    assert.equal(response.status, 200, `expected ${endpoint} to be accepted`);
+    const body = await response.json() as any;
+    assert.equal(body.created, true);
+    assert.equal(body.subscription.endpointHost, new URL(endpoint).hostname);
+  }
+  const stored = f.sqlite.prepare('SELECT endpoint FROM push_subscriptions ORDER BY endpoint').all() as any[];
+  assert.equal(stored.length, endpoints.length);
 });
 
 test('未配置 VAPID 时开关关闭、拒绝新订阅且不泄露任何密钥；方法限制与存储清理', async (context) => {
