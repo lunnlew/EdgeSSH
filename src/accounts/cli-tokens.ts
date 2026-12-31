@@ -10,6 +10,8 @@ export const CLI_TOKEN_ACTIONS = ['read', 'connect', 'exec', 'sftp', 'credential
 export type CliTokenAction = typeof CLI_TOKEN_ACTIONS[number];
 
 export const CLI_TOKEN_PATTERN = /^edgessh_cli_[A-Za-z0-9_-]{43}$/;
+/** CLI 令牌行 id（crypto.randomUUID 生成）；只在服务端内部头与会话元数据中传递，不含秘密。 */
+export const CLI_TOKEN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const CLI_TOKEN_MAX_ACTIVE = 50;
 export const CLI_TOKEN_DEFAULT_DAYS = 30;
 export const CLI_TOKEN_MAX_DAYS = 365;
@@ -77,6 +79,10 @@ export function cliTokenAllows(token: CliTokenContext | undefined, action: CliTo
   if (!token) return true;
   // manage 是工作区级高权限，仅允许全部主机范围；它同时覆盖连接、凭据读取等全部动作。
   return token.actions.includes('manage') || token.actions.includes(action);
+}
+
+export function isCliTokenId(value: unknown): value is string {
+  return typeof value === 'string' && CLI_TOKEN_ID_PATTERN.test(value);
 }
 
 export function cliTokenAllowsConnection(token: CliTokenContext | undefined): boolean {

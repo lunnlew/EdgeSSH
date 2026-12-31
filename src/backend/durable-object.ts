@@ -21,9 +21,11 @@ import { logObservabilityEvent } from '../observability/log';
 import { classifySshError, classifyWebSocketClose } from '../observability/classify';
 import { ConnectionTimingTracker, connectionTimingLogFields } from '../shared/connection-timing';
 import { isSessionJti } from '../accounts/sessions';
+import { isCliTokenId } from '../accounts/cli-tokens';
 import { connectionStageForError } from '../shared/connection-diagnostics';
 import {
-  SESSION_REVOKED_CLOSE_CODE, SESSION_REVOKE_CHECK_INTERVAL_MS, logRevocationCheckFailure, sessionRevokedInStore,
+  SESSION_REVOKED_CLOSE_CODE, SESSION_REVOKE_CHECK_INTERVAL_MS, cliTokenRevokedInStore,
+  logRevocationCheckFailure, sessionRevokedInStore,
 } from './session-revocation';
 import {
   assertSessionAuthorized, decodeSessionTargetBinding, isSessionMode, isValidSessionTargetBinding,
@@ -38,8 +40,16 @@ interface StoredTicket {
   binding?: SessionTargetBinding;
   hostId?: string;
   jti?: string;
+  cliTokenId?: string;
 }
-interface TicketAuthorization { allowedMode?: SessionMode; binding?: SessionTargetBinding; hostId?: string; jti?: string }
+interface TicketAuthorization {
+  allowedMode?: SessionMode;
+  binding?: SessionTargetBinding;
+  hostId?: string;
+  jti?: string;
+  cliTokenId?: string;
+}
+type SessionBinding = 'browser_session' | 'cli_token';
 const TICKET_STORAGE_KEY = 'session-ticket';
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 interface RetainedForwarding { expiresAt: number; timeout: ReturnType<typeof setTimeout> }
@@ -61,6 +71,8 @@ export class SSHSessionDO implements DurableObject {
   private readonly batchRunner?: BatchRunner;
   /** 本 DO 绑定的浏览器会话 jti（可空：CLI 令牌 / 旧 Cookie / Access 模式）。 */
   private sessionJti: string | null = null;
+  /** 本 DO 绑定的 CLI 令牌行 id（只含标识，不含明文令牌或摘要；可空：浏览器 / 旧 Cookie / Access）。 */
+  private sessionCliTokenId: string | null = null;
 
   constructor(state: DurableObjectState, env: Env, options?: { batchRunner?: BatchRunner }) {
     this.state = state;
@@ -139,10 +151,14 @@ export class SSHSessionDO implements DurableObject {
       const rawBinding = request.headers.get('x-session-binding');
       const rawHostId = request.headers.get('x-host-id');
       const rawJti = request.headers.get('x-session-jti');
+      const rawCliTokenId = request.headers.get('x-cli-token-id');
       if (rawHostId && !HOST_ID_PATTERN.test(rawHostId)) return Response.json({ error: 'Invalid host identifier' }, { status: 400 });
+      if (rawCliTokenId && !isCliTokenId(rawCliTokenId)) return Response.json({ error: 'Invalid CLI token identifier' }, { status: 400 });
       // 浏览器会话 jti 只作为会话绑定标识，不与主机目标本身的授权参与；
       // 无 jti（CLI 令牌 / 旧 Cookie / Access 模式）时不校验，继续保留兼容行为。
       const jti = rawJti && isSessionJti(rawJti) ? rawJti : undefined;
+      // CLI 令牌只传递令牌行 id，供连接建立与后续周期检查判断撤销/过期/authRevision。
+      const cliTokenId = rawCliTokenId ? rawCliTokenId.toLowerCase() : undefined;
       let allowedMode: SessionMode | undefined;
       let binding: SessionTargetBinding | undefined;
       if (rawMode || rawBinding) {
@@ -161,6 +177,7 @@ export class SSHSessionDO implements DurableObject {
           ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
           ...(rawHostId ? { hostId: rawHostId.toLowerCase() } : {}),
           ...(jti ? { jti } : {}),
+          ...(cliTokenId ? { cliTokenId } : {}),
         };
         await tx.put(TICKET_STORAGE_KEY, ticketData satisfies StoredTicket);
         await tx.put('account-id', accountId);
@@ -242,8 +259,9 @@ export class SSHSessionDO implements DurableObject {
     if (!authorization) {
       return Response.json({ error: 'Invalid session ticket' }, { status: 401 });
     }
-    // 记录本 DO 绑定的浏览器会话 jti，供连接建立校验与后续定时吊销检查使用。
+    // 记录本 DO 绑定的浏览器会话 jti / CLI 令牌 id，供连接建立校验与后续定时吊销检查使用。
     if (authorization.jti) this.sessionJti = authorization.jti;
+    if (authorization.cliTokenId) this.sessionCliTokenId = authorization.cliTokenId;
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -254,6 +272,7 @@ export class SSHSessionDO implements DurableObject {
       ...(authorization.binding ? { binding: authorization.binding } : {}),
       ...(authorization.hostId ? { hostId: authorization.hostId } : {}),
       ...(authorization.jti ? { jti: authorization.jti } : {}),
+      ...(authorization.cliTokenId ? { cliTokenId: authorization.cliTokenId } : {}),
     } satisfies MainAttachment);
     this.sftpAttachments.registerToken(sftpAttachToken, sftpAttachUrl, server);
     this.processAttachments.registerToken(processAttachToken, processAttachUrl, server);
@@ -325,43 +344,49 @@ export class SSHSessionDO implements DurableObject {
       if (attachment?.role === 'main' && attachment.phase === 'waiting') {
         assertSessionAuthorized(config, attachment.allowedMode, attachment.binding);
       }
-      // 绑定会话 jti（首次连接由 /connect 设置；重连与直连消息路径也在此确认）。
-      if (attachment?.role === 'main' && attachment.jti && isSessionJti(attachment.jti)) {
-        this.sessionJti = attachment.jti;
-      }
-      // 连接建立时重新校验会话是否已被吊销（对已吊销后新签发的票据直接拒绝）。
-      if (attachment?.role === 'main' && attachment.jti) {
-        const jti = attachment.jti;
-        const accountId = await this.state.storage.get('account-id');
-        if (typeof accountId === 'string') {
-          let revoked = false;
-          try {
-            revoked = await sessionRevokedInStore(this.env, jti, accountId, Math.floor(Date.now() / 1000));
-          } catch (error) {
-            // D1 故障时保守选择 fail-closed：拒绝建立新连接，避免向已吊销会话继续暴露凭据。
-            logRevocationCheckFailure(error);
-            this.reject(ws, '会话状态校验失败，请重新连接。', true);
-            return;
-          }
-          if (revoked) {
-            logObservabilityEvent({
-              event: 'session.revoked_connection_rejected',
-              level: 'info',
-              stage: 'session_revocation',
-              role: 'main',
-            });
-            this.reject(ws, '登录会话已被吊销，请重新登录。', false);
-            return;
-          }
+      // 绑定会话凭据标识（首次连接由 /connect 设置；重连与直连消息路径也在此确认）。
+      const boundJti = attachment?.role === 'main' && isSessionJti(attachment.jti) ? attachment.jti : null;
+      const boundCliTokenId = attachment?.role === 'main' && isCliTokenId(attachment.cliTokenId)
+        ? attachment.cliTokenId.toLowerCase() : null;
+      if (boundJti) this.sessionJti = boundJti;
+      if (boundCliTokenId) this.sessionCliTokenId = boundCliTokenId;
+      // 连接建立时重新校验绑定凭据是否仍有效（对撤销后新签发的票据直接拒绝）。
+      if (boundJti || boundCliTokenId) {
+        const operation = boundCliTokenId ? 'cli_token' : undefined;
+        let invalid: SessionBinding | null = null;
+        try {
+          invalid = await this.invalidSessionBinding();
+        } catch (error) {
+          // D1 故障时保守选择 fail-closed：拒绝建立新连接，避免向已吊销会话继续暴露凭据。
+          logRevocationCheckFailure(error, operation);
+          this.reject(ws, '会话状态校验失败，请重新连接。', true);
+          return;
+        }
+        if (invalid) {
+          logObservabilityEvent({
+            event: 'session.revoked_connection_rejected',
+            level: 'info',
+            stage: 'session_revocation',
+            role: 'main',
+            ...(invalid === 'cli_token' ? { operation: 'cli_token' } : {}),
+          });
+          this.reject(ws, invalid === 'cli_token'
+            ? 'CLI 令牌已失效或已撤销，请重新运行 edgessh login。'
+            : '登录会话已被吊销，请重新登录。', false);
+          return;
         }
       }
       connectionTimings = new ConnectionTimingTracker(messageStartedAt);
       const pending: PendingConnection = { cancelled: false, closedSockets: new WeakSet(), timings: connectionTimings };
       this.pendingConnections.set(ws, pending);
-      ws.serializeAttachment({ role: 'main', phase: 'connecting', ...(attachment?.jti ? { jti: attachment.jti } : {}) } satisfies MainAttachment);
+      ws.serializeAttachment({
+        role: 'main', phase: 'connecting',
+        ...(boundJti ? { jti: boundJti } : {}),
+        ...(boundCliTokenId ? { cliTokenId: boundCliTokenId } : {}),
+      } satisfies MainAttachment);
       this.clearDeadline(ws);
       await this.connectionPipeline.establish(ws, config, pending, connectHostId);
-      // 会话建立成功：若绑定浏览器会话 jti，安排定时吊销检查。
+      // 会话建立成功：若绑定会话凭据，安排定时吊销检查。
       await this.scheduleRevokeCheck();
     } catch (error) {
       const session = this.sessions.get(ws);
@@ -428,31 +453,30 @@ export class SSHSessionDO implements DurableObject {
   async alarm(): Promise<void> {
     const kind = await this.state.storage.get<string>('alarm-kind');
     if (kind === 'revoke-check') {
-      // 有活跃连接时定期检查会话是否已被吊销；无活跃连接时切换到空闲清理，避免空转。
-      if (this.sessionJti && this.hasActiveConnections()) {
-        const accountId = await this.state.storage.get<string>('account-id');
-        let revoked = false;
-        if (typeof accountId === 'string') {
-          try {
-            revoked = await sessionRevokedInStore(this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000));
-          } catch (error) {
-            // D1 故障时保守选择 fail-closed：立即断开连接，避免向已吊销会话继续暴露凭据。
-            logRevocationCheckFailure(error);
-            this.revokeActiveConnections();
-            return;
-          }
+      // 有活跃连接时定期检查会话凭据是否已失效；无活跃连接时切换到空闲清理，避免空转。
+      if (this.hasSessionBinding() && this.hasActiveConnections()) {
+        const operation = this.sessionCliTokenId ? 'cli_token' : undefined;
+        let invalid: SessionBinding | null = null;
+        try {
+          invalid = await this.invalidSessionBinding();
+        } catch (error) {
+          // D1 故障时保守选择 fail-closed：立即断开连接，避免向已吊销会话继续暴露凭据。
+          logRevocationCheckFailure(error, operation);
+          this.revokeActiveConnections();
+          return;
         }
-        if (revoked) {
+        if (invalid) {
           logObservabilityEvent({
             event: 'session.revoked_connection_closed',
             level: 'info',
             stage: 'session_revocation',
             role: 'main',
+            ...(invalid === 'cli_token' ? { operation: 'cli_token' } : {}),
           });
           this.revokeActiveConnections();
           return;
         }
-        // 未吊销：继续以固定间隔检查（有界延迟，不做每消息查询）。
+        // 仍有效：继续以固定间隔检查（有界延迟，不做每消息查询）。
         await this.state.storage.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
         return;
       }
@@ -484,6 +508,7 @@ export class SSHSessionDO implements DurableObject {
     }
     // 吊销后不再检查；切换到闲置清理，待对象自然回收。
     this.sessionJti = null;
+    this.sessionCliTokenId = null;
     void this.state.storage.put('alarm-kind', 'idle-cleanup').then(() =>
       this.state.storage.setAlarm(Date.now() + 7 * 86400_000)).catch(() => undefined);
   }
@@ -493,31 +518,52 @@ export class SSHSessionDO implements DurableObject {
     return this.sessions.size > 0 || this.pendingConnections.size > 0 || this.jumpSessions.size > 0;
   }
 
+  /** 本 DO 是否绑定了需要做有效性/吊销检查的会话凭据（浏览器 jti 或 CLI 令牌 id）。 */
+  private hasSessionBinding(): boolean {
+    return this.sessionJti !== null || this.sessionCliTokenId !== null;
+  }
+
   /**
-   * 辅助通道（SFTP/进程/下载）附着与请求入口的吊销检查：本 DO 绑定 jti 时点查 D1。
+   * 检查本 DO 绑定的会话凭据是否已失效：浏览器会话 jti 已吊销，或 CLI 令牌已撤销/过期/
+   * authRevision 变更。无绑定时返回 null。D1 不可用时抛错，由调用方按 fail-closed 处理。
+   */
+  private async invalidSessionBinding(): Promise<SessionBinding | null> {
+    const accountId = await this.state.storage.get<string>('account-id');
+    if (typeof accountId !== 'string') return null;
+    if (this.sessionJti
+      && await sessionRevokedInStore(this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000))) {
+      return 'browser_session';
+    }
+    if (this.sessionCliTokenId
+      && await cliTokenRevokedInStore(this.env, this.sessionCliTokenId, accountId, Date.now())) {
+      return 'cli_token';
+    }
+    return null;
+  }
+
+  /**
+   * 辅助通道（SFTP/进程/下载）附着与请求入口的凭据检查：本 DO 绑定 jti 或 CLI 令牌 id 时点查 D1。
    * D1 故障时 fail-closed（返回已吊销），避免向已吊销会话继续暴露凭据。
    */
   private async checkSessionRevokedForRequest(): Promise<boolean> {
-    if (!this.sessionJti || !this.hasActiveConnections()) return false;
-    const accountId = await this.state.storage.get<string>('account-id');
-    if (typeof accountId !== 'string') return false;
+    if (!this.hasSessionBinding() || !this.hasActiveConnections()) return false;
     try {
-      return await sessionRevokedInStore(this.env, this.sessionJti, accountId, Math.floor(Date.now() / 1000));
+      return await this.invalidSessionBinding() !== null;
     } catch (error) {
-      logRevocationCheckFailure(error);
+      logRevocationCheckFailure(error, this.sessionCliTokenId ? 'cli_token' : undefined);
       return true;
     }
   }
 
   /**
-   * 按当前活动状态安排下一次 alarm：有会话绑定的活跃连接时做吊销检查，
+   * 按当前活动状态安排下一次 alarm：有会话凭据绑定的活跃连接时做吊销检查，
    * 否则回到闲置清理。调用点包括连接建立后、WebSocket 关闭后与首次票据消费。
    */
   private async scheduleRevokeCheck(): Promise<void> {
     // 测试中的轻量 DO 替身可能未实现完整 storage；无 storage 时跳过调度，不阻塞会话。
     const storage = this.state.storage as Partial<DurableObjectStorage> | undefined;
     if (!storage || typeof storage.put !== 'function' || typeof storage.setAlarm !== 'function') return;
-    if (this.sessionJti && this.hasActiveConnections()) {
+    if (this.hasSessionBinding() && this.hasActiveConnections()) {
       await this.state.storage.put('alarm-kind', 'revoke-check');
       await this.state.storage.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
     } else {
@@ -695,9 +741,10 @@ export class SSHSessionDO implements DurableObject {
       await tx.delete(TICKET_STORAGE_KEY);
       await tx.deleteAlarm();
       // 清理最终闲置对象的授权元数据；活跃连接不依赖此定时器继续传输。
-      // 有会话绑定的浏览器会话时改由 revoke-check 定时检查吊销，否则仍用闲置清理。
+      // 有会话凭据绑定（浏览器 jti 或 CLI 令牌）时改由 revoke-check 定时检查，否则仍用闲置清理。
       const storedJti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
-      if (storedJti) {
+      const storedCliTokenId = isCliTokenId(stored.cliTokenId) ? stored.cliTokenId.toLowerCase() : undefined;
+      if (storedJti || storedCliTokenId) {
         await tx.put('alarm-kind', 'revoke-check');
         await tx.setAlarm(Date.now() + SESSION_REVOKE_CHECK_INTERVAL_MS);
       } else {
@@ -726,9 +773,11 @@ export class SSHSessionDO implements DurableObject {
       const hostId = typeof stored.hostId === 'string' && HOST_ID_PATTERN.test(stored.hostId)
         ? stored.hostId.toLowerCase() : undefined;
       const jti = typeof stored.jti === 'string' && isSessionJti(stored.jti) ? stored.jti : undefined;
+      const cliTokenId = isCliTokenId(stored.cliTokenId) ? stored.cliTokenId.toLowerCase() : undefined;
       return {
         ...(allowedMode ? { allowedMode } : {}), ...(binding ? { binding } : {}),
         ...(hostId ? { hostId } : {}), ...(jti ? { jti } : {}),
+        ...(cliTokenId ? { cliTokenId } : {}),
       };
     });
   }

@@ -397,6 +397,10 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   assert.equal(f.ticketRequests.length, ticketCount + 1);
   const ticketRequest = f.ticketRequests.at(-1)!;
   assert.equal(ticketRequest.headers.get('x-session-mode'), 'exec');
+  // 只绑定令牌行 id，不传明文令牌或哈希。
+  assert.equal(ticketRequest.headers.get('x-cli-token-id'), execToken.id);
+  assert.equal(ticketRequest.headers.get('x-cli-token-id'), ticketRequest.headers.get('x-cli-token-id')!.toLowerCase());
+  assert.notEqual(ticketRequest.headers.get('x-cli-token-id'), execToken.token);
   const binding = decodeSessionTargetBinding(ticketRequest.headers.get('x-session-binding')!);
   assert.deepEqual(binding, {
     host: '10.0.0.5', port: 2200, username: 'ops',
@@ -418,8 +422,10 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   assert.equal(browserTicket.status, 200);
   assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-mode'), null);
   assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-binding'), null);
+  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-cli-token-id'), null);
   assert.equal((await issueSessionTicket(browserRequest({ hostId: hostA, mode: 'exec' }), f.env, 'owner')).status, 200);
   assert.equal(f.ticketRequests.at(-1)!.headers.get('x-session-binding'), null);
+  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-cli-token-id'), null);
 
   // WebSocket 入口与辅助通道按动作再次门控（DO stub 仅用于观察是否放行）。
   const upgrade = { Upgrade: 'websocket', Origin: origin };
@@ -550,6 +556,7 @@ test('session ticket 在没有绑定要求的场景下仍接受合法 hostId 并
   assert.equal((await issue({}, 'owner', verified.token)).status, 400);
   assert.equal((await issue({ hostId: hostA }, 'owner', verified.token)).status, 400);
   assert.equal((await issue({ hostId: hostA, mode: 'exec' }, 'owner', verified.token)).status, 200);
+  assert.equal(f.ticketRequests.at(-1)!.headers.get('x-cli-token-id'), tokenContext.id);
 });
 
 test('CLI 令牌创建与撤销写入不含令牌或摘要的审计，并受 200 条保留上限约束', async (context) => {

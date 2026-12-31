@@ -229,7 +229,13 @@ export class ConnectionPipeline {
     host.sessions.set(ws, ssh);
     host.pendingConnections.delete(ws);
     pending.socket = undefined;
-    ws.serializeAttachment({ role: 'main', phase: 'connected' } satisfies MainAttachment);
+    const previousAttachment = ws.deserializeAttachment() as MainAttachment | null;
+    ws.serializeAttachment({
+      role: 'main', phase: 'connected',
+      ...(previousAttachment?.role === 'main' && previousAttachment.jti ? { jti: previousAttachment.jti } : {}),
+      ...(previousAttachment?.role === 'main' && previousAttachment.cliTokenId
+        ? { cliTokenId: previousAttachment.cliTokenId } : {}),
+    } satisfies MainAttachment);
     await ssh.start();
   }
 
