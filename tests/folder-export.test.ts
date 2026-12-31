@@ -146,6 +146,7 @@ function fixture(overrides: Partial<Env> = {}) {
   };
   const bucket = new FakeR2();
   const dispatchCalls: Array<{ path: string; headers: Record<string, string>; body: any }> = [];
+  const placements: unknown[] = [];
   let dispatchResponse = () => Response.json({ accepted: true }, { status: 202 });
   let sequence = 0;
   const sessionStub = {
@@ -172,7 +173,7 @@ function fixture(overrides: Partial<Env> = {}) {
         return { toString: () => `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}` };
       },
       idFromString(value: string) { return value; },
-      get() { return sessionStub; },
+      get(_id: unknown, options?: unknown) { placements.push(options); return sessionStub; },
     },
     ...overrides,
   } as unknown as Env;
@@ -217,7 +218,7 @@ function fixture(overrides: Partial<Env> = {}) {
      ${action ? 'WHERE action = ?' : ''} ORDER BY rowid ASC`,
   ).all(...(action ? [action] : [])) as Array<{ action: string; target_type: string; target_id: string; source: string }>;
   return {
-    sqlite, env, bucket, dispatchCalls, insertHost, route, fetchAs, createToken, auditRows,
+    sqlite, env, bucket, dispatchCalls, placements, insertHost, route, fetchAs, createToken, auditRows,
     setDispatchResponse: (handler: () => Response) => { dispatchResponse = handler; },
   };
 }
@@ -383,6 +384,7 @@ test('POST /api/folder-exports 创建任务并派发到 SSHSessionDO，写审计
   assert.equal(stored.max_files, 10_000);
 
   assert.equal(f.dispatchCalls.length, 1);
+  assert.deepEqual(f.placements.at(-1), { locationHint: 'apac-ne' });
   const dispatch = f.dispatchCalls[0];
   assert.equal(dispatch.path, '/folder-export');
   assert.equal(dispatch.headers['x-account-id'], 'owner');

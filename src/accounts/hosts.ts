@@ -320,7 +320,14 @@ export async function hostsRoute(
   }
   if (action || (id ? request.method !== 'PUT' : request.method !== 'POST')) throw new APIError('不支持此请求方法。', 405);
   assertCliTokenAction(cliToken, 'manage');
-  const payload = validate(await readJSON(request), previous);
+  const body = await readJSON(request);
+  const hostId = id ?? crypto.randomUUID();
+  const payload = validate(body, previous, hostId);
+  if (typeof body.locationHostId === 'string' && body.locationHostId.trim() && payload.locationHostId) {
+    const referenced = await env.DB.prepare('SELECT id FROM hosts WHERE id = ? AND account_id = ?')
+      .bind(payload.locationHostId, accountId).first<{ id: string }>();
+    if (!referenced) throw new APIError('放置参考主机不存在或不属于当前账户。');
+  }
   // 修改既有主机的目标、身份、凭据、指纹、主机 CA 或跳板机链可能让 Worker 把已保存凭据发往新目标，
   // 与读取凭据同属敏感操作，启用二次验证后必须携带短期令牌；只改名称/分组等展示字段不拦截。
   if (previous && connectionTrustSnapshot(previous) !== connectionTrustSnapshot(payload)) {
@@ -330,7 +337,6 @@ export async function hostsRoute(
   for (let hop = payload.jump; hop; hop = hop.jump) {
     if (hop.keychainId) await readKeychainKey(env, accountId, hop.keychainId);
   }
-  const hostId = id ?? crypto.randomUUID();
   if (!previous || previous.host !== payload.host || !previous.location) {
     await refreshLocation(payload);
   }

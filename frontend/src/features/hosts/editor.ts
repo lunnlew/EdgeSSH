@@ -133,6 +133,13 @@ export class HostEditor {
       if (host) this.dom.field(name).value = String(host[name] ?? '');
     }
     this.dom.field('sessionPlacement').value = host?.sessionPlacement ?? 'auto';
+    const locationHostSelect = this.dom.field('locationHostId') as HTMLSelectElement;
+    locationHostSelect.replaceChildren(new Option('无（按目标、首跳与请求来源自动推导）', ''));
+    for (const candidate of this.deps.hosts()) {
+      if (host && candidate.id === host.id) continue;
+      locationHostSelect.append(new Option(`${candidate.name}（${candidate.host}）`, candidate.id));
+    }
+    locationHostSelect.value = host?.locationHostId ?? '';
     if (host?.keychainId) this.dom.field('authMethod').value = 'keychain';
     fillKeychainSelect(this.dom.field('keychainId') as HTMLSelectElement, this.deps.keychain.keys, host?.keychainId ?? '');
     fillKeychainSelect(this.dom.field('jumpKeychainId') as HTMLSelectElement, this.deps.keychain.keys);
@@ -270,6 +277,7 @@ export class HostEditor {
         hostPublicKey: value('hostPublicKey').trim(),
         initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),
         sessionPlacement: value('sessionPlacement') as HostInput['sessionPlacement'],
+        locationHostId: value('locationHostId'),
         ...(this.mesh.originIp ? { locationHost: this.mesh.originIp } : {}),
         ...(jump ? { jump } : {}),
       };

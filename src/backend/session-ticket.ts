@@ -1,7 +1,7 @@
 import type { Env } from '../types';
 import type { SessionPlacementRegion } from '../shared/host-contracts';
 import { jsonError, secureResponse } from '../http-security';
-import { hostSessionContext } from '../accounts/session-placement';
+import { hostSessionContext, requestPlacementSource } from '../accounts/session-placement';
 import { decryptHost } from '../accounts/crypto';
 import { readMetadataIndex, type AccountMetadataIndex } from '../accounts/metadata-index';
 import { hostMetadata, type HostPayload } from '../accounts/host-payload';
@@ -117,7 +117,7 @@ export async function issueSessionTicket(
   let locationHint: SessionPlacementRegion | undefined;
   let binding: SessionTargetBinding | undefined;
   if (hostId) {
-    const context = await hostSessionContext(env, accountId, hostId);
+    const context = await hostSessionContext(env, accountId, hostId, requestPlacementSource(request));
     if (cliToken && !context) return jsonError('主机不存在。', 404);
     locationHint = context?.placementHint;
     if (cliToken) {
@@ -258,7 +258,7 @@ export async function resolveConnectSession(
     // 解密主机/跳板机凭据与 /credentials 同级敏感：启用任意 MFA 因子时先验证 step-up。
     await requireStepUp(request, env, accountId);
   }
-  const context = await hostSessionContext(env, accountId, hostId);
+  const context = await hostSessionContext(env, accountId, hostId, requestPlacementSource(request));
   if (!context) return jsonError('主机不存在。', 404);
   const binding = sessionTargetBinding(context.payload);
   if (!binding) return jsonError('主机配置不完整，无法授权会话。', 500);

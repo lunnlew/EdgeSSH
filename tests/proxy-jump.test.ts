@@ -122,7 +122,7 @@ function fixture() {
       method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
     }), env, 'owner', url.pathname);
   };
-  return { env, request };
+  return { env, request, sqlite };
 }
 
 test('hostsRoute stores jump credentials encrypted and never exposes them in metadata', async () => {
@@ -179,6 +179,57 @@ test('hostsRoute 保存会话机房偏好并默认 auto，更新省略时保留�
   const listed = await (await request('GET', '/api/hosts')).json() as any;
   assert.equal(listed.hosts.find((item: any) => item.id === host.id).sessionPlacement, 'apac-ne');
   await assert.rejects(() => request('POST', '/api/hosts', { ...payload, sessionPlacement: 'moon' }), /会话机房设置无效/);
+});
+
+test('hostsRoute 接受并校验 locationHostId：同账户、UUID、不能指向自身，省略保留，空值清除', async () => {
+  const { request, sqlite } = fixture();
+  const base = {
+    name: '参考目标', group: '测试', host: '10.0.0.5', port: 22, username: 'root', authMethod: 'password',
+    password: 'host-secret', initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8', fingerprint: '',
+  };
+  const otherAccountHost = '99999999-9999-4999-8999-999999999999';
+  sqlite.prepare('INSERT INTO hosts(id, account_id, encrypted_payload, updated_at) VALUES (?, ?, ?, ?)')
+    .run(otherAccountHost, 'other-owner', 'unused', Date.now());
+
+  const createdA = await request('POST', '/api/hosts', base);
+  assert.equal(createdA.status, 201);
+  const hostA = (await createdA.json() as any).host;
+  assert.equal('locationHostId' in hostA, false);
+
+  const createdB = await request('POST', '/api/hosts', { ...base, name: '参考来源', host: '10.0.0.6', locationHostId: hostA.id });
+  assert.equal(createdB.status, 201);
+  const hostB = (await createdB.json() as any).host;
+  assert.equal(hostB.locationHostId, hostA.id);
+
+  const listed = await (await request('GET', '/api/hosts')).json() as any;
+  assert.equal(listed.hosts.find((item: any) => item.id === hostB.id).locationHostId, hostA.id);
+
+  await assert.rejects(() => request('POST', '/api/hosts', { ...base, locationHostId: 'not-a-uuid' }), /放置参考主机 ID 格式无效/);
+  await assert.rejects(() => request('POST', '/api/hosts', { ...base, locationHostId: 42 }), /放置参考主机 ID 格式无效/);
+  await assert.rejects(
+    () => request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6', locationHostId: hostB.id }),
+    /放置参考主机不能指向当前主机自身/,
+  );
+  await assert.rejects(
+    () => request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6', locationHostId: otherAccountHost }),
+    /放置参考主机不存在或不属于当前账户/,
+  );
+  await assert.rejects(
+    () => request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6', locationHostId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
+    /放置参考主机不存在或不属于当前账户/,
+  );
+
+  const retained = await (await request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6' })).json() as any;
+  assert.equal(retained.host.locationHostId, hostA.id);
+
+  const cleared = await (await request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6', locationHostId: '' })).json() as any;
+  assert.equal('locationHostId' in cleared.host, false);
+
+  // 被引用主机删除后，保留悬空引用且后续省略该字段的更新不被阻断。
+  await request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6', locationHostId: hostA.id });
+  assert.equal((await request('DELETE', `/api/hosts/${hostA.id}`)).status, 200);
+  const dangling = await (await request('PUT', `/api/hosts/${hostB.id}`, { ...base, name: '参考来源', host: '10.0.0.6' })).json() as any;
+  assert.equal(dangling.host.locationHostId, hostA.id);
 });
 
 test('hostsRoute stores and resolves multi-hop jump credentials per hop', async () => {

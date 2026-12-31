@@ -125,6 +125,7 @@ function fixture() {
     return id;
   };
   const sessionCalls: SessionCall[] = [];
+  const placements: unknown[] = [];
   let sessionHandler: (path: string, body: any) => Promise<Response> = async () => Response.json({ ok: true });
   let sequence = 0;
   const sessionStub = {
@@ -148,7 +149,7 @@ function fixture() {
         return { toString: () => `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}` };
       },
       idFromString(value: string) { return value; },
-      get() { return sessionStub; },
+      get(_id: unknown, options?: unknown) { placements.push(options); return sessionStub; },
     },
   } as unknown as Env;
   const create = async (
@@ -189,7 +190,7 @@ function fixture() {
     return { response, body, result: body.result };
   };
   return {
-    sqlite, env, insertHost, insertSnippet, sessionCalls, writes, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
+    sqlite, env, insertHost, insertSnippet, sessionCalls, placements, writes, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
     create, callMcp, callTool,
   };
 }
@@ -415,6 +416,7 @@ test('Remote MCP exec/SFTP 工具复用 DO 一次性会话并返回 text/resourc
     hostId: hostA, stdout: 'hello\n', stderr: 'warn', exitCode: 0, signal: null,
   });
   const execCall = f.sessionCalls.at(-1)!;
+  assert.deepEqual(f.placements.at(-1), { locationHint: 'apac-ne' });
   assert.equal(execCall.path, '/mcp-exec');
   assert.equal(execCall.headers['x-account-id'], 'owner');
   assert.equal(execCall.headers['x-host-id'], hostA);
