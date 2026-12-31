@@ -27,6 +27,7 @@ export function fileManagerPanelTemplate(): string {
       <button id="file-upload" class="file-action file-action-wide" type="button" disabled data-i18n-zh="上传" data-i18n-en="Upload">上传</button>
       <button id="file-upload-folder" class="file-action file-action-wide" type="button" disabled data-i18n-zh="上传目录" data-i18n-en="Upload folder">上传目录</button>
       <button id="file-download" class="file-action file-action-wide" type="button" disabled data-i18n-zh="下载" data-i18n-en="Download">下载</button>
+      <button id="file-export" class="file-action file-action-wide" type="button" disabled data-i18n-zh="后台打包" data-i18n-en="Background export">后台打包</button>
       <button id="file-edit" class="file-action file-action-wide" type="button" disabled data-i18n-zh="编辑" data-i18n-en="Edit">编辑</button>
       <button id="file-readlink" class="file-action file-action-wide" type="button" disabled data-i18n-zh="链接目标" data-i18n-en="Link target">链接目标</button>
       <button id="file-chmod" class="file-action file-action-wide" type="button" disabled data-i18n-zh="权限" data-i18n-en="Permissions">权限</button>
@@ -88,6 +89,15 @@ export function fileManagerPanelTemplate(): string {
       aria-label="下载队列"
       data-i18n-aria-label-zh="下载队列"
       data-i18n-aria-label-en="Download queue"
+      hidden
+    ></div>
+    <div
+      id="file-manager-export-queue"
+      class="file-download-queue file-export-queue"
+      role="list"
+      aria-label="后台导出任务"
+      data-i18n-aria-label-zh="后台导出任务"
+      data-i18n-aria-label-en="Background export tasks"
       hidden
     ></div>
   </div>

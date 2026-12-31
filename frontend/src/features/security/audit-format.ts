@@ -37,6 +37,10 @@ export const AUDIT_ACTIONS = [
   'scheduled_job.update',
   'scheduled_job.delete',
   'recording.export',
+  'folder_export.create',
+  'folder_export.download',
+  'folder_export.cancel',
+  'folder_export.retry',
 ] as const;
 
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -77,6 +81,10 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'scheduled_job.update': '修改定时任务',
   'scheduled_job.delete': '删除定时任务',
   'recording.export': '导出会话录制',
+  'folder_export.create': '创建目录后台导出',
+  'folder_export.download': '下载目录后台导出',
+  'folder_export.cancel': '取消目录后台导出',
+  'folder_export.retry': '重试目录后台导出',
 };
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -91,6 +99,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   backup: '云端备份',
   scheduled: '定时任务',
   recording: '会话录制',
+  folder_export: '目录导出',
   push: 'Web Push',
 };
 

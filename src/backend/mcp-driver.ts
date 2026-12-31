@@ -270,14 +270,33 @@ async function waitForUploadProgress(
   }
 }
 
+/** 在已就绪的 SSH 会话上附着 SFTP 虚拟通道并等待 sftp_ready（不等待 ready 帧）。 */
+export async function attachSftpChannel(
+  ws: VirtualWebSocket, session: McpDriverSession, timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  session.attachSFTPWebSocket(ws as unknown as WebSocket);
+  await sendSftp(session, { type: 'sftp_init' });
+  await waitForSftpReady(ws, session, deadline);
+}
+
+/**
+ * 在已建立的无头/一次性 SSH 会话上附着 SFTP 通道并等待 sftp_ready。
+ * 供 MCP 单次 SFTP 操作与后台目录导出复用。
+ */
+export async function initializeSftp(
+  ws: VirtualWebSocket, session: McpDriverSession, timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  await waitForReady(ws, session, deadline);
+  await attachSftpChannel(ws, session, timeoutMs);
+}
+
 export async function driveSftp(
   ws: VirtualWebSocket, session: McpDriverSession, operation: SftpOperation, options: SftpOptions,
 ): Promise<SftpResult> {
   const deadline = Date.now() + options.timeoutMs;
-  await waitForReady(ws, session, deadline);
-  session.attachSFTPWebSocket(ws as unknown as WebSocket);
-  await sendSftp(session, { type: 'sftp_init' });
-  await waitForSftpReady(ws, session, deadline);
+  await initializeSftp(ws, session, options.timeoutMs);
 
   if (operation.type === 'ls') {
     const requestId = crypto.randomUUID();

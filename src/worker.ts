@@ -15,6 +15,7 @@ import { meshRoute } from './accounts/mesh';
 import { securityRoute } from './accounts/security';
 import { auditRoute, requestAuditSource } from './accounts/audit';
 import { recordingRoute } from './accounts/recording';
+import { folderExportRoute } from './exports/folder-export';
 import { assertCliTokenAction, assertCliTokenConnection, cliTokensRoute } from './accounts/cli-tokens';
 import { apiFailure, json } from './accounts/http';
 import { forwardingRoute, trustedForwardRoute } from './forwarding/routes';
@@ -248,6 +249,10 @@ export default {
       if (url.pathname.startsWith('/api/keychain')) {
         assertCliTokenAction(cliToken, 'manage');
         return await keychainRoute(request, env, account!.id, url.pathname, requestAuditSource(env, cliToken));
+      }
+      if (url.pathname === '/api/folder-exports' || url.pathname.startsWith('/api/folder-exports/')) {
+        // 大目录后台导出（B2）：创建/下载/取消/重试要求 sftp 权限，列表/状态要求 read，按主机范围过滤。
+        return await folderExportRoute(request, env, account!.id, url.pathname, cliToken);
       }
       if (url.pathname === '/api/backups' || url.pathname.startsWith('/api/backups/')) {
         return await backupsRoute(request, env, account!.id, url.pathname, cliToken);

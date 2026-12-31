@@ -174,6 +174,16 @@ export interface Env {
   RECORDING_QUOTA_BYTES?: string;
   RECORDING_D1_MAX_BYTES?: string;
   RECORDING_RETENTION_DAYS?: string;
+  /** 大目录后台导出（B2）：单包最大未压缩字节数（默认 1 GiB，硬上限 4 GiB 减 1 MiB）。 */
+  FOLDER_EXPORT_MAX_BYTES?: string;
+  /** 大目录后台导出单包最大文件/条目数（默认 10000，硬上限 50000）。 */
+  FOLDER_EXPORT_MAX_FILES?: string;
+  /** 每账户后台导出总配额（进行中任务按单包上限预留，就绪任务按实际 ZIP 大小计；默认 2 GiB，硬上限 10 GiB）。 */
+  FOLDER_EXPORT_QUOTA_BYTES?: string;
+  /** 每账户同时进行中的后台导出任务数（默认 1，硬上限 4）。 */
+  FOLDER_EXPORT_CONCURRENCY?: string;
+  /** 导出 ZIP 在 R2 的保留小时数（默认 24，1–168）；过期由路由触发有界清理删除对象。 */
+  FOLDER_EXPORT_RETENTION_HOURS?: string;
   MESH?: { connect(address: string): Promise<Socket> };
   MESH_API_TOKEN?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
