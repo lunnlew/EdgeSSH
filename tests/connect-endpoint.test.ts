@@ -86,6 +86,7 @@ function fixture() {
       .run(id, accountId, await encryptHost(payload, encryptionKey, accountId, id), Date.now());
   };
   const ticketRequests: Request[] = [];
+  const placements: unknown[] = [];
   let sequence = 0;
   const sessionStub = {
     async fetch(request: Request) {
@@ -104,20 +105,22 @@ function fixture() {
         return { toString: () => `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}` };
       },
       idFromString(value: string) { return value; },
-      get() { return sessionStub; },
+      get(_id: unknown, options?: unknown) { placements.push(options); return sessionStub; },
     },
   } as unknown as Env;
   const workerCall = (
     method: string, pathname: string,
-    options: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
+    options: { token?: string; body?: unknown; headers?: Record<string, string>; cf?: Record<string, unknown> } = {},
   ) => {
     const headers = new Headers(options.headers);
     if (options.token) headers.set('Authorization', `Bearer ${options.token}`);
     if (options.body !== undefined) headers.set('Content-Type', 'application/json');
     if (!['GET', 'HEAD'].includes(method) && !headers.has('Origin')) headers.set('Origin', origin);
-    return worker.fetch(new Request(`${origin}${pathname}`, {
+    const request = new Request(`${origin}${pathname}`, {
       method, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    }), env);
+    });
+    if (options.cf !== undefined) Object.defineProperty(request, 'cf', { value: options.cf });
+    return worker.fetch(request, env);
   };
   const create = async (actions: any, hostIds: string[] | null) => {
     const normalized = actions.includes('manage') || actions.includes('read')
@@ -128,7 +131,7 @@ function fixture() {
       name: 'Agent token', actions: normalized, hostIds, expiresInDays: 30,
     });
   };
-  return { sqlite, env, insertHost, ticketRequests, workerCall, create };
+  return { sqlite, env, insertHost, ticketRequests, placements, workerCall, create };
 }
 
 test('POST /api/connect 允许无 credentials 作用域的令牌一次完成解析、审计与绑定票据签发', async (context) => {
@@ -179,6 +182,21 @@ test('POST /api/connect 允许无 credentials 作用域的令牌一次完成解�
   ]);
   assert.equal(JSON.stringify(audit).includes('target-secret-A'), false);
   assert.equal(JSON.stringify(audit).includes('jump-secret-A'), false);
+});
+
+test('POST /api/connect 将请求来源 GeoIP 作为无定位私网主机的放置回退', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  const token = await f.create(['exec'], [hostA]);
+  const placed = await f.workerCall('POST', '/api/connect', {
+    token: token.token, body: { hostId: hostA, mode: 'exec' },
+    cf: { latitude: '37.7749', longitude: '-122.4194', country: 'US' },
+  });
+  assert.equal(placed.status, 200);
+  assert.deepEqual(f.placements.at(-1), { locationHint: 'wnam' });
+  const fallback = await f.workerCall('POST', '/api/connect', { token: token.token, body: { hostId: hostA, mode: 'exec' } });
+  assert.equal(fallback.status, 200);
+  assert.equal(f.placements.at(-1), undefined);
 });
 
 test('POST /api/connect 按主机 ID 解析并对越权主机、动作、模式与未知主机拒绝', async (context) => {

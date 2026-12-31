@@ -127,6 +127,12 @@ export function hostEditorTemplate(): string {
               </select>
               <small class="credential-help">仅影响新会话的 Durable Object 初始机房；Cloudflare 按可用性和距离尽力放置，不保证固定机房。</small>
             </label>
+            <label class="wide">放置参考主机（可选）
+              <select name="locationHostId">
+                <option value="">无（按目标、首跳与请求来源自动推导）</option>
+              </select>
+              <small class="credential-help">仅借用同账户另一台主机的定位或会话机房来推导新会话初始机房，不参与 SSH 连接；引用失效或跨账户时忽略。</small>
+            </label>
           </div></details>
           <p class="host-form-disclosure">首次保存会将解析后的公网 IP 发给 IPWho 服务查询城市，不发送密码或私钥。</p>
           <section class="host-health" id="host-health-section" hidden aria-labelledby="host-health-title">

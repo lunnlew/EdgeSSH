@@ -17,6 +17,10 @@ export interface JumpPayload {
   keyPassphrase?: string;
   fingerprint?: string;
   hostCaKey?: string;
+  /** 可选的放置来源元数据：跳板机在载荷中通常只嵌套连接字段，旧数据/导入数据可能带有这些字段。 */
+  hostId?: string;
+  sessionPlacement?: SessionPlacement;
+  location?: HostLocation | null;
   jump?: JumpPayload;
 }
 
@@ -40,6 +44,8 @@ export interface HostPayload {
   hostPublicKey?: string;
   location: HostLocation | null;
   sessionPlacement?: SessionPlacement;
+  /** 可选的同账户主机 ID，仅用于会话放置位置推导（不参与 SSH 连接）。 */
+  locationHostId?: string;
   locationHost?: string;
   locationCheckedAt?: number;
   system?: HostSystemInfo | null;
@@ -90,6 +96,7 @@ export function publicHostMetadata(payload: HostPayload): HostDisplayMetadata {
     ...(payload.hostPublicKey ? { hostPublicKey: payload.hostPublicKey } : {}),
     location: payload.location ?? null,
     sessionPlacement: payload.sessionPlacement ?? 'auto',
+    ...(payload.locationHostId ? { locationHostId: payload.locationHostId } : {}),
     ...(payload.locationHost ? { locationHost: payload.locationHost } : {}),
     system: payload.system ?? null,
     ...(payload.tags?.length ? { tags: [...payload.tags] } : {}),
@@ -109,6 +116,7 @@ function text(body: Record<string, unknown>, key: string, max: number, fallback 
 }
 
 export const MAX_HOST_PUBLIC_KEY_BYTES = 8192;
+const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 /** 校验并规范化单行主机/CA 公钥；空字符串表示清除。 */
 export function parseHostPublicKeyValue(value: string, label: string): string {
@@ -289,7 +297,7 @@ export function normalizeHostTags(value: unknown, fallback?: string[]): string[]
   return tags.length ? tags : undefined;
 }
 
-export function validate(body: Record<string, unknown>, previous?: HostPayload): HostPayload {
+export function validate(body: Record<string, unknown>, previous?: HostPayload, hostId?: string): HostPayload {
   const authMethod = body.authMethod;
   const credential = authMethod === 'publickey'
     ? body.keychainId !== undefined ? { keychainId: body.keychainId, ...(body.privateKey !== undefined ? { privateKey: body.privateKey } : {}) }
@@ -351,6 +359,19 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
     if (!isSessionPlacement(body.sessionPlacement)) throw new APIError('会话机房设置无效。');
     sessionPlacement = body.sessionPlacement;
   }
+  let locationHostId = previous?.locationHostId;
+  if (body.locationHostId !== undefined) {
+    if (body.locationHostId === null || body.locationHostId === '') {
+      locationHostId = undefined;
+    } else if (typeof body.locationHostId !== 'string' || !HOST_ID_PATTERN.test(body.locationHostId.trim())) {
+      throw new APIError('放置参考主机 ID 格式无效。');
+    } else {
+      locationHostId = body.locationHostId.trim().toLowerCase();
+    }
+  }
+  if (locationHostId && hostId && locationHostId === hostId.toLowerCase()) {
+    throw new APIError('放置参考主机不能指向当前主机自身。');
+  }
   const tags = normalizeHostTags(body.tags, previous?.tags);
   return {
     name: text(body, 'name', 80, connection.host).trim() || connection.host,
@@ -366,6 +387,7 @@ export function validate(body: Record<string, unknown>, previous?: HostPayload):
     ...(hostPublicKey !== undefined ? { hostPublicKey } : {}),
     location: previous?.location ?? null,
     sessionPlacement,
+    ...(locationHostId ? { locationHostId } : {}),
     ...(locationHost ? { locationHost } : {}),
     locationCheckedAt: previous?.locationCheckedAt,
     system: previous?.host === connection.host ? previous.system ?? null : null,

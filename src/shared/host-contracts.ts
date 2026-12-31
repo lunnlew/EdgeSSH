@@ -69,6 +69,8 @@ export interface CloudHost {
   hostPublicKey?: string;
   location: HostLocation | null;
   sessionPlacement: SessionPlacement;
+  /** 可选：同账户另一台主机 ID，仅用于会话放置位置推导，不参与 SSH 连接。 */
+  locationHostId?: string;
   system: HostSystemInfo | null;
   /** 运维标签（runbook 条件匹配用，如 prod / web / db）。 */
   tags?: string[];
