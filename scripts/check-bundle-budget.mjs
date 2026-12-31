@@ -11,7 +11,9 @@ const assetsDir = join(distDir, 'assets');
 // 大小单位均为 KiB (1024 bytes)。
 const BUDGETS = {
   // C3 定时任务页新增页面 chunk 与入口装配（路由/壳层/导航），总 JS 上调约 18 KiB。
-  totalJs: 1998,
+  // Q1 云端备份覆盖面扩展：恢复端新增片段/转发规则/定时任务三段的白名单校验与重建
+  // （备份懒加载 chunk 约 +7.0 KiB、备份与安全对话框约 +0.8 KiB），总 JS 上调约 8 KiB。
+  totalJs: 2006,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。

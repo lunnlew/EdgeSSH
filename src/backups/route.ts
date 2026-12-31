@@ -47,14 +47,16 @@ export async function backupsRoute(
       ok: true,
       backup: {
         id: result.jobId, trigger: 'manual', status: 'ok', sizeBytes: result.sizeBytes,
-        hostCount: result.hostCount, keychainCount: result.keychainCount, createdAt: Date.now(),
+        hostCount: result.hostCount, keychainCount: result.keychainCount,
+        snippetCount: result.snippetCount, forwardRuleCount: result.forwardRuleCount,
+        scheduledJobCount: result.scheduledJobCount, createdAt: Date.now(),
       },
       deleted: result.deleted ?? 0,
     }, 201);
   }
   if (id && action === 'download' && request.method === 'POST') {
     assertCliTokenAction(cliToken, 'manage');
-    // 下载即导出全部主机与密钥链凭据，与导出私钥同一 step-up 边界。
+    // 下载即导出全部主机与密钥链凭据以及自动化资产（片段/转发规则/定时任务），与导出私钥同一 step-up 边界。
     await requireStepUp(request, env, accountId);
     const { job, data } = await readBackupSnapshot(env, accountId, id);
     await recordAudit(env, accountId, 'backup.download', 'backup', id, auditSource);

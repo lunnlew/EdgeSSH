@@ -39,6 +39,7 @@ import { planRunbookForHost, validateRunbookParams, RunbookError } from '../acco
 import { logObservabilityEvent } from '../observability/log.ts';
 import { sendWebhook } from '../observability/cron.ts';
 import { computeNextRunAt, type ScheduleSpec } from './schedule-time.ts';
+import { scheduledCronStateTask, scheduledJobPayloadContext } from './scheduled-context.ts';
 
 /** 每次运行请求在 DO 存储中的键前缀。 */
 const PENDING_PREFIX = 'run:';
@@ -122,15 +123,9 @@ export interface ScheduledRunSummary {
 /** 批量执行入口（生产：SSH_SESSIONS DO /batch-exec；测试可注入替身）。 */
 export type BatchExecutor = (request: BatchExecRequest, accountId: string) => Promise<BatchExecResponse>;
 
-/** 任务载荷加密上下文：AAD 绑定 `scheduled:<jobId>`，与其他密文用途隔离。 */
-export function scheduledJobPayloadContext(jobId: string): string {
-  return `scheduled:${jobId}`;
-}
-
-/** cron_state 键：每个定时任务的最近运行状态（last_status/last_summary）。 */
-export function scheduledCronStateTask(jobId: string): string {
-  return `scheduled:${jobId}`;
-}
+// 记录级标识（密文 AAD 上下文 / cron_state 键）定义在 scheduled-context.ts，
+// 供只读路径（如云端备份快照）复用；此处继续导出以保持既有调用方不变。
+export { scheduledCronStateTask, scheduledJobPayloadContext };
 
 function clamp(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;

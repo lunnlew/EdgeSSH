@@ -20,6 +20,20 @@ export class BackupDialog {
 
   private get<T extends HTMLElement = HTMLElement>(selector: string): T { return this.root.querySelector<T>(selector)!; }
 
+  /**
+   * 自动化资产（片段/Runbook、转发规则、定时任务）的计数后缀：旧格式快照没有这三段时返回空串，
+   * 保证既有提示文案逐字不变。
+   */
+  private static automationSummary(result: {
+    snippets: number; forwardRules: number; scheduledJobs: number;
+    restoredSnippets: number; restoredForwardRules: number; restoredScheduledJobs: number;
+  }, restored = false): string {
+    if (result.snippets + result.forwardRules + result.scheduledJobs === 0) return '';
+    return restored
+      ? `、${result.restoredSnippets} 个片段/Runbook、${result.restoredForwardRules} 条转发规则、${result.restoredScheduledJobs} 个定时任务`
+      : `、${result.snippets} 个片段/Runbook、${result.forwardRules} 条转发规则、${result.scheduledJobs} 个定时任务`;
+  }
+
   open(): void {
     if (this.busy || this.dialog.open) return;
     this.reset();
@@ -123,12 +137,17 @@ export class BackupDialog {
       });
       if (result.dryRun) {
         this.setBackupStatus('backup-import-status',
-          `校验通过：备份包含 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥（未写入）。`, 'success');
+          `校验通过：备份包含 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥${BackupDialog.automationSummary(result)}（未写入）。`, 'success');
       } else {
         await this.deps.refresh();
         fileInput.value = '';
-        this.setBackupStatus('backup-import-status',
-          `已恢复 ${result.restoredHosts} 台主机、${result.restoredKeychain} 个密钥链密钥。`, 'success');
+        // 自动化资产逐项重建：失败项不中断整体恢复，但必须让用户看到哪些没有恢复及原因。
+        const summary = `已恢复 ${result.restoredHosts} 台主机、${result.restoredKeychain} 个密钥链密钥${BackupDialog.automationSummary(result, true)}。`;
+        if (result.failures.length > 0) {
+          this.setBackupStatus('backup-import-status', `${summary}另有 ${result.failures.length} 项未恢复：${result.failures.join('；')}`, 'error');
+        } else {
+          this.setBackupStatus('backup-import-status', summary, 'success');
+        }
       }
     } catch (error) {
       this.setBackupStatus('backup-import-status', error instanceof Error ? error.message : '恢复失败。', 'error');

@@ -2,6 +2,7 @@ import type { Env } from '../types.ts';
 import { decryptHost, decryptBytes, encryptBytes } from '../accounts/crypto.ts';
 import { APIError } from '../accounts/http.ts';
 import type { HostPayload, JumpPayload } from '../accounts/host-payload.ts';
+import { scheduledJobPayloadContext } from '../schedule/scheduled-context.ts';
 
 /**
  * 云端加密备份（C5）：主机库/密钥链的周期性服务端快照。
@@ -14,6 +15,8 @@ import type { HostPayload, JumpPayload } from '../accounts/host-payload.ts';
  * R2 对象为 JSON wrapper：`{format:"edgessh-r2-backup", version, accountId, createdAt, payload}`
  * 其中 payload 是 `v2.<kid>.<iv>.<ciphertext>` 字符串，内层明文为与 CLI/网页恢复流程
  * 兼容的 `edgessh-backup-data` JSON（hosts + keychain 白名单字段）。
+ * Q1 起内层数据额外携带自动化资产三段（snippets / forwardRules / scheduledJobs）：
+ * 它们此前只存在于 D1，D1 丢失即无法重建；缺失三段的旧快照仍按原样恢复（视为空段）。
  * 未启用（CRON_BACKUP_ENABLED 非真值）或未绑定 BACKUPS 桶时，本模块的所有入口都会拒绝执行，
  * 不写 D1、不发任何存储或网络请求。
  */
@@ -28,6 +31,12 @@ export const BACKUP_SNAPSHOT_CONTEXT = 'backup:snapshot:v1';
 export const MAX_BACKUP_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 export const MAX_BACKUP_SNAPSHOT_HOSTS = 200;
 export const MAX_BACKUP_SNAPSHOT_KEYCHAIN = 100;
+/** 片段/Runbook 库上限：与 /api/snippets 的 200 条配额一致。 */
+export const MAX_BACKUP_SNAPSHOT_SNIPPETS = 200;
+/** 转发规则上限：与 /api/forward-rules 的 200 条配额一致。 */
+export const MAX_BACKUP_SNAPSHOT_FORWARD_RULES = 200;
+/** 定时任务上限：与网页定时任务页的 200 条上限一致；超出即整体失败，不产出缺任务的快照。 */
+export const MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS = 200;
 /** 跳板机链深度上限，与恢复流程校验（4 跳）一致。 */
 export const MAX_BACKUP_SNAPSHOT_JUMP_HOPS = 4;
 /** 定时备份单轮最多处理的账户数（单管理员自托管通常为 1）。 */
@@ -57,6 +66,8 @@ function boolEnv(value: string | undefined, fallback = false): boolean {
 }
 
 export interface BackupSnapshotHost {
+  /** 源主机 ID：恢复时用于把转发规则 / 定时任务的主机引用重映射到新建主机（CLI/网页口令备份不含该字段）。 */
+  id?: string;
   name: string;
   group: string;
   host: string;
@@ -100,12 +111,53 @@ export interface BackupSnapshotKeychain {
   certificate?: string;
 }
 
+/** 片段 / Runbook 条目（Q1）：字段白名单与 /api/snippets 的加密载荷一致。 */
+export interface BackupSnapshotSnippet {
+  id: string;
+  name: string;
+  command: string;
+  runbook?: string;
+}
+
+/** 转发规则（Q1）：字段白名单与 /api/forward-rules 的加密载荷一致。 */
+export interface BackupSnapshotForwardRule {
+  name: string;
+  hostId: string;
+  port: number;
+  mode: 'trusted' | 'isolated';
+}
+
+/** 定时任务（Q1）：调度、主机集与加密载荷（命令 / Runbook 引用 + 参数）的白名单字段。 */
+export interface BackupSnapshotScheduledJob {
+  name: string;
+  scheduleType: 'interval' | 'cron';
+  intervalMinutes?: number;
+  cronExpr?: string;
+  enabled: boolean;
+  hostIds: string[];
+  command?: string;
+  runbookId?: string;
+  /** 快照时解析出的 Runbook 名称：恢复后片段 ID 会变，引用按名称重解析。 */
+  runbookName?: string;
+  params?: Record<string, string>;
+  concurrency: number;
+  timeoutMs: number;
+  taskTimeoutMs: number;
+  maxOutputBytes: number;
+  /** 创建时是否已确认危险命令；恢复时沿用该确认（审计仍会记录 dangerous_command）。 */
+  dangerousConfirmed: boolean;
+}
+
 export interface BackupSnapshotData {
   format: typeof BACKUP_DATA_FORMAT;
   version: typeof BACKUP_DATA_VERSION;
   exportedAt: string;
   hosts: BackupSnapshotHost[];
   keychain: BackupSnapshotKeychain[];
+  /** 以下三段为 Q1 新增的可选段：旧快照（无这三段）导入行为与此前完全一致。 */
+  snippets?: BackupSnapshotSnippet[];
+  forwardRules?: BackupSnapshotForwardRule[];
+  scheduledJobs?: BackupSnapshotScheduledJob[];
 }
 
 export interface BackupSnapshotEnvelope {
@@ -155,6 +207,10 @@ export interface BackupRunResult {
   sizeBytes?: number;
   hostCount?: number;
   keychainCount?: number;
+  /** Q1：自动化资产三段的条目数（仅成功快照返回）。 */
+  snippetCount?: number;
+  forwardRuleCount?: number;
+  scheduledJobCount?: number;
   deleted?: number;
   error?: string;
 }
@@ -216,9 +272,10 @@ function toSnapshotJump(jump: JumpPayload): BackupSnapshotJump {
   };
 }
 
-function toSnapshotHost(payload: HostPayload): BackupSnapshotHost {
+function toSnapshotHost(payload: HostPayload, id: string): BackupSnapshotHost {
   const name = typeof payload.name === 'string' && payload.name ? payload.name : payload.host;
   return {
+    id,
     name,
     group: typeof payload.group === 'string' ? payload.group : '',
     host: payload.host,
@@ -241,8 +298,151 @@ function toSnapshotHost(payload: HostPayload): BackupSnapshotHost {
   };
 }
 
+interface EncryptedRow { id: string; encrypted_payload: string }
+
+/** 定时任务参数名的允许字符集：与 /api/scheduled/jobs 的 parseParamsBody 一致。 */
+const SCHEDULED_PARAM_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+
+interface ScheduledJobRow {
+  id: string;
+  name: string;
+  schedule_type: string;
+  interval_minutes: number | null;
+  cron_expr: string | null;
+  enabled: number;
+  host_ids: string;
+  encrypted_payload: string;
+  concurrency: number;
+  timeout_ms: number;
+  task_timeout_ms: number;
+  max_output_bytes: number;
+  dangerous_confirmed: number;
+}
+
 /**
- * 服务端收集快照数据：复用 hosts.ts / keychain.ts 的读取路径（按行解密 D1 载荷）。
+ * 行数上限校验：读取时多取一行用于判断是否超限，超限即整体失败，
+ * 绝不静默截断成「缺记录的快照」。
+ */
+function assertWithinLimit<T>(rows: readonly T[], limit: number, label: string): T[] {
+  if (rows.length > limit) {
+    throw new APIError(`${label}超过 ${limit} 条上限，已停止本次备份（不产出缺记录的快照）。`, 500, 'backup_invalid_source');
+  }
+  return [...rows];
+}
+
+async function toSnapshotSnippet(row: EncryptedRow, env: Env, accountId: string): Promise<BackupSnapshotSnippet> {
+  let payload: { name?: unknown; command?: unknown; runbook?: unknown };
+  try {
+    payload = await decryptHost<{ name?: unknown; command?: unknown; runbook?: unknown }>(
+      row.encrypted_payload, env, accountId, `snippet:${row.id}`,
+    );
+  } catch {
+    throw new APIError(`片段 ${row.id} 的密文无法解密，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_decrypt_failed');
+  }
+  if (!payload || typeof payload.name !== 'string' || !payload.name || typeof payload.command !== 'string'
+    || (payload.runbook !== undefined && typeof payload.runbook !== 'string')) {
+    throw new APIError(`片段 ${row.id} 的数据不完整，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_invalid_source');
+  }
+  return {
+    id: row.id,
+    name: payload.name,
+    command: payload.command,
+    ...(payload.runbook ? { runbook: payload.runbook } : {}),
+  };
+}
+
+async function toSnapshotForwardRule(row: EncryptedRow, env: Env, accountId: string): Promise<BackupSnapshotForwardRule> {
+  let payload: { name?: unknown; hostId?: unknown; port?: unknown; mode?: unknown };
+  try {
+    payload = await decryptHost<{ name?: unknown; hostId?: unknown; port?: unknown; mode?: unknown }>(
+      row.encrypted_payload, env, accountId, `forward-rule:${row.id}`,
+    );
+  } catch {
+    throw new APIError(`转发规则 ${row.id} 的密文无法解密，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_decrypt_failed');
+  }
+  if (!payload || typeof payload.name !== 'string' || !payload.name || typeof payload.hostId !== 'string' || !payload.hostId
+    || typeof payload.port !== 'number' || !Number.isInteger(payload.port) || payload.port < 1 || payload.port > 65535
+    || (payload.mode !== 'trusted' && payload.mode !== 'isolated')) {
+    throw new APIError(`转发规则 ${row.id} 的数据不完整，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_invalid_source');
+  }
+  return { name: payload.name, hostId: payload.hostId, port: payload.port, mode: payload.mode };
+}
+
+async function toSnapshotScheduledJob(
+  row: ScheduledJobRow, env: Env, accountId: string, snippetNames: ReadonlyMap<string, string>,
+): Promise<BackupSnapshotScheduledJob> {
+  const invalid = (): APIError => new APIError(
+    `定时任务 ${row.id} 的数据不完整，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_invalid_source',
+  );
+  let payload: { command?: unknown; runbookId?: unknown; params?: unknown };
+  try {
+    payload = await decryptHost<{ command?: unknown; runbookId?: unknown; params?: unknown }>(
+      row.encrypted_payload, env, accountId, scheduledJobPayloadContext(row.id),
+    );
+  } catch {
+    throw new APIError(`定时任务 ${row.id} 的密文无法解密，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_decrypt_failed');
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw invalid();
+  // 来源必须恰好一个：内联命令或 Runbook 引用（与创建/编辑接口一致）。
+  const hasCommand = typeof payload.command === 'string' && payload.command.length > 0;
+  const hasRunbook = typeof payload.runbookId === 'string' && payload.runbookId.length > 0;
+  if (hasCommand === hasRunbook) throw invalid();
+  if ((payload.command !== undefined && typeof payload.command !== 'string')
+    || (payload.runbookId !== undefined && typeof payload.runbookId !== 'string')) throw invalid();
+  let params: Record<string, string> | undefined;
+  if (payload.params !== undefined && payload.params !== null) {
+    if (typeof payload.params !== 'object' || Array.isArray(payload.params)) throw invalid();
+    params = {};
+    for (const [key, value] of Object.entries(payload.params)) {
+      // 与 /api/scheduled/jobs 的 parseParamsBody 保持同一白名单：拒绝危险键名，避免原型污染语义。
+      if (typeof value !== 'string' || !SCHEDULED_PARAM_KEY.test(key)
+        || key === '__proto__' || key === 'constructor' || key === 'prototype') throw invalid();
+      params[key] = value;
+    }
+  }
+  let hostIds: unknown;
+  try { hostIds = JSON.parse(row.host_ids); } catch { throw invalid(); }
+  if (!Array.isArray(hostIds) || hostIds.some((id) => typeof id !== 'string' || !id)) throw invalid();
+  if (typeof row.name !== 'string' || !row.name) throw invalid();
+  let intervalMinutes: number | undefined;
+  let cronExpr: string | undefined;
+  if (row.schedule_type === 'interval') {
+    const minutes = Number(row.interval_minutes);
+    if (!Number.isInteger(minutes) || minutes < 1) throw invalid();
+    intervalMinutes = minutes;
+  } else if (row.schedule_type === 'cron') {
+    if (typeof row.cron_expr !== 'string' || !row.cron_expr) throw invalid();
+    cronExpr = row.cron_expr;
+  } else {
+    throw invalid();
+  }
+  const concurrency = Number(row.concurrency);
+  const timeoutMs = Number(row.timeout_ms);
+  const taskTimeoutMs = Number(row.task_timeout_ms);
+  const maxOutputBytes = Number(row.max_output_bytes);
+  if (![concurrency, timeoutMs, taskTimeoutMs, maxOutputBytes].every((value) => Number.isInteger(value) && value > 0)) throw invalid();
+  const runbookId = hasRunbook ? payload.runbookId as string : undefined;
+  const runbookName = runbookId === undefined ? undefined : snippetNames.get(runbookId);
+  return {
+    name: row.name,
+    scheduleType: row.schedule_type,
+    ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
+    ...(cronExpr !== undefined ? { cronExpr } : {}),
+    enabled: row.enabled === 1,
+    hostIds: hostIds as string[],
+    ...(hasCommand ? { command: payload.command as string } : { runbookId, ...(runbookName ? { runbookName } : {}) }),
+    ...(params ? { params } : {}),
+    concurrency,
+    timeoutMs,
+    taskTimeoutMs,
+    maxOutputBytes,
+    dangerousConfirmed: row.dangerous_confirmed === 1,
+  };
+}
+
+/**
+ * 服务端收集快照数据：复用 hosts.ts / keychain.ts 的读取路径（按行解密 D1 载荷），
+ * Q1 起同时读取片段/Runbook 库、转发规则与定时任务（同样逐行解密并做字段白名单）。
  * 任一记录解密失败即整体失败（明确报错，不产出静默缺记录的快照）。
  */
 export async function collectSnapshotData(env: Env, accountId: string, now: number): Promise<BackupSnapshotData> {
@@ -252,6 +452,17 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
   const keychainRows = (await env.DB.prepare(
     'SELECT id, encrypted_payload FROM keychain WHERE account_id = ? ORDER BY id LIMIT ?',
   ).bind(accountId, MAX_BACKUP_SNAPSHOT_KEYCHAIN).all<{ id: string; encrypted_payload: string }>()).results;
+  const snippetRows = assertWithinLimit((await env.DB.prepare(
+    'SELECT id, encrypted_payload FROM snippets WHERE account_id = ? ORDER BY id LIMIT ?',
+  ).bind(accountId, MAX_BACKUP_SNAPSHOT_SNIPPETS + 1).all<EncryptedRow>()).results, MAX_BACKUP_SNAPSHOT_SNIPPETS, '片段');
+  const forwardRuleRows = assertWithinLimit((await env.DB.prepare(
+    'SELECT id, encrypted_payload FROM forward_rules WHERE account_id = ? ORDER BY id LIMIT ?',
+  ).bind(accountId, MAX_BACKUP_SNAPSHOT_FORWARD_RULES + 1).all<EncryptedRow>()).results, MAX_BACKUP_SNAPSHOT_FORWARD_RULES, '转发规则');
+  const scheduledRows = assertWithinLimit((await env.DB.prepare(
+    `SELECT id, name, schedule_type, interval_minutes, cron_expr, enabled, host_ids, encrypted_payload,
+       concurrency, timeout_ms, task_timeout_ms, max_output_bytes, dangerous_confirmed
+     FROM scheduled_jobs WHERE account_id = ? ORDER BY id LIMIT ?`,
+  ).bind(accountId, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS + 1).all<ScheduledJobRow>()).results, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS, '定时任务');
   const hosts: BackupSnapshotHost[] = [];
   for (const row of hostRows) {
     let payload: HostPayload;
@@ -266,7 +477,7 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
       throw new APIError(`主机 ${row.id} 的数据不完整，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_invalid_source');
     }
     assertJumpChain(payload.jump, row.id);
-    hosts.push(toSnapshotHost(payload));
+    hosts.push(toSnapshotHost(payload, row.id));
   }
   const keychain: BackupSnapshotKeychain[] = [];
   for (const row of keychainRows) {
@@ -289,12 +500,22 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
       ...(typeof payload.certificate === 'string' && payload.certificate ? { certificate: payload.certificate } : {}),
     });
   }
+  const snippets: BackupSnapshotSnippet[] = [];
+  for (const row of snippetRows) snippets.push(await toSnapshotSnippet(row, env, accountId));
+  const forwardRules: BackupSnapshotForwardRule[] = [];
+  for (const row of forwardRuleRows) forwardRules.push(await toSnapshotForwardRule(row, env, accountId));
+  const snippetNames = new Map(snippets.map((snippet) => [snippet.id, snippet.name]));
+  const scheduledJobs: BackupSnapshotScheduledJob[] = [];
+  for (const row of scheduledRows) scheduledJobs.push(await toSnapshotScheduledJob(row, env, accountId, snippetNames));
   return {
     format: BACKUP_DATA_FORMAT,
     version: BACKUP_DATA_VERSION,
     exportedAt: new Date(now).toISOString(),
     hosts,
     keychain,
+    snippets,
+    forwardRules,
+    scheduledJobs,
   };
 }
 
@@ -348,6 +569,17 @@ export async function decryptSnapshotEnvelope(env: Env, accountId: string, body:
   if (!Array.isArray(record.hosts) || record.hosts.length > MAX_BACKUP_SNAPSHOT_HOSTS
     || !Array.isArray(record.keychain) || record.keychain.length > MAX_BACKUP_SNAPSHOT_KEYCHAIN) {
     throw new APIError('备份快照数据结构无效。', 500, 'backup_invalid_data');
+  }
+  // Q1 自动化资产三段为可选：旧快照没有这三段，缺失即视为空；存在时必须是数组且不超过上限。
+  const optionalSections: Array<[unknown, number]> = [
+    [record.snippets, MAX_BACKUP_SNAPSHOT_SNIPPETS],
+    [record.forwardRules, MAX_BACKUP_SNAPSHOT_FORWARD_RULES],
+    [record.scheduledJobs, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS],
+  ];
+  for (const [section, limit] of optionalSections) {
+    if (section !== undefined && (!Array.isArray(section) || section.length > limit)) {
+      throw new APIError('备份快照数据结构无效。', 500, 'backup_invalid_data');
+    }
   }
   return data as BackupSnapshotData;
 }
@@ -508,7 +740,11 @@ export async function runBackupSnapshot(env: Env, accountId: string, options: Ba
     // 清理失败不影响本次快照结果，下轮重试。
   }
   return {
-    status: 'ok', jobId, sizeBytes, hostCount: data.hosts.length, keychainCount: data.keychain.length, deleted,
+    status: 'ok', jobId, sizeBytes, hostCount: data.hosts.length, keychainCount: data.keychain.length,
+    snippetCount: data.snippets?.length ?? 0,
+    forwardRuleCount: data.forwardRules?.length ?? 0,
+    scheduledJobCount: data.scheduledJobs?.length ?? 0,
+    deleted,
   };
 }
 
@@ -528,7 +764,7 @@ export async function readBackupSnapshot(env: Env, accountId: string, jobId: str
   return { job: row, data };
 }
 
-/** 定时备份入口：对有主机/密钥链数据的每个账户执行一次快照（单管理员实例通常只有 1 个账户）。 */
+/** 定时备份入口：对持有任一资产（主机/密钥链/片段/转发规则/定时任务）的每个账户执行一次快照（单管理员实例通常只有 1 个账户）。 */
 export async function runBackupTask(env: Env, now: number): Promise<BackupSnapshotSummary> {
   const summary: BackupSnapshotSummary = { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 };
   if (!backupEnabled(env)) return summary;
@@ -536,6 +772,12 @@ export async function runBackupTask(env: Env, now: number): Promise<BackupSnapsh
     `SELECT account_id FROM hosts
      UNION
      SELECT account_id FROM keychain
+     UNION
+     SELECT account_id FROM snippets
+     UNION
+     SELECT account_id FROM forward_rules
+     UNION
+     SELECT account_id FROM scheduled_jobs
      LIMIT ?`,
   ).bind(MAX_BACKUP_ACCOUNTS).all<{ account_id: string }>()).results;
   for (const { account_id } of accounts) {

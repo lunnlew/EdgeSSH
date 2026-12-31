@@ -5,6 +5,7 @@
 import {
   decryptBackupText, encryptBackupPayload, isBackupDataFile, MAX_BACKUP_HOSTS, MAX_BACKUP_KEYCHAIN,
   validateBackupPassphrase, type BackupHostData, type BackupJumpData, type BackupKeychainEntry,
+  type BackupScheduledJobEntry,
 } from './crypto';
 import { api, exportKeychainKey, hostCredentials, hostJumpCredentials, listHosts, type KeychainKey } from '../../../shared/cloud-api';
 import type { CloudHost, CloudHostJump } from '../../../../../src/shared/host-contracts';
@@ -151,8 +152,16 @@ export interface BrowserRestoreResult {
   dryRun: boolean;
   hosts: number;
   keychain: number;
+  snippets: number;
+  forwardRules: number;
+  scheduledJobs: number;
   restoredHosts: number;
   restoredKeychain: number;
+  restoredSnippets: number;
+  restoredForwardRules: number;
+  restoredScheduledJobs: number;
+  /** 自动化资产中未能重建的条目及原因（恢复不是事务，逐项继续并在此汇总）。 */
+  failures: string[];
 }
 
 function remapJump(jump: BackupJumpData, mapping: Map<string, string>): BackupJumpData {
@@ -166,8 +175,10 @@ function remapJump(jump: BackupJumpData, mapping: Map<string, string>): BackupJu
   return copy;
 }
 
+/** 主机写入体：只重映射密钥链引用；快照里的源主机 id 仅用于引用重映射，不会提交给创建接口。 */
 function remapHost(host: BackupHostData, mapping: Map<string, string>): BackupHostData {
-  const copy: BackupHostData = { ...host };
+  const { id: _sourceId, ...rest } = host;
+  const copy: BackupHostData = { ...rest };
   if (copy.keychainId !== undefined) {
     const mapped = mapping.get(copy.keychainId);
     if (!mapped) throw new Error('恢复失败：备份引用了不存在的密钥链密钥。');
@@ -175,6 +186,30 @@ function remapHost(host: BackupHostData, mapping: Map<string, string>): BackupHo
   }
   if (copy.jump) copy.jump = remapJump(copy.jump, mapping);
   return copy;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+interface RestoredSnippet { oldId: string; newId: string; name: string }
+
+/**
+ * 定时任务的 Runbook 引用按名称重解析：恢复后片段 ID 全部变化，名称是稳定的引用键；
+ * 同名多条时优先取快照中 ID 与任务引用一致的那条，否则视为无法确定。
+ */
+function resolveRestoredRunbookId(job: BackupScheduledJobEntry, restored: readonly RestoredSnippet[]): string {
+  if (job.runbookName === undefined) {
+    const byId = restored.find((snippet) => snippet.oldId === job.runbookId);
+    if (byId) return byId.newId;
+    throw new Error(`Runbook（${job.runbookId}）不在快照片段库中`);
+  }
+  const byName = restored.filter((snippet) => snippet.name === job.runbookName);
+  const exact = byName.find((snippet) => snippet.oldId === job.runbookId);
+  if (exact) return exact.newId;
+  if (byName.length === 1) return byName[0].newId;
+  if (byName.length > 1) throw new Error(`Runbook 名称「${job.runbookName}」不唯一，无法确定引用`);
+  throw new Error(`Runbook「${job.runbookName}」未恢复成功或不在快照片段库中`);
 }
 
 export async function restoreBrowserBackup(text: string, passphrase: string, options: {
@@ -185,9 +220,19 @@ export async function restoreBrowserBackup(text: string, passphrase: string, opt
   if (!isBackupDataFile(text)) validateBackupPassphrase(passphrase);
   options.onProgress?.('正在本地解密并校验备份…');
   const data = await decryptBackupText(text, passphrase);
+  // 旧格式快照没有自动化资产三段：此时不发起任何额外请求，行为与此前完全一致。
+  const snippets = data.snippets ?? [];
+  const forwardRules = data.forwardRules ?? [];
+  const scheduledJobs = data.scheduledJobs ?? [];
+  const counts = {
+    hosts: data.hosts.length, keychain: data.keychain.length,
+    snippets: snippets.length, forwardRules: forwardRules.length, scheduledJobs: scheduledJobs.length,
+  };
   if (options.dryRun) {
     return {
-      dryRun: true, hosts: data.hosts.length, keychain: data.keychain.length, restoredHosts: 0, restoredKeychain: 0,
+      dryRun: true, ...counts,
+      restoredHosts: 0, restoredKeychain: 0, restoredSnippets: 0, restoredForwardRules: 0, restoredScheduledJobs: 0,
+      failures: [],
     };
   }
   const mapping = new Map<string, string>();
@@ -203,19 +248,94 @@ export async function restoreBrowserBackup(text: string, passphrase: string, opt
     }
     mapping.set(entry.id, response.key.id);
   }
+  const hostMapping = new Map<string, string>();
   let restoredHosts = 0;
   for (const [index, host] of data.hosts.entries()) {
     options.onProgress?.(`正在恢复主机 ${index + 1} / ${data.hosts.length}：${host.name}`);
     try {
-      await api('/api/hosts', 'POST', remapHost(host, mapping));
+      const response = await api<{ host?: { id?: string } }>('/api/hosts', 'POST', remapHost(host, mapping));
       restoredHosts++;
+      if (host.id !== undefined && isRecord(response) && isRecord(response.host) && typeof response.host.id === 'string') {
+        hostMapping.set(host.id, response.host.id);
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(`恢复第 ${index + 1} 台主机「${host.name}」失败（已恢复 ${restoredHosts} 台主机、${mapping.size} 个密钥）：${detail}`);
     }
   }
+  const failures: string[] = [];
+  const restoredSnippets: RestoredSnippet[] = [];
+  for (const [index, snippet] of snippets.entries()) {
+    options.onProgress?.(`正在恢复片段 / Runbook ${index + 1} / ${snippets.length}：${snippet.name}`);
+    try {
+      const response = await api<{ snippet?: { id?: string } }>('/api/snippets', 'POST', {
+        name: snippet.name, command: snippet.command,
+        ...(snippet.runbook !== undefined ? { runbook: snippet.runbook } : {}),
+      });
+      if (!isRecord(response) || !isRecord(response.snippet) || typeof response.snippet.id !== 'string') {
+        throw new Error('片段恢复接口返回无效。');
+      }
+      restoredSnippets.push({ oldId: snippet.id, newId: response.snippet.id, name: snippet.name });
+    } catch (error) {
+      failures.push(`片段「${snippet.name}」：${errorText(error)}`);
+    }
+  }
+  let restoredForwardRules = 0;
+  for (const [index, rule] of forwardRules.entries()) {
+    options.onProgress?.(`正在恢复转发规则 ${index + 1} / ${forwardRules.length}：${rule.name}`);
+    const hostId = hostMapping.get(rule.hostId);
+    if (!hostId) {
+      failures.push(`转发规则「${rule.name}」：引用的主机不在快照中或缺少主机标识，无法重映射。`);
+      continue;
+    }
+    try {
+      await api('/api/forward-rules', 'POST', { name: rule.name, hostId, port: rule.port, mode: rule.mode });
+      restoredForwardRules++;
+    } catch (error) {
+      failures.push(`转发规则「${rule.name}」：${errorText(error)}`);
+    }
+  }
+  let restoredScheduledJobs = 0;
+  for (const [index, job] of scheduledJobs.entries()) {
+    options.onProgress?.(`正在恢复定时任务 ${index + 1} / ${scheduledJobs.length}：${job.name}`);
+    const hostIds: string[] = [];
+    for (const oldId of job.hostIds) {
+      const mapped = hostMapping.get(oldId);
+      if (!mapped) {
+        hostIds.length = 0;
+        break;
+      }
+      hostIds.push(mapped);
+    }
+    if (hostIds.length === 0) {
+      failures.push(`定时任务「${job.name}」：主机集包含快照中不存在的主机，无法重映射。`);
+      continue;
+    }
+    try {
+      await api('/api/scheduled/jobs', 'POST', {
+        name: job.name,
+        hostIds,
+        ...(job.command !== undefined ? { command: job.command } : { runbookId: resolveRestoredRunbookId(job, restoredSnippets) }),
+        ...(job.params !== undefined ? { params: job.params } : {}),
+        scheduleType: job.scheduleType,
+        ...(job.scheduleType === 'interval' ? { intervalMinutes: job.intervalMinutes } : { cron: job.cronExpr }),
+        enabled: job.enabled,
+        concurrency: job.concurrency,
+        timeoutMs: job.timeoutMs,
+        taskTimeoutMs: job.taskTimeoutMs,
+        maxOutputBytes: job.maxOutputBytes,
+        // 危险命令确认沿用创建时的记录：创建接口仍会重新检测并写审计，启用 TOTP 时仍要求 step-up。
+        ...(job.dangerousConfirmed ? { confirmDangerous: true } : {}),
+      });
+      restoredScheduledJobs++;
+    } catch (error) {
+      failures.push(`定时任务「${job.name}」：${errorText(error)}`);
+    }
+  }
   return {
-    dryRun: false, hosts: data.hosts.length, keychain: data.keychain.length,
+    dryRun: false, ...counts,
     restoredHosts, restoredKeychain: mapping.size,
+    restoredSnippets: restoredSnippets.length, restoredForwardRules, restoredScheduledJobs,
+    failures,
   };
 }

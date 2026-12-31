@@ -9,6 +9,12 @@ export const MAX_BACKUP_BYTES = 32 * 1024 * 1024;
 export const MAX_BACKUP_HOSTS = 200;
 export const MAX_BACKUP_KEYCHAIN = 100;
 export const MAX_BACKUP_JUMP_HOPS = 4;
+/** Q1 自动化资产三段的上限：与服务端快照收集上限、写入接口配额一致。 */
+export const MAX_BACKUP_SNIPPETS = 200;
+export const MAX_BACKUP_FORWARD_RULES = 200;
+export const MAX_BACKUP_SCHEDULED_JOBS = 200;
+/** 定时任务主机集的结构上限（仅结构校验；1..20 台由服务端创建接口权威校验）。 */
+const MAX_BACKUP_SCHEDULED_JOB_HOSTS = 200;
 
 const BACKUP_FORMAT = 'edgessh-backup';
 const BACKUP_VERSION = 1;
@@ -22,7 +28,7 @@ const SESSION_PLACEMENTS = new Set([
   'auto', 'wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'apac-ne', 'apac-se', 'oc', 'afr', 'me',
 ]);
 const HOST_FIELDS = [
-  'name', 'group', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey',
+  'id', 'name', 'group', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey',
   'certificate', 'keychainId', 'keyPassphrase', 'initialCommand', 'termType', 'encoding',
   'fingerprint', 'hostCaKey', 'sessionPlacement',
 ] as const;
@@ -31,6 +37,8 @@ const JUMP_FIELDS = [
   'keychainId', 'keyPassphrase', 'fingerprint', 'hostCaKey',
 ] as const;
 const KEYCHAIN_FIELDS = ['name', 'privateKey', 'passphrase', 'certificate'] as const;
+const SNIPPET_FIELDS = ['name', 'command', 'runbook'] as const;
+const FORWARD_RULE_FIELDS = ['name', 'hostId', 'port', 'mode'] as const;
 
 export interface BackupJumpData {
   host: string;
@@ -48,6 +56,8 @@ export interface BackupJumpData {
 }
 
 export interface BackupHostData {
+  /** 源主机 ID：仅云端快照数据文件携带，用于恢复时重映射转发规则/定时任务的主机引用；口令备份不含该字段。 */
+  id?: string;
   name: string;
   group?: string;
   host: string;
@@ -76,9 +86,48 @@ export interface BackupKeychainEntry {
   certificate?: string;
 }
 
+/** 片段 / Runbook 条目（Q1，仅云端快照数据文件携带）。 */
+export interface BackupSnippetEntry {
+  id: string;
+  name: string;
+  command: string;
+  runbook?: string;
+}
+
+/** 转发规则（Q1，仅云端快照数据文件携带）。 */
+export interface BackupForwardRuleEntry {
+  name: string;
+  hostId: string;
+  port: number;
+  mode: 'trusted' | 'isolated';
+}
+
+/** 定时任务（Q1，仅云端快照数据文件携带）。 */
+export interface BackupScheduledJobEntry {
+  name: string;
+  scheduleType: 'interval' | 'cron';
+  intervalMinutes?: number;
+  cronExpr?: string;
+  enabled: boolean;
+  hostIds: string[];
+  command?: string;
+  runbookId?: string;
+  runbookName?: string;
+  params?: Record<string, string>;
+  concurrency: number;
+  timeoutMs: number;
+  taskTimeoutMs: number;
+  maxOutputBytes: number;
+  dangerousConfirmed: boolean;
+}
+
 export interface BackupPayload {
   hosts: BackupHostData[];
   keychain: BackupKeychainEntry[];
+  /** 自动化资产三段为可选：旧格式快照（无这三段）导入行为与此前完全一致。 */
+  snippets?: BackupSnippetEntry[];
+  forwardRules?: BackupForwardRuleEntry[];
+  scheduledJobs?: BackupScheduledJobEntry[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -202,6 +251,126 @@ function sanitizeJump(raw: unknown, keychainIds: Set<string>, depth = 0): Backup
   return { ...result, ...(jump ? { jump } : {}) } as BackupJumpData;
 }
 
+function isBoundedInteger(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+/** 片段 / Runbook 库（Q1）：标识唯一，名称/命令/Runbook 文本按写入接口的上限做结构校验。 */
+function sanitizeSnippets(raw: unknown): BackupSnippetEntry[] {
+  if (!Array.isArray(raw) || raw.length > MAX_BACKUP_SNIPPETS) throw new Error('备份片段列表无效或超过 200 条。');
+  const ids = new Set<string>();
+  return raw.map((entry) => {
+    if (!isRecord(entry)) throw new Error('备份片段条目无效。');
+    const id = entry.id;
+    if (typeof id !== 'string' || id.length < 1 || id.length > 64 || ids.has(id)) throw new Error('备份片段标识无效。');
+    ids.add(id);
+    const sanitized = sanitizeScalarFields(entry, SNIPPET_FIELDS, '片段');
+    if (typeof sanitized.name !== 'string' || sanitized.name.length < 1 || sanitized.name.length > 80
+      || typeof sanitized.command !== 'string' || sanitized.command.length > 8192
+      || (sanitized.runbook !== undefined && (typeof sanitized.runbook !== 'string' || sanitized.runbook.length < 1 || sanitized.runbook.length > 32 * 1024))) {
+      throw new Error('备份片段条目无效。');
+    }
+    return {
+      id,
+      name: sanitized.name,
+      command: sanitized.command,
+      ...(typeof sanitized.runbook === 'string' ? { runbook: sanitized.runbook } : {}),
+    };
+  });
+}
+
+/** 转发规则（Q1）：主机引用在恢复时重映射，这里只做结构校验。 */
+function sanitizeForwardRules(raw: unknown): BackupForwardRuleEntry[] {
+  if (!Array.isArray(raw) || raw.length > MAX_BACKUP_FORWARD_RULES) throw new Error('备份转发规则列表无效或超过 200 条。');
+  return raw.map((entry) => {
+    if (!isRecord(entry)) throw new Error('备份转发规则条目无效。');
+    const sanitized = sanitizeScalarFields(entry, FORWARD_RULE_FIELDS, '转发规则');
+    if (typeof sanitized.name !== 'string' || sanitized.name.length < 1 || sanitized.name.length > 80
+      || typeof sanitized.hostId !== 'string' || sanitized.hostId.length < 1 || sanitized.hostId.length > 64
+      || typeof sanitized.port !== 'number' || (sanitized.mode !== 'trusted' && sanitized.mode !== 'isolated')) {
+      throw new Error('备份转发规则条目无效。');
+    }
+    return { name: sanitized.name, hostId: sanitized.hostId, port: sanitized.port, mode: sanitized.mode };
+  });
+}
+
+/** 定时任务（Q1）：来源（命令 / Runbook 引用）必须恰好一个，数值字段按创建接口的取值范围校验。 */
+function sanitizeScheduledJobs(raw: unknown): BackupScheduledJobEntry[] {
+  if (!Array.isArray(raw) || raw.length > MAX_BACKUP_SCHEDULED_JOBS) throw new Error('备份定时任务列表无效或超过 200 个。');
+  return raw.map((entry) => {
+    if (!isRecord(entry)) throw new Error('备份定时任务条目无效。');
+    if (typeof entry.name !== 'string' || entry.name.length < 1 || entry.name.length > 80) throw new Error('备份定时任务条目无效。');
+    let intervalMinutes: number | undefined;
+    let cronExpr: string | undefined;
+    if (entry.scheduleType === 'interval') {
+      if (!isBoundedInteger(entry.intervalMinutes, 1, 7 * 24 * 60)) throw new Error('备份定时任务条目无效。');
+      intervalMinutes = entry.intervalMinutes;
+    } else if (entry.scheduleType === 'cron') {
+      if (typeof entry.cronExpr !== 'string' || entry.cronExpr.length < 1 || entry.cronExpr.length > 64) throw new Error('备份定时任务条目无效。');
+      cronExpr = entry.cronExpr;
+    } else {
+      throw new Error('备份定时任务条目无效。');
+    }
+    const scheduleType = entry.scheduleType;
+    if (typeof entry.enabled !== 'boolean' || typeof entry.dangerousConfirmed !== 'boolean') throw new Error('备份定时任务条目无效。');
+    const enabled = entry.enabled;
+    const dangerousConfirmed = entry.dangerousConfirmed;
+    if (!Array.isArray(entry.hostIds) || entry.hostIds.length < 1 || entry.hostIds.length > MAX_BACKUP_SCHEDULED_JOB_HOSTS
+      || entry.hostIds.some((id) => typeof id !== 'string' || id.length < 1 || id.length > 64)) {
+      throw new Error('备份定时任务条目无效。');
+    }
+    const hostIds = entry.hostIds as string[];
+    const hasCommand = entry.command !== undefined;
+    const hasRunbook = entry.runbookId !== undefined;
+    if (hasCommand === hasRunbook) throw new Error('备份定时任务条目无效。');
+    if (hasCommand && (typeof entry.command !== 'string' || entry.command.length < 1 || entry.command.length > 4096)) {
+      throw new Error('备份定时任务条目无效。');
+    }
+    if (hasRunbook && (typeof entry.runbookId !== 'string' || entry.runbookId.length < 1 || entry.runbookId.length > 64)) {
+      throw new Error('备份定时任务条目无效。');
+    }
+    if (entry.runbookName !== undefined && (typeof entry.runbookName !== 'string' || entry.runbookName.length < 1 || entry.runbookName.length > 80)) {
+      throw new Error('备份定时任务条目无效。');
+    }
+    let params: Record<string, string> | undefined;
+    if (entry.params !== undefined) {
+      if (!isRecord(entry.params) || Object.keys(entry.params).length > 64) throw new Error('备份定时任务条目无效。');
+      params = {};
+      for (const [key, value] of Object.entries(entry.params)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(key) || key === '__proto__' || key === 'constructor' || key === 'prototype'
+          || typeof value !== 'string' || value.length > 4096) {
+          throw new Error('备份定时任务条目无效。');
+        }
+        params[key] = value;
+      }
+    }
+    const concurrency = entry.concurrency;
+    const timeoutMs = entry.timeoutMs;
+    const taskTimeoutMs = entry.taskTimeoutMs;
+    const maxOutputBytes = entry.maxOutputBytes;
+    if (!isBoundedInteger(concurrency, 1, 5) || !isBoundedInteger(timeoutMs, 1_000, 600_000)
+      || !isBoundedInteger(taskTimeoutMs, 1_000, 300_000) || !isBoundedInteger(maxOutputBytes, 1, 256 * 1024)) {
+      throw new Error('备份定时任务条目无效。');
+    }
+    return {
+      name: entry.name,
+      scheduleType,
+      ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
+      ...(cronExpr !== undefined ? { cronExpr } : {}),
+      enabled,
+      hostIds: [...hostIds],
+      ...(hasCommand ? { command: entry.command as string } : { runbookId: entry.runbookId as string }),
+      ...(typeof entry.runbookName === 'string' ? { runbookName: entry.runbookName } : {}),
+      ...(params ? { params } : {}),
+      concurrency,
+      timeoutMs,
+      taskTimeoutMs,
+      maxOutputBytes,
+      dangerousConfirmed,
+    };
+  });
+}
+
 export function sanitizeBackupData(raw: unknown): BackupPayload {
   if (!isRecord(raw) || raw.format !== DATA_FORMAT || raw.version !== DATA_VERSION) throw new Error('备份数据格式无效。');
   if (!Array.isArray(raw.hosts) || raw.hosts.length > MAX_BACKUP_HOSTS) throw new Error('备份主机列表无效或超过 200 台。');
@@ -228,6 +397,7 @@ export function sanitizeBackupData(raw: unknown): BackupPayload {
       ...(typeof sanitized.certificate === 'string' ? { certificate: sanitized.certificate } : {}),
     });
   }
+  const hostIds = new Set<string>();
   const hosts: BackupHostData[] = raw.hosts.map((entry) => {
     if (!isRecord(entry)) throw new Error('备份主机条目无效。');
     const sanitized = sanitizeScalarFields(entry, HOST_FIELDS, '主机');
@@ -241,13 +411,26 @@ export function sanitizeBackupData(raw: unknown): BackupPayload {
       || typeof sanitized.fingerprint !== 'string' || sanitized.fingerprint.length > 128) {
       throw new Error('备份主机条目无效。');
     }
+    if (sanitized.id !== undefined) {
+      if (typeof sanitized.id !== 'string' || sanitized.id.length < 1 || sanitized.id.length > 64 || hostIds.has(sanitized.id)) {
+        throw new Error('备份主机标识无效。');
+      }
+      hostIds.add(sanitized.id);
+    }
     if (typeof sanitized.keychainId === 'string' && !keychainIds.has(sanitized.keychainId)) {
       throw new Error('备份文件无效：主机引用了不存在的密钥链密钥。');
     }
     const jump = entry.jump !== undefined ? sanitizeJump(entry.jump, keychainIds) : undefined;
     return { ...sanitized, ...(jump ? { jump } : {}) } as BackupHostData;
   });
-  return { keychain, hosts };
+  return {
+    keychain,
+    hosts,
+    // 自动化资产三段仅在存在时校验并返回：旧格式快照没有这三段，导入行为保持不变。
+    ...(raw.snippets !== undefined ? { snippets: sanitizeSnippets(raw.snippets) } : {}),
+    ...(raw.forwardRules !== undefined ? { forwardRules: sanitizeForwardRules(raw.forwardRules) } : {}),
+    ...(raw.scheduledJobs !== undefined ? { scheduledJobs: sanitizeScheduledJobs(raw.scheduledJobs) } : {}),
+  };
 }
 
 export async function decryptBackupText(text: string, passphrase: string): Promise<BackupPayload> {

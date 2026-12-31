@@ -13,6 +13,10 @@ export interface BackupJobSummary {
   sizeBytes: number;
   hostCount: number;
   keychainCount: number;
+  /** 自动化资产三段计数：仅手动触发响应返回（列表读取的是 D1 元数据列，不含这三段）。 */
+  snippetCount?: number;
+  forwardRuleCount?: number;
+  scheduledJobCount?: number;
   error?: string;
   createdAt: number;
 }
