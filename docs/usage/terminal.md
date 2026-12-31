@@ -45,6 +45,8 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 
 回放页的「导出 .cast」按钮或 CLI `edgessh record export <id> -o session.cast` 可把录制导出为标准 asciicast v2 文件（`.cast`，可被 asciinema player 离线回放）。导出与回放使用相同权限（当前账号或 CLI `read` 令牌并按主机范围过滤，跨账号/过期/不存在返回 404、越权返回 403）；启用 MFA 时需要二次验证（网页自动弹出 step-up 对话框，CLI 使用 `EDGESSH_STEP_UP_CODE`），成功导出会写入 `recording.export` 审计。导出文件仅包含已尽力脱敏的输出，不含输入内容；导出后请按敏感运维资料保管。
 
+录制与云端备份会占用 R2 用量；「运维状态中心」`/ops` 页的「存储水位」区只读展示当前账号 D1 估算用量与 `RECORDINGS` / `BACKUPS` 两桶对象数、字节数及 Free 配额占比（80% 阈值提示），口径与有界计数/60 秒缓存说明见[支持范围与限制](/reference/limits)。
+
 ## 认证方式
 
 支持密码、keyboard-interactive（含多轮交互与 MFA，例如密码后再输入动态验证码）、以及 OpenSSH 新格式与 PEM / PKCS#8 私钥（含带口令的加密私钥，Ed25519 / RSA / ECDSA），并可附加 OpenSSH 用户证书（需与私钥匹配）。在高级选项中填写受信任的「主机 CA 公钥」后，KEX 会优先验证 OpenSSH 主机证书（CA 签名、有效期、主机名 principal 与 critical options）；证书通过验证后无需首次指纹确认，已固定指纹仍必须匹配。服务器要求额外验证时会弹出交互对话框；单密码提示在不含上下文时自动复用已保存密码，其余提示必须由用户输入。连接测试与端口转发使用同一交互对话框；网页终端不支持 SSH Agent，CLI 可通过 `--agent` 使用本机 SSH Agent（私钥不离开本机）。

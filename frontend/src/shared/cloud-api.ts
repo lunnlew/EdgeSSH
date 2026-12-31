@@ -191,6 +191,40 @@ export interface OpsScheduledTaskState {
   lastRunAt: number | null;
   lastStatus: 'ok' | 'failed' | 'refused' | 'skipped' | 'missing' | null;
 }
+export interface OpsStorageD1Summary {
+  approximate: true;
+  truncated: boolean;
+  rows: number;
+  estimatedBytes: number;
+  quotaBytes: number;
+  ratio: number;
+  warning: boolean;
+}
+export interface OpsStorageR2BucketUsage {
+  bucket: 'RECORDINGS' | 'BACKUPS';
+  configured: boolean;
+  objects: number;
+  bytes: number;
+  truncated: boolean;
+  unavailable: boolean;
+}
+export interface OpsStorageR2Summary {
+  objects: number;
+  bytes: number;
+  truncated: boolean;
+  buckets: OpsStorageR2BucketUsage[];
+  quotaBytes: number;
+  ratio: number;
+  warning: boolean;
+}
+export interface OpsStorageSummary {
+  d1: OpsStorageD1Summary;
+  r2: OpsStorageR2Summary;
+  warningRatio: number;
+  cached: boolean;
+  cacheTtlMs: number;
+  measuredAt: number;
+}
 export interface OpsStatusResponse {
   hostHealthEnabled: boolean;
   cronEnabled: boolean;
@@ -199,6 +233,8 @@ export interface OpsStatusResponse {
   certificates: OpsCertificateSummary;
   cronTasks: OpsCronTaskState[];
   scheduledTasks: OpsScheduledTaskState[];
+  /** 存储水位（B3）；旧服务端响应可能缺省。 */
+  storage?: OpsStorageSummary;
   generatedAt: number;
 }
 export const getOpsStatus = (): Promise<OpsStatusResponse> => api('/api/ops/status');

@@ -93,7 +93,7 @@ CLI 令牌操作与 MCP 工具的对应关系：
 | `history` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回任务摘要页；提供 `jobId` 返回任务与每主机结果。每个任务带 `scheduledJobId`（定时任务 id，手动批量执行为 `null`）；详情沿用 C2 的 `truncated` 存储截断标记，并在 MCP 侧把每流先限制为 8 KiB、完整序列化响应限制为 256 KiB；`mcpTruncated` 与 `mcpResponse.truncated` 显式声明 MCP 额外限幅。读取不清理过期任务 |
 | `scheduled` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回定时任务摘要；提供 `jobId` 返回调度（`interval` / `cron` / 一次性 `once`，`once` 带 `runAt`）、主机集与解密后的命令/Runbook 引用和参数，以及 `recentRuns`（近 10 次运行）与 `stats7d`（7 天成功率/计数）。只读，不会创建、编辑、启停或执行任务 |
 | `scheduled_run` | `jobId` | 文本 JSON：执行状态、汇总计数与 `runJobId`（可继续交给 `history` 查询）；仅 `manage`（全部主机）令牌可用，未知或跨账号任务返回 404 |
-| `ops` | 无参数 | 文本 JSON：令牌范围内的主机健康、离线事件、证书临期汇总、巡检任务状态与定时任务状态（`scheduledTasks`，按账号与令牌主机范围过滤）；与 `GET /api/ops/status` 相同数据，不触发探测或 Durable Object |
+| `ops` | 无参数 | 文本 JSON：令牌范围内的主机健康、离线事件、证书临期汇总、巡检任务状态、存储水位（`storage`：当前账号 D1 行数估算与 R2 两桶有界计数，账号级统计）与定时任务状态（`scheduledTasks`，按账号与令牌主机范围过滤）；与 `GET /api/ops/status` 相同数据，不触发探测或 Durable Object |
 | `backups` | 无参数 | 文本 JSON：备份 `enabled`/`configured`、间隔、保留份数与最近 20 条备份元数据（含失败记录）。不提供触发或下载；大响应与 step-up/manage 边界保留在 REST 和网页 |
 | `session` | 可选 `limit`（1–50，默认 20） | 文本 JSON：当前令牌元数据、最近审计与 `session.create` 记录；仅 `manage` 令牌可用 |
 
