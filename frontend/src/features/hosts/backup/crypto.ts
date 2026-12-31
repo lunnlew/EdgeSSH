@@ -105,9 +105,10 @@ export interface BackupForwardRuleEntry {
 /** 定时任务（Q1，仅云端快照数据文件携带）。 */
 export interface BackupScheduledJobEntry {
   name: string;
-  scheduleType: 'interval' | 'cron';
+  scheduleType: 'interval' | 'cron' | 'once';
   intervalMinutes?: number;
   cronExpr?: string;
+  runAt?: number;
   enabled: boolean;
   hostIds: string[];
   command?: string;
@@ -302,12 +303,16 @@ function sanitizeScheduledJobs(raw: unknown): BackupScheduledJobEntry[] {
     if (typeof entry.name !== 'string' || entry.name.length < 1 || entry.name.length > 80) throw new Error('备份定时任务条目无效。');
     let intervalMinutes: number | undefined;
     let cronExpr: string | undefined;
+    let runAt: number | undefined;
     if (entry.scheduleType === 'interval') {
       if (!isBoundedInteger(entry.intervalMinutes, 1, 7 * 24 * 60)) throw new Error('备份定时任务条目无效。');
       intervalMinutes = entry.intervalMinutes;
     } else if (entry.scheduleType === 'cron') {
       if (typeof entry.cronExpr !== 'string' || entry.cronExpr.length < 1 || entry.cronExpr.length > 64) throw new Error('备份定时任务条目无效。');
       cronExpr = entry.cronExpr;
+    } else if (entry.scheduleType === 'once') {
+      if (!isBoundedInteger(entry.runAt, 1, 4_102_444_800_000)) throw new Error('备份定时任务条目无效。');
+      runAt = entry.runAt;
     } else {
       throw new Error('备份定时任务条目无效。');
     }
@@ -357,6 +362,7 @@ function sanitizeScheduledJobs(raw: unknown): BackupScheduledJobEntry[] {
       scheduleType,
       ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
       ...(cronExpr !== undefined ? { cronExpr } : {}),
+      ...(runAt !== undefined ? { runAt } : {}),
       enabled,
       hostIds: [...hostIds],
       ...(hasCommand ? { command: entry.command as string } : { runbookId: entry.runbookId as string }),

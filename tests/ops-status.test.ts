@@ -49,7 +49,8 @@ const validCert = generateSSHCertificate('valid-cert', 'ed25519', {}, {
 
 const MIGRATIONS = [
   '0001_accounts.sql', '0005_keychain.sql', '0010_host_metadata.sql', '0016_metadata_index.sql',
-  '0018_cron.sql', '0018_host_health.sql',
+  '0018_cron.sql', '0018_host_health.sql', '0021_batch_jobs.sql', '0023_scheduled_jobs.sql',
+  '0024_scheduled_once_and_batch_scheduled_job.sql',
 ];
 
 interface HostSeed {
@@ -157,6 +158,18 @@ function insertOfflineStatus(sqlite: DatabaseSync, hostId: string, status: strin
 function insertCronState(sqlite: DatabaseSync, task: string, lastRunAt: number, lastStatus: string) {
   sqlite.prepare('INSERT INTO cron_state(task, last_run_at, last_status, last_summary) VALUES (?, ?, ?, ?)')
     .run(task, lastRunAt, lastStatus, JSON.stringify({ checked: 1 }));
+}
+
+function insertScheduledJob(
+  sqlite: DatabaseSync, id: string, name: string, hostIds: string[], lastRunAt: number | null,
+  lastStatus: string | null, accountId = ACCOUNT, updatedAt = now - 60_000,
+) {
+  sqlite.prepare(`INSERT INTO scheduled_jobs
+      (id, account_id, name, command_name, schedule_type, interval_minutes, enabled, host_ids, encrypted_payload,
+       last_run_at, last_status, next_run_at, created_at, updated_at)
+    VALUES (?, ?, ?, 'echo hi', 'interval', 15, 1, ?, 'cipher', ?, ?, NULL, ?, ?)`).run(
+    id, accountId, name, JSON.stringify(hostIds), lastRunAt, lastStatus, updatedAt, updatedAt,
+  );
 }
 
 function seedOwnerAccount(sqlite: DatabaseSync) {
@@ -274,6 +287,7 @@ test('开关缺省为关闭，空数据返回空汇总且不崩溃', async () =>
       { task: 'anomaly', lastRunAt: null, lastStatus: null },
       { task: 'cleanup', lastRunAt: null, lastStatus: null },
     ],
+    scheduledTasks: [],
     generatedAt: now,
   });
 });
@@ -289,7 +303,7 @@ test('路由：仅 GET、CLI 令牌 read 动作、主机范围收窄且不泄漏
   assert.equal(body.hosts.length, 2);
   // 白名单断言：响应只暴露汇总字段；CRON_WEBHOOK_URL 等配置不在其中。
   assert.deepEqual(Object.keys(body).sort(),
-    ['certificates', 'cronEnabled', 'cronTasks', 'generatedAt', 'hostHealthEnabled', 'hosts', 'offlineEvents']);
+    ['certificates', 'cronEnabled', 'cronTasks', 'generatedAt', 'hostHealthEnabled', 'hosts', 'offlineEvents', 'scheduledTasks']);
   assert.deepEqual(Object.keys(body.certificates).sort(), ['checked', 'expired', 'expiring', 'flagged', 'invalid']);
 
   await assert.rejects(
@@ -311,6 +325,38 @@ test('路由：仅 GET、CLI 令牌 read 动作、主机范围收窄且不泄漏
   assert.deepEqual(scopedBody.hosts.map((host: any) => host.id), [HOST_A]);
   assert.deepEqual(scopedBody.offlineEvents.map((event: any) => event.hostId), [HOST_A]);
   assert.deepEqual(scopedBody.certificates.flagged.map((host: any) => host.id), [HOST_A]);
+});
+
+test('定时任务状态段：包含派发轮次与任务最近状态/时间，跨账号与令牌主机范围不泄漏', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'true' });
+  seedOwnerAccount(sqlite);
+  const jobMine = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const jobScopedOut = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const jobOther = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  insertScheduledJob(sqlite, jobMine, '我的巡检', [HOST_A], now - 10_000, 'ok', ACCOUNT, now - 10_000);
+  insertScheduledJob(sqlite, jobScopedOut, '跨主机任务', [HOST_A, HOST_B], now - 20_000, 'refused', ACCOUNT, now - 20_000);
+  insertScheduledJob(sqlite, jobOther, '别人家的任务', [HOST_C], now - 5_000, 'ok', OTHER_ACCOUNT, now - 5_000);
+  insertCronState(sqlite, 'scheduled_exec', now - 30_000, 'ok');
+  insertCronState(sqlite, `scheduled:${jobMine}`, now - 10_000, 'ok');
+  insertCronState(sqlite, `scheduled:${jobScopedOut}`, now - 20_000, 'refused');
+  insertCronState(sqlite, `scheduled:${jobOther}`, now - 5_000, 'ok');
+
+  const status = await loadOpsStatus(env, ACCOUNT, null, now);
+  assert.deepEqual(status.scheduledTasks.map((task: any) => task.task), [
+    'scheduled_exec', `scheduled:${jobMine}`, `scheduled:${jobScopedOut}`,
+  ]);
+  assert.deepEqual(status.scheduledTasks[0], {
+    task: 'scheduled_exec', jobId: null, name: '定时任务派发', lastRunAt: now - 30_000, lastStatus: 'ok',
+  });
+  assert.deepEqual(status.scheduledTasks[1], {
+    task: `scheduled:${jobMine}`, jobId: jobMine, name: '我的巡检', lastRunAt: now - 10_000, lastStatus: 'ok',
+  });
+  assert.equal(status.scheduledTasks[2].lastStatus, 'refused');
+  assert.equal(JSON.stringify(status).includes('别人家的任务'), false, '跨账号任务不泄漏');
+
+  // 范围令牌只看到主机集完全落在范围内的定时任务。
+  const scoped = await loadOpsStatus(env, ACCOUNT, [HOST_A], now);
+  assert.deepEqual(scoped.scheduledTasks.map((task: any) => task.jobId), [null, jobMine]);
 });
 
 test('证书扫描覆盖主机与跳板机证书：临期/过期/无效计数', async () => {

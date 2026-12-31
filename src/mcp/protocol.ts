@@ -257,7 +257,7 @@ const auditTool: McpToolDefinition = {
 
 const historyTool: McpToolDefinition = {
   name: 'history',
-  description: `Read batch execution history (GET /api/batch/history). Without jobId, list jobs with limit/offset; with jobId, return its per-host results. Scoped tokens only see jobs whose hosts are all in scope; mixed-scope details return 403 and unknown/cross-account jobs return 404. Stored stdout/stderr already use C2 truncated summaries. MCP further caps each stream at ${MCP_HISTORY_HOST_OUTPUT_BYTES} bytes initially and the serialized detail at ${MCP_HISTORY_DETAIL_MAX_BYTES} bytes; mcpResponse and per-host mcpTruncated explicitly report additional truncation. This tool never purges expired rows.`,
+  description: `Read batch execution history (GET /api/batch/history). Without jobId, list jobs with limit/offset; with jobId, return its per-host results. Each job carries scheduledJobId (the scheduled task id, or null for manual batch runs). Scoped tokens only see jobs whose hosts are all in scope; mixed-scope details return 403 and unknown/cross-account jobs return 404. Stored stdout/stderr already use C2 truncated summaries. MCP further caps each stream at ${MCP_HISTORY_HOST_OUTPUT_BYTES} bytes initially and the serialized detail at ${MCP_HISTORY_DETAIL_MAX_BYTES} bytes; mcpResponse and per-host mcpTruncated explicitly report additional truncation. This tool never purges expired rows.`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -271,7 +271,7 @@ const historyTool: McpToolDefinition = {
 
 const scheduledTool: McpToolDefinition = {
   name: 'scheduled',
-  description: 'Read scheduled batch jobs (GET /api/scheduled/jobs). Without jobId, list jobs with limit/offset; with jobId, return its schedule, hostIds and decrypted command/runbook parameters. Scoped tokens only see jobs whose hosts are all in scope; mixed-scope details return 403 and unknown/cross-account jobs return 404. This tool is read-only and never creates, updates, toggles or runs a job.',
+  description: 'Read scheduled batch jobs (GET /api/scheduled/jobs). Without jobId, list jobs with limit/offset; with jobId, return its schedule (interval, cron or one-shot once), hostIds, decrypted command/runbook parameters, recentRuns (last 10 runs) and stats7d (7-day success rate/counts). Scoped tokens only see jobs whose hosts are all in scope; mixed-scope details return 403 and unknown/cross-account jobs return 404. This tool is read-only and never creates, updates, toggles or runs a job.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -298,7 +298,7 @@ const scheduledRunTool: McpToolDefinition = {
 
 const opsTool: McpToolDefinition = {
   name: 'ops',
-  description: 'Read the operations status summary (GET /api/ops/status): token-scoped host health, recent offline events, certificate expiry counts and cron task state. Takes no arguments; does not probe hosts, call a Durable Object or write application data.',
+  description: 'Read the operations status summary (GET /api/ops/status): token-scoped host health, recent offline events, certificate expiry counts, cron task state and scheduled task state (scheduledTasks, scoped to the account and token hosts). Takes no arguments; does not probe hosts, call a Durable Object or write application data.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
 };
 

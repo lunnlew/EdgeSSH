@@ -8,8 +8,8 @@ import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { Snippet } from '../../../../src/accounts/snippet-data';
 import { detectDangerousCommand } from '../../../../src/accounts/dangerous-command';
 import {
-  BATCH_LIMITS, batchAlerts, batchCsv, batchJson, buildBatchHistoryQuery, buildBatchPayload,
-  extractInlineParams, formatDuration, parseRunbookParams, summarize,
+  BATCH_LIMITS, batchAlerts, batchCsv, batchJson, buildBatchHistoryExportPath, buildBatchHistoryQuery,
+  buildBatchPayload, extractInlineParams, formatDuration, parseRunbookParams, summarize,
   type BatchExecApiResponse, type BatchExecPayload, type BatchHistoryDetailResponse,
   type BatchHistoryListResponse, type BatchJobHistoryEntry, type BatchParamView,
 } from './model';
@@ -94,6 +94,7 @@ export class BatchConsolePage {
     this.get('#batch-tab-exec').addEventListener('click', () => this.showTab('exec'));
     this.get('#batch-tab-history').addEventListener('click', () => this.showTab('history'));
     this.get('#batch-history-refresh').addEventListener('click', () => { void this.loadHistory(true); });
+    this.get('#batch-history-export-csv').addEventListener('click', () => { void this.exportHistory(); });
     this.get('#batch-history-more').addEventListener('click', () => { void this.loadHistory(false); });
     this.get('#batch-history-list').addEventListener('click', (event) => {
       const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-history-job]');
@@ -599,6 +600,37 @@ export class BatchConsolePage {
     } catch (error) {
       if (!this.expandedJobs.has(jobId)) return;
       container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : '结果加载失败，请重试。'));
+    }
+  }
+
+  /** B6：下载服务端导出的批量历史 CSV（按当前账号与令牌主机范围过滤）。 */
+  private async exportHistory(): Promise<void> {
+    this.setHistoryStatus('正在导出批量历史 CSV…', 'info');
+    try {
+      const response = await fetch(buildBatchHistoryExportPath(), { credentials: 'same-origin' });
+      if (!response.ok) {
+        let message = '导出批量历史失败，请重试。';
+        try {
+          const data = await response.json() as { error?: string };
+          if (typeof data.error === 'string' && data.error) message = data.error;
+        } catch { /* 非 JSON 错误响应沿用默认文案。 */ }
+        if (response.status === 401) window.dispatchEvent(new Event('auth-required'));
+        throw new Error(message);
+      }
+      const disposition = response.headers.get('Content-Disposition') ?? '';
+      const match = /filename="([^"]+)"/.exec(disposition);
+      const filename = match?.[1] ?? 'edgessh-batch-history.csv';
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      this.setHistoryStatus('已导出批量历史 CSV。', 'info');
+    } catch (error) {
+      this.setHistoryStatus(`导出失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
     }
   }
 

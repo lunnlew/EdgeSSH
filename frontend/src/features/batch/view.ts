@@ -80,6 +80,7 @@ export function batchPageTemplate(): string {
       <div class="batch-history-toolbar">
         <p class="batch-summary" id="batch-history-summary" role="status">保留期内的批量任务会自动记录，可展开复核每台主机的退出码与输出摘要。</p>
         <div class="batch-results-actions">
+          <button type="button" class="home-button" id="batch-history-export-csv">导出 CSV</button>
           <button type="button" class="home-button" id="batch-history-refresh">刷新</button>
         </div>
       </div>
@@ -204,6 +205,7 @@ export function renderHistoryJobItem(job: BatchJobHistoryEntry): BatchHistoryIte
     element('small', 'batch-history-id', `${job.jobId.slice(0, 8)} · ${batchHistorySourceLabel(job.source)} · ${formatHistoryTime(job.createdAt)}`),
   );
   const meta = element('div', 'batch-history-meta');
+  if (job.scheduledJobId) meta.append(element('span', 'batch-status-badge is-scheduled', '定时'));
   meta.append(
     element('span', `batch-status-badge is-${status}`, batchJobStatusLabel(status)),
     element('span', 'batch-history-counts', batchJobSummaryLine(job)),

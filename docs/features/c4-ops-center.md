@@ -9,7 +9,8 @@
 - **健康总览**：每台主机的 7 天在线率（复用 N-6 `host_health_daily` 按天聚合）、采样数、离线事件/离线时长与健康状态机最近状态；
 - **离线事件**：账号内最近 7 天离线事件列表（主机名、起止时间、时长、采样数、探测原因）；
 - **证书临期**：账号内证书检查计数（检查主机、临期、过期、无效）与临期/过期主机名单；
-- **巡检任务**：offline / cert / anomaly / cleanup 四个任务的最近运行时间与状态（正常 / 失败 / 未运行），offline 任务附账号内当前离线主机数与最近探测时间，cert 任务附账号内临期/过期计数。
+- **巡检任务**：offline / cert / anomaly / cleanup 四个任务的最近运行时间与状态（正常 / 失败 / 未运行），offline 任务附账号内当前离线主机数与最近探测时间，cert 任务附账号内临期/过期计数；
+- **定时任务**：定时任务派发轮次（`scheduled_exec`）与账号内各定时任务的最近状态（正常 / 失败 / 已拒绝 / 已跳过 / 已删除 / 未运行）与最近运行时间（优先取 `cron_state` 的 `scheduled:<jobId>`，缺失时回退 `scheduled_jobs.last_*`）；CLI 令牌只看到主机全部在令牌范围内的任务。
 
 ## 接口
 
@@ -17,6 +18,7 @@
 
 - 主机/健康/离线/证书数据全部按 `account_id` 过滤，跨账号数据不出现；
 - 四个任务的 `last_run_at` / `last_status` 取自 `cron_state`（全局运行元数据）；各任务计数由账号内数据重新计算，**不转发** `cron_state.last_summary`，避免跨账号聚合计数泄漏；
+- 响应新增 `scheduledTasks` 数组（`{ task, jobId, name, lastRunAt, lastStatus }`）：`scheduled_exec` 派发轮次 `jobId` 为 `null`；各定时任务行 `task = 'scheduled:<jobId>'`，只查询本账号 `scheduled_jobs` 且不读取 `last_summary`/命令内容，跨账号不泄漏；带主机范围的 CLI 令牌仅保留 `host_ids` 非空且全部在范围内的任务；
 - 证书检查复用 N-1 cert 任务的 `inspectCertificate` 语义与 `CRON_CERT_WARNING_DAYS`（默认 14 天），只扫描当前账号主机与跳板机证书；
 - 不写 D1、不触发探测、不调用 Durable Object。
 

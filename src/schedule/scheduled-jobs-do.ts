@@ -73,6 +73,7 @@ interface ScheduledJobRow {
   schedule_type: string;
   interval_minutes: number | null;
   cron_expr: string | null;
+  run_at: number | null;
   enabled: number;
   host_ids: string;
   encrypted_payload: string;
@@ -133,9 +134,11 @@ function clamp(value: number, min: number, max: number, fallback: number): numbe
 }
 
 function rowToJob(row: ScheduledJobRow, payload: ScheduledJobPayload): ScheduledJob {
-  const schedule: ScheduleSpec = row.schedule_type === 'cron' && row.cron_expr
-    ? { type: 'cron', expr: row.cron_expr }
-    : { type: 'interval', minutes: clamp(Number(row.interval_minutes), 1, 7 * 24 * 60, 1) };
+  const schedule: ScheduleSpec = row.schedule_type === 'once'
+    ? { type: 'once', runAt: row.run_at === null || row.run_at === undefined ? Number.NaN : Number(row.run_at) }
+    : row.schedule_type === 'cron' && row.cron_expr
+      ? { type: 'cron', expr: row.cron_expr }
+      : { type: 'interval', minutes: clamp(Number(row.interval_minutes), 1, 7 * 24 * 60, 1) };
   let hostIds: string[] = [];
   try {
     const parsed = JSON.parse(row.host_ids) as unknown;
@@ -163,7 +166,7 @@ function rowToJob(row: ScheduledJobRow, payload: ScheduledJobPayload): Scheduled
 
 async function loadJob(env: Env, jobId: string, accountId: string): Promise<ScheduledJob | null> {
   const row = await env.DB.prepare(
-    `SELECT id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr, enabled,
+    `SELECT id, account_id, name, command_name, schedule_type, interval_minutes, cron_expr, run_at, enabled,
        host_ids, encrypted_payload, concurrency, timeout_ms, task_timeout_ms, max_output_bytes,
        dangerous_confirmed, retry_count
      FROM scheduled_jobs WHERE id = ? AND account_id = ?`,
@@ -364,9 +367,15 @@ export class ScheduledJobsDO implements DurableObject {
       return { status: 'missing' };
     }
     const now = Math.max(Date.now(), scheduledFor);
-    const nextRunAt = computeNextRunAt(job.schedule, now);
-    if (nextRunAt === null) {
-      // 调度不可计算（损坏的表达式）：停用任务并记录状态，避免每轮重复失败。
+    const once = job.schedule.type === 'once';
+    const onceRunAt = job.schedule.type === 'once' ? job.schedule.runAt : Number.NaN;
+    // once：未到点的手动 force 执行保留原定时刻（不消费一次性计划）；到期认领或到点后的 force
+    // 执行把 next_run_at 置空作为执行中锁，结束（成功/拒绝/重试耗尽）后自动停用。
+    const nextRunAt = once
+      ? (force && now < onceRunAt ? onceRunAt : null)
+      : computeNextRunAt(job.schedule, now);
+    if (once ? !Number.isFinite(onceRunAt) : nextRunAt === null) {
+      // 调度不可计算（损坏的表达式/run_at）：停用任务并记录状态，避免每轮重复失败。
       await this.env.DB.prepare(
         'UPDATE scheduled_jobs SET enabled = 0, next_run_at = NULL, last_status = ?, last_error = ?, updated_at = ? WHERE id = ? AND account_id = ?',
       ).bind('failed', '调度表达式无效，任务已停用', now, jobId, job.accountId).run();
@@ -390,7 +399,7 @@ export class ScheduledJobsDO implements DurableObject {
         error: error instanceof Error ? error.message.slice(0, ERROR_MAX_CHARS) : '批量执行失败',
       };
     }
-    await this.finalizeRun(job, summary, now, nextRunAt);
+    await this.finalizeRun(job, summary, now, nextRunAt, force);
     return summary;
   }
 
@@ -494,11 +503,14 @@ export class ScheduledJobsDO implements DurableObject {
       })),
     ], 'scheduled');
     // 复用 C2 批量执行历史落库（batch_jobs/batch_job_hosts），失败不影响运行结果。
+    // 定时任务的所有运行（含手动立即执行）都带 scheduled_job_id，供任务级历史/成功率聚合；
+    // 手动批量执行（/api/batch/exec）不经过本路径，该列保持 NULL。
     await persistBatchJobHistory(this.env, {
       jobId: runJobId,
       accountId: job.accountId,
       source: resolved.source,
       commandName: resolved.commandName,
+      scheduledJobId: job.id,
       response: result,
       retentionDays: batchHistoryRetentionDays(this.env),
     });
@@ -518,17 +530,33 @@ export class ScheduledJobsDO implements DurableObject {
     return summary;
   }
 
-  /** 运行结束后的状态写回：last_status/last_error/重试计数与 cron_state（last_status/last_summary）。 */
-  private async finalizeRun(job: ScheduledJob, summary: ScheduledRunSummary, now: number, claimedNextRunAt: number): Promise<void> {
+  /**
+   * 运行结束后的状态写回：last_status/last_error/重试计数与 cron_state（last_status/last_summary）。
+   * - 定时运行失败按 SCHEDULED_RETRY_DELAY_MS 重试 SCHEDULED_RETRY_LIMIT 次；耗尽后计数清零，
+   *   interval/cron 回到 claimedNextRunAt 等待下一次计划触发，once 自动停用（enabled=0, next_run_at=NULL）；
+   * - once 成功/拒绝（终态）后自动停用；成功后 next_run_at 置空；
+   * - force（手动立即执行）不消耗重试预算、不进入自动重试、不改变原计划：未到点的 once 保持
+   *   enabled=1 与 next_run_at=run_at；已到点的 once 视为消费该计划并停用。
+   */
+  private async finalizeRun(
+    job: ScheduledJob, summary: ScheduledRunSummary, now: number, claimedNextRunAt: number | null, force: boolean,
+  ): Promise<void> {
+    const once = job.schedule.type === 'once';
     const failed = summary.status === 'failed';
-    const retryCount = failed ? job.retryCount + 1 : 0;
-    const willRetry = failed && retryCount <= SCHEDULED_RETRY_LIMIT;
-    // 重试耗尽：本轮放弃，计数清零，下一次计划触发获得全新重试预算。
-    const storedRetryCount = willRetry ? retryCount : 0;
+    const retryCount = !force && failed ? job.retryCount + 1 : job.retryCount;
+    const willRetry = !force && failed && retryCount <= SCHEDULED_RETRY_LIMIT;
+    // 重试耗尽：本轮放弃，计数清零，下一次计划触发获得全新重试预算；force 保持计数不变。
+    const storedRetryCount = willRetry ? retryCount : force ? job.retryCount : 0;
+    let nextRunAt: number | null;
+    if (willRetry) nextRunAt = now + SCHEDULED_RETRY_DELAY_MS;
+    else if (once) nextRunAt = force && claimedNextRunAt !== null ? claimedNextRunAt : null;
+    else nextRunAt = claimedNextRunAt;
+    // once 在重试窗口内保持启用；未到点的 force 保持启用；其余终态自动停用。
+    const enabled = once ? (willRetry || (force && claimedNextRunAt !== null) ? 1 : 0) : 1;
     const statements = [
       this.env.DB.prepare(
         `UPDATE scheduled_jobs SET last_run_at = ?, last_job_id = ?, last_status = ?, last_error = ?,
-           retry_count = ?, next_run_at = ?, updated_at = ?
+           retry_count = ?, enabled = ?, next_run_at = ?, updated_at = ?
          WHERE id = ? AND account_id = ?`,
       ).bind(
         now,
@@ -536,7 +564,8 @@ export class ScheduledJobsDO implements DurableObject {
         summary.status,
         summary.error ? summary.error.slice(0, ERROR_MAX_CHARS) : null,
         storedRetryCount,
-        willRetry ? now + SCHEDULED_RETRY_DELAY_MS : claimedNextRunAt,
+        enabled,
+        nextRunAt,
         now,
         job.id,
         job.accountId,

@@ -194,7 +194,7 @@ edgessh scheduled toggle JOB_ID --disable    # 停用；--enable 启用
 edgessh scheduled run JOB_ID                 # 立即手动执行一次
 ```
 
-- `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset }`，每项含 `id`、`name`、`commandName`、`schedule`（`{ type: "interval", minutes }` 或 `{ type: "cron", expr }`）、`scheduleLabel`、`enabled`、`hostCount`、`dangerousConfirmed`、`lastRunAt`、`lastJobId`、`lastStatus`、`lastError`、`nextRunAt` 与并发/超时/输出上限；`show` 额外返回解密后的 `command`/`runbookId`、`params` 与 `hostIds`（不含任何凭据）。stdout 始终是 JSON。
+- `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset }`，每项含 `id`、`name`、`commandName`、`schedule`（`{ type: "interval", minutes }`、`{ type: "cron", expr }` 或一次性 `{ type: "once", runAt }`）、`scheduleLabel`、`enabled`、`hostCount`、`dangerousConfirmed`、`lastRunAt`、`lastJobId`、`lastStatus`、`lastError`、`nextRunAt` 与并发/超时/输出上限；`show` 额外返回解密后的 `command`/`runbookId`、`params` 与 `hostIds`（不含任何凭据），以及 `recentRuns`（近 10 次运行）与 `stats7d`（近 7 天 ok/failed/refused/total 计数与成功率 `successRate`，`refused` 不入分母）。stdout 始终是 JSON。
 - `toggle` 必须显式给出目标状态 `--enable` 或 `--disable`（二者互斥且不可省略），请求体与网页开关一致为 `{ enabled: true|false }`；CLI 不做「先读取再翻转」，避免竞态与误操作。任务 ID 必须是 UUID，`list` 不接受额外参数；参数与组合错误在联网前以 `usage`（退出码 2）拒绝。
 - `run` 立即手动执行一次（服务端在调度 Durable Object 内同步跑完整批量执行），返回摘要 `{ status, runJobId?, total?, ok?, failed?, skipped?, durationMs?, error? }`。`status` 为 `ok` 时退出码 0；`failed`（执行失败）、`refused`（危险命令未确认）、`skipped`（任务已停用或已被其他运行占用）、`missing` 都表示本次运行没有按计划完成：stdout 仍输出完整摘要，stderr 写 `edgessh: [remote] Scheduled run finished with status <status>`（`--json` 时为 `{"error":"...","kind":"remote"}`）并以 4 退出。等待时限由 `--timeout`（默认 600 秒）约束。
 - 权限：服务端对 `/api/scheduled/jobs*` 统一要求 `manage` 令牌（`list`/`show` 同样如此）。只读令牌调用 `toggle`/`run` 会收到服务端 403「CLI 令牌没有执行此操作的权限。」，CLI 归为 `auth` 并以退出码 3 结束。
@@ -210,7 +210,7 @@ edgessh history list --limit 50     # 1..50，默认 20
 edgessh history show JOB_ID         # 单任务详情 + 每主机结果
 ```
 
-- `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset, retentionDays }`，每项为任务摘要：`jobId`、`source`（`command`/`runbook`/`runbookId`/`runbookName`）、`commandName`、`hostCount`、`okCount`、`failedCount`、`skippedCount`、`timedOut`、`durationMs`、`createdAt`、`expiresAt`。`--limit` 必须是 1..50 的整数，超出范围在联网前以 `usage`（退出码 2）拒绝。
+- `list` 输出 `{ jobs, total, limit, offset, hasMore, nextOffset, retentionDays }`，每项为任务摘要：`jobId`、`source`（`command`/`runbook`/`runbookId`/`runbookName`）、`commandName`、`scheduledJobId`（定时任务 id，手动批量执行为 `null`）、`hostCount`、`okCount`、`failedCount`、`skippedCount`、`timedOut`、`durationMs`、`createdAt`、`expiresAt`。`--limit` 必须是 1..50 的整数，超出范围在联网前以 `usage`（退出码 2）拒绝。
 - `show` 输出与接口字段完全一致的 `{ job, hosts }`：每台主机含 `hostId`、`name`、`ok`、`exitCode`、`durationMs`、`error`、`stdout`、`stderr`、`truncated`、`skipped`、`timedOut`。其中 `stdout`/`stderr` 是服务端按保留策略**截断后的摘要**（单流 ≤ 32 KiB，截断时 `truncated: true` 并带 `…[输出已截断]` 标记），完整输出只在执行当次响应中返回；超过保留期（默认 30 天）的任务已被清理。
 - 退出码遵循统一分类：参数错误 `2`；令牌权限不足或任务超出令牌主机范围（403）`3`；任务不存在/已过期（404）等服务端错误 `4`。stdout 始终是 JSON，`--json` 只影响 CLI 自身错误的 stderr 格式。
 

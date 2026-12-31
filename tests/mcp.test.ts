@@ -53,7 +53,7 @@ const migrationNames = [
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018_cron.sql', '0018_host_health.sql',
   '0018_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
-  '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql',
+  '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
 ];
 
 const hostAConfig = {
@@ -852,17 +852,17 @@ function insertHistoryJob(
   sqlite: DatabaseSync,
   options: {
     id: string; hosts: string[]; accountId?: string; createdAt?: number; expiresAt?: number;
-    stdout?: string; stderr?: string; truncated?: number;
+    stdout?: string; stderr?: string; truncated?: number; scheduledJobId?: string | null;
   },
 ): void {
   const now = Date.now();
   const accountId = options.accountId ?? 'owner';
   sqlite.prepare(
-    `INSERT INTO batch_jobs(id, account_id, source, command_name, host_count, ok_count, failed_count,
+    `INSERT INTO batch_jobs(id, account_id, source, command_name, scheduled_job_id, host_count, ok_count, failed_count,
        skipped_count, timed_out, duration_ms, created_at, expires_at)
-     VALUES (?, ?, 'command', 'uptime', ?, ?, 0, 0, 0, 5, ?, ?)`,
+     VALUES (?, ?, 'command', 'uptime', ?, ?, ?, 0, 0, 0, 5, ?, ?)`,
   ).run(
-    options.id, accountId, options.hosts.length, options.hosts.length,
+    options.id, accountId, options.scheduledJobId ?? null, options.hosts.length, options.hosts.length,
     options.createdAt ?? now, options.expiresAt ?? now + 30 * 86_400_000,
   );
   for (const hostId of options.hosts) {
@@ -905,7 +905,8 @@ test('Remote MCP history：令牌范围、越权/跨账号、限幅、只读与�
   const otherJob = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const largeJob = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
   const now = Date.now();
-  insertHistoryJob(f.sqlite, { id: scopedJob, hosts: [hostA], createdAt: now - 3_000 });
+  const scheduledJobId = '11111111-2222-4333-8444-555555555555';
+  insertHistoryJob(f.sqlite, { id: scopedJob, hosts: [hostA], createdAt: now - 3_000, scheduledJobId });
   insertHistoryJob(f.sqlite, { id: mixedJob, hosts: [hostA, hostB], createdAt: now - 2_000 });
   insertHistoryJob(f.sqlite, { id: expiredJob, hosts: [hostA], createdAt: now - 1_000, expiresAt: now - 1 });
   insertHistoryJob(f.sqlite, { id: otherJob, hosts: [hostA], accountId: 'someone-else' });
@@ -920,6 +921,8 @@ test('Remote MCP history：令牌范围、越权/跨账号、限幅、只读与�
   assert.equal(list.response.status, 200);
   const page = JSON.parse(list.result.content[0].text);
   assert.deepEqual(page.jobs.map((job: any) => job.jobId), [scopedJob, largeJob]);
+  assert.equal(page.jobs[0].scheduledJobId, scheduledJobId);
+  assert.equal(page.jobs[1].scheduledJobId, null);
   assert.equal(page.total, 2);
   assert.equal(page.limit, 20);
   assert.equal(page.offset, 0);
@@ -935,6 +938,7 @@ test('Remote MCP history：令牌范围、越权/跨账号、限幅、只读与�
 
   const detail = JSON.parse((await f.callTool(scoped.token, 'history', { jobId: scopedJob })).result.content[0].text);
   assert.equal(detail.job.jobId, scopedJob);
+  assert.equal(detail.job.scheduledJobId, scheduledJobId);
   assert.deepEqual(detail.hosts.map((host: any) => host.hostId), [hostA]);
   assert.deepEqual(detail.mcpResponse, { maxBytes: 256 * 1024, hostOutputBytes: 8 * 1024, truncated: false });
   assert.equal(detail.hosts[0].mcpTruncated, false);
@@ -1009,6 +1013,8 @@ test('Remote MCP scheduled/scheduled_run：只读范围过滤与 manage 手动�
   assert.deepEqual(detail.params, { path: '/tmp' });
   assert.deepEqual(detail.hostIds, [hostA]);
   assert.equal(detail.scheduleLabel, '每 15 分钟');
+  assert.deepEqual(detail.recentRuns, []);
+  assert.deepEqual(detail.stats7d, { ok: 0, failed: 0, refused: 0, total: 0, successRate: null });
 
   const forbidden = await f.callTool(scoped.token, 'scheduled', { jobId: mixedJob });
   assert.equal(forbidden.response.status, 403);
@@ -1110,6 +1116,7 @@ test('Remote MCP ops/backups：范围汇总、配置摘要、空结果与只读�
   assert.equal(ops.hostHealthEnabled, false);
   assert.equal(ops.cronEnabled, false);
   assert.equal(ops.cronTasks.length, 4);
+  assert.deepEqual(ops.scheduledTasks, []);
   assert.deepEqual(ops.offlineEvents, []);
   assert.deepEqual(ops.certificates, { checked: 1, expiring: 0, expired: 0, invalid: 0, flagged: [] });
   const allOps = JSON.parse((await f.callTool(all.token, 'ops', {})).result.content[0].text);
@@ -1157,6 +1164,7 @@ test('Remote MCP 新查询工具空结果：空历史、无定时任务、无主
   const ops = JSON.parse((await f.callTool(token.token, 'ops', {})).result.content[0].text);
   assert.deepEqual(ops.hosts, []);
   assert.deepEqual(ops.offlineEvents, []);
+  assert.deepEqual(ops.scheduledTasks, []);
   const backups = JSON.parse((await f.callTool(token.token, 'backups', {})).result.content[0].text);
   assert.deepEqual(backups.backups, []);
   assert.equal(backups.enabled, false);

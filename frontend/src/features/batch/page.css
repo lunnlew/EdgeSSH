@@ -112,3 +112,9 @@ body[data-route='batch'] { overflow-y: auto; background: var(--home-bg); }
   .batch-results-head { flex-direction: column; }
   .batch-history-head { flex-direction: column; }
 }
+
+/* Q4：定时任务运行产生的历史行徽标 */
+.batch-status-badge.is-scheduled {
+  color: #60a5fa;
+  border-color: color-mix(in srgb, #60a5fa 40%, transparent);
+}

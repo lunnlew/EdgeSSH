@@ -86,6 +86,23 @@ export interface OpsCronTaskState {
   counts?: OpsCronTaskCounts;
 }
 
+export type OpsScheduledRunStatus = 'ok' | 'failed' | 'refused' | 'skipped' | 'missing';
+
+/**
+ * 定时任务状态段（Q4）：只读展示当前账号定时任务的最近运行状态与时间，
+ * 以及全局 scheduled_exec 派发轮次的最近状态/时间（不含 last_summary，避免跨账号计数泄漏）。
+ */
+export interface OpsScheduledTaskState {
+  /** 'scheduled_exec'（派发轮次）或 'scheduled:<jobId>'（定时任务）。 */
+  task: string;
+  /** 定时任务 ID；派发轮次为 null。 */
+  jobId: string | null;
+  /** 定时任务名；派发轮次固定为「定时任务派发」。 */
+  name: string;
+  lastRunAt: number | null;
+  lastStatus: OpsScheduledRunStatus | null;
+}
+
 export interface OpsStatusResponse {
   hostHealthEnabled: boolean;
   cronEnabled: boolean;
@@ -93,6 +110,7 @@ export interface OpsStatusResponse {
   offlineEvents: OpsOfflineEvent[];
   certificates: OpsCertificateSummary;
   cronTasks: OpsCronTaskState[];
+  scheduledTasks: OpsScheduledTaskState[];
   generatedAt: number;
 }
 
@@ -133,6 +151,81 @@ interface CronStateRow {
 interface OfflineCountRow {
   total: number;
   last_checked_at: number | null;
+}
+
+interface ScheduledJobStateRow {
+  id: string;
+  name: string;
+  host_ids: string;
+  last_run_at: number | null;
+  last_status: string | null;
+}
+
+function parseScheduledStatus(value: unknown): OpsScheduledRunStatus | null {
+  return value === 'ok' || value === 'failed' || value === 'refused'
+    || value === 'skipped' || value === 'missing' ? value : null;
+}
+
+function parseJobHostIds(value: unknown): string[] {
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string').map((id) => id.toLowerCase());
+  } catch {
+    return [];
+  }
+}
+
+/** 查询当前账号定时任务及其 cron_state 行：scheduled_exec 派发轮次 + 本账号任务的 scheduled:<jobId>。 */
+async function queryScheduledTasks(
+  env: Pick<Env, 'DB'>, accountId: string, allowedHosts: readonly string[] | null,
+): Promise<OpsScheduledTaskState[]> {
+  const jobRows = (await env.DB.prepare(
+    `SELECT id, name, host_ids, last_run_at, last_status FROM scheduled_jobs
+     WHERE account_id = ? ORDER BY updated_at DESC, rowid DESC`,
+  ).bind(accountId).all<ScheduledJobStateRow>()).results ?? [];
+  const allowed = allowedHosts === null ? null : new Set(allowedHosts.map((id) => id.toLowerCase()));
+  const visibleJobs = jobRows.filter((job) => {
+    if (!allowed) return true;
+    const hostIds = parseJobHostIds(job.host_ids);
+    return hostIds.length > 0 && hostIds.every((id) => allowed.has(id));
+  });
+  const cronRows: CronStateRow[] = [];
+  const execRow = await env.DB.prepare(
+    "SELECT task, last_run_at, last_status FROM cron_state WHERE task = 'scheduled_exec'",
+  ).first<CronStateRow>();
+  if (execRow) cronRows.push(execRow);
+  for (const chunk of chunks(visibleJobs.map((job) => job.id), 50)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    cronRows.push(...(await env.DB.prepare(
+      `SELECT task, last_run_at, last_status FROM cron_state WHERE task IN (${placeholders})`,
+    ).bind(...chunk.map((id) => `scheduled:${id}`)).all<CronStateRow>()).results);
+  }
+  const stateByTask = new Map(cronRows.map((row) => [row.task, row]));
+  const result: OpsScheduledTaskState[] = [];
+  const execState = stateByTask.get('scheduled_exec');
+  if (execState) {
+    result.push({
+      task: 'scheduled_exec',
+      jobId: null,
+      name: '定时任务派发',
+      lastRunAt: asNullableNumber(execState.last_run_at),
+      lastStatus: execState.last_status === 'ok' ? 'ok' : execState.last_status === 'failed' ? 'failed' : null,
+    });
+  }
+  for (const job of visibleJobs) {
+    const task = `scheduled:${job.id}`;
+    const state = stateByTask.get(task);
+    result.push({
+      task,
+      jobId: job.id,
+      name: job.name,
+      lastRunAt: asNullableNumber(state?.last_run_at ?? job.last_run_at),
+      lastStatus: parseScheduledStatus(state?.last_status ?? job.last_status),
+    });
+  }
+  return result;
 }
 
 function chunks<T>(items: readonly T[], size: number): T[][] {
@@ -289,13 +382,14 @@ export async function loadOpsStatus(
   const from = now - OPS_HEALTH_WINDOW_MS;
   const fromDay = dayKey(from);
 
-  const [dailyRows, stateRows, eventRows, cronStateRows, offlineCountRow] = await Promise.all([
+  const [dailyRows, stateRows, eventRows, cronStateRows, offlineCountRow, scheduledTasks] = await Promise.all([
     queryDailyAggregation(env, accountId, allowedHosts, fromDay),
     queryHealthStates(env, accountId, allowedHosts),
     queryOfflineEvents(env, accountId, allowedHosts, from),
     env.DB.prepare('SELECT task, last_run_at, last_status FROM cron_state WHERE task IN (?, ?, ?, ?)')
       .bind(...CRON_TASKS).all<CronStateRow>(),
     queryOfflineCount(env, accountId, allowedHosts),
+    queryScheduledTasks(env, accountId, allowedHosts),
   ]);
   // 分批查询可能超过单批 LIMIT：合并后统一按开始时间倒序截断。
   eventRows.sort((left, right) => asNumber(right.started_at) - asNumber(left.started_at));
@@ -381,6 +475,7 @@ export async function loadOpsStatus(
     offlineEvents,
     certificates,
     cronTasks,
+    scheduledTasks,
     generatedAt: now,
   };
 }

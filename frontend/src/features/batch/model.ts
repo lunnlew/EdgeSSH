@@ -338,6 +338,8 @@ export interface BatchJobHistoryEntry {
   jobId: string;
   source: string;
   commandName: string;
+  /** 定时任务来源 ID（Q4）：定时任务运行非空；手动批量执行为 null。 */
+  scheduledJobId: string | null;
   hostCount: number;
   okCount: number;
   failedCount: number;
@@ -398,6 +400,11 @@ export const BATCH_HISTORY_PAGE_SIZE = 20;
 
 export function buildBatchHistoryQuery(offset: number): string {
   return `/api/batch/history?limit=${BATCH_HISTORY_PAGE_SIZE}&offset=${Math.max(0, offset)}`;
+}
+
+/** B6 批量历史 CSV 导出路径（服务端按账号与 CLI 令牌主机范围过滤）。 */
+export function buildBatchHistoryExportPath(): string {
+  return '/api/batch/history/export?format=csv';
 }
 
 /** 把历史库中的每主机行映射为结果卡片视图模型（steps 为空：历史不落步骤明细）。 */
