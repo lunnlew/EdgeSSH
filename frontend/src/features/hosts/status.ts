@@ -1,10 +1,11 @@
-import { probeHostStatus } from '../../shared/cloud-api';
-import type { CloudHost, HostReachabilityState, HostStatusScope } from '../../../../src/shared/host-contracts';
+import { probeHostStatus, probeHostStatusBatch } from '../../shared/cloud-api';
+import type { CloudHost, HostReachabilityState, HostStatusResult, HostStatusScope } from '../../../../src/shared/host-contracts';
+import { HOST_STATUS_BATCH_MAX } from '../../../../src/shared/host-status-limits';
 
 export const HOST_STATUS_TTL_MS = 60_000;
-export const HOST_STATUS_BACKGROUND_TTL_MS = 5 * 60_000;
 export const HOST_STATUS_POLL_MS = 30_000;
-const HOST_STATUS_CONCURRENCY = 4;
+/** 连续失败时的最大退避间隔。 */
+export const HOST_STATUS_MAX_BACKOFF_MS = 5 * 60_000;
 
 type HostStatusViewState = 'checking' | HostReachabilityState;
 
@@ -17,10 +18,23 @@ export interface HostStatusEntry {
   detail?: string;
 }
 
-interface HostStatusRequest {
-  hostId: string;
-  signature: string;
-  priority: boolean;
+export interface HostStatusTimer {
+  set(callback: () => void, delayMs: number): unknown;
+  clear(handle: unknown): void;
+}
+
+const defaultTimer: HostStatusTimer = {
+  set: (callback, delayMs) => setTimeout(callback, delayMs),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/** 下一次轮询延迟：正常为 HOST_STATUS_POLL_MS，连续失败指数退避（上限 5 分钟），两者都带 ±20% 抖动。 */
+export function hostStatusPollDelay(failures: number, random: () => number = Math.random): number {
+  const base = failures > 0
+    ? Math.min(HOST_STATUS_MAX_BACKOFF_MS, HOST_STATUS_POLL_MS * 2 ** Math.min(failures, 4))
+    : HOST_STATUS_POLL_MS;
+  // ±20% 抖动：random 0..1 映射到 0.8..1.2。
+  return Math.max(1_000, Math.round(base * (0.8 + Math.min(1, Math.max(0, random())) * 0.4)));
 }
 
 export function hostStatusSignature(host: CloudHost): string {
@@ -60,17 +74,42 @@ export interface HostStatusDependencies {
   isHome(): boolean;
   onEntry(hostId: string): void;
   onAlert(host: CloudHost, signature: string, state: 'online' | 'offline' | 'unknown', scope?: HostStatusScope, detail?: string): void;
+  /** 可注入项：测试替身与自定义可视集合；生产环境使用 DOM 视口与真实计时器。 */
+  documentHidden?(): boolean;
+  now?(): number;
+  random?(): number;
+  /** 返回当前可见/当前页主机 ID；缺省按 #host-list 视口内的 .host-row 计算。 */
+  visibleHostIds?(): string[];
+  probeBatch?(ids: string[]): Promise<Record<string, HostStatusResult>>;
+  probeSingle?(id: string): Promise<HostStatusResult>;
+  timer?: HostStatusTimer;
 }
 
-/** 主机列表可见性驱动的 TCP 状态探测队列，带缓存 TTL 与后台低优先级补全。 */
+interface HostStatusCandidate {
+  hostId: string;
+  signature: string;
+}
+
+/**
+ * 主机列表可见性驱动的 TCP 状态探测控制器：
+ * - 只探测当前可见/当前页主机，按批合并为一次 POST /api/hosts/status（超过上限自动分批）；
+ * - 单一抖动定时器负责周期刷新，失败指数退避；页面隐藏、离开首页或未认证时暂停并停止计时；
+ * - 旧服务端不支持批量端点（404/405）时回退逐台探测并限制并发。
+ */
 export class HostStatusController {
   private readonly entries = new Map<string, HostStatusEntry>();
-  private readonly queue: HostStatusRequest[] = [];
-  private readonly queued = new Set<string>();
-  private active = 0;
+  private readonly deps: HostStatusDependencies;
+  private readonly timerImpl: HostStatusTimer;
+  private timer: unknown;
   private scrollFrame = 0;
+  private inFlight = false;
+  private consecutiveFailures = 0;
+  private generation = 0;
 
-  constructor(private readonly deps: HostStatusDependencies) {}
+  constructor(deps: HostStatusDependencies) {
+    this.deps = deps;
+    this.timerImpl = deps.timer ?? defaultTimer;
+  }
 
   entryFor(host: CloudHost): HostStatusEntry | undefined {
     const entry = this.entries.get(host.id);
@@ -83,123 +122,178 @@ export class HostStatusController {
 
   clear(): void {
     this.entries.clear();
-    this.queue.length = 0;
-    this.queued.clear();
+    this.generation++;
+    this.inFlight = false;
+    this.consecutiveFailures = 0;
+    this.clearTimer();
+  }
+
+  /** 暂停周期轮询（离开首页时调用）；showHome/refresh 会重新启动。 */
+  pause(): void {
+    this.clearTimer();
   }
 
   scheduleRefresh(): void {
     if (this.scrollFrame) return;
     this.scrollFrame = requestAnimationFrame(() => {
       this.scrollFrame = 0;
-      this.refresh();
+      void this.refresh();
     });
   }
 
-  refresh(force = false): void {
-    if (!this.deps.authenticated() || !this.deps.isHome() || document.hidden) return;
+  /**
+   * 执行一次刷新周期：可见主机按 TTL/签名筛选后批量探测，结果写回 entry 并通知 UI。
+   * 页面隐藏、离开首页或未认证时清除定时器并暂停轮询。
+   */
+  async refresh(force = false): Promise<void> {
+    if (!this.deps.authenticated() || !this.deps.isHome() || this.documentHidden()) {
+      this.clearTimer();
+      return;
+    }
+    if (this.inFlight) return;
+    const candidates = this.collectCandidates(force);
+    if (candidates.length === 0) {
+      this.scheduleNext();
+      return;
+    }
+    this.inFlight = true;
+    this.clearTimer();
+    const generation = this.generation;
+    let failed = false;
+    try {
+      failed = await this.probeCandidates(candidates, generation);
+    } finally {
+      if (generation === this.generation) {
+        this.inFlight = false;
+        this.consecutiveFailures = failed ? this.consecutiveFailures + 1 : 0;
+        this.scheduleNext();
+      }
+    }
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  private documentHidden(): boolean {
+    if (this.deps.documentHidden) return this.deps.documentHidden();
+    return typeof document !== 'undefined' && document.hidden;
+  }
+
+  /** 默认可见集合：当前 #host-list 视口（含 80px 预取边距）内的主机行；无分页时即当前页。 */
+  private collectVisibleHostIds(): string[] {
     const list = this.deps.root.querySelector<HTMLElement>('#host-list');
-    if (!list) return;
-    const hosts = this.deps.hosts();
+    if (!list) return [];
     const bounds = list.getBoundingClientRect();
-    const visible = new Set<string>();
-    if (bounds.width > 0 && bounds.height > 0) {
-      const margin = 80;
-      for (const row of list.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
-        const rect = row.getBoundingClientRect();
-        if (rect.bottom < bounds.top - margin || rect.top > bounds.bottom + margin) continue;
-        const host = hosts.find((item) => item.id === row.dataset.hostId);
-        if (!host) continue;
-        visible.add(host.id);
-        this.requestHostStatus(host, force, HOST_STATUS_TTL_MS, true);
-      }
+    if (!(bounds.width > 0 && bounds.height > 0)) return [];
+    const visible: string[] = [];
+    const margin = 80;
+    for (const row of list.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom < bounds.top - margin || rect.top > bounds.bottom + margin) continue;
+      const id = row.dataset.hostId;
+      if (id) visible.push(id);
     }
-    // 地球标记展示全部主机；非当前可见行以更低优先级和更长 TTL 在后台补全。
-    for (const host of hosts) {
-      if (!visible.has(host.id)) this.requestHostStatus(host, force, HOST_STATUS_BACKGROUND_TTL_MS, false);
-    }
+    return visible;
   }
 
-  private requestHostStatus(host: CloudHost, force = false, ttl = HOST_STATUS_TTL_MS, priority = false): void {
+  private collectCandidates(force: boolean): HostStatusCandidate[] {
+    const hosts = new Map(this.deps.hosts().map((host) => [host.id, host]));
+    const visibleIds = this.deps.visibleHostIds ? this.deps.visibleHostIds() : this.collectVisibleHostIds();
+    const now = this.now();
+    const candidates: HostStatusCandidate[] = [];
+    const seen = new Set<string>();
+    for (const hostId of visibleIds) {
+      if (seen.has(hostId)) continue;
+      const host = hosts.get(hostId);
+      if (!host) continue;
+      seen.add(hostId);
+      const signature = hostStatusSignature(host);
+      const entry = this.entries.get(hostId);
+      if (!force && entry?.signature === signature && entry.state !== 'checking'
+        && entry.checkedAt !== undefined && now - entry.checkedAt < HOST_STATUS_TTL_MS) continue;
+      candidates.push({ hostId, signature });
+      if (!entry || entry.signature !== signature) {
+        this.entries.set(hostId, { signature, state: 'checking' });
+        this.deps.onEntry(hostId);
+      }
+    }
+    return candidates;
+  }
+
+  private async probeCandidates(candidates: HostStatusCandidate[], generation: number): Promise<boolean> {
+    let failed = false;
+    for (let offset = 0; offset < candidates.length; offset += HOST_STATUS_BATCH_MAX) {
+      if (generation !== this.generation || !this.deps.authenticated()) return failed;
+      const chunk = candidates.slice(offset, offset + HOST_STATUS_BATCH_MAX);
+      const ids = chunk.map((candidate) => candidate.hostId);
+      let results: Record<string, HostStatusResult> = {};
+      let failure: unknown;
+      try {
+        results = await this.probeBatch(ids);
+      } catch (error) {
+        const status = (error as { status?: unknown } | null)?.status;
+        if (status === 404 || status === 405) {
+          // 旧服务端不支持批量端点：退回逐台单主机探测（串行，避免放大探测）。
+          for (const candidate of chunk) {
+            if (generation !== this.generation) return failed;
+            try { results[candidate.hostId] = await this.probeSingle(candidate.hostId); } catch { /* 单台失败按缺失结果处理 */ }
+          }
+        } else {
+          failure = error;
+          failed = true;
+        }
+      }
+      if (generation !== this.generation || !this.deps.authenticated()) return failed;
+      for (const candidate of chunk) {
+        const result = results[candidate.hostId] ?? results[candidate.hostId.toLowerCase()];
+        this.applyResult(candidate, result, failure);
+      }
+    }
+    return failed;
+  }
+
+  private probeBatch(ids: string[]): Promise<Record<string, HostStatusResult>> {
+    return this.deps.probeBatch ? this.deps.probeBatch(ids) : probeHostStatusBatch(ids);
+  }
+
+  private probeSingle(id: string): Promise<HostStatusResult> {
+    return this.deps.probeSingle ? this.deps.probeSingle(id) : probeHostStatus(id);
+  }
+
+  private applyResult(candidate: HostStatusCandidate, result?: HostStatusResult, error?: unknown): void {
     if (!this.deps.authenticated()) return;
-    const signature = hostStatusSignature(host);
-    const entry = this.entries.get(host.id);
-    const key = `${host.id}:${signature}`;
-    if (!force && entry?.signature === signature) {
-      if (entry.state === 'checking') {
-        if (priority) this.prioritizeStatusRequest(key);
-        return;
-      }
-      if (entry.checkedAt !== undefined && Date.now() - entry.checkedAt < ttl) return;
-    }
-    if (this.queued.has(key)) {
-      if (priority) this.prioritizeStatusRequest(key);
-      return;
-    }
-    this.queued.add(key);
-    this.queueStatusRequest({ hostId: host.id, signature, priority }, priority);
-    if (!entry || entry.signature !== signature) {
-      this.entries.set(host.id, { signature, state: 'checking' });
-      this.deps.onEntry(host.id);
-    }
-    this.pump();
+    const current = this.deps.hosts().find((item) => item.id === candidate.hostId);
+    if (!current || hostStatusSignature(current) !== candidate.signature) return;
+    const entry: HostStatusEntry = result ? {
+      signature: candidate.signature, state: result.status, checkedAt: result.checkedAt,
+      latencyMs: result.latencyMs, scope: result.scope, detail: result.detail,
+    } : {
+      signature: candidate.signature, state: 'unknown', checkedAt: this.now(),
+      detail: error instanceof Error && error.message ? error.message : '在线状态检测暂不可用。',
+    };
+    this.entries.set(candidate.hostId, entry);
+    this.deps.onEntry(candidate.hostId);
+    this.deps.onAlert(current, candidate.signature, entry.state as 'online' | 'offline' | 'unknown',
+      result?.scope, result?.detail);
   }
 
-  private queueStatusRequest(request: HostStatusRequest, priority: boolean): void {
-    if (!priority) {
-      this.queue.push(request);
-      return;
-    }
-    const firstBackground = this.queue.findIndex((item) => !item.priority);
-    if (firstBackground === -1) this.queue.push(request);
-    else this.queue.splice(firstBackground, 0, request);
+  private scheduleNext(): void {
+    this.clearTimer();
+    if (!this.deps.authenticated() || !this.deps.isHome() || this.documentHidden()) return;
+    const delay = hostStatusPollDelay(
+      this.consecutiveFailures,
+      this.deps.random ? this.deps.random : Math.random,
+    );
+    this.timer = this.timerImpl.set(() => {
+      this.timer = undefined;
+      void this.refresh();
+    }, delay);
   }
 
-  private prioritizeStatusRequest(key: string): void {
-    const index = this.queue.findIndex((item) => `${item.hostId}:${item.signature}` === key);
-    if (index === -1) return;
-    const [request] = this.queue.splice(index, 1);
-    request.priority = true;
-    this.queueStatusRequest(request, true);
-  }
-
-  private pump(): void {
-    while (this.active < HOST_STATUS_CONCURRENCY && this.queue.length) {
-      const request = this.queue.shift()!;
-      const key = `${request.hostId}:${request.signature}`;
-      const host = this.deps.hosts().find((item) => item.id === request.hostId);
-      if (!this.deps.authenticated() || !host || hostStatusSignature(host) !== request.signature) {
-        this.queued.delete(key);
-        continue;
-      }
-      this.active++;
-      void probeHostStatus(host.id)
-        .then((result) => {
-          if (!this.deps.authenticated()) return;
-          const current = this.deps.hosts().find((item) => item.id === request.hostId);
-          if (!current || hostStatusSignature(current) !== request.signature) return;
-          this.entries.set(host.id, {
-            signature: request.signature, state: result.status, checkedAt: result.checkedAt,
-            latencyMs: result.latencyMs, scope: result.scope, detail: result.detail,
-          });
-          this.deps.onEntry(host.id);
-          this.deps.onAlert(current, request.signature, result.status, result.scope, result.detail);
-        })
-        .catch((error) => {
-          if (!this.deps.authenticated()) return;
-          const current = this.deps.hosts().find((item) => item.id === request.hostId);
-          if (!current || hostStatusSignature(current) !== request.signature) return;
-          this.entries.set(host.id, {
-            signature: request.signature, state: 'unknown', checkedAt: Date.now(),
-            detail: error instanceof Error ? error.message : '在线状态检测暂不可用。',
-          });
-          this.deps.onEntry(host.id);
-          this.deps.onAlert(current, request.signature, 'unknown');
-        })
-        .finally(() => {
-          this.queued.delete(key);
-          this.active--;
-          this.pump();
-        });
-    }
+  private clearTimer(): void {
+    if (this.timer === undefined) return;
+    this.timerImpl.clear(this.timer);
+    this.timer = undefined;
   }
 }

@@ -31,6 +31,9 @@ export const RATE_LIMIT_RULES = {
   hostWrite: { name: 'host-write', limit: 600, windowMs: 60_000 },
   // 云端快照恢复（C1）：破坏性替换整库数据，账号 + IP 双维度收紧，避免误触发或刷请求。
   backupRestore: { name: 'backup-restore', limit: 10, windowMs: 60_000 },
+  // 批量状态探测（POST /api/hosts/status）：单次最多 50 台主机的 TCP 探测，
+  // 账号 + IP 双维度独立限额，避免把批量入口变成高倍探测放大器。
+  hostStatusBatch: { name: 'host-status-batch', limit: 60, windowMs: 60_000 },
 } as const satisfies Record<string, RateLimitRule>;
 
 export type RateLimitRuleName = keyof typeof RATE_LIMIT_RULES;
@@ -334,6 +337,10 @@ export function protectedRateLimit(method: string, pathname: string): ProtectedR
   }
   if (method === 'GET' && BACKUP_PREVIEW_RESTORE_PATH.test(pathname)) {
     return { rule: RATE_LIMIT_RULES.backupRestore, dimensions: ['ip', 'account'] };
+  }
+  // 批量状态探测：独立于主机写规则（否则会共享 hostWrite 的 600 次/分钟额度）。
+  if (method === 'POST' && pathname === '/api/hosts/status') {
+    return { rule: RATE_LIMIT_RULES.hostStatusBatch, dimensions: ['ip', 'account'] };
   }
   // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度，在 D1 写/加密之前检查。
   if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && pathname.startsWith('/api/hosts')) {
