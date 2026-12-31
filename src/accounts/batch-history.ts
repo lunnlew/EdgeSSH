@@ -5,7 +5,10 @@
  * - 与 recordAuditBatch 同路径：结果校验后单次 D1 batch 聚合写入（按 40 条分批，
  *   不超过 50 子请求/调用），失败只记录服务端日志，不破坏主操作；
  * - 每主机输出仅保存截断后的摘要（每流 ≤ 32 KiB，合计 ≤ 现有 64/256 KiB 输出上限），
- *   完整输出只在当次响应内存中返回；
+ *   完整输出只在当次响应内存中返回；截断在加密前完成，密文保留该明文摘要语义；
+ * - S7：command_name / host_name / error / stdout / stderr / skipped 在落 D1 前用现有
+ *   AES-256-GCM `v2.<kid>.<iv>.<cipher+tag>` 信封加密（AAD 绑定账户/任务/主机/字段），
+ *   读取路径透明解密；迁移前无信封前缀的 legacy 明文行原样兼容并随保留期自然淘汰；
  * - 保留期 BATCH_HISTORY_RETENTION_DAYS（默认 30 天）写入 expires_at；
  *   列表/详情读取与写入路径均按有界删除清理过期任务，不引入全量 DELETE。
  */
@@ -14,6 +17,7 @@ import type { BatchExecResponse, BatchHostResult, BatchSkippedStep, BatchStepRes
 import { logObservabilityEvent } from '../observability/log.ts';
 import { APIError } from './http.ts';
 import { csvCell } from './audit-csv.ts';
+import { ciphertextHeader, decryptBytes, encryptBytes } from './crypto.ts';
 import { cliTokenAllowsHost, type CliTokenContext } from './cli-tokens.ts';
 
 export const BATCH_HISTORY_DEFAULT_RETENTION_DAYS = 30;
@@ -37,8 +41,33 @@ const COMMAND_NAME_MAX_CHARS = 200;
 export const BATCH_HISTORY_TRUNCATION_MARKER = '…[输出已截断]';
 const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
-export type BatchHistoryEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'BATCH_HISTORY_RETENTION_DAYS'>>;
+/**
+ * S7：批量历史敏感字段（command_name、host_name、error、stdout、stderr、skipped）
+ * 在写入 D1 前用现有 `encryptBytes` 加密为 `v2.<kid>.<iv>.<cipher+tag>` 信封，
+ * AAD 绑定账户、任务、主机与字段用途，防跨账户/跨记录重放；既有 TEXT 列无需迁移。
+ * 读取时按信封前缀区分新密文与迁移前 legacy 明文行（旧的 v1 密文也可解密）。
+ */
+const BATCH_HISTORY_FIELD_CONTEXTS = {
+  commandName: 'command_name',
+  hostName: 'host_name',
+  error: 'error',
+  stdout: 'stdout',
+  stderr: 'stderr',
+  skipped: 'skipped',
+} as const;
+
+function jobFieldContext(jobId: string, field: string): string {
+  return `batch-history:${jobId}:${field}`;
+}
+
+function hostFieldContext(jobId: string, hostId: string, field: string): string {
+  return `batch-history:${jobId}:host:${hostId}:${field}`;
+}
+
+export type BatchHistoryEnv = Pick<Env, 'DB'>
+  & Partial<Pick<Env, 'BATCH_HISTORY_RETENTION_DAYS' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>>;
 
 /** 解析 BATCH_HISTORY_RETENTION_DAYS（1–365 的整数，默认 30）；缺省或非法值回退默认。 */
 export function batchHistoryRetentionDays(env: Pick<Env, 'BATCH_HISTORY_RETENTION_DAYS'>): number {
@@ -116,6 +145,8 @@ export interface BatchJobHistoryEntry {
   durationMs: number;
   createdAt: number;
   expiresAt: number;
+  /** 敏感字段解密失败（密钥不匹配或密文损坏）时为 true；对应字段降级为空值，不阻断列表。 */
+  corrupted?: true;
 }
 
 export interface BatchJobHostRecord {
@@ -130,6 +161,8 @@ export interface BatchJobHostRecord {
   truncated: boolean;
   skipped: BatchSkippedStep[];
   timedOut: boolean;
+  /** 任一敏感字段解密失败时为 true；损坏字段降级为空值/null，不阻断其余主机与任务。 */
+  corrupted?: true;
 }
 
 export interface BatchJobDetail {
@@ -178,11 +211,64 @@ export interface BatchJobPersistInput {
   now?: number;
 }
 
-function jobRowToEntry(row: BatchJobRow): BatchJobHistoryEntry {
+async function encryptHistoryField(
+  env: BatchHistoryEnv, accountId: string, context: string, value: string,
+): Promise<string> {
+  return encryptBytes(encoder.encode(value), env, accountId, context);
+}
+
+function logHistoryDecryptFailure(operation: string): void {
+  // 只记录受控元数据（事件/阶段/操作/错误分类），绝不包含字段值、命令或输出。
+  logObservabilityEvent({
+    event: 'batch_history.decrypt_failed',
+    level: 'error',
+    stage: 'batch_history',
+    operation,
+    errorKind: 'crypto',
+    errorCode: 'batch_history_decrypt_failed',
+  });
+}
+
+/**
+ * 解密单个历史字段：
+ * - 无 `v1.`/`v2.` 信封前缀的旧行为迁移前明文，原样作为 legacy 返回；
+ * - 有效信封按版本/kid 解密（支持 `ENCRYPTION_KEYS` 轮换与 v1 旧密文）；
+ * - 形如信封但结构损坏、密钥缺失/不匹配或 GCM 校验失败时返回空值并标记 corrupted，
+ *   不返回原始密文，也不抛出异常中断列表。
+ */
+async function decryptHistoryField(
+  env: BatchHistoryEnv, accountId: string, context: string, value: string, operation: string,
+): Promise<{ value: string; corrupted: boolean }> {
+  if (!value.startsWith('v1.') && !value.startsWith('v2.')) return { value, corrupted: false };
+  if (ciphertextHeader(value) === null) {
+    logHistoryDecryptFailure(operation);
+    return { value: '', corrupted: true };
+  }
+  try {
+    const plaintext = await decryptBytes(value, env, accountId, context);
+    return { value: decoder.decode(plaintext), corrupted: false };
+  } catch {
+    logHistoryDecryptFailure(operation);
+    return { value: '', corrupted: true };
+  }
+}
+
+interface DecodedHistoryField {
+  value: string;
+  corrupted: boolean;
+}
+
+async function jobRowToEntry(
+  env: BatchHistoryEnv, accountId: string, row: BatchJobRow, operation: string,
+): Promise<BatchJobHistoryEntry> {
+  const commandName = await decryptHistoryField(
+    env, accountId, jobFieldContext(row.id, BATCH_HISTORY_FIELD_CONTEXTS.commandName),
+    row.command_name, operation,
+  );
   return {
     jobId: row.id,
     source: row.source,
-    commandName: row.command_name,
+    commandName: commandName.value,
     scheduledJobId: row.scheduled_job_id ?? null,
     hostCount: Number(row.host_count),
     okCount: Number(row.ok_count),
@@ -192,23 +278,58 @@ function jobRowToEntry(row: BatchJobRow): BatchJobHistoryEntry {
     durationMs: Number(row.duration_ms),
     createdAt: Number(row.created_at),
     expiresAt: Number(row.expires_at),
+    ...(commandName.corrupted ? { corrupted: true as const } : {}),
   };
 }
 
-function hostRowToRecord(row: BatchJobHostRow): BatchJobHostRecord {
+async function hostRowToRecord(
+  env: BatchHistoryEnv, accountId: string, jobId: string, row: BatchJobHostRow, operation: string,
+): Promise<BatchJobHostRecord> {
+  let corrupted = false;
+  const decrypt = async (field: keyof typeof BATCH_HISTORY_FIELD_CONTEXTS, value: string): Promise<DecodedHistoryField> => {
+    const decoded = await decryptHistoryField(
+      env, accountId, hostFieldContext(jobId, row.host_id, BATCH_HISTORY_FIELD_CONTEXTS[field]),
+      value, operation,
+    );
+    if (decoded.corrupted) corrupted = true;
+    return decoded;
+  };
+  const hostName = await decrypt('hostName', row.host_name);
+  const error = row.error === null || row.error === undefined ? null : await decrypt('error', row.error);
+  const stdout = await decrypt('stdout', row.stdout ?? '');
+  const stderr = await decrypt('stderr', row.stderr ?? '');
+  const skipped = row.skipped === null || row.skipped === undefined ? null : await decrypt('skipped', row.skipped);
   return {
     hostId: row.host_id,
-    name: row.host_name,
+    name: hostName.value,
     ok: Number(row.ok) === 1,
     exitCode: row.exit_code === null || row.exit_code === undefined ? null : Number(row.exit_code),
     durationMs: Number(row.duration_ms),
-    error: row.error ?? null,
-    stdout: row.stdout ?? '',
-    stderr: row.stderr ?? '',
+    error: error === null || error.corrupted ? null : error.value,
+    stdout: stdout.value,
+    stderr: stderr.value,
     truncated: Number(row.truncated) === 1,
-    skipped: parseSkipped(row.skipped),
+    skipped: skipped === null ? [] : parseSkipped(skipped.value),
     timedOut: Number(row.timed_out) === 1,
+    ...(corrupted ? { corrupted: true as const } : {}),
   };
+}
+
+/** 有界并发映射：批量历史导出可能涉及上千行，避免同时发起过多 WebCrypto 解密。 */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[], limit: number, mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await mapper(items[index]!, index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 function chunks<T>(items: readonly T[], size: number): T[][] {
@@ -227,6 +348,12 @@ export async function persistBatchJobHistory(env: BatchHistoryEnv, input: BatchJ
   const okCount = input.response.results.filter((result) => result.ok).length;
   const timedOut = input.response.timedOut || input.response.results.some((result) => result.timedOut === true);
   try {
+    // 先在内存中把全部敏感字段加密为带版本/kid 的 v2 信封，再聚合写入 D1；
+    // 加密失败会进入下方 catch，绝不回退写明文。
+    const encryptedCommandName = await encryptHistoryField(
+      env, input.accountId, jobFieldContext(input.jobId, BATCH_HISTORY_FIELD_CONTEXTS.commandName),
+      sanitizeCommandName(input.commandName),
+    );
     const statements = [
       env.DB.prepare(
         `INSERT INTO batch_jobs(id, account_id, source, command_name, scheduled_job_id, host_count, ok_count,
@@ -236,7 +363,7 @@ export async function persistBatchJobHistory(env: BatchHistoryEnv, input: BatchJ
         input.jobId,
         input.accountId,
         input.source,
-        sanitizeCommandName(input.commandName),
+        encryptedCommandName,
         input.scheduledJobId ?? null,
         input.response.results.length,
         okCount,
@@ -253,6 +380,19 @@ export async function persistBatchJobHistory(env: BatchHistoryEnv, input: BatchJ
       const storedStderr = truncateHistoryOutput(result.stderr);
       const truncated = storedStdout !== result.stdout || storedStderr !== result.stderr
         || scanStepsTruncated(result.steps);
+      const context = (field: keyof typeof BATCH_HISTORY_FIELD_CONTEXTS) =>
+        hostFieldContext(input.jobId, result.hostId, BATCH_HISTORY_FIELD_CONTEXTS[field]);
+      const [encryptedHostName, encryptedError, encryptedStdout, encryptedStderr, encryptedSkipped] = await Promise.all([
+        encryptHistoryField(env, input.accountId, context('hostName'), sanitizeCommandName(result.name)),
+        result.error
+          ? encryptHistoryField(env, input.accountId, context('error'), sanitizeCommandName(result.error))
+          : Promise.resolve(null),
+        encryptHistoryField(env, input.accountId, context('stdout'), storedStdout),
+        encryptHistoryField(env, input.accountId, context('stderr'), storedStderr),
+        result.skipped.length > 0
+          ? encryptHistoryField(env, input.accountId, context('skipped'), JSON.stringify(result.skipped))
+          : Promise.resolve(null),
+      ]);
       statements.push(env.DB.prepare(
         `INSERT INTO batch_job_hosts(job_id, account_id, host_id, host_name, ok, exit_code, duration_ms,
            error, stdout, stderr, truncated, skipped, timed_out, created_at)
@@ -261,15 +401,15 @@ export async function persistBatchJobHistory(env: BatchHistoryEnv, input: BatchJ
         input.jobId,
         input.accountId,
         result.hostId,
-        sanitizeCommandName(result.name),
+        encryptedHostName,
         result.ok ? 1 : 0,
         result.exitCode,
         result.durationMs,
-        result.error ? sanitizeCommandName(result.error) : null,
-        storedStdout,
-        storedStderr,
+        encryptedError,
+        encryptedStdout,
+        encryptedStderr,
         truncated ? 1 : 0,
-        result.skipped.length > 0 ? JSON.stringify(result.skipped) : null,
+        encryptedSkipped,
         result.timedOut ? 1 : 0,
         now,
       ));
@@ -378,7 +518,7 @@ export async function queryBatchJobHistory(
   const countRow = await env.DB.prepare(
     `SELECT COUNT(*) AS total FROM batch_jobs j ${where}`,
   ).bind(...listBinds).first<{ total: number }>();
-  const jobs = rows.map(jobRowToEntry);
+  const jobs = await mapWithConcurrency(rows, 8, (row) => jobRowToEntry(env, accountId, row, 'list'));
   const total = Number(countRow?.total ?? 0);
   const nextOffset = pagination.offset + jobs.length < total ? pagination.offset + jobs.length : null;
   return { jobs, total, limit: pagination.limit, offset: pagination.offset, hasMore: nextOffset !== null, nextOffset };
@@ -409,11 +549,11 @@ export async function getBatchJobDetail(
             truncated, skipped, timed_out
      FROM batch_job_hosts WHERE job_id = ? AND account_id = ? ORDER BY rowid`,
   ).bind(jobId, accountId).all<BatchJobHostRow>()).results ?? [];
-  const hosts = hostRows.map(hostRowToRecord);
+  const hosts = await mapWithConcurrency(hostRows, 8, (hostRow) => hostRowToRecord(env, accountId, jobId, hostRow, 'detail'));
   if (cliToken && cliToken.hostIds !== null && hosts.some((host) => !cliTokenAllowsHost(cliToken, host.hostId))) {
     throw new APIError('CLI 令牌无权访问此批量任务。', 403);
   }
-  return { job: jobRowToEntry(row), hosts };
+  return { job: await jobRowToEntry(env, accountId, row, 'detail'), hosts };
 }
 
 /** 批量历史 CSV 表头（B6，与 audit-csv 相同的 CRLF 行尾与单元格转义/公式注入防护）。 */
@@ -462,7 +602,8 @@ export async function queryBatchJobHistoryForExport(
      FROM batch_jobs j ${where}
      ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?`,
   ).bind(accountId, now, ...scope.binds, BATCH_HISTORY_EXPORT_LIMIT).all<BatchJobRow>()).results ?? [];
-  return rows.map(jobRowToEntry);
+  // 导出最多 1000 条：解密 command_name；损坏行保留 corrupted 标记，由导出路由明确报错。
+  return mapWithConcurrency(rows, 16, (row) => jobRowToEntry(env, accountId, row, 'export'));
 }
 
 export type ScheduledRunStatus = 'ok' | 'failed' | 'refused';

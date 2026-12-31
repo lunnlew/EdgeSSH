@@ -703,25 +703,35 @@ test('批量执行历史（C2）：任务摘要与每主机行落库，分页列
     'SELECT id, account_id, source, command_name, host_count, ok_count, failed_count, skipped_count, timed_out, created_at, expires_at FROM batch_jobs ORDER BY rowid',
   ).all() as any[];
   assert.equal(jobs.length, 2);
-  assert.deepEqual([jobs[0].id, jobs[0].account_id, jobs[0].source, jobs[0].command_name], [commandJobId, 'owner', 'command', 'echo {{params.msg}}']);
+  assert.deepEqual([jobs[0].id, jobs[0].account_id, jobs[0].source], [commandJobId, 'owner', 'command']);
+  // S7：敏感字段落库即为带版本/kid 的 v2 密文信封，不含明文。
+  assert.match(jobs[0].command_name, /^v2\.[A-Za-z0-9_-]+\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$/);
+  assert.equal(jobs[0].command_name.includes('echo {{params.msg}}'), false);
   assert.deepEqual([jobs[0].host_count, jobs[0].ok_count, jobs[0].failed_count, jobs[0].skipped_count, jobs[0].timed_out], [2, 2, 0, 0, 0]);
   assert.ok(jobs[0].expires_at > jobs[0].created_at);
-  assert.deepEqual([jobs[1].source, jobs[1].command_name, jobs[1].host_count], ['runbookId', '巡检', 1]);
+  assert.deepEqual([jobs[1].source, jobs[1].host_count], ['runbookId', 1]);
+  assert.match(jobs[1].command_name, /^v2\./);
+  assert.equal(jobs[1].command_name.includes('巡检'), false);
   // 保留期默认 30 天。
   assert.equal(Math.round((jobs[0].expires_at - jobs[0].created_at) / 86_400_000), 30);
 
-  // 每主机行：状态、退出码、耗时、输出摘要与跳过/超时。
+  // 每主机行：状态、退出码、耗时、输出摘要与跳过/超时；敏感字段均为密文。
   const hostRows = f.sqlite.prepare(
     'SELECT job_id, host_id, host_name, ok, exit_code, duration_ms, stdout, stderr, truncated, skipped, timed_out FROM batch_job_hosts ORDER BY rowid',
   ).all() as any[];
   assert.equal(hostRows.length, 3);
-  assert.deepEqual(hostRows.map((row: any) => [row.job_id, row.host_id, row.host_name, row.ok, row.exit_code]), [
-    [commandJobId, hostA, 'prod-web', 1, 0],
-    [commandJobId, hostB, 'prod-db', 1, 0],
-    [runbookJobId, hostA, 'prod-web', 1, 0],
+  assert.deepEqual(hostRows.map((row: any) => [row.job_id, row.host_id, row.ok, row.exit_code]), [
+    [commandJobId, hostA, 1, 0],
+    [commandJobId, hostB, 1, 0],
+    [runbookJobId, hostA, 1, 0],
   ]);
-  assert.equal(hostRows[0].stdout, 'prod-web:echo hi');
-  assert.equal(hostRows[0].stderr, '');
+  for (const row of hostRows) {
+    assert.match(row.host_name, /^v2\./);
+    assert.match(row.stdout, /^v2\./);
+    assert.match(row.stderr, /^v2\./);
+  }
+  assert.equal(hostRows[0].host_name.includes('prod-web'), false);
+  assert.equal(hostRows[0].stdout.includes('prod-web:echo hi'), false);
   assert.equal(hostRows[0].truncated, 0);
   assert.equal(hostRows[0].skipped, null);
   assert.equal(hostRows[0].timed_out, 0);
@@ -765,6 +775,7 @@ test('批量执行历史（C2）：任务摘要与每主机行落库，分页列
   assert.equal(detailBody.job.jobId, commandJobId);
   assert.equal(detailBody.job.source, 'command');
   assert.equal(detailBody.hosts.length, 2);
+  assert.equal(detailBody.hosts[0].name, 'prod-web');
   assert.equal(detailBody.hosts[0].stdout, 'prod-web:echo hi');
   assert.equal(detailBody.hosts[0].skipped.length, 0);
   assert.equal(detailBody.hosts[0].truncated, false);
@@ -886,9 +897,12 @@ test('历史输出摘要：按存储上限截断并标记 truncated，DO 失败�
   assert.equal(response.status, 200);
   const row = f.sqlite.prepare('SELECT stdout, stderr, truncated FROM batch_job_hosts').get() as any;
   assert.equal(row.truncated, 1);
-  assert.ok(row.stdout.length < 40 * 1024);
-  assert.ok(row.stdout.endsWith('…[输出已截断]'));
-  assert.ok(row.stderr.endsWith('…[输出已截断]'));
+  // 截断在加密前完成：原始 D1 列为密文，明文摘要与截断标记仅在解密后可见。
+  assert.match(row.stdout, /^v2\./);
+  assert.match(row.stderr, /^v2\./);
+  assert.equal(row.stdout.includes('xxxx'), false);
+  assert.equal(row.stdout.includes('…[输出已截断]'), false);
+  assert.equal(row.stderr.includes('…[输出已截断]'), false);
   // 详情返回截断后的摘要与标记。
   const jobId = (f.sqlite.prepare('SELECT id FROM batch_jobs').get() as any).id;
   const reader = await f.createToken({ actions: ['read'], name: 'Reader' });
@@ -907,6 +921,51 @@ test('历史输出摘要：按存储上限截断并标记 truncated，DO 失败�
   const blocked = await f.workerCall('POST', '/api/batch/exec', { token, body: { hosts: [hostA], command: 'rm -rf /tmp/x' } });
   assert.equal(blocked.status, 403);
   assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS c FROM batch_jobs').get() as any).c, 1);
+});
+
+test('S7 批量历史密文损坏：列表/详情降级并标记 corrupted，CSV 导出返回明确错误', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken({ actions: ['exec', 'read'], name: 'Tamper Bot' });
+  const response = await f.workerCall('POST', '/api/batch/exec', {
+    token, body: { hosts: [hostA], command: 'uptime secret-cmd' },
+  });
+  assert.equal(response.status, 200);
+  const jobId = ((await response.json()) as any).jobId as string;
+  const raw = f.sqlite.prepare('SELECT command_name FROM batch_jobs WHERE id = ?').get(jobId) as any;
+  assert.match(raw.command_name, /^v2\./);
+  assert.equal(raw.command_name.includes('secret-cmd'), false);
+  const parts = raw.command_name.split('.');
+  const body = parts[parts.length - 1]!;
+  const middle = Math.floor(body.length / 2);
+  parts[parts.length - 1] = `${body.slice(0, middle)}${body[middle] === 'A' ? 'B' : 'A'}${body.slice(middle + 1)}`;
+  f.sqlite.prepare('UPDATE batch_jobs SET command_name = ? WHERE id = ?').run(parts.join('.'), jobId);
+
+  const list = await f.workerCall('GET', '/api/batch/history', { token });
+  assert.equal(list.status, 200);
+  const listBody = await list.json() as any;
+  assert.equal(listBody.total, 1);
+  assert.equal(listBody.jobs[0].jobId, jobId);
+  assert.equal(listBody.jobs[0].commandName, '');
+  assert.equal(listBody.jobs[0].corrupted, true);
+
+  const detail = await f.workerCall('GET', `/api/batch/history/${jobId}`, { token });
+  assert.equal(detail.status, 200);
+  const detailBody = await detail.json() as any;
+  assert.equal(detailBody.job.commandName, '');
+  assert.equal(detailBody.job.corrupted, true);
+  assert.equal(detailBody.hosts[0].hostId, hostA);
+  assert.equal(detailBody.hosts[0].name, 'prod-web');
+  assert.equal(detailBody.hosts[0].stdout, 'prod-web:uptime secret-cmd');
+  assert.equal(detailBody.hosts[0].corrupted, undefined);
+
+  const exported = await f.workerCall('GET', '/api/batch/history/export?format=csv', { token });
+  assert.equal(exported.status, 500);
+  const errorBody = await exported.json() as any;
+  assert.equal(errorBody.code, 'batch_history_decrypt_failed');
+  assert.match(errorBody.error, /解密失败/);
+  // 错误响应不包含明文命令或密文内容。
+  assert.equal(JSON.stringify(errorBody).includes('secret-cmd'), false);
 });
 
 test('主机连接配置与标签/runbook 校验辅助', () => {

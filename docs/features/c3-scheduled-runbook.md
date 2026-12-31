@@ -16,7 +16,7 @@ alarm 每轮最多执行 1 个运行请求（批量总超时上限 600s < 15min 
 
 迁移 `0023_scheduled_jobs.sql` 新增 `scheduled_jobs` 表：id、account_id、name、command_name（单行命令摘要）、schedule_type（`interval` / `cron` / `once`）、interval_minutes（1..10080）、cron_expr（5 字段 UTC 表达式）、enabled、host_ids（创建时已解析为主机 ID 的 JSON 数组）、encrypted_payload、并发/超时/输出上限、dangerous_confirmed、retry_count、last_run_at / last_job_id / last_status / last_error、next_run_at、created_at / updated_at；`0024_scheduled_once_and_batch_scheduled_job.sql` 给 `scheduled_jobs` 增加 `run_at`（`once` 的 UTC 毫秒时间戳，其他类型为 NULL），给 `batch_jobs` 增加可空列 `scheduled_job_id`（定时任务运行含手动立即执行的记录写入任务 id，手动批量执行 `/api/batch/exec` 与迁移前旧行为 NULL，不回填），并建立 `(account_id, scheduled_job_id, created_at DESC)` 索引。
 
-- 命令、Runbook 引用与参数经 AES-256-GCM 加密存放（复用 v2 密钥体系，AAD 绑定账户与 `scheduled:<jobId>`），明文列只保存单行命令摘要（与 `batch_jobs.command_name` 同规则）；
+- 命令、Runbook 引用与参数经 AES-256-GCM 加密存放（复用 v2 密钥体系，AAD 绑定账户与 `scheduled:<jobId>`）；`scheduled_jobs` 明文列只保存单行命令摘要，运行结果写入 `batch_jobs` 时 `command_name` 与主机敏感字段按 C2/S7 加密存 D1（明文命令/输出不落库）；
 - 调度表达式：interval 为「每 N 分钟」，cron 支持 `*`、步进、单值、区间与逗号列表（分 时 日 月 周，UTC，周字段 0-7），once 为「指定时刻」（UTC 毫秒时间戳 `runAt`，创建/编辑时必须为未来时间且最多提前 366 天）；下一次触发点在创建/编辑/启用与每次认领时按 UTC 计算，禁止回填补跑。
 
 ## 一次性（once）调度语义
@@ -72,7 +72,7 @@ alarm 每轮最多执行 1 个运行请求（批量总超时上限 600s < 15min 
 
 - 触发粒度受 Cron Trigger 频率约束：模板为 `*/5 * * * *`，因此「每 N 分钟」任务的实际最小粒度约 5 分钟（interval 可配 1..10080，但更快的任务会在下一轮 Cron 才被投递）；每轮投递条数受 `CRON_SCHEDULED_MAX_DISPATCH` 配额约束；
 - 单次运行的批量约束与手动批量执行一致：1..20 主机、并发 ≤5、总超时 ≤600s、单命令超时 ≤300s、输出 ≤256 KiB；DO alarm 墙钟 15min 内每轮只跑 1 个运行请求；
-- 结果落库遵守 C2 保留期（`BATCH_HISTORY_RETENTION_DAYS`，输出每流 ≤32 KiB 截断）；任务运行历史与 7 天成功率只统计保留期内的 `batch_jobs` 行，保留期短于 7 天时 7 天成功率仅覆盖实际保留的记录；
+- 结果落库遵守 C2 保留期（`BATCH_HISTORY_RETENTION_DAYS`，输出每流 ≤32 KiB 截断，截断后按 S7 加密存 D1 并在读取时透明解密）；任务运行历史与 7 天成功率只统计保留期内的 `batch_jobs` 行，保留期短于 7 天时 7 天成功率仅覆盖实际保留的记录；
 - 备份/恢复快照支持 `once` 调度（导出 `runAt`，恢复时重新校验为未来时间并以新任务创建）；
 - 本能力默认关闭（`CRON_SCHEDULED_ENABLED = "false"`）：关闭时 Cron 不读 D1、不投递 DO；`/api/scheduled/*` 仍可用（创建的任务不会被自动执行，直到开启开关）。
 
