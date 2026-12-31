@@ -39,6 +39,12 @@ async function alertsFixture(page: Page, statusDetailForCall: (call: number) => 
     requests.push(`${route.request().method()} ${path}`);
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host] } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') {
+      statusCalls += 1;
+      const ids = (route.request().postDataJSON() as { ids?: string[] } | null)?.ids ?? [];
+      const result = statusDetailForCall(statusCalls);
+      return route.fulfill({ json: { results: Object.fromEntries(ids.map((id) => [id, result])) } });
+    }
     if (path === `/api/hosts/${host.id}/status`) {
       statusCalls += 1;
       return route.fulfill({ json: statusDetailForCall(statusCalls) });

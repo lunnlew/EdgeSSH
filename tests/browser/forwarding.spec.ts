@@ -24,6 +24,7 @@ async function forwardingFixture(page: Page, previewAvailable = true, noHosts = 
     const path = requestURL.pathname;
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: noHosts ? [] : [{ ...host, ...(keychainId ? { authMethod: 'publickey', keychainId } : {}) }] } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') return route.fulfill({ json: { results: {} } });
     if (path === '/api/forward-rules' && route.request().method() === 'GET') return route.fulfill({ json: { rules } });
     if (path === '/api/forward-rules' && route.request().method() === 'POST') {
       const saved = { ...route.request().postDataJSON(), id: 'created-rule', updatedAt: Date.now() };

@@ -35,6 +35,15 @@ async function dashboardFixture(page: Page, options: {
         : options.status?.[statusMatch[1]];
       return route.fulfill({ json: result ?? {} });
     }
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') {
+      const ids = (route.request().postDataJSON() as { ids?: string[] } | null)?.ids ?? [];
+      const results: Record<string, unknown> = {};
+      for (const id of ids) {
+        const result = typeof options.status === 'function' ? options.status(id) : options.status?.[id];
+        if (result) results[id] = result;
+      }
+      return route.fulfill({ json: { results } });
+    }
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
     if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [] } });
@@ -531,7 +540,7 @@ test('从 SSH 配置本地解析并填入主机表单，不发送网络请求', 
   const writes: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (url.pathname.startsWith('/api/') && request.method() !== 'GET') writes.push(`${request.method()} ${url.pathname}`);
+    if (url.pathname.startsWith('/api/') && request.method() !== 'GET' && url.pathname !== '/api/hosts/status') writes.push(`${request.method()} ${url.pathname}`);
   });
 
   await page.locator('.home-section-heading [data-add]').click();

@@ -90,7 +90,7 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
     const method = request.method();
     requests.push(`${method} ${path}`);
     let body: Record<string, unknown> | null = null;
-    if (method !== 'GET' && method !== 'HEAD') {
+    if (method !== 'GET' && method !== 'HEAD' && path !== '/api/hosts/status') {
       try { body = request.postDataJSON() as Record<string, unknown>; } catch { body = null; }
       writes.push({ path, body });
     }
@@ -103,6 +103,11 @@ async function securityFixture(page: Page, options: FixtureOptions = {}): Promis
     }
     if (path === '/api/hosts' && method === 'GET') return route.fulfill({ json: { hosts: [host] } });
     if (path === `/api/hosts/${host.id}/status`) return route.fulfill({ json: { status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12 } });
+    if (path === '/api/hosts/status' && method === 'POST') {
+      const ids = (request.postDataJSON() as { ids?: string[] } | null)?.ids ?? [];
+      const status = { status: 'online', scope: 'target', host: host.host, port: host.port, checkedAt: Date.now(), latencyMs: 12 };
+      return route.fulfill({ json: { results: Object.fromEntries(ids.map((id) => [id, status])) } });
+    }
     if (path === '/api/keychain' && method === 'GET') return route.fulfill({ json: { keys: [key] } });
     if (path === '/api/keychain/old-key/private-key' || path === `/api/keychain/${keyId}/private-key`) {
       state.sensitiveAttempts++;

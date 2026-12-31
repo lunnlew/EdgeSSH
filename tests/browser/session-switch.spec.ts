@@ -18,6 +18,7 @@ async function fixture(page: Page) {
       return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     }
     if (path === '/api/hosts') return route.fulfill({ json: { hosts } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') return route.fulfill({ json: { results: {} } });
     if (path.endsWith('/credentials')) return route.fulfill({ json: { password: 'test-only-password' } });
     if (path === '/api/session') {
       sessionRequests.push(route.request().postDataJSON());

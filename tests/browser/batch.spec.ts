@@ -133,6 +133,7 @@ async function batchFixture(page: Page, options: { otpEnabled?: boolean; outcome
     const method = request.method();
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts } });
+    if (path === '/api/hosts/status' && method === 'POST') return route.fulfill({ json: { results: {} } });
     if (path === '/api/snippets') return route.fulfill({ json: { snippets: [] } });
     if (path === '/api/runbooks') return route.fulfill({ json: { runbooks } });
     if (path === '/api/security/otp') return route.fulfill({ json: { enabled: otpEnabled } });

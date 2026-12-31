@@ -16,6 +16,7 @@ async function apiRoutes(page: Page, target: Record<string, unknown>, credential
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [target] } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') return route.fulfill({ json: { results: {} } });
     if (path.endsWith('/credentials')) return route.fulfill({ json: credentials });
     if (path === '/api/keychain') return route.fulfill({ json: { keys: [] } });
     if (path === '/api/session') return route.fulfill({ json: { ticket: 'test-ticket', sessionId: crypto.randomUUID() } });
@@ -194,6 +195,7 @@ test('端口转发连接在启动预览前通过共享对话框完成交互验�
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/me') return route.fulfill({ json: { account: { username: 'Administrator' }, provider: 'cloudflare' } });
     if (path === '/api/hosts') return route.fulfill({ json: { hosts: [host({ fingerprint })] } });
+    if (path === '/api/hosts/status' && route.request().method() === 'POST') return route.fulfill({ json: { results: {} } });
     if (path === '/api/forward-rules') return route.fulfill({ json: { rules: [rule] } });
     if (path.endsWith('/credentials')) return route.fulfill({ json: { password: 'test-only-password' } });
     if (path === '/api/session') return route.fulfill({ json: { ticket: 'test-ticket', sessionId } });
