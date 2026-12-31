@@ -41,11 +41,13 @@ function toSafeMillis(seconds: bigint): number | undefined {
 
 /** 解析主机证书表或观测数据中的 64 位秒数字符串；越界或格式非法返回 undefined。 */
 export function parseCertificateSeconds(value: string | number | null | undefined): bigint | undefined {
-  const text = typeof value === 'string' ? value.trim()
-    : typeof value === 'number' && Number.isFinite(value) ? String(Math.floor(value)) : '';
-  if (!/^\d{1,20}$/.test(text)) return undefined;
-  const parsed = BigInt(text);
-  return parsed <= UINT64_MAX ? parsed : undefined;
+  let text: string | undefined;
+  if (typeof value === 'string') text = value.trim();
+  else if (typeof value === 'number' && Number.isFinite(value)) text = String(Math.floor(value));
+  if (text === undefined || !/^\d{1,20}$/.test(text)) return undefined;
+  const parsed: bigint = BigInt(text);
+  if (parsed > UINT64_MAX) return undefined;
+  return parsed;
 }
 
 /** 通用有效期窗口判定：用户证书与主机证书观测共用同一临期/过期语义。 */

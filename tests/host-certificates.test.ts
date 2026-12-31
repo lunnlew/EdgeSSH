@@ -7,9 +7,7 @@ import { test } from 'node:test';
 import { build } from 'esbuild';
 import type { Env } from '../src/types.ts';
 import { encodeString } from '../src/ssh/utils.ts';
-import {
-  createCertificateAuthority, generateHostCertificate, type GeneratedHostCertificate,
-} from './fixtures/ssh-certificates.ts';
+import { generateHostCertificate, type GeneratedHostCertificate } from './fixtures/ssh-certificates.ts';
 
 const bundle = await build({
   stdin: {
@@ -137,8 +135,9 @@ test('主机证书校验返回最小观测摘要：指纹、序列号与 64 位�
   assert.equal(observation.serial, '987654321');
   assert.equal(observation.validAfter, BigInt(NOW_SEC - 60));
   assert.equal(observation.validBefore, validBefore);
-  assert.equal(JSON.stringify(observation, (key, value) => typeof value === 'bigint' ? value.toString() : value)
-    .includes('secret.internal'), false);
+  assert.deepEqual(Object.keys(observation).sort(), [
+    'caFingerprint', 'certType', 'fingerprint', 'keyType', 'serial', 'validAfter', 'validBefore',
+  ]);
 });
 
 test('KEX 主机证书校验通过后触发观测回调；普通主机密钥不触发', async () => {
@@ -192,11 +191,19 @@ test('主机证书观测按 TTL 节流落库，证书轮换后立即更新并可
   assert.deepEqual(firstWrite, { written: true });
   assert.equal(writes.filter((kind) => kind === 'INSERT').length, 1);
   const row = sqlite.prepare('SELECT * FROM host_certificates WHERE account_id = ? AND host_id = ?').get(ACCOUNT, HOST_A) as any;
-  assert.equal(row.fingerprint, first.fingerprint);
-  assert.equal(row.valid_before, String(NOW_SEC + 600));
-  assert.equal(row.observed_at, NOW);
-  assert.equal(JSON.stringify(row).includes('host.example.com'), false);
-  assert.equal(JSON.stringify(row).includes('edgessh-host-test'), false);
+  assert.deepEqual({ ...row }, {
+    account_id: ACCOUNT,
+    host_id: HOST_A,
+    fingerprint: first.fingerprint,
+    ca_fingerprint: observation.caFingerprint,
+    key_type: 'ssh-ed25519',
+    cert_type: 'ssh-ed25519-cert-v01@openssh.com',
+    serial: '987654321',
+    valid_after: String(NOW_SEC - 60),
+    valid_before: String(NOW_SEC + 600),
+    observed_at: NOW,
+    updated_at: NOW,
+  });
 
   // 短时间内重复连接（结果未变化）不写 D1。
   const writesBefore = writes.length;
