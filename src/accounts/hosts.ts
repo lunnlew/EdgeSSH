@@ -14,7 +14,7 @@ import {
   type AccountMetadataIndex,
 } from './metadata-index';
 import {
-  hostCsvIdentityKey, parseHostCsv, serializeHostCsv, serializeSshConfig, HostExportSerializeError,
+  hostCsvIdentityKey, parseHostCsv, parseHostCsvJump, serializeHostCsv, serializeSshConfig, HostExportSerializeError,
   type HostCsvRow,
 } from '../shared/host-csv';
 import { readKeychainKey } from './keychain';
@@ -383,22 +383,57 @@ function importFailure(line: number, name: string, reason: string): { line: numb
 }
 
 /**
- * CSV 行校验：复用 validate 的地址/端口/用户名/名称/分组/标签规则。
+ * CSV 行校验：复用 validate 的地址/端口/用户名/名称/分组/标签/指纹/主机 CA/跳板链规则。
  * CSV 不含凭据，空密码仅用于通过连接消息校验（password 认证必须携带该字段），落库前清除，
  * 因此导入的主机 hasCredential 为 false，连接时由用户现场输入凭据。
+ * 跳板链只编码主机/端口/用户名，逐跳临时空密码同样仅用于通过校验，落库前递归清除。
  */
+function csvJumpPayload(row: HostCsvRow): Record<string, unknown> | undefined {
+  if (!row.jump) return undefined;
+  const parsed = parseHostCsvJump(row.jump);
+  if (!parsed.ok) return undefined;
+  const build = (index: number): Record<string, unknown> | undefined => {
+    const hop = parsed.hops[index];
+    if (!hop) return undefined;
+    const nested = build(index + 1);
+    return {
+      host: hop.host, port: hop.port, username: hop.username,
+      authMethod: 'password', password: '',
+      ...(nested ? { jump: nested } : {}),
+    };
+  };
+  return build(0);
+}
+
+/** 递归移除跳板链中的临时空密码，保证导入的跳板链不包含任何凭据字段。 */
+function stripJumpCredentials(jump: HostPayload['jump']): void {
+  for (let hop = jump; hop; hop = hop.jump) {
+    delete hop.password;
+    delete hop.privateKey;
+    delete hop.certificate;
+    delete hop.keychainId;
+    delete hop.keyPassphrase;
+  }
+}
+
 function validateImportRow(row: HostCsvRow): { payload: HostPayload } | { error: string } {
   const rawPort = row.port.trim();
   if (!/^\d+$/.test(rawPort)) return { error: '端口必须是 1–65535 的整数。' };
   const port = Number(rawPort);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return { error: '端口必须是 1–65535 的整数。' };
   if (port === 25) return { error: '不支持端口 25。' };
+  const jump = csvJumpPayload(row);
+  if (row.jump && !jump) return { error: '跳板链格式无效。' };
   try {
     const payload = validate({
       name: row.name, group: row.group, host: row.host, port,
       username: row.username, authMethod: 'password', password: '', tags: row.tags,
+      ...(row.fingerprint ? { fingerprint: row.fingerprint } : {}),
+      ...(row.hostCaKey ? { hostCaKey: row.hostCaKey } : {}),
+      ...(jump ? { jump } : {}),
     });
     delete payload.password;
+    stripJumpCredentials(payload.jump);
     return { payload };
   } catch (error) {
     return { error: error instanceof APIError ? error.message : '主机信息格式无效。' };
@@ -584,7 +619,8 @@ export async function exportHosts(
       headers.set('Content-Disposition', 'attachment; filename="edgessh-hosts.csv"');
       const body = serializeHostCsv(ordered.map((host) => ({
         name: host.name, host: host.host, port: host.port, username: host.username,
-        group: host.group, tags: host.tags,
+        group: host.group, tags: host.tags, jump: host.jump,
+        fingerprint: host.fingerprint, hostCaKey: host.hostCaKey,
       })));
       return secureResponse(new Response(body, { headers }));
     }

@@ -9,12 +9,17 @@ interface FixtureHost {
   username: string;
   authMethod: 'publickey' | 'password';
   tags?: string[];
+  initialCommand?: string;
+  termType?: string;
+  encoding?: string;
+  fingerprint?: string;
 }
 
 function host(id: string, name: string, group: string, tags?: string[]): FixtureHost {
   return {
     id, name, group, tags,
     host: `192.0.2.${10 + Number(id.slice(0, 2)) % 200}`, port: 2222, username: 'deploy', authMethod: 'publickey',
+    initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8', fingerprint: '',
   };
 }
 
@@ -165,6 +170,56 @@ test('没有标签的主机不显示标签筛选条', { tag: '@hosts-import' }, 
   await dashboardFixture(page, { hosts: [host('60-plain', 'Plain host', '个人'), host('70-other', 'Other host', '个人')] });
   await expect(page.locator('#host-tag-filters')).toBeHidden();
   await expect(page.locator('.host-row .host-tag-badge')).toHaveCount(0);
+});
+
+test('主机编辑标签：回填、整体替换与留空清除', { tag: '@hosts-import' }, async ({ page }) => {
+  const list = TAGGED_HOSTS.map((item) => ({ ...item, tags: item.tags ? [...item.tags] : undefined }));
+  const puts: Array<Record<string, any>> = [];
+  await dashboardFixture(page, { hosts: list });
+  await page.route(/\/api\/hosts\/[^/]+$/, async (route) => {
+    if (route.request().method() !== 'PUT') return route.fulfill({ json: {} });
+    const id = new URL(route.request().url()).pathname.split('/').pop()!;
+    const body = route.request().postDataJSON() as Record<string, any>;
+    puts.push(body);
+    const item = list.find((candidate) => candidate.id === id)!;
+    item.tags = Array.isArray(body.tags) && body.tags.length > 0 ? [...body.tags] : undefined;
+    return route.fulfill({ json: { host: { ...item } } });
+  });
+  await page.reload();
+
+  const openEditor = async () => {
+    await page.locator('.host-row', { hasText: 'Alpha prod web' }).getByRole('button', { name: '编辑 Alpha prod web' }).click();
+    const editor = page.getByRole('dialog', { name: '编辑主机' });
+    await expect(editor).toBeVisible();
+  };
+  const tagsInput = page.locator('#cloud-host-form input[name="tags"]');
+
+  // 编辑回填当前标签，保存提交最终值（整体替换，而非并集）。
+  await openEditor();
+  await expect(tagsInput).toHaveValue('prod, web');
+  await tagsInput.fill('db, ops');
+  await page.locator('#save-cloud-host').click();
+  await expect(page.locator('#host-editor-dialog')).toBeHidden();
+  await expect(page.locator('.host-row', { hasText: 'Alpha prod web' }).locator('.host-tag-badge')).toHaveText(['db', 'ops']);
+  expect(puts[0]!.tags).toEqual(['db', 'ops']);
+  expect(puts[0]!.name).toBe('Alpha prod web');
+
+  // 留空表示清除标签。
+  await openEditor();
+  await expect(tagsInput).toHaveValue('db, ops');
+  await tagsInput.fill('');
+  await page.locator('#save-cloud-host').click();
+  await expect(page.locator('#host-editor-dialog')).toBeHidden();
+  await expect(page.locator('.host-row', { hasText: 'Alpha prod web' }).locator('.host-tag-badge')).toHaveCount(0);
+  expect(puts[1]!.tags).toEqual([]);
+
+  // 超限标签在前端即拦截，不发起保存请求。
+  await openEditor();
+  await tagsInput.fill(Array.from({ length: 21 }, (_, index) => `t${index}`).join(','));
+  await page.locator('#save-cloud-host').click();
+  await expect(page.locator('#host-form-error')).toContainText('最多 20 个');
+  await expect(page.locator('#host-editor-dialog')).toBeVisible();
+  expect(puts.length).toBe(2);
 });
 
 test('批量操作：勾选主机批量打标签、改分组并经确认删除', { tag: '@hosts-import' }, async ({ page }) => {
