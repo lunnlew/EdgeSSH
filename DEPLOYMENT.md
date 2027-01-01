@@ -275,7 +275,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
    ```
    返回 JSON 摘要（`enabled`、各任务状态、`offline`/`certificates`/`anomalies`/`cleanup` 计数、`notified`）；缺少 `cron` 参数返回 400，密钥错误或未配置 `CRON_SECRET` 返回 403，非 POST 返回 405。标准 Cron Trigger 由 `scheduled` handler 执行，不需要 HTTP 暴露。
 
-**任务与预算**：主机离线探测复用现有 `host-status` 与 S-1 加密元数据索引，只处理最久未探测的有限主机并批量写入 `cron_host_status`（连续失败达到阈值才标记离线）；证书临期复用 T-23 解析；异常汇总读取 `rate_limits`/`audit_log` 聚合计数；清理任务每类每次最多删除 500 行过期 `rate_limits`、`step_up_uses`、`revoked_sessions`、`cli_auth_codes`、`cli_tokens`、超龄 `audit_log` 与孤儿主机状态。迁移 `0018_cron.sql` 由部署脚本自动应用。每小时触发每天 24 次，默认每轮至多 8 次主机探测 + 少量批量 D1 写入；不增加普通请求的 D1 写入。通知载荷只含计数与主机 ID 的 16 位不可逆哈希，不含主机名、IP、凭据或限流键。
+**任务与预算**：主机离线探测复用现有 `host-status` 与 S-1 加密元数据索引，只处理最久未探测的有限主机并批量写入 `cron_host_status`（连续失败达到阈值才标记离线）；证书临期复用 T-23 解析；异常汇总读取 `rate_limits`/`audit_log` 聚合计数；清理任务每类每次最多删除 500 行过期 `rate_limits`、`step_up_uses`、`revoked_sessions`、`cli_auth_codes`、`cli_tokens`、超龄 `audit_log` 与孤儿主机状态。迁移 `0018a_cron.sql` 由部署脚本自动应用。每小时触发每天 24 次，默认每轮至多 8 次主机探测 + 少量批量 D1 写入；不增加普通请求的 D1 写入。通知载荷只含计数与主机 ID 的 16 位不可逆哈希，不含主机名、IP、凭据或限流键。
 
 **Webhook 类型**：`feishu`（飞书/Lark 自定义机器人 `msg_type=text`）、`slack`（`{ text }`）、`discord`（`{ content }`）、`telegram`（`{ chat_id, text }`，URL 使用 `https://api.telegram.org/bot<token>/sendMessage`）、`generic`（`{ source, event, title, text, counts, timestamp }`，可选 Bearer Token）。失败按配置有限重试后静默放弃，并输出 `cron.webhook_failed` 结构化日志（不含 URL/响应体）；未配置 Webhook 或邮件时跳过，不报错。
 

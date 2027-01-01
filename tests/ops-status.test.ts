@@ -51,7 +51,7 @@ const validCert = generateSSHCertificate('valid-cert', 'ed25519', {}, {
 
 const MIGRATIONS = [
   '0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql', '0016_metadata_index.sql',
-  '0018_cron.sql', '0018_host_health.sql', '0021_batch_jobs.sql', '0023_scheduled_jobs.sql',
+  '0018a_cron.sql', '0018b_host_health.sql', '0021_batch_jobs.sql', '0023_scheduled_jobs.sql',
   '0024_scheduled_once_and_batch_scheduled_job.sql', '0026_host_certificates.sql',
 ];
 

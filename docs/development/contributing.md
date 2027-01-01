@@ -25,7 +25,7 @@ npm run test:docs
 - 优先沿用现有模块、类型与错误响应结构。
 - 对外接口返回统一错误，不暴露堆栈、源码或内部数据。
 - Worker 请求链路中的 I/O 必须异步等待，避免阻塞计算。
-- 数据库迁移只追加必要 schema，不在普通部署中清空生产数据。
+- 数据库迁移只追加必要 schema，不在普通部署中清空生产数据；文件名遵循 `migrations/README.md` 的 `NNNN_snake_case.sql` 规则且编号唯一，不重命名已发布迁移，提交前运行 `npm run check:migrations`（已包含在 `npm run lint` 中）。
 
 ## 测试真实功能
 

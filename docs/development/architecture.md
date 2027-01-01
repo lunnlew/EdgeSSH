@@ -107,7 +107,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/observability/cron.ts`：定时任务与告警（N-1）
 
-`runCron` 由 `src/worker.ts` 的 `scheduled` handler（Workers Cron Trigger，模板每小时）或 `cronRoute`（`POST /__cron?cron=<name>` + `x-cron-secret`，与 `CRON_SECRET` 常量时间比较；未配置密钥始终 403）触发。`CRON_ENABLED` 默认关闭，关闭时不访问 D1/网络。`cron_state`（迁移 `0018_cron.sql`）记录每个任务最近执行时间，按 `CRON_INTERVAL_MINUTES` 或 `CRON_<TASK>_INTERVAL_MINUTES` 跳过未到期任务；四个任务顺序执行、单任务失败不影响其他任务：`runOfflineTask` 复用 `hostProbeTarget`/`probeHostTarget` 与 S-1 加密元数据索引，每轮只探测最久未检查的 `CRON_MAX_PROBES` 台主机，连续失败达到 `CRON_OFFLINE_THRESHOLD` 才标记离线并批量 upsert `cron_host_status`；`runCertificateTask` 复用 `src/ssh/certificate-expiry.ts` 的 `inspectCertificate`（T-23，前端模块仅 re-export）汇总临期/过期证书；`runAnomalyTask` 按窗口聚合 `rate_limits` 超限窗口与 `audit_log` 登录事件计数；`runCleanupTask` 有界删除过期限流/step-up/吊销/CLI 授权码/CLI 令牌/超龄审计及孤儿主机状态。`buildCronNotification`/`sendWebhook` 只发送计数与 `hostHash` 脱敏主机标识，支持 generic/飞书/Slack/Discord/Telegram 载荷、可选模板与有限重试，失败只记结构化日志；可选 `EMAIL.send` 补充。单元测试见 `tests/cron.test.ts`，配置与 Free 预算见 `docs/reference/limits.md` 与 `DEPLOYMENT.md`。
+`runCron` 由 `src/worker.ts` 的 `scheduled` handler（Workers Cron Trigger，模板每小时）或 `cronRoute`（`POST /__cron?cron=<name>` + `x-cron-secret`，与 `CRON_SECRET` 常量时间比较；未配置密钥始终 403）触发。`CRON_ENABLED` 默认关闭，关闭时不访问 D1/网络。`cron_state`（迁移 `0018a_cron.sql`）记录每个任务最近执行时间，按 `CRON_INTERVAL_MINUTES` 或 `CRON_<TASK>_INTERVAL_MINUTES` 跳过未到期任务；四个任务顺序执行、单任务失败不影响其他任务：`runOfflineTask` 复用 `hostProbeTarget`/`probeHostTarget` 与 S-1 加密元数据索引，每轮只探测最久未检查的 `CRON_MAX_PROBES` 台主机，连续失败达到 `CRON_OFFLINE_THRESHOLD` 才标记离线并批量 upsert `cron_host_status`；`runCertificateTask` 复用 `src/ssh/certificate-expiry.ts` 的 `inspectCertificate`（T-23，前端模块仅 re-export）汇总临期/过期证书；`runAnomalyTask` 按窗口聚合 `rate_limits` 超限窗口与 `audit_log` 登录事件计数；`runCleanupTask` 有界删除过期限流/step-up/吊销/CLI 授权码/CLI 令牌/超龄审计及孤儿主机状态。`buildCronNotification`/`sendWebhook` 只发送计数与 `hostHash` 脱敏主机标识，支持 generic/飞书/Slack/Discord/Telegram 载荷、可选模板与有限重试，失败只记结构化日志；可选 `EMAIL.send` 补充。单元测试见 `tests/cron.test.ts`，配置与 Free 预算见 `docs/reference/limits.md` 与 `DEPLOYMENT.md`。
 
 ### `src/backend/session-ticket.ts` 与 `src/accounts/session-placement.ts`：会话放置
 
@@ -204,7 +204,7 @@ Worker 在独立命名空间 `/mcp` 提供无状态 Remote MCP（Streamable HTTP
 - `src/health/host-health-store.ts`：D1 持久化与查询。`loadHostHealthStates`、`flushHealthBuffer`（读取既有日聚合后用 `mergeDailyDelta` 合并再 UPSERT，保证多次 flush 累加）、`ingestHealthSamplesDirect`（DO 回退路径）、`queryHostHealthHistory`（主机归属 + 日聚合一条索引查询，离线事件一条索引查询）、`cleanupHostHealth`（每批最多 500 行的有界过期清理）、`readHostHealthMeta`/`writeHostHealthMeta`。
 - `src/health/host-health-webhook.ts`：告警 Webhook 构造与发送。自动识别 generic/Feishu/Slack/Discord/Telegram 格式，环境变量优先 `HOST_HEALTH_WEBHOOK_*` 并回退 `CRON_WEBHOOK_*`；只允许 HTTPS，载荷只含 `hostHash`、告警类型与计数/阈值；带超时与有限重试，失败日志不含 URL/令牌/响应体。
 - `src/health/host-health-route.ts`：`GET /api/host-health/<hostId>?range=...` 路由处理。校验方法、CLI 令牌 `read` 操作与主机范围、range 合法性，按账号查询并返回 `HostHealthHistory`；404/400/405 行为见安全文档。
-- 迁移 `migrations/0018_host_health.sql` 创建 `host_health_daily`、`host_health_events`、`host_health_state`、`host_health_meta` 四张表及按账号/主机/时间查询的索引；`wrangler.toml` 增加 `HostHealthDO` 绑定/迁移、`HOST_HEALTH_ENABLED` 默认关闭与 `*/5 * * * *` Cron 触发器。
+- 迁移 `migrations/0018b_host_health.sql` 创建 `host_health_daily`、`host_health_events`、`host_health_state`、`host_health_meta` 四张表及按账号/主机/时间查询的索引；`wrangler.toml` 增加 `HostHealthDO` 绑定/迁移、`HOST_HEALTH_ENABLED` 默认关闭与 `*/5 * * * *` Cron 触发器。
 - 前端：`features/hosts/health-chart.ts` 为纯 SVG 几何/格式化函数（在线率柱状图与平均/P95 延迟折线，无第三方图表库），`features/hosts/health-panel.ts` 负责在现有主机编辑对话框（`#host-editor-dialog`）内加载并渲染健康历史（范围切换、摘要、图表、离线事件列表、请求竞态保护），`features/hosts/view.ts` 与 `editor.ts` 挂载该面板，`shared/cloud-api.ts` 提供 `getHostHealth`，`shared/demo-hosts.ts` 提供演示数据。
 
 ### `src/backend/host-status.ts`：主机端口探测
@@ -274,6 +274,12 @@ S20 新增批量端点 `POST /api/hosts/status`（`src/accounts/hosts.ts` 的 `b
 - `tests/ssh-etm.test.ts`：EtM 与 GCM 认证帧。
 - `tests/sftp-*.test.ts`、`tests/process-monitor-cpu.test.ts`、`tests/cli-session.test.ts`：控制器与通道行为。
 - `tests/file-list-model.test.ts` 与 `tests/browser/files.spec.ts`：原生表格/独立虚拟列表共享列行为。
+
+## 数据库迁移
+
+迁移文件位于 `migrations/`，部署脚本在发布 Worker 前执行 `wrangler d1 migrations apply DB --remote`（本地为 `--local`）。文件名格式固定为 `NNNN_snake_case.sql`，编号必须唯一；新增迁移取当前最大编号 +1（当前最大 `0030_audit_archives.sql`，下一个为 `0031`），可使用 `npx wrangler d1 migrations create DB <描述>`。不要重命名或修改已发布迁移，D1 在 `d1_migrations` 中按文件名追踪。`npm run check:migrations`（包含在 `npm run lint` 与 CI 中）会拒绝重复编号、旧 0018 文件名与非法字母后缀。
+
+`0018` 历史上被三个并行功能分支同时占用（`0018a_cron.sql`、`0018b_host_health.sql`、`0018c_webauthn_credentials.sql`）；C8 仅重命名文件、不改 SQL。三者均为幂等 DDL（`CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`），已部署实例升级后会按新文件名再执行一次 no-op 并追加 `d1_migrations` 记录，旧的 `0018_*` 记录保留但无害；回滚与全新实例均安全。完整规则、兼容性分析与可选清理 SQL 见[数据库迁移与编号规范](/deploy/migrations)与 [`migrations/README.md`](https://github.com/lunnlew/EdgeSSH/blob/main/migrations/README.md)。
 
 ## 修改建议
 

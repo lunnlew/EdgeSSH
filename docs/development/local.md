@@ -53,6 +53,7 @@ npm run docs:dev
 | 命令 | 用途 |
 | --- | --- |
 | `npm run typecheck` | 检查 Worker 与前端类型 |
+| `npm run check:migrations` | 校验迁移文件名格式与编号唯一（已包含在 `npm run lint` 中） |
 | `npm test` | 运行 Node 测试 |
 | `npm run build:web` | 构建 EdgeSSH 前端 |
 | `npm run docs:build` | 构建 VitePress 文档 |

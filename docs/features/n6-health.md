@@ -38,5 +38,5 @@
 - 后端：`src/health/host-health.ts`（纯领域逻辑）、`host-health-config.ts`、`host-health-cron.ts`、`host-health-do.ts`、`host-health-store.ts`、`host-health-webhook.ts`、`host-health-route.ts`
 - 探测复用：`src/backend/host-status.ts`
 - 前端：`frontend/src/features/hosts/health-chart.ts`、`health-panel.ts`、`view.ts`、`editor.ts`、`frontend/src/shared/cloud-api.ts`、`frontend/src/shared/demo-hosts.ts`
-- 迁移与配置：`migrations/0018_host_health.sql`、`wrangler.toml`
+- 迁移与配置：`migrations/0018b_host_health.sql`、`wrangler.toml`
 - 测试：`tests/host-health.test.ts`、`tests/host-health-chart.test.ts`
