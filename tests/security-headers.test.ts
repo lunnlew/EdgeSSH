@@ -183,15 +183,65 @@ function sourceFiles(dir: string): string[] {
   return files;
 }
 
+function stripComments(raw: string): string {
+  const keep: string[] = [];
+  const OPEN_BLOCK = '/*';
+  const CLOSE_BLOCK = '*/';
+  const OPEN_HTML_COMMENT = '<!--';
+  const CLOSE_HTML_COMMENT = '-->';
+  let inBlock = false;
+  let inHtmlComment = false;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!inBlock && !inHtmlComment && /^\s*\/\//.test(line)) continue;
+    let rest = line;
+    let kept = '';
+    while (rest.length > 0) {
+      if (inHtmlComment) {
+        const end = rest.indexOf(CLOSE_HTML_COMMENT);
+        if (end === -1) {
+          rest = '';
+        } else {
+          inHtmlComment = false;
+          rest = rest.slice(end + CLOSE_HTML_COMMENT.length);
+        }
+      } else if (inBlock) {
+        const end = rest.indexOf(CLOSE_BLOCK);
+        if (end === -1) {
+          rest = '';
+        } else {
+          inBlock = false;
+          rest = rest.slice(end + CLOSE_BLOCK.length);
+        }
+      } else {
+        const htmlStart = rest.indexOf(OPEN_HTML_COMMENT);
+        const blockStart = rest.indexOf(OPEN_BLOCK);
+        const nextStarts = [htmlStart, blockStart].filter((index) => index !== -1);
+        if (nextStarts.length === 0) {
+          kept += rest;
+          rest = '';
+        } else {
+          const start = Math.min(...nextStarts);
+          kept += rest.slice(0, start);
+          if (start === htmlStart) {
+            inHtmlComment = true;
+            rest = rest.slice(start + OPEN_HTML_COMMENT.length);
+          } else {
+            inBlock = true;
+            rest = rest.slice(start + OPEN_BLOCK.length);
+          }
+        }
+      }
+    }
+    if (kept.trim().length > 0) keep.push(kept);
+  }
+  return keep.join('\n');
+}
+
 test('前端源码与 public 脚本不存在内联 style 属性或 setAttribute(style)', () => {
   const offenders: string[] = [];
   for (const file of [...sourceFiles(join(repoRoot, 'frontend/src')), ...sourceFiles(join(repoRoot, 'frontend/public'))]) {
     const raw = readFileSync(file, 'utf8');
-    const withoutBlockComments = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/<!--[\s\S]*?-->/g, '');
-    const code = withoutBlockComments
-      .split('\n')
-      .filter((line) => !/^\s*(?:\/\/|\*)/.test(line))
-      .join('\n');
+    const code = stripComments(raw);
     if (/<[^>]*\sstyle\s*=\s*["'`]/.test(code) || /\bsetAttribute\s*\(\s*['"]style['"]/.test(code)) {
       offenders.push(file.slice(repoRoot.length));
     }
