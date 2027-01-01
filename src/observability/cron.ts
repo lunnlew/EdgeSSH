@@ -13,6 +13,9 @@ import { auditArchiveBucket, runAuditArchiveTask, type AuditArchiveTaskSummary }
 import { hostHash, logObservabilityEvent } from './log.ts';
 import { jsonError, secureResponse } from '../http-security.ts';
 import { isWebPushEnabled, notifyWebPush, type WebPushNotifyResult } from '../notifications/webpush.ts';
+import {
+  sendAlertEventsToAllAccounts, type AlertDispatchResult, type AlertEventType,
+} from '../notifications/alert-channels.ts';
 
 /**
  * 定时任务与告警（N-1）+ 云端加密备份（C5）：
@@ -127,6 +130,8 @@ export interface NotificationResult {
   webhook?: WebhookResult;
   email?: boolean;
   push?: WebPushNotifyResult;
+  /** UI 告警渠道发送摘要（C7）；事件路由命中启用渠道时出现。 */
+  channels?: AlertDispatchResult;
 }
 
 export interface CronSummary {
@@ -754,15 +759,45 @@ export function buildWebPushPayload(
   };
 }
 
+/** 从巡检汇总推导 C7 事件路由事件类型（仅计数，不含主机标识）。 */
+export function cronAlertEvents(summary: Pick<CronSummary, 'offline' | 'certificates' | 'anomalies'>): AlertEventType[] {
+  const events: AlertEventType[] = [];
+  if (summary.offline.offline > 0 || summary.offline.newlyOffline > 0) events.push('host_offline');
+  if (summary.certificates.expiring > 0 || summary.certificates.hostCertificates.expiring > 0) events.push('cert_expiring');
+  if (summary.certificates.expired > 0 || summary.certificates.hostCertificates.expired > 0) events.push('cert_expired');
+  if (summary.anomalies.exceededWindows > 0 || summary.anomalies.loginFailures > 0) events.push('cron_alert');
+  return events;
+}
+
 async function notifyCron(
   env: Env, notification: CronNotification, summary: CronSummary, options: CronRunOptions,
 ): Promise<NotificationResult> {
   const webhookConfigured = Boolean(env.CRON_WEBHOOK_URL?.trim());
   const emailConfigured = Boolean(env.EMAIL && env.CRON_EMAIL_TO?.trim() && env.CRON_EMAIL_FROM?.trim());
   const pushConfigured = isWebPushEnabled(env);
-  if (!webhookConfigured && !emailConfigured && !pushConfigured) return { notified: false, skipped: 'not_configured' };
+  // C7：仅当存在触发事件时查询账户 UI 渠道；未配置或未命中时完全保持现有环境变量通知行为。
+  const events = cronAlertEvents(summary);
+  let ui: AlertDispatchResult | undefined;
+  if (events.length && env.DB) {
+    try {
+      ui = await sendAlertEventsToAllAccounts(env, events, notification, {
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.sleep ? { sleep: options.sleep } : {}),
+      });
+    } catch {
+      ui = undefined;
+    }
+  }
+  const uiMatched = Boolean(ui && ui.matched > 0);
+  if (!webhookConfigured && !emailConfigured && !pushConfigured && !uiMatched) {
+    return { notified: false, skipped: 'not_configured' };
+  }
   const result: NotificationResult = { notified: false };
-  if (webhookConfigured) {
+  if (ui && ui.matched > 0) {
+    result.channels = ui;
+    if (ui.sent > 0) result.notified = true;
+  }
+  if (webhookConfigured && !uiMatched) {
     const webhook = await sendWebhook(env, notification, options);
     result.webhook = webhook;
     if (webhook.sent) result.notified = true;

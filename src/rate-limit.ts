@@ -18,6 +18,10 @@ export const RATE_LIMIT_RULES = {
   wsUpgrade: { name: 'ws-upgrade', limit: 60, windowMs: 60_000 },
   securityVerify: { name: 'security-verify', limit: 10, windowMs: 5 * 60_000 },
   pushSubscribe: { name: 'push-subscribe', limit: 30, windowMs: 5 * 60_000 },
+  // 告警渠道配置写操作（创建/更新/删除/事件路由）：账号 + IP 双维度，在解密/step-up 之前检查。
+  alertChannelWrite: { name: 'alert-channel-write', limit: 120, windowMs: 60_000 },
+  // 告警渠道测试发送（出站 HTTP）：账号 + IP 双维度独立限额，避免被用于放大外部请求。
+  alertChannelTest: { name: 'alert-channel-test', limit: 20, windowMs: 60_000 },
   batchExec: { name: 'batch-exec', limit: 20, windowMs: 60_000 },
   // Remote MCP 端点（/mcp）：独立命名空间，POST + CLI 令牌 Bearer 鉴权。
   // IP 维度在令牌校验前检查（保护 D1 校验与 DO 调用），账号维度在鉴权后检查。
@@ -341,6 +345,15 @@ export function protectedRateLimit(method: string, pathname: string): ProtectedR
   // 批量状态探测：独立于主机写规则（否则会共享 hostWrite 的 600 次/分钟额度）。
   if (method === 'POST' && pathname === '/api/hosts/status') {
     return { rule: RATE_LIMIT_RULES.hostStatusBatch, dimensions: ['ip', 'account'] };
+  }
+  // 告警渠道测试发送：独立限额，优先于写规则匹配。
+  if (method === 'POST' && /^\/api\/alert-channels\/[a-f0-9-]{36}\/test$/.test(pathname)) {
+    return { rule: RATE_LIMIT_RULES.alertChannelTest, dimensions: ['ip', 'account'] };
+  }
+  // 告警渠道写操作与事件路由更新：账号 + IP 双维度。
+  if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
+    && (pathname.startsWith('/api/alert-channels') || pathname === '/api/alert-routes')) {
+    return { rule: RATE_LIMIT_RULES.alertChannelWrite, dimensions: ['ip', 'account'] };
   }
   // 主机写操作（创建/更新/删除/批量/导入）：账号 + IP 双维度，在 D1 写/加密之前检查。
   if ((method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') && pathname.startsWith('/api/hosts')) {

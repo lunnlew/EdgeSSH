@@ -39,6 +39,7 @@ import { planRunbookForHost, validateRunbookParams, RunbookError } from '../acco
 import { logObservabilityEvent } from '../observability/log.ts';
 import { sendWebhook } from '../observability/cron.ts';
 import { isWebPushEnabled, notifyWebPush } from '../notifications/webpush.ts';
+import { sendAlertEventToAccount } from '../notifications/alert-channels.ts';
 import { computeNextRunAt, type ScheduleSpec } from './schedule-time.ts';
 import { scheduledCronStateTask, scheduledJobPayloadContext } from './scheduled-context.ts';
 
@@ -597,19 +598,32 @@ export class ScheduledJobsDO implements DurableObject {
     for (const statement of statements) await statement.run();
   }
 
-  /** 可选 Webhook 通知：失败/拒绝必发，成功仅在 CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS 开启时发送。 */
+  /**
+   * 可选通知：失败/拒绝必发，成功仅在 CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS 开启时发送（环境变量 Webhook/Push）。
+   * C7：账户配置的启用 UI 渠道按事件路由发送（成功事件显式路由即发送，不受环境变量开关限制）；
+   * 事件未命中任何启用 UI 渠道时回退原有环境变量 Webhook 行为，通知失败不影响运行结果。
+   */
   private async notifyRun(job: ScheduledJob, summary: ScheduledRunSummary, now: number): Promise<void> {
     try {
-      if (summary.status === 'ok' || summary.status === 'skipped' || summary.status === 'missing') {
-        const notifySuccess = ['1', 'true', 'on', 'yes']
-          .includes((this.env.CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS ?? '').trim().toLowerCase());
-        if (!notifySuccess) return;
+      const successStatus = summary.status === 'ok' || summary.status === 'skipped' || summary.status === 'missing';
+      const notifySuccess = ['1', 'true', 'on', 'yes']
+        .includes((this.env.CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS ?? '').trim().toLowerCase());
+      const notification = buildScheduledNotification(job, summary, now);
+      const event = successStatus ? 'scheduled_batch_success' : 'scheduled_batch_failed';
+      let uiMatched = false;
+      try {
+        const ui = await sendAlertEventToAccount(this.env, job.accountId, event, notification);
+        if (ui.matched > 0) {
+          uiMatched = true;
+          if (ui.sent > 0) summary.webhookSent = true;
+        }
+      } catch {
+        uiMatched = false;
       }
+      if (successStatus && !notifySuccess) return;
       const webhookConfigured = Boolean(this.env.CRON_WEBHOOK_URL?.trim());
       const pushConfigured = isWebPushEnabled(this.env);
-      if (!webhookConfigured && !pushConfigured) return;
-      const notification = buildScheduledNotification(job, summary, now);
-      if (webhookConfigured) {
+      if (!uiMatched && webhookConfigured) {
         const result = await sendWebhook(this.env, notification);
         summary.webhookSent = result.sent;
       }

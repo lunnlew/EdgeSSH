@@ -6,7 +6,13 @@ import {
   type OpsStorageR2BucketUsage, type OpsStorageSummary,
 } from '../../shared/cloud-api';
 import { formatHealthDuration, formatHealthRate, formatHealthTime } from '../hosts/health-chart';
+import { alertChannelsApi } from '../alert-channels/api';
 import { opsStatusPageTemplate } from './view';
+
+interface AlertChannelsHandle {
+  show(): void;
+  clear(): void;
+}
 
 const CRON_TASK_META: Record<OpsCronTaskState['task'], { label: string; hint: string }> = {
   offline: { label: '主机离线探测', hint: 'TCP 端口探测离线主机' },
@@ -76,6 +82,8 @@ export class OpsStatusPage {
   private readonly storageBuckets: HTMLElement;
   private readonly storageCount: HTMLElement;
   private readonly storageNote: HTMLElement;
+  private alertChannels?: AlertChannelsHandle;
+  private alertChannelsLoading = false;
   private loadToken = 0;
 
   constructor() {
@@ -117,6 +125,7 @@ export class OpsStatusPage {
     this.root.hidden = false;
     this.get<HTMLElement>('h1').focus({ preventScroll: true });
     void this.load();
+    void this.showAlertChannels();
   }
 
   hide(): void {
@@ -127,6 +136,30 @@ export class OpsStatusPage {
     this.loadToken += 1;
     this.setStatus('登录状态已失效，请重新登录。');
     this.banner.hidden = true;
+    this.alertChannels?.clear();
+  }
+
+  /** 告警渠道面板作为独立 ES 模块按需加载（public/alert-channels-panel.js），不增加 /ops 懒加载 chunk 体积。 */
+  private async showAlertChannels(): Promise<void> {
+    if (!this.alertChannels) {
+      if (this.alertChannelsLoading) return;
+      this.alertChannelsLoading = true;
+      try {
+        const modulePath = '/alert-channels-panel.js?v=1';
+        const module = await import(/* @vite-ignore */ modulePath) as {
+          createAlertChannelsPanel: (root: HTMLElement, api: typeof alertChannelsApi) => AlertChannelsHandle;
+        };
+        if (!this.alertChannels) {
+          this.alertChannels = module.createAlertChannelsPanel(this.get('#ops-alert-channels'), alertChannelsApi);
+        }
+      } catch {
+        this.get('#ops-alert-channels').textContent = '告警渠道面板加载失败，请刷新页面重试。';
+        return;
+      } finally {
+        this.alertChannelsLoading = false;
+      }
+    }
+    this.alertChannels.show();
   }
 
   private setStatus(message: string): void {

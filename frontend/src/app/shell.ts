@@ -131,12 +131,7 @@ export class AppShell {
       const home = this.loaded.home!;
       if (!this.homeChromeReady) {
         this.homeChromeReady = true;
-        void import('lucide').then(({ createElement, KeyRound, Bot, Layers, Clock }) => {
-          home.root.querySelector('#rail-keychain')?.prepend(createElement(KeyRound));
-          home.root.querySelector('#rail-agent-cli')?.prepend(createElement(Bot));
-          home.root.querySelector('#rail-batch')?.prepend(createElement(Layers));
-          home.root.querySelector('#rail-scheduled')?.prepend(createElement(Clock));
-        });
+        void import('./rail-icons').then(({ mountRailIcons }) => { mountRailIcons(home.root); });
       }
       if (this.signedOut) home.handleSignedOut();
       else if (this.account) home.setAccount(this.account.account, this.account.provider);

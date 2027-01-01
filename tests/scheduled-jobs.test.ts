@@ -1208,3 +1208,71 @@ test('定时任务详情：近 10 次运行（ok/failed/refused）与 7 天成�
   assert.deepEqual(detail.stats7d, { ok: 1, failed: 1, refused: 1, total: 3, successRate: 50 });
   assert.equal(detail.recentRuns.length <= 10, true);
 });
+
+test('C7 定时批量通知：事件路由命中 UI 渠道时替换环境变量 Webhook，未命中回退 CRON_WEBHOOK_URL', async (context) => {
+  const f = fixture({ CRON_WEBHOOK_URL: 'https://env.example.com/scheduled', CRON_WEBHOOK_RETRIES: '0' });
+  context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostPayloads[hostA]!);
+  const token = await f.createToken();
+  const calls: Array<{ url: string; body: any }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    return new Response('ok', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const created = await (await f.workerCall('POST', '/api/scheduled/jobs', {
+      token,
+      body: { name: 'C7 通知任务', hosts: [hostA], command: 'echo hi', scheduleType: 'interval', intervalMinutes: 30 },
+    })).json() as { jobId: string; nextRunAt: number };
+    const instance = f.scheduledDo();
+    const nextRunOf = async (jobId: string): Promise<number> => Number((f.sqlite.prepare(
+      'SELECT next_run_at FROM scheduled_jobs WHERE id = ?',
+    ).get(jobId) as any).next_run_at);
+
+    // 未配置 UI 渠道：失败事件回退环境变量 CRON_WEBHOOK_URL，行为与既有版本一致。
+    f.setHostFailure(true);
+    await triggerJob(instance, created.jobId, created.nextRunAt + 1000);
+    await runAlarm(instance);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://env.example.com/scheduled');
+    assert.equal(calls[0].body.text.includes('定时任务'), true);
+    f.setHostFailure(false);
+
+    // 创建订阅 scheduled_batch_failed 的 UI 渠道：失败事件发往 UI 渠道，不再发往环境变量 URL。
+    const createdChannel = await f.workerCall('POST', '/api/alert-channels', {
+      token,
+      body: {
+        name: 'UI batch', type: 'generic', url: 'https://ui.example.com/batch', events: ['scheduled_batch_failed'],
+      },
+    });
+    assert.equal(createdChannel.status, 201);
+    const channelId = ((await createdChannel.json()) as any).channel.id as string;
+    calls.length = 0;
+    f.setHostFailure(true);
+    await triggerJob(instance, created.jobId, (await nextRunOf(created.jobId)) + 1000);
+    await runAlarm(instance);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://ui.example.com/batch');
+    assert.equal(calls[0].body.event, 'scheduled_batch_failed');
+    f.setHostFailure(false);
+
+    // 显式路由 scheduled_batch_success 时成功事件也发送（不受 CRON_SCHEDULED_WEBHOOK_NOTIFY_SUCCESS 限制）。
+    const updated = await f.workerCall('PUT', `/api/alert-channels/${channelId}`, {
+      token, body: { events: ['scheduled_batch_failed', 'scheduled_batch_success'] },
+    });
+    assert.equal(updated.status, 200);
+    calls.length = 0;
+    const okJob = await (await f.workerCall('POST', '/api/scheduled/jobs', {
+      token,
+      body: { name: 'C7 成功任务', hosts: [hostA], command: 'echo ok', scheduleType: 'interval', intervalMinutes: 30 },
+    })).json() as { jobId: string; nextRunAt: number };
+    await triggerJob(instance, okJob.jobId, okJob.nextRunAt + 1000);
+    await runAlarm(instance);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://ui.example.com/batch');
+    assert.equal(calls[0].body.event, 'scheduled_batch_success');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

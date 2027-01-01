@@ -62,5 +62,6 @@ export function opsStatusPageTemplate(): string {
         <span class="ops-count" id="ops-scheduled-count"></span>
       </div>
       <div class="ops-cron-grid" id="ops-scheduled-tasks"></div>
-    </section>`;
+    </section>
+    <section class="ops-section alert-channels" id="ops-alert-channels" aria-labelledby="alert-channels-heading"></section>`;
 }
