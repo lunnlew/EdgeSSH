@@ -5,6 +5,7 @@ import { clearAccessTokenCache, cloudflared, githubBrowserLogin, health, loadCon
 import { Client } from './lib/client.mjs';
 import { connect, execute, gitHostSelector, hostByName, sftp, terminal, validateGitRemoteCommand, EXEC_DEFAULT_OUTPUT_BYTES, EXEC_DEFAULT_STDIN_BYTES, EXEC_MAX_OUTPUT_BYTES, EXEC_MAX_STDIN_BYTES } from './lib/operations.mjs';
 import { downloadResumable, downloadToStdoutResumable, uploadResumable } from './lib/transfer.mjs';
+import { downloadRecursive, uploadRecursive } from './lib/recursive-transfer.mjs';
 import { openAgentIdentity } from './lib/agent.mjs';
 import {
   checkForwardPorts, forward, parseForwardConfig, parseForwardRulesBundle, parseSavedForwardProfile,
@@ -79,7 +80,11 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh connect <host>                     Interactive terminal (Ctrl+] exits)
   edgessh ls <host> [path]                    List remote directory
   edgessh get <host> <remote> <local>         Download file (2 GiB max; '-' writes raw bytes to stdout)
+  edgessh get <host> <remoteDir> <localDir> --recursive
+                                             Download a remote directory tree (max 5000 files)
   edgessh put <host> <local> <remote>         Upload file (2 GiB max)
+  edgessh put <host> <localDir> <remoteDir> --recursive
+                                             Upload a local directory tree (max 5000 files)
   edgessh mkdir <host> <path>                 Create directory
   edgessh rm <host> <path>                    Remove file
   edgessh rmdir <host> <path>                 Remove empty directory
@@ -106,6 +111,8 @@ Options:
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file; export: overwrite backup file
+  --recursive, -r          get/put: recursively transfer a directory tree (skips symlinks/special files,
+                            max 5000 files/directories, existing files need --force, not with get ... -)
   --preserve-mtime         get/put: preserve source mtime on the destination (default)
   --no-preserve-mtime      get/put: do not set mtime on the destination
   --dry-run                import: validate backup without creating hosts/keys
@@ -162,6 +169,14 @@ edgessh-forward-rules v1; import never touches local profile storage.
 get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
 permissions, and timestamps are preserved by default (SETSTAT/utimes best-effort; disable with --no-preserve-mtime).
 Directories/special files and remote symlink overwrite targets are rejected.
+With --recursive/-r, get/put copy a whole directory tree (at most 5000 files and 5000 directories; each file still
+2 GiB max). Symlinks and special files are skipped and counted (never followed). Existing destination files abort
+the transfer unless --force is given (then they are overwritten with the same single-file rules). Remote directory
+permissions are applied to new local directories (mode bits minus umask); root directory mode is best-effort from
+the parent listing. Entries whose names escape the destination (.., absolute paths, separators) are rejected.
+Progress goes to stderr (suppressed with --json); stdout prints one summary JSON object
+{"files","directories","skipped","bytes"} (plus "errors":[{"path","message"}] on failure) and the command exits
+non-zero after aborting at the first failed file. SFTP/list errors keep the existing get/put error kinds.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
 export/import (never sent to the server). Backups contain decrypted host credentials and keychain
 private keys encrypted locally with scrypt + AES-256-GCM; keep the file and passphrase separate.
@@ -238,7 +253,7 @@ try {
       bind: { type: 'string' }, local: { type: 'string', multiple: true }, socks: { type: 'string', multiple: true },
       remote: { type: 'string', multiple: true },
       'passphrase-file': { type: 'string' }, host: { type: 'string' },
-      'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+      'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, recursive: { type: 'boolean', short: 'r' }, 'dry-run': { type: 'boolean' },
       'preserve-mtime': { type: 'boolean' }, 'no-preserve-mtime': { type: 'boolean' },
       'on-conflict': { type: 'string' },
       retries: { type: 'string' },
@@ -342,6 +357,8 @@ try {
     if (options.env !== undefined && command !== 'exec') throw usageError('--env is only valid with exec');
     if (options.record && command !== 'connect' && command !== 'exec') throw usageError('--record is only valid with connect or exec');
     const fileTransfer = command === 'get' || command === 'put';
+    const recursive = options.recursive === true;
+    if (recursive && !fileTransfer) throw usageError('--recursive is only valid with get/put');
     if (options.retries !== undefined && !fileTransfer) throw usageError('--retries is only valid with get/put');
     if ((options['preserve-mtime'] !== undefined || options['no-preserve-mtime'] !== undefined) && !fileTransfer) {
       throw usageError('--preserve-mtime and --no-preserve-mtime are only valid with get/put');
@@ -366,6 +383,7 @@ try {
     const stdoutDownload = command === 'get' && args[2] === '-';
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
+    if (stdoutDownload && recursive) throw usageError('--recursive cannot be used when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
     if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history', 'record', 'snippets', 'keychain', 'recordings', 'health', 'forward-rules'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
@@ -659,11 +677,29 @@ try {
               },
             };
             const force = options.force || false;
-            const result = command === 'get'
-              ? (stdoutDownload
-                ? await downloadToStdoutResumable(openChannel, args[1], transferOptions)
-                : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
-              : await uploadResumable(openChannel, args[1], args[2], force, transferOptions);
+            let result;
+            if (recursive) {
+              const recursiveOptions = {
+                ...transferOptions,
+                onProgress: json ? undefined : (done, total, relativePath) => {
+                  process.stderr.write(`edgessh: transferred ${done}/${total} ${relativePath}\n`);
+                },
+              };
+              try {
+                result = command === 'get'
+                  ? await downloadRecursive(openChannel, args[1], args[2], force, recursiveOptions)
+                  : await uploadRecursive(openChannel, args[1], args[2], force, recursiveOptions);
+              } catch (error) {
+                if (error?.recursiveSummary) process.stdout.write(`${JSON.stringify(error.recursiveSummary)}\n`);
+                throw error;
+              }
+            } else {
+              result = command === 'get'
+                ? (stdoutDownload
+                  ? await downloadToStdoutResumable(openChannel, args[1], transferOptions)
+                  : await downloadResumable(openChannel, args[1], args[2], force, transferOptions))
+                : await uploadResumable(openChannel, args[1], args[2], force, transferOptions);
+            }
             if (!stdoutDownload) process.stdout.write(`${JSON.stringify(result)}\n`);
           } else {
             const execLikeHere = command === 'exec' || gitSsh;
