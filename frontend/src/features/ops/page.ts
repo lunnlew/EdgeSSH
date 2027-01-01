@@ -14,6 +14,14 @@ interface AlertChannelsHandle {
   clear(): void;
 }
 
+interface AlertChannelsModule {
+  createAlertChannelsPanel: (root: HTMLElement, api: typeof alertChannelsApi) => AlertChannelsHandle;
+}
+
+interface AlertChannelsWindow extends Window {
+  __ACP?: AlertChannelsModule;
+}
+
 const CRON_TASK_META: Record<OpsCronTaskState['task'], { label: string; hint: string }> = {
   offline: { label: '主机离线探测', hint: 'TCP 端口探测离线主机' },
   cert: { label: '证书临期检查', hint: '主机与跳板机证书有效期' },
@@ -82,8 +90,9 @@ export class OpsStatusPage {
   private readonly storageBuckets: HTMLElement;
   private readonly storageCount: HTMLElement;
   private readonly storageNote: HTMLElement;
-  private alertChannels?: AlertChannelsHandle;
-  private alertChannelsLoading = false;
+  private panel?: AlertChannelsHandle;
+  private pm?: Promise<AlertChannelsModule>;
+  private panelLoading = false;
   private loadToken = 0;
 
   constructor() {
@@ -125,7 +134,7 @@ export class OpsStatusPage {
     this.root.hidden = false;
     this.get<HTMLElement>('h1').focus({ preventScroll: true });
     void this.load();
-    void this.showAlertChannels();
+    void this.showPanel();
   }
 
   hide(): void {
@@ -136,30 +145,41 @@ export class OpsStatusPage {
     this.loadToken += 1;
     this.setStatus('登录状态已失效，请重新登录。');
     this.banner.hidden = true;
-    this.alertChannels?.clear();
+    this.panel?.clear();
   }
 
-  /** 告警渠道面板作为独立 ES 模块按需加载（public/alert-channels-panel.js），不增加 /ops 懒加载 chunk 体积。 */
-  private async showAlertChannels(): Promise<void> {
-    if (!this.alertChannels) {
-      if (this.alertChannelsLoading) return;
-      this.alertChannelsLoading = true;
+  /**
+   * 告警渠道面板作为独立 ES 模块按需加载（public/alert-channels-panel.js），不增加 /ops 懒加载 chunk 体积。
+   * 通过 <script type="module"> 原生加载 public 脚本，避免 Vite 把动态 import() 改写为 ?import 请求后拒绝服务 public 文件。
+   */
+  private loadPanel(): Promise<AlertChannelsModule> {
+    return (this.pm ??= new Promise<AlertChannelsModule>((resolve, reject) => {
+      const script = document.createElement('script');
+      script.type = 'module';
+      script.src = '/alert-channels-panel.js?v=1';
+      script.onload = () => resolve((window as AlertChannelsWindow).__ACP!);
+      script.onerror = reject;
+      document.head.append(script);
+    }));
+  }
+
+  private async showPanel(): Promise<void> {
+    if (!this.panel) {
+      if (this.panelLoading) return;
+      this.panelLoading = true;
       try {
-        const modulePath = '/alert-channels-panel.js?v=1';
-        const module = await import(/* @vite-ignore */ modulePath) as {
-          createAlertChannelsPanel: (root: HTMLElement, api: typeof alertChannelsApi) => AlertChannelsHandle;
-        };
-        if (!this.alertChannels) {
-          this.alertChannels = module.createAlertChannelsPanel(this.get('#ops-alert-channels'), alertChannelsApi);
+        const module = await this.loadPanel();
+        if (!this.panel) {
+          this.panel = module.createAlertChannelsPanel(this.get('#ops-alert-channels'), alertChannelsApi);
         }
       } catch {
-        this.get('#ops-alert-channels').textContent = '告警渠道面板加载失败，请刷新页面重试。';
+        this.get('#ops-alert-channels').textContent = '告警渠道面板加载失败。';
         return;
       } finally {
-        this.alertChannelsLoading = false;
+        this.panelLoading = false;
       }
     }
-    this.alertChannels.show();
+    this.panel.show();
   }
 
   private setStatus(message: string): void {

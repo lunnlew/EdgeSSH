@@ -697,3 +697,8 @@ export function createAlertChannelsPanel(root, api) {
     },
   };
 }
+
+// /ops 页面通过 <script type="module"> 原生加载本文件（不经 Vite 解析 public 动态 import），由此处注册全局入口。
+if (typeof window !== 'undefined') {
+  window.__ACP = { createAlertChannelsPanel };
+}

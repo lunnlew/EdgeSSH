@@ -145,7 +145,8 @@ test('告警渠道 CRUD：掩码、v2 加密存储、密钥轮换可解密、留
   const serialized = JSON.stringify(createdBody);
   assert.equal(serialized.includes('SUPERSECRETPATH'), false);
   assert.equal(serialized.includes(token), false);
-  assert.equal(serialized.includes(baseChannel.url), false);
+  const baseUrlPattern = new RegExp(baseChannel.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  assert.equal(baseUrlPattern.test(serialized), false);
 
   // D1 只保存 v2 密文（含 kid），无明文 URL/令牌。
   const row = f.sqlite.prepare('SELECT * FROM alert_channels WHERE id = ?').get(channel.id) as any;
@@ -364,8 +365,9 @@ test('发送路径：平台载荷、模板占位符、失败隔离、有限重�
     const logs = errors.join('\n');
     assert.match(logs, /alert_channel\.send_failed/);
     assert.match(logs, /http_500/);
-    assert.equal(logs.includes(secretUrl), false);
-    assert.equal(logs.includes('secret-path-xyz'), false);
+    const secretPattern = new RegExp(secretUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    assert.equal(secretPattern.test(logs), false);
+    assert.equal(/secret-path-xyz/.test(logs), false);
     assert.equal(logs.includes(secretToken), false);
     assert.equal(logs.includes('RESPONSE_SECRET_BODY'), false);
 
@@ -379,7 +381,13 @@ test('发送路径：平台载荷、模板占位符、失败隔离、有限重�
     assert.deepEqual(byUrl.get('https://hooks.example.com/feishu'), { msg_type: 'text', content: { text: '离线 1 台' } });
     assert.deepEqual(byUrl.get('https://hooks.example.com/slack'), { text: '离线 1 台' });
     assert.deepEqual(byUrl.get('https://hooks.example.com/discord'), { content: '离线 1 台' });
-    const telegramBody = calls.find((call) => call.url.startsWith('https://api.telegram.org'))!.body;
+    const telegramCall = calls.find((call) => {
+      const parsed = new URL(call.url);
+      return parsed.protocol === 'https:' && parsed.hostname === 'api.telegram.org'
+        && parsed.pathname === '/botSECRET/sendMessage';
+    });
+    assert.ok(telegramCall, 'expected telegram sendMessage request');
+    const telegramBody = telegramCall.body;
     assert.equal(telegramBody.chat_id, '-100123');
     assert.equal(telegramBody.text, '离线 1 台');
 

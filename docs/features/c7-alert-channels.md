@@ -60,7 +60,7 @@
 
 ## 前端 UI
 
-- 运维状态中心 `/ops` 新增「告警渠道」面板：面板实现位于 `frontend/public/alert-channels-panel.js`（独立 ES 模块），由 `/ops` 页面按需 `import('/alert-channels-panel.js?v=1')` 懒加载，挂载到 `#ops-alert-channels`；`frontend/src/features/alert-channels/api.ts` 仅封装 7 个 API 回调并通过 `@vite-ignore` 注入面板，复用现有 `cloud-api` 的认证、step-up 与 demo 拦截。这样告警渠道代码不进入入口或 `/ops` 懒加载 chunk，也不改变冻结的 bundle 预算（`totalJs`/`totalCss` 与各命名 chunk 均不超限）。
+- 运维状态中心 `/ops` 新增「告警渠道」面板：面板实现位于 `frontend/public/alert-channels-panel.js`（独立 ES 模块），由 `/ops` 页面按需创建 `<script type="module" src="/alert-channels-panel.js?v=1">` 原生加载并挂载到 `#ops-alert-channels`；`frontend/src/features/alert-channels/api.ts` 仅封装 7 个 API 回调并注入面板，复用现有 `cloud-api` 的认证、step-up 与 demo 拦截。这样告警渠道代码不进入入口或 `/ops` 懒加载 chunk，也不改变冻结的 bundle 预算（`totalJs`/`totalCss` 与各命名 chunk 均不超限）。
 - 功能覆盖：列表（掩码 URL、类型、启停状态、路由事件、最近测试结果）、新建/编辑表单（https URL、类型、Telegram chat_id、令牌、模板、事件勾选、启用开关）、启停、删除与测试发送；事件路由区按事件勾选渠道并单独保存。
 - 编辑表单不回显敏感字段：URL/令牌输入框留空并显示「当前：<掩码>（留空保持不变）」占位；保存时留空字段从请求体省略。表单与路由校验在面板内按服务端同一规则先行提示，服务端错误原样展示，成功/失败状态通过 `role=status` 提示。
 - 文案全部提供中英文（`data-zh`/`data-en` 与 `data-ph-zh`/`data-ph-en` 属性和运行时 `L(zh, en)`），并通过 `MutationObserver` 监听 `<html lang>` 在语言切换时即时更新静态与动态文案；沿用运维页样式（复用 `ops-*`/`home-button` 类）与 `?demo` 内存演示数据（`frontend/src/shared/demo-hosts.ts`，仅开发模式生效）。
