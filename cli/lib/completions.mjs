@@ -5,6 +5,7 @@ export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 export const CLI_COMMANDS = [
   'login', 'status', 'logout', 'hosts', 'audit', 'export', 'import', 'exec', 'git-ssh',
   'runbook', 'scheduled', 'history', 'record', 'snippets', 'keychain', 'recordings', 'health', 'forward-rules',
+  'alert-channels', 'folder-exports', 'processes', 'logs',
   'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'chown',
   'completions', 'help',
 ];
@@ -16,6 +17,7 @@ export const CLI_OPTIONS = [
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
   '--local', '--socks', '--hosts', '--param', '--command', '--file', '--concurrency',
   '--task-timeout', '--confirm-dangerous', '--limit', '--range', '--enable', '--disable', '--output', '--help',
+  '--watch', '--follow', '--lines', '--source', '--path',
 ];
 
 const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove', 'export', 'import'];
@@ -26,6 +28,9 @@ const SNIPPETS_SUBCOMMANDS = ['list', 'show'];
 const KEYCHAIN_SUBCOMMANDS = ['list', 'show', 'diagnostics'];
 const RECORDINGS_SUBCOMMANDS = ['list', 'show'];
 const FORWARD_RULES_SUBCOMMANDS = ['list'];
+const ALERT_CHANNELS_SUBCOMMANDS = ['list', 'show', 'routes'];
+const FOLDER_EXPORTS_SUBCOMMANDS = ['list', 'show', 'download'];
+const LOG_SOURCES = ['auto', 'journal', 'file'];
 const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
 
 function bashScript() {
@@ -104,6 +109,18 @@ _edgessh_completions() {
         return 0
       fi
       ;;
+    alert-channels)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${ALERT_CHANNELS_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    folder-exports)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${FOLDER_EXPORTS_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
   esac
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -156,7 +173,7 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--agent[Authenticate with the local SSH agent]' \\
     '--agent-socket[SSH agent socket]:path:_files' \\
     '--agent-key[Agent key selector]:selector:' \\
-    '--host[git-ssh: saved EdgeSSH host ID/name]:host:' \\
+    '--host[git-ssh: saved EdgeSSH host ID/name; folder-exports list: host filter]:host:' \\
     '*--hosts[runbook: host IDs or names (comma-separated, repeatable)]:hosts:' \\
     '*--param[runbook: parameter KEY=VALUE]:param:' \\
     '--command[runbook: inline command instead of saved runbook]:command:' \\
@@ -168,6 +185,11 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--range[health: history window 24h|7d|30d|90d]:range:(24h 7d 30d 90d)' \\
     '--enable[scheduled toggle: enable the job]' \\
     '--disable[scheduled toggle: disable the job]' \\
+    '--watch[processes: keep streaming snapshots until Ctrl+C]' \\
+    '--follow[logs: follow new output until Ctrl+C]' \\
+    '--lines[logs: initial line count 1..2000]:count:' \\
+    '--source[logs: source auto|journal|file]:source:(auto journal file)' \\
+    '--path[logs: log file path under /var/log/]:path:' \\
     '(-o --output)'{-o,--output}'[record export: output .cast file]:file:_files' \\
     '--bind[forward: loopback listener address]:address:(127.0.0.1 ::1 localhost)' \\
     '*--local[forward: local TCP listener LOCAL_PORT:REMOTE_HOST:REMOTE_PORT]:mapping:' \\
@@ -231,6 +253,18 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
             _values 'forward-rules command' ${FORWARD_RULES_SUBCOMMANDS.join(' ')}
           fi
           ;;
+        alert-channels)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'alert-channels command' ${ALERT_CHANNELS_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
+        folder-exports)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'folder-exports command' ${FOLDER_EXPORTS_SUBCOMMANDS.join(' ')}
+          else
+            _files
+          fi
+          ;;
         export|import)
           _files
           ;;
@@ -263,6 +297,10 @@ function fishScript() {
     recordings: 'List recordings or show one recording summary (read-only)',
     health: 'Show host health history summary (read-only)',
     'forward-rules': 'List cloud port-forward rules metadata (read-only)',
+    'alert-channels': 'List/show alert channels or event routes (read-only, masked URLs)',
+    'folder-exports': 'List/show folder export tasks or stream-download a ready ZIP',
+    processes: 'Show a process snapshot or watch snapshots (read-only)',
+    logs: 'Read or follow process logs (journal/file, read-only)',
     forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
     connect: 'Interactive terminal',
     ls: 'List remote directory',
@@ -305,7 +343,12 @@ function fishScript() {
     '--agent': 'Use local SSH agent',
     '--agent-socket': 'SSH agent socket path',
     '--agent-key': 'Agent key selector',
-    '--host': 'git-ssh: saved host ID or name',
+    '--host': 'git-ssh: saved host ID or name; folder-exports list: host filter',
+    '--watch': 'processes: keep streaming snapshots until Ctrl+C',
+    '--follow': 'logs: follow new output until Ctrl+C',
+    '--lines': 'logs: initial line count 1..2000',
+    '--source': 'logs: source auto|journal|file',
+    '--path': 'logs: log file path under /var/log/',
     '--hosts': 'runbook: host IDs or names',
     '--param': 'runbook: parameter KEY=VALUE',
     '--command': 'runbook: inline command',
@@ -328,12 +371,13 @@ function fishScript() {
     const flags = option === '--help' ? '-s h -l help' : option === '--recursive' ? '-s r -l recursive' : `-l ${long}`;
     const needsArg = ['url', 'stdin-file', 'env', 'timeout', 'max-output', 'max-stdin', 'fingerprint', 'jump-fingerprint',
       'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks',
-      'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit', 'output']
+      'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit', 'output', 'lines', 'source', 'path']
       .includes(long) ? ' -r' : '';
     const description = optionDescriptions[option] ?? 'Show help';
     const values = option === '--on-conflict'
       ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'`
-      : option === '--range' ? ` -x -a '${['24h', '7d', '30d', '90d'].join(' ')}'` : '';
+      : option === '--range' ? ` -x -a '${['24h', '7d', '30d', '90d'].join(' ')}'`
+        : option === '--source' ? ` -x -a '${LOG_SOURCES.join(' ')}'` : '';
     lines.push(`complete -c edgessh ${flags}${needsArg}${values} -d '${description}'`);
   }
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from completions' -a '${COMPLETION_SHELLS.join(' ')}'`);
@@ -346,6 +390,8 @@ function fishScript() {
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from keychain' -n 'not __fish_seen_subcommand_from ${KEYCHAIN_SUBCOMMANDS.join(' ')}' -a '${KEYCHAIN_SUBCOMMANDS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from recordings' -n 'not __fish_seen_subcommand_from ${RECORDINGS_SUBCOMMANDS.join(' ')}' -a '${RECORDINGS_SUBCOMMANDS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from forward-rules' -n 'not __fish_seen_subcommand_from ${FORWARD_RULES_SUBCOMMANDS.join(' ')}' -a '${FORWARD_RULES_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from alert-channels' -n 'not __fish_seen_subcommand_from ${ALERT_CHANNELS_SUBCOMMANDS.join(' ')}' -a '${ALERT_CHANNELS_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from folder-exports' -n 'not __fish_seen_subcommand_from ${FOLDER_EXPORTS_SUBCOMMANDS.join(' ')}' -a '${FOLDER_EXPORTS_SUBCOMMANDS.join(' ')}'`);
   return `${lines.join('\n')}\n`;
 }
 

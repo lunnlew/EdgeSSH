@@ -1,5 +1,6 @@
 import { chmod, link, lstat, open, rename, rm, stat, utimes } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { cliError } from './errors.mjs';
 
 /**
  * CLI 单文件下载/上传与断线续传会话。
@@ -206,6 +207,61 @@ export async function download(channel, remote, local, force, preserveMtime = tr
     await finalizeLocalDownload(temporary, local, force, state, preserveMtime);
     return { path: local, size };
   } finally { await file?.close(); await rm(temporary, { force: true }); }
+}
+
+/**
+ * 流式下载到本地文件（用于文件夹导出 ZIP 等 HTTP 附件）：
+ * 使用 .part 临时文件 + 原子落位，失败/中断时清理临时文件且不破坏已有目标；
+ * 目标已存在时必须 --force，覆盖时保留原文件权限位。
+ */
+export async function saveStreamToFile(chunks, local, force, options = {}) {
+  await assertLocalDownloadDestination(local, force);
+  const temporary = `${local}.${randomUUID()}.part`;
+  let file;
+  try {
+    file = await open(temporary, 'wx', 0o600);
+    let size = 0;
+    for await (const raw of chunks) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (!chunk.length) continue;
+      let offset = 0;
+      while (offset < chunk.length) {
+        const written = await file.write(chunk, offset, chunk.length - offset, size + offset);
+        if (!written.bytesWritten) throw new Error('Unable to write download');
+        offset += written.bytesWritten;
+      }
+      size += chunk.length;
+    }
+    await file.close();
+    file = null;
+    const expected = Number.isSafeInteger(options.expectedLength) && options.expectedLength >= 0
+      ? options.expectedLength : undefined;
+    if (expected !== undefined && size !== expected) {
+      throw cliError('remote', `Incomplete download: received ${size} of ${expected} bytes`);
+    }
+    await finalizeLocalDownload(temporary, local, force, {}, false);
+    return { path: local, size };
+  } finally {
+    await file?.close();
+    await rm(temporary, { force: true });
+  }
+}
+
+/** 把流式下载内容写到 stdout（'-' 目标），遵循背压并报告下游提前关闭。 */
+export async function writeStreamToStdout(chunks, io = {}) {
+  const sink = createStdoutSink(io.stdout ?? process.stdout);
+  let size = 0;
+  try {
+    for await (const raw of chunks) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (!chunk.length) continue;
+      await sink.write(chunk, 0, chunk.length);
+      size += chunk.length;
+    }
+    return { path: '-', size };
+  } finally {
+    sink.close();
+  }
 }
 
 export async function downloadFileWithSession(session, remote, local, force, onRetry, preserveMtime = true) {

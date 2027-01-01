@@ -76,3 +76,7 @@
 
 - `tests/process-logs.test.ts`：请求校验、路径穿越/符号链接路径拒绝、命令构造、UTF-8 分块与速率/总字节上限、错误映射、停止与断开清理、并发上限、超时、会话接线与审计/权限检查。
 - `tests/process-logs-model.test.ts`：前端会话状态机、暂停/清空/停止、截断与错误提示、对话框行为。
+
+## CLI 入口（D5）
+
+- `edgessh processes [snapshot] <host> [--json] [--watch]` 与 `edgessh logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]` 复用 `POST /api/connect` 的 `mode=connect`（`connect` 动作）与 `process_attach` 下发的 `/api/processes` 附件 WebSocket（服务端要求 `manage` 动作）；只发送 `process_start`、`process_logs` 与 `process_logs_stop`，不提供 `process_kill` 等写操作。`logs --json` 输出 NDJSON `start`/`chunk`/`end` 事件；`--follow` 下 Ctrl+C/SIGTERM 先发送 `process_logs_stop` 再干净退出；错误码 `invalid_request`/`path_not_allowed` 映射 `usage` 2，其余服务端日志错误映射 `remote` 4。

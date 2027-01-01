@@ -662,6 +662,35 @@ class TransportResponse {
     const buffer = await this._readBody();
     return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
   }
+  /** 流式读取响应体（不整块缓存）；用于大文件下载，遵循调用方中断信号并在提前结束时销毁响应。 */
+  async *stream() {
+    if (this._bodyPromise) {
+      const buffer = await this._readBody();
+      if (buffer.length) yield buffer;
+      return;
+    }
+    if (this._discarded) throw new Error('Response body cancelled');
+    const signal = this.signal;
+    if (signal?.aborted) {
+      this._discard();
+      throw signal.reason ?? new Error('The operation was aborted');
+    }
+    let failure = null;
+    const onAbort = () => {
+      failure = signal.reason ?? new Error('The operation was aborted');
+      this._discard();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      for await (const chunk of this._res) {
+        if (failure) throw failure;
+        if (chunk?.length) yield chunk;
+      }
+      if (failure) throw failure;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
 }
 
 function performRequest(url, options) {

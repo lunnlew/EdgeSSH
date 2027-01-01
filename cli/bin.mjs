@@ -25,6 +25,10 @@ import {
   executeReadonlyQuery, formatAuditVerify, parseForwardRulesArgs, parseHealthArgs, parseKeychainArgs, parseRecordingsArgs,
   parseSnippetsArgs,
 } from './lib/queries.mjs';
+import {
+  downloadFolderExport, executeObservabilityQuery, parseAlertChannelsArgs, parseFolderExportsArgs, parseLogsArgs,
+  parseProcessesArgs, runProcessLogs, runProcessSnapshot,
+} from './lib/observability-queries.mjs';
 import { CliTiming, timingEnabled } from './lib/timing.mjs';
 import { clearDnsCache } from './lib/transport.mjs';
 import { DaemonClient } from './lib/daemon-client.mjs';
@@ -36,7 +40,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh login --url https://ssh.example.com [--name <label>]  Open browser login and save site
   edgessh status                             Show authenticated workspace
   edgessh logout                             Forget local CLI configuration
-  edgessh hosts                              List hosts (JSON, no credentials)
+  edgessh hosts                              List hosts (JSON; includes group/tags/locationHostId, no credentials)
   edgessh audit verify [--json]              Verify the account audit log hash chain
   edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
   edgessh import <file> [--dry-run] [--on-conflict create|skip|overwrite|rename]
@@ -67,6 +71,16 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh health <host> [--range 24h|7d|30d|90d] [--json]
                                              Show host health history summary (read-only)
   edgessh forward-rules list [--json]        List cloud port-forward rules metadata (no credentials)
+  edgessh alert-channels list|routes [--json]
+  edgessh alert-channels show <id> [--json]  Read-only alert channels and event routes (masked URLs only)
+  edgessh folder-exports list [--host <selector>] [--json]
+  edgessh folder-exports show <id> [--json]  Read-only background folder export task status
+  edgessh folder-exports download <id> <local> [--force]
+                                             Stream a ready export ZIP to a local file ('-' = stdout)
+  edgessh processes [snapshot] <host> [--json] [--watch]
+                                             Read-only process snapshot (--watch refreshes until Ctrl+C)
+  edgessh logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]
+                                             Read or follow process logs (journal/file; Ctrl+C stops cleanly)
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080] [--remote 8080:127.0.0.1:80]
                                               Local TCP/SOCKS5 loopback forwarding and remote (-R) reverse tunnel (Ctrl+C exits)
@@ -125,7 +139,7 @@ Options:
   --agent-socket <path>    SSH agent socket (default $SSH_AUTH_SOCK / Windows OpenSSH agent pipe)
   --agent-key <selector>   Agent key by SHA256 fingerprint, comment, or base64 public key (when multiple)
   --url <origin>           Override saved site (credentials remain origin-bound)
-  --host <host>            git-ssh: saved EdgeSSH host ID/name (default: Git remote hostname without user@)
+  --host <host>            git-ssh: saved EdgeSSH host ID/name; folder-exports list: host ID/name filter
   --hosts <list>           runbook: comma-separated host IDs/names (repeatable, max 20)
   --param <KEY=VALUE>      runbook: parameter value (repeatable)
   --command <command>      runbook: inline command instead of a saved runbook
@@ -135,6 +149,11 @@ Options:
   --confirm-dangerous      runbook: explicitly confirm commands detected as dangerous (OTP disabled mode)
   --limit <n>              history list / recordings list: page size 1..50 (default 20)
   --range <range>          health: history window 24h|7d|30d|90d (default 7d)
+  --watch                  processes: keep streaming snapshots until Ctrl+C
+  --lines <n>              logs: initial line count 1..2000 (default 200)
+  --follow                 logs: follow new output until Ctrl+C or server limit
+  --source <source>        logs: auto (default) | journal | file
+  --path <path>            logs: /var/log/... file path when source is file (auto uses journal first, then this path if set)
   -o, --output <file>      record export: output .cast file ('-' = stdout)
   --enable                 scheduled toggle: enable the job
   --disable                scheduled toggle: disable the job
@@ -198,6 +217,10 @@ runbook limits are validated by the server, so its RunbookError message is passe
 scheduled and history print JSON on stdout and use the same CLI token as the web UI (audit source cli:<token name>);
 scheduled endpoints are manage-scoped server-side, and scheduled run exits 4 unless the run summary status is ok.
 CLI errors: exit 2 usage, 3 auth, 4 remote, 5 transfer (stderr has [kind]); --json adds {"error","kind"}. exec preserves remote 0..255.
+alert-channels and folder-exports list/show only issue GET requests (read token; download needs sftp and step-up) and never print raw webhook URLs or tokens.
+folder-exports download streams to a temporary .part file before atomic rename; local overwrite/IO errors use [transfer] exit 5; HTTP 401/403 stay [auth] 3.
+processes and logs reuse POST /api/connect (mode connect -> connect token action) plus the process_attach WebSocket (/api/processes requires manage); never sends process_kill.
+processes --json prints the raw snapshot object (NDJSON one line per snapshot with --watch); logs --json prints NDJSON start/chunk/end events; log errors map path_not_allowed/invalid_request to usage 2 and remote failures to remote 4.
 `;
 function parseEnvOptions(values) {
   if (values === undefined) return undefined;
@@ -226,6 +249,44 @@ function parseEnvOptions(values) {
 
 function configForwards(config) {
   return config.forwards && typeof config.forwards === 'object' && !Array.isArray(config.forwards) ? config.forwards : {};
+}
+
+function sanitizeJumpMetadata(jump) {
+  if (!jump || typeof jump !== 'object' || Array.isArray(jump)) return undefined;
+  return {
+    host: jump.host,
+    port: jump.port,
+    username: jump.username,
+    authMethod: jump.authMethod,
+    ...(typeof jump.keychainId === 'string' && jump.keychainId ? { keychainId: jump.keychainId } : {}),
+    ...(typeof jump.certificate === 'string' && jump.certificate ? { certificate: jump.certificate } : {}),
+    fingerprint: typeof jump.fingerprint === 'string' ? jump.fingerprint : '',
+    ...(typeof jump.hostCaKey === 'string' && jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
+    ...(typeof jump.hostPublicKey === 'string' && jump.hostPublicKey ? { hostPublicKey: jump.hostPublicKey } : {}),
+    hasCredential: jump.hasCredential === true,
+    ...(jump.jump ? { jump: sanitizeJumpMetadata(jump.jump) } : {}),
+  };
+}
+
+function sanitizeHostListEntry(host) {
+  const tags = Array.isArray(host?.tags) ? host.tags.filter((tag) => typeof tag === 'string') : [];
+  const updatedAt = typeof host?.updatedAt === 'number' && Number.isFinite(host.updatedAt) ? host.updatedAt : undefined;
+  const jump = sanitizeJumpMetadata(host?.jump);
+  return {
+    id: host?.id,
+    name: host?.name,
+    group: host?.group,
+    host: host?.host,
+    port: host?.port,
+    username: host?.username,
+    authMethod: host?.authMethod,
+    hasCredential: host?.hasCredential,
+    fingerprint: host?.fingerprint,
+    ...(tags.length ? { tags } : {}),
+    ...(typeof host?.locationHostId === 'string' && host.locationHostId ? { locationHostId: host.locationHostId } : {}),
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...(jump ? { jump } : {}),
+  };
 }
 
 async function readForwardRulesInput(file) {
@@ -262,6 +323,8 @@ try {
       'confirm-dangerous': { type: 'boolean' },
       limit: { type: 'string' }, range: { type: 'string' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
       output: { type: 'string', short: 'o' },
+      watch: { type: 'boolean' }, follow: { type: 'boolean' }, lines: { type: 'string' },
+      source: { type: 'string' }, path: { type: 'string' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
   const options = parsed.values;
@@ -278,6 +341,7 @@ try {
       login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], audit: [1, 1], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
       runbook: [0, 1], scheduled: [0, 2], history: [0, 2], record: [2, 2],
       snippets: [1, 2], keychain: [1, 2], recordings: [1, 2], health: [1, 1], 'forward-rules': [1, 2],
+      'alert-channels': [1, 3], 'folder-exports': [1, 4], processes: [1, 2], logs: [2, 2],
       connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3],
       chown: [3, 4], completions: [1, 1],
     }[command] ?? (command === 'forward'
@@ -315,7 +379,6 @@ try {
         throw usageError('--name must be 1..80 characters without control characters');
       }
     }
-    if (options.host !== undefined && !gitSsh) throw usageError('--host is only valid with git-ssh');
     const runbookCommand = command === 'runbook';
     const scheduledCommand = command === 'scheduled';
     const historyCommand = command === 'history';
@@ -325,7 +388,20 @@ try {
     const recordingsCommand = command === 'recordings';
     const healthCommand = command === 'health';
     const forwardRulesCommand = command === 'forward-rules';
+    const alertChannelsCommand = command === 'alert-channels';
+    const folderExportsCommand = command === 'folder-exports';
+    const folderExportDownload = folderExportsCommand && args[0] === 'download';
+    const folderExportsList = folderExportsCommand && args[0] === 'list';
+    const processesCommand = command === 'processes';
+    const logsCommand = command === 'logs';
+    const observabilityQueryCommand = alertChannelsCommand || (folderExportsCommand && !folderExportDownload);
     const readonlyQueryCommand = snippetsCommand || keychainCommand || recordingsCommand || healthCommand || forwardRulesCommand;
+    if (options.host !== undefined && !gitSsh && !folderExportsList) throw usageError('--host is only valid with git-ssh or folder-exports list');
+    if (options.watch !== undefined && !processesCommand) throw usageError('--watch is only valid with processes');
+    if ((options.lines !== undefined || options.follow !== undefined || options.source !== undefined || options.path !== undefined)
+      && !logsCommand) {
+      throw usageError('--lines, --follow, --source and --path are only valid with logs');
+    }
     const runbookOnlyOptions = ['hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'confirm-dangerous'];
     if (!runbookCommand && runbookOnlyOptions.some(key => options[key] !== undefined)) {
       throw usageError('--hosts, --param, --command, --file, --concurrency, --task-timeout and --confirm-dangerous are only valid with runbook');
@@ -341,6 +417,8 @@ try {
     if ((scheduledCommand || historyCommand) && options.force) throw usageError('--force is not valid with scheduled or history');
     if (recordCommand && options.force) throw usageError('--force is not valid with record');
     if (readonlyQueryCommand && options.force) throw usageError('--force is not valid with read-only query commands');
+    if (observabilityQueryCommand && options.force) throw usageError('--force is not valid with read-only query commands');
+    if ((processesCommand || logsCommand) && options.force) throw usageError('--force is not valid with processes or logs');
     if (options.output !== undefined && !recordCommand) throw usageError('-o/--output is only valid with record export');
     if (runbookCommand && options.agent) throw usageError('--agent is not supported with runbook');
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
@@ -384,10 +462,13 @@ try {
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
     if (stdoutDownload && recursive) throw usageError('--recursive cannot be used when get writes to stdout');
+    const folderExportStdout = folderExportDownload && args[2] === '-';
+    if (folderExportStdout && options.json) throw usageError('--json cannot be used when folder-exports download writes to stdout');
+    if (folderExportStdout && options.force) throw usageError('--force is not valid when folder-exports download writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history', 'record', 'snippets', 'keychain', 'recordings', 'health', 'forward-rules'].includes(command)) throw usageError('--agent is only valid for host connection commands');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history', 'record', 'snippets', 'keychain', 'recordings', 'health', 'forward-rules', 'alert-channels', 'folder-exports'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
-    const longLived = fileTransfer;
+    const longLived = fileTransfer || folderExportDownload;
     const maxTimeout = longLived ? 86_400 : 600;
     options.timeout = Number(options.timeout ?? (command === 'exec' ? 60 : runbookCommand ? RUNBOOK_DEFAULT_TIMEOUT_SECONDS : longLived ? 21_600 : 600));
     options['max-output'] = Number(options['max-output'] ?? (runbookCommand ? RUNBOOK_DEFAULT_OUTPUT_BYTES : gitSsh ? EXEC_MAX_OUTPUT_BYTES : EXEC_DEFAULT_OUTPUT_BYTES));
@@ -402,7 +483,7 @@ try {
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest, recordRequest, readonlyQuery;
+    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest, recordRequest, readonlyQuery, observabilityQuery;
     if (runbookCommand) {
       let selector;
       if (args.length === 1) {
@@ -445,6 +526,14 @@ try {
     else if (recordingsCommand) readonlyQuery = parseRecordingsArgs(args, { limit: options.limit });
     else if (healthCommand) readonlyQuery = parseHealthArgs(args, { range: options.range });
     else if (forwardRulesCommand) readonlyQuery = parseForwardRulesArgs(args);
+    else if (alertChannelsCommand) observabilityQuery = parseAlertChannelsArgs(args);
+    else if (folderExportsCommand) observabilityQuery = parseFolderExportsArgs(args, { host: options.host });
+    else if (processesCommand) observabilityQuery = parseProcessesArgs(args);
+    else if (logsCommand) {
+      observabilityQuery = parseLogsArgs(args, {
+        lines: options.lines, follow: options.follow === true, source: options.source, path: options.path,
+      });
+    }
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -527,6 +616,35 @@ try {
             timing?.flush();
           }
           process.stdout.write(json ? `${JSON.stringify(outcome.value)}\n` : outcome.text);
+        } else if (observabilityQueryCommand) {
+          timing?.begin('query');
+          let outcome;
+          try {
+            outcome = await executeObservabilityQuery(command, observabilityQuery, client);
+          } finally {
+            timing?.end('query');
+            timing?.flush();
+          }
+          process.stdout.write(json ? `${JSON.stringify(outcome.value)}\n` : outcome.text);
+        } else if (folderExportDownload) {
+          timing?.begin('download');
+          let result;
+          try {
+            result = await downloadFolderExport(client, observabilityQuery, {
+              force: options.force === true,
+              timeoutMs: options.timeout * 1000,
+              stdout: process.stdout,
+            });
+          } finally {
+            timing?.end('download');
+            timing?.flush();
+          }
+          if (observabilityQuery.local !== '-') {
+            process.stdout.write(`${JSON.stringify({
+              ok: true, id: observabilityQuery.id, file: result.path, bytes: result.size,
+              filename: result.filename, contentType: result.contentType,
+            })}\n`);
+          }
         } else if (command === 'runbook') {
           const result = await client.request('/api/batch/exec', runbookRequest, (options.timeout + 5) * 1000);
           process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -580,10 +698,7 @@ try {
           }
         } else if (command === 'hosts') {
           const { hosts } = await client.request('/api/hosts');
-          process.stdout.write(`${JSON.stringify({ hosts: hosts.map(({ id, name, group, host, port, username, authMethod, hasCredential, fingerprint, jump }) => ({
-            id, name, group, host, port, username, authMethod, hasCredential, fingerprint,
-            ...(jump ? { jump } : {}),
-          })) })}\n`);
+          process.stdout.write(`${JSON.stringify({ hosts: hosts.map(sanitizeHostListEntry) })}\n`);
         } else if (command === 'export' || command === 'import') {
           const passphrase = await resolveBackupPassphrase({ passphraseFile: options['passphrase-file'] });
           const summary = command === 'export'
@@ -646,7 +761,15 @@ try {
             try { agentIdentity = await openAgentIdentity({ agentSocket: options['agent-socket'], agentKey: options['agent-key'] }); }
             catch (error) { throw withErrorKind(error, 'auth'); }
           }
-          if (command === 'get' || command === 'put') {
+          if (processesCommand) {
+            await runProcessSnapshot(observabilityQuery, client, {
+              options, agentIdentity, timing, signal: controller.signal, json, stdout: process.stdout,
+            });
+          } else if (logsCommand) {
+            await runProcessLogs(observabilityQuery, client, {
+              options, agentIdentity, timing, signal: controller.signal, json, stdout: process.stdout,
+            });
+          } else if (command === 'get' || command === 'put') {
             const openChannel = async () => {
               const main = await connect(client, hostSelector, options, 'sftp', undefined, agentIdentity, timing);
               try {
