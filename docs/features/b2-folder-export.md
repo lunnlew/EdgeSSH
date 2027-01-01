@@ -29,7 +29,7 @@
 - **路由与鉴权**（注册于 `src/worker.ts`，实现于 `src/exports/folder-export.ts`）：
   - `POST /api/folder-exports`（创建）：`hostId` + `path` 两个字段；CLI 令牌需 `sftp` 动作并按主机范围校验；启用 MFA 时要求 step-up；返回 202 与任务 JSON；写 `folder_export.create` 审计。
   - `GET /api/folder-exports[?hostId=...]`：列出当前账户未过期任务（最多 100 条）；CLI 令牌需 `read` 动作并按主机范围过滤。
-  - `GET /api/folder-exports/<id>`：查询状态与进度（`processedBytes`/`processedFiles`/`sizeBytes`/`fileCount` 等）；需 `read`，跨账户或非法 ID 返回 404，越权主机返回 403。
+  - `GET /api/folder-exports/<id>`：查询状态与进度（`processedBytes`/`processedFiles`/`sizeBytes`/`fileCount` 等）；需 `read`，跨账户或非法 ID 返回 404，越权主机返回 403。也可通过 Remote MCP `folder_exports` 工具只读查询任务列表/单条元数据与进度（按令牌主机范围过滤，不返回下载内容，需要 `read` 令牌）。
   - `GET /api/folder-exports/<id>/download`：下载就绪 ZIP（解密后为明文 ZIP）；需 `sftp`，启用 MFA 时要求 step-up，写 `folder_export.download` 审计；支持 `Range`（含 `bytes=start-`、`bytes=start-end`、`bytes=-suffix`，返回 206 与 `Content-Range`，无效范围返回 416），响应带明文 `Content-Length`、`ETag`、`Accept-Ranges: bytes`、`Content-Type: application/zip`、安全 `Content-Disposition` 与 `Cache-Control: no-store`；未就绪返回 409 `folder_export_not_ready`，已过期返回 410 `folder_export_expired`，对象缺失返回 404 `folder_export_missing`，加密对象头部/总长损坏或密钥不匹配分别返回 500 `folder_export_corrupted` / `folder_export_decrypt_failed`，块级篡改或截断使下载流以明确错误中止。
   - `POST /api/folder-exports/<id>/cancel`：取消 `pending`/`running` 任务（重复取消幂等）；需 `sftp`，写 `folder_export.cancel` 审计。
   - `POST /api/folder-exports/<id>/retry`：重试 `failed`/`cancelled`/`expired` 任务；需 `sftp`、MFA step-up 与容量校验，重新派发并写 `folder_export.retry` 审计。

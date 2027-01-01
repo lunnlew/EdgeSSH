@@ -154,7 +154,7 @@ SSH 密钥链（私钥导出需 step-up 与审计）
 
 | 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/forward-rules` | 列出转发规则 | 浏览器会话 / CLI Bearer | manage | — | — |
+| GET | `/api/forward-rules` | 列出转发规则 | 浏览器会话 / CLI Bearer | read | — | — |
 | POST | `/api/forward-rules` | 创建转发规则 | 浏览器会话 / CLI Bearer | manage | — | — |
 | DELETE | `/api/forward-rules/{id}` | 删除转发规则 | 浏览器会话 / CLI Bearer | manage | — | — |
 | PUT | `/api/forward-rules/{id}` | 更新转发规则 | 浏览器会话 / CLI Bearer | manage | — | — |

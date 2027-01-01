@@ -4,6 +4,7 @@ import {
   MCP_HISTORY_DEFAULT_LIMIT, MCP_HISTORY_DETAIL_MAX_BYTES, MCP_HISTORY_HOST_OUTPUT_BYTES, MCP_HISTORY_MAX_LIMIT,
   MCP_HISTORY_MAX_OFFSET,
   MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES, MCP_KEYCHAIN_DEFAULT_LIMIT, MCP_KEYCHAIN_MAX_LIMIT, MCP_KEYCHAIN_MAX_OFFSET,
+  MCP_FOLDER_EXPORTS_DEFAULT_LIMIT, MCP_FOLDER_EXPORTS_MAX_LIMIT,
   MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES, MCP_MAX_SESSION_AUDIT_LIMIT, MCP_MAX_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_CONCURRENCY,
   MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS, MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS,
   MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS, MCP_RUNBOOK_MAX_OUTPUT_BYTES,
@@ -340,10 +341,49 @@ const keychainTool: McpToolDefinition = {
   },
 };
 
+const alertChannelsTool: McpToolDefinition = {
+  name: 'alert_channels',
+  description: 'Read-only alert channel overview (GET /api/alert-channels): returns channels with maskedUrl/urlHost/hasToken (never the full webhook URL or token), supported events/types and the per-account channel limit. Provide id to inspect one channel, or routes=true to read the event-to-channel mapping (GET /api/alert-routes). Account-isolated; unknown or cross-account ids return 404. Requires the read token action and never creates, updates, tests or deletes channels.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', pattern: UUID_PATTERN, description: 'Optional alert channel UUID to inspect; omit to list channels.' },
+      routes: { type: 'boolean', description: 'Return the event-to-channel mapping from GET /api/alert-routes instead of the channel list (default false).' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const folderExportsTool: McpToolDefinition = {
+  name: 'folder_exports',
+  description: `Read-only background folder export task metadata (GET /api/folder-exports): status, progress, sizes and timestamps only — never download content or ZIP data. Without id, list unexpired tasks filtered by token host scope (optional hostId must be in scope, limit 1-${MCP_FOLDER_EXPORTS_MAX_LIMIT} default ${MCP_FOLDER_EXPORTS_DEFAULT_LIMIT}) with total; with id, inspect one task (out-of-scope host 403, unknown/cross-account 404). Requires the read token action.`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', pattern: UUID_PATTERN, description: 'Optional export task UUID to inspect; omit to list tasks.' },
+      hostId: { ...hostId, description: 'Optional host UUID to filter the task list; must be inside the token scope.' },
+      limit: { type: 'integer', minimum: 1, maximum: MCP_FOLDER_EXPORTS_MAX_LIMIT, description: `List page size, 1-${MCP_FOLDER_EXPORTS_MAX_LIMIT} (default ${MCP_FOLDER_EXPORTS_DEFAULT_LIMIT}).` },
+    },
+    additionalProperties: false,
+  },
+};
+
+const forwardRulesTool: McpToolDefinition = {
+  name: 'forward_rules',
+  description: 'Read-only saved port-forwarding rule metadata (GET /api/forward-rules): id, name, hostId, port, mode and updatedAt only — never credentials or live tunnel state. Results are filtered by token host scope; an optional hostId must be inside the scope (403 otherwise). Requires the read token action and never creates, updates or deletes rules.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      hostId: { ...hostId, description: 'Optional host UUID to filter rules by host; must be inside the token scope.' },
+    },
+    additionalProperties: false,
+  },
+};
+
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   execTool, lsTool, readTool, getTool, putTool, forwardTool, hostsTool, sessionTool,
   runbookTool, healthTool, recordingsTool, auditTool, historyTool, scheduledTool, scheduledRunTool, opsTool, backupsTool,
-  snippetsTool, keychainTool,
+  snippetsTool, keychainTool, alertChannelsTool, folderExportsTool, forwardRulesTool,
 ];
 
 export const MCP_TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
@@ -372,6 +412,8 @@ export const MCP_TOOL_LIMITS = {
   keychainMaxLimit: MCP_KEYCHAIN_MAX_LIMIT,
   keychainPublicKeyMaxBytes: MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES,
   keychainCertificateMaxBytes: MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES,
+  folderExportsDefaultLimit: MCP_FOLDER_EXPORTS_DEFAULT_LIMIT,
+  folderExportsMaxLimit: MCP_FOLDER_EXPORTS_MAX_LIMIT,
 } as const;
 
 export function rpcResult(id: JsonRpcId | null, result: unknown): Record<string, unknown> {

@@ -416,7 +416,7 @@ export const API_ROUTES = [
 
   // --- Forward rules ---
   route('GET', '/api/forward-rules', {
-    tag: 'Forward Rules', summary: '列出转发规则', auth: 'either', tokenAction: 'manage', source: 'src/accounts/forward-rules.ts',
+    tag: 'Forward Rules', summary: '列出转发规则', auth: 'either', tokenAction: 'read', source: 'src/accounts/forward-rules.ts',
     responses: { 200: ok('规则列表', object({ rules: { type: 'array', items: ref('ForwardRule') } })) },
   }),
   route('POST', '/api/forward-rules', {

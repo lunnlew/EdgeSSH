@@ -72,8 +72,8 @@ const hostBConfig = {
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
-  for (const name of ['0001_accounts.sql', '0002_workspace_state.sql', '0003_snippets.sql', '0005_keychain.sql',
-    '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql',
+  for (const name of ['0001_accounts.sql', '0002_workspace_state.sql', '0003_snippets.sql', '0004_forward_rules.sql',
+    '0005_keychain.sql', '0006_security_audit.sql', '0007_access_admin.sql', '0009_cli_tokens.sql',
     '0010_host_metadata.sql', '0011_rate_limits.sql', '0012_audit_retention.sql',
     '0013_cli_token_last_used.sql', '0015_audit_source.sql', '0016_metadata_index.sql',
     '0020_audit_chain_and_recordings.sql', '0028_cli_token_credentials.sql', '0031_audit_details.sql']) {
@@ -361,7 +361,6 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   // 非主机管理动作按所需权限拒绝；manage 令牌可访问工作区管理接口。
   for (const [method, path, body] of [
     ['GET', '/api/keychain', undefined],
-    ['GET', '/api/forward-rules', undefined],
     ['GET', '/api/audit', undefined],
     ['GET', '/api/security/otp', undefined],
     ['GET', '/api/security/push', undefined],
@@ -378,6 +377,31 @@ test('CLI 令牌主机范围、连接权限与会话模式在 Worker、主机路
   assert.equal((await f.workerCall('GET', `/api/snippets/${'0'.repeat(8)}-0000-4000-8000-000000000001`, { token: readToken.token })).status, 404);
   assert.equal((await f.workerCall('POST', '/api/snippets', { token: readToken.token, body: { name: 'x', command: 'pwd' } })).status, 403);
   assert.equal((await f.workerCall('DELETE', `/api/snippets/${'0'.repeat(8)}-0000-4000-8000-000000000001`, { token: readToken.token })).status, 403);
+  // forward-rules 只读列表仅含元数据（无凭据），放宽为 read：只读/exec 令牌 200，写操作与 import 仍要求 manage。
+  assert.equal((await f.workerCall('GET', '/api/forward-rules', { token: readToken.token })).status, 200);
+  assert.equal((await f.workerCall('GET', '/api/forward-rules', { token: execToken.token })).status, 200);
+  const writeBody = { name: 'Web preview', hostId: hostA, port: 8080, mode: 'isolated' };
+  for (const [method, path, body] of [
+    ['POST', '/api/forward-rules', writeBody],
+    ['PUT', `/api/forward-rules/${'0'.repeat(8)}-0000-4000-8000-000000000001`, writeBody],
+    ['DELETE', `/api/forward-rules/${'0'.repeat(8)}-0000-4000-8000-000000000001`, undefined],
+    ['POST', '/api/forward-rules/import', { rules: [writeBody] }],
+  ] as const) {
+    const denied = await f.workerCall(method, path, { token: execToken.token, body });
+    assert.equal(denied.status, 403, `${method} ${path}`);
+    assert.match((await denied.json() as any).error, /CLI 令牌没有执行此操作的权限/);
+  }
+  const createdRule = await f.workerCall('POST', '/api/forward-rules', { token: manageToken.token, body: writeBody });
+  assert.equal(createdRule.status, 201);
+  const ruleId = (await createdRule.json() as any).rule.id;
+  assert.equal((await f.workerCall('PUT', `/api/forward-rules/${ruleId}`, {
+    token: manageToken.token, body: { ...writeBody, name: 'Renamed' },
+  })).status, 200);
+  assert.equal((await f.workerCall('GET', '/api/forward-rules', { token: manageToken.token })).status, 200);
+  assert.equal((await f.workerCall('POST', '/api/forward-rules/import', {
+    token: manageToken.token, body: { rules: [{ ...writeBody, name: 'Imported' }] },
+  })).status, 201);
+  assert.equal((await f.workerCall('DELETE', `/api/forward-rules/${ruleId}`, { token: manageToken.token })).status, 200);
   assert.equal((await f.workerCall('GET', '/api/keychain', { token: manageToken.token })).status, 200);
   assert.equal((await f.workerCall('GET', '/api/security/otp', { token: manageToken.token })).status, 200);
   const stepUp = await f.workerCall('POST', '/api/security/step-up', { token: execToken.token, body: { code: '123456' } });

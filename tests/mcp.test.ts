@@ -56,7 +56,8 @@ const migrationNames = [
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018a_cron.sql', '0018b_host_health.sql',
   '0018c_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
   '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
-  '0026_host_certificates.sql', '0031_audit_details.sql',
+  '0026_host_certificates.sql', '0027_folder_exports.sql', '0029_folder_export_encryption.sql',
+  '0031_audit_details.sql', '0032_alert_channels.sql',
 ];
 
 const hostAConfig = {
@@ -129,6 +130,29 @@ function fixture() {
       .run(id, 'owner', await encryptHost(payload, encryptionKey, 'owner', `keychain:${id}`), Date.now());
     return id;
   };
+  const insertFolderExport = (
+    overrides: {
+      id?: string; accountId?: string; hostId?: string; path?: string; rootName?: string; status?: string;
+      sizeBytes?: number; processedBytes?: number; fileCount?: number; processedFiles?: number;
+      error?: string | null; createdAt?: number; expiresAt?: number; updatedAt?: number;
+    } = {},
+  ) => {
+    const id = overrides.id ?? crypto.randomUUID();
+    const accountId = overrides.accountId ?? 'owner';
+    const now = overrides.createdAt ?? Date.now();
+    const hostId = overrides.hostId ?? hostA;
+    sqlite.prepare(`INSERT INTO folder_exports(id, account_id, host_id, path, root_name, object_key, status,
+      max_bytes, max_files, size_bytes, processed_bytes, file_count, processed_files, error, etag,
+      created_at, started_at, finished_at, expires_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      id, accountId, hostId, overrides.path ?? '/srv/data', overrides.rootName ?? 'data',
+      `exports/${accountId}/${id}.zip`, overrides.status ?? 'ready', 1024 * 1024, 10_000,
+      overrides.sizeBytes ?? 0, overrides.processedBytes ?? 0, overrides.fileCount ?? 0,
+      overrides.processedFiles ?? 0, overrides.error ?? null, null,
+      now, now, now, overrides.expiresAt ?? now + 60 * 60 * 1000, overrides.updatedAt ?? now,
+    );
+    return id;
+  };
   const sessionCalls: SessionCall[] = [];
   const placements: unknown[] = [];
   let sessionHandler: (path: string, body: any) => Promise<Response> = async () => Response.json({ ok: true });
@@ -147,6 +171,7 @@ function fixture() {
   };
   const env = {
     AUTH_PROVIDER: 'github', APP_ORIGIN: origin, ENCRYPTION_KEY: encryptionKey,
+    GH_CLIENT_ID: 'test-client', GH_CLIENT_SECRET: 'test-client-secret', GH_ADMIN_ID: '123',
     DB: { prepare, batch: async (statements: any[]) => Promise.all(statements.map((statement) => statement.run())) },
     SSH_SESSIONS: {
       newUniqueId() {
@@ -195,7 +220,8 @@ function fixture() {
     return { response, body, result: body.result };
   };
   return {
-    sqlite, env, insertHost, insertSnippet, insertKeychain, sessionCalls, placements, writes, setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
+    sqlite, env, insertHost, insertSnippet, insertKeychain, insertFolderExport, sessionCalls, placements, writes,
+    setSessionHandler: (handler: typeof sessionHandler) => { sessionHandler = handler; },
     create, callMcp, callTool,
   };
 }
@@ -253,8 +279,9 @@ test('Remote MCP：端点协议约束、initialize/tools/list、令牌校验与 
   assert.equal(listed.status, 200);
   const tools = (await listed.json() as any).result.tools as any[];
   assert.deepEqual(tools.map((tool) => tool.name).sort(), [
-    'audit', 'backups', 'exec', 'forward', 'get', 'health', 'history', 'hosts', 'keychain', 'ls', 'ops', 'put',
-    'read', 'recordings', 'runbook', 'scheduled', 'scheduled_run', 'session', 'snippets',
+    'alert_channels', 'audit', 'backups', 'exec', 'folder_exports', 'forward', 'forward_rules', 'get', 'health',
+    'history', 'hosts', 'keychain', 'ls', 'ops', 'put', 'read', 'recordings', 'runbook', 'scheduled',
+    'scheduled_run', 'session', 'snippets',
   ]);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object');
@@ -1860,4 +1887,221 @@ test('Remote MCP keychain 只读工具：元数据概览、截断与永不返回
 
   // 只读：不写密钥链 D1。
   assert.deepEqual(applicationWrites(f.writes).filter((sql) => /keychain/i.test(sql)), []);
+});
+
+// ---- D6：alert_channels / folder_exports / forward_rules 只读工具 ----
+
+async function connectOnlyToken(f: ReturnType<typeof fixture>, name: string) {
+  const token = await f.create(['connect'], null, name);
+  f.sqlite.prepare('UPDATE cli_tokens SET actions = ? WHERE id = ?').run(JSON.stringify(['connect']), token.id);
+  return token;
+}
+
+test('Remote MCP alert_channels 只读工具：列表/单条/路由、掩码不泄露明文与 read 权限', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const manage = await f.create(['manage'], null, 'Alert Admin');
+  const createChannel = async (body: Record<string, unknown>) => {
+    const response = await f.callMcp(undefined, {
+      token: manage.token, method: 'POST', path: '/api/alert-channels',
+      headers: { Origin: origin }, body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 201);
+    return (await response.json() as any).channel;
+  };
+  const channelA = await createChannel({
+    name: 'Ops Slack', type: 'slack', url: 'https://hooks.slack.com/services/T111/B222/SUPERSECRETPATH',
+    events: ['host_offline'],
+  });
+  const channelB = await createChannel({
+    name: 'Generic Hook', type: 'generic', url: 'https://alerts.example.com/hook/TOP-SECRET-TOKEN',
+    token: 'hook-secret-token', events: ['host_recovered'],
+  });
+  const reader = await f.create(['read'], null, 'Alert Reader');
+
+  const list = await f.callTool(reader.token, 'alert_channels', {});
+  assert.equal(list.response.status, 200);
+  const listText = list.result.content[0].text as string;
+  const listPayload = JSON.parse(listText);
+  assert.equal(listPayload.channels.length, 2);
+  assert.equal(listPayload.limit, 10);
+  assert.ok(listPayload.events.includes('host_offline'));
+  assert.ok(listPayload.types.includes('slack'));
+  const viewA = listPayload.channels.find((item: any) => item.id === channelA.id);
+  const viewB = listPayload.channels.find((item: any) => item.id === channelB.id);
+  assert.equal(new URL(viewA.maskedUrl).host, 'hooks.slack.com');
+  assert.equal(new URL(viewB.maskedUrl).host, 'alerts.example.com');
+  assert.equal(viewA.hasToken, false);
+  assert.equal(viewB.hasToken, true);
+  // 渠道视图不含明文 URL/令牌，也不含可能携带密钥的路径片段。
+  assert.equal(viewA.url, undefined);
+  assert.equal(viewA.token, undefined);
+  for (const secret of ['SUPERSECRETPATH', 'TOP-SECRET-TOKEN', 'hook-secret-token']) {
+    assert.equal(listText.includes(secret), false);
+  }
+
+  const single = await f.callTool(reader.token, 'alert_channels', { id: channelA.id });
+  assert.equal(single.response.status, 200);
+  const singlePayload = JSON.parse(single.result.content[0].text);
+  assert.equal(singlePayload.channel.id, channelA.id);
+  assert.equal(singlePayload.channel.maskedUrl, viewA.maskedUrl);
+  assert.equal(JSON.stringify(singlePayload).includes('SUPERSECRETPATH'), false);
+
+  const routes = await f.callTool(reader.token, 'alert_channels', { routes: true });
+  assert.equal(routes.response.status, 200);
+  const routesPayload = JSON.parse(routes.result.content[0].text);
+  assert.ok(routesPayload.events.includes('host_recovered'));
+  assert.ok(routesPayload.routes.host_offline.includes(channelA.id));
+  assert.ok(routesPayload.routes.host_recovered.includes(channelB.id));
+
+  const missing = await f.callTool(reader.token, 'alert_channels', { id: '99999999-9999-4999-8999-999999999999' });
+  assert.equal(missing.response.status, 404);
+  assert.equal(missing.body.error.code, -32004);
+
+  const both = await f.callTool(reader.token, 'alert_channels', { id: channelA.id, routes: true });
+  assert.equal(both.body.error.code, -32602);
+  const badId = await f.callTool(reader.token, 'alert_channels', { id: 'not-a-uuid' });
+  assert.equal(badId.body.error.code, -32602);
+
+  // 只含 connect 的令牌缺少 read 动作，被 MCP 拒绝。
+  const connectOnly = await connectOnlyToken(f, 'Connect Only');
+  const denied = await f.callTool(connectOnly.token, 'alert_channels', {});
+  assert.equal(denied.response.status, 403);
+  assert.equal(denied.body.error.code, -32003);
+});
+
+test('Remote MCP folder_exports 只读工具：列表/过滤/截断/单条与主机范围', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const now = Date.now();
+  const idA = f.insertFolderExport({
+    hostId: hostA, status: 'ready', sizeBytes: 1234, fileCount: 5, processedFiles: 3, createdAt: now - 3000,
+  });
+  const idB = f.insertFolderExport({
+    hostId: hostB, status: 'running', processedBytes: 512, fileCount: 10, processedFiles: 2, createdAt: now - 2000,
+  });
+  const idC = f.insertFolderExport({
+    hostId: hostA, status: 'failed', error: 'boom', createdAt: now - 1000,
+  });
+  const otherAccount = f.insertFolderExport({
+    accountId: 'someone-else', hostId: hostA, status: 'ready', createdAt: now - 500,
+  });
+  const all = await f.create(['read'], null, 'Export Reader');
+  const scoped = await f.create(['read'], [hostA], 'Scoped Export Reader');
+
+  const list = await f.callTool(all.token, 'folder_exports', {});
+  assert.equal(list.response.status, 200);
+  const listPayload = JSON.parse(list.result.content[0].text);
+  assert.equal(listPayload.total, 3);
+  assert.deepEqual(listPayload.exports.map((item: any) => item.id), [idC, idB, idA]);
+  assert.equal(listPayload.exports.some((item: any) => item.id === otherAccount), false);
+  // 仅任务元数据/进度，不含下载内容或存储对象键。
+  assert.equal(listPayload.exports[0].objectKey, undefined);
+  assert.equal(listPayload.exports[0].content, undefined);
+
+  const limited = JSON.parse((await f.callTool(all.token, 'folder_exports', { limit: 2 })).result.content[0].text);
+  assert.equal(limited.exports.length, 2);
+  assert.equal(limited.total, 3);
+  assert.equal(limited.limit, 2);
+  assert.equal(limited.hasMore, true);
+
+  const filtered = JSON.parse((await f.callTool(all.token, 'folder_exports', { hostId: hostA })).result.content[0].text);
+  assert.equal(filtered.total, 2);
+  assert.deepEqual(filtered.exports.map((item: any) => item.id), [idC, idA]);
+
+  // 受限令牌：列表按主机范围过滤，范围外 hostId/单条返回 403。
+  const scopedList = JSON.parse((await f.callTool(scoped.token, 'folder_exports', {})).result.content[0].text);
+  assert.equal(scopedList.total, 2);
+  assert.deepEqual(scopedList.exports.map((item: any) => item.id), [idC, idA]);
+  const outOfScopeHost = await f.callTool(scoped.token, 'folder_exports', { hostId: hostB });
+  assert.equal(outOfScopeHost.response.status, 403);
+  const outOfScopeDetail = await f.callTool(scoped.token, 'folder_exports', { id: idB });
+  assert.equal(outOfScopeDetail.response.status, 403);
+
+  const detail = await f.callTool(scoped.token, 'folder_exports', { id: idA });
+  assert.equal(detail.response.status, 200);
+  const detailPayload = JSON.parse(detail.result.content[0].text);
+  assert.equal(detailPayload.export.id, idA);
+  assert.equal(detailPayload.export.status, 'ready');
+  assert.equal(detailPayload.export.processedFiles, 3);
+
+  const missing = await f.callTool(all.token, 'folder_exports', { id: '99999999-9999-4999-8999-999999999999' });
+  assert.equal(missing.response.status, 404);
+  assert.equal(missing.body.error.code, -32004);
+  const crossAccount = await f.callTool(all.token, 'folder_exports', { id: otherAccount });
+  assert.equal(crossAccount.response.status, 404);
+
+  const badParams = await f.callTool(all.token, 'folder_exports', { id: idA, limit: 5 });
+  assert.equal(badParams.body.error.code, -32602);
+  const badLimit = await f.callTool(all.token, 'folder_exports', { limit: 51 });
+  assert.equal(badLimit.body.error.code, -32602);
+  const badId = await f.callTool(all.token, 'folder_exports', { id: 'not-a-uuid' });
+  assert.equal(badId.body.error.code, -32602);
+
+  const connectOnly = await connectOnlyToken(f, 'Export Connect Only');
+  const denied = await f.callTool(connectOnly.token, 'folder_exports', {});
+  assert.equal(denied.response.status, 403);
+  assert.equal(denied.body.error.code, -32003);
+});
+
+test('Remote MCP forward_rules 只读工具与 REST 只读放宽：主机过滤、仅元数据与写操作仍 manage', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  await f.insertHost(hostA, hostAConfig);
+  await f.insertHost(hostB, hostBConfig);
+  const writer = await f.create(['read', 'connect'], null, 'Rule Writer');
+  const createRule = async (body: Record<string, unknown>) => {
+    const response = await f.callTool(writer.token, 'forward', body);
+    assert.equal(response.response.status, 200);
+    return JSON.parse(response.result.content[0].text).rule;
+  };
+  const ruleA1 = await createRule({ hostId: hostA, port: 8080, name: 'Web A1', mode: 'trusted' });
+  const ruleA2 = await createRule({ hostId: hostA, port: 8081, name: 'Web A2' });
+  const ruleB = await createRule({ hostId: hostB, port: 9090, name: 'Web B' });
+
+  const scoped = await f.create(['read'], [hostA], 'Rule Reader');
+  const all = await f.create(['read'], null, 'Rule All');
+
+  const list = await f.callTool(scoped.token, 'forward_rules', {});
+  assert.equal(list.response.status, 200);
+  const listText = list.result.content[0].text as string;
+  const listPayload = JSON.parse(listText);
+  assert.equal(listPayload.total, 2);
+  assert.deepEqual(listPayload.rules.map((rule: any) => rule.id).sort(), [ruleA1.id, ruleA2.id].sort());
+  for (const rule of listPayload.rules) {
+    assert.deepEqual(Object.keys(rule).sort(), ['hostId', 'id', 'mode', 'name', 'port', 'updatedAt']);
+    assert.equal(rule.hostId, hostA);
+    assert.equal(rule.password, undefined);
+    assert.equal(rule.privateKey, undefined);
+  }
+  assert.equal(listText.includes('password'), false);
+
+  const filtered = JSON.parse((await f.callTool(scoped.token, 'forward_rules', { hostId: hostA })).result.content[0].text);
+  assert.equal(filtered.total, 2);
+  const outOfScopeHost = await f.callTool(scoped.token, 'forward_rules', { hostId: hostB });
+  assert.equal(outOfScopeHost.response.status, 403);
+  const allList = JSON.parse((await f.callTool(all.token, 'forward_rules', {})).result.content[0].text);
+  assert.equal(allList.total, 3);
+  assert.ok(allList.rules.some((rule: any) => rule.id === ruleB.id));
+  const badHost = await f.callTool(all.token, 'forward_rules', { hostId: 'not-a-uuid' });
+  assert.equal(badHost.body.error.code, -32602);
+
+  const connectOnly = await connectOnlyToken(f, 'Rule Connect Only');
+  const denied = await f.callTool(connectOnly.token, 'forward_rules', {});
+  assert.equal(denied.response.status, 403);
+  assert.equal(denied.body.error.code, -32003);
+
+  // REST GET /api/forward-rules 放宽为 read：只读/exec 令牌 200，写操作仍 403。
+  const execToken = await f.create(['exec'], [hostA], 'Rule Exec');
+  const restRead = await f.callMcp(undefined, { token: scoped.token, method: 'GET', path: '/api/forward-rules' });
+  assert.equal(restRead.status, 200);
+  const restBody = await restRead.json() as any;
+  // REST 列表路由本身不做令牌主机范围过滤（沿用既有路由行为）；MCP 工具层负责按 hostIds 过滤。
+  assert.equal(restBody.rules.length, 3);
+  assert.equal((await f.callMcp(undefined, { token: execToken.token, method: 'GET', path: '/api/forward-rules' })).status, 200);
+  const writeRequest = (method: string, path: string, body?: unknown) => f.callMcp(undefined, {
+    token: scoped.token, method, path, headers: { Origin: origin },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  assert.equal((await writeRequest('POST', '/api/forward-rules', { name: 'x', hostId: hostA, port: 80, mode: 'isolated' })).status, 403);
+  assert.equal((await writeRequest('PUT', `/api/forward-rules/${ruleA1.id}`, { name: 'y', hostId: hostA, port: 81, mode: 'isolated' })).status, 403);
+  assert.equal((await writeRequest('DELETE', `/api/forward-rules/${ruleA1.id}`)).status, 403);
+  assert.equal((await writeRequest('POST', '/api/forward-rules/import', { rules: [] })).status, 403);
 });

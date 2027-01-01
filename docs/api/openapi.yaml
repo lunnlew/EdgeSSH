@@ -1712,7 +1712,7 @@ paths:
           "$ref": "#/components/responses/Forbidden"
         "404":
           "$ref": "#/components/responses/NotFound"
-      x-cli-token-action: "manage"
+      x-cli-token-action: "read"
       x-actor: "browser-session | cli-token"
     post:
       operationId: "post_api_forward_rules"

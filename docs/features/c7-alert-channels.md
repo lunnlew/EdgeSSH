@@ -33,7 +33,7 @@
 - `GET /api/alert-routes`：返回 `{ events, routes }`，其中 `routes[event]` 为订阅该事件的渠道 ID 列表（包含禁用渠道，便于界面编辑）；
 - `PUT /api/alert-routes`：请求体 `{ routes: Record<event, channelId[]> }`，原子重写各渠道 `events`；未知事件返回 400，非本账户渠道返回 404，写 `alert_routes.update` 审计（`manage`，不涉及密钥故不要求 step-up）。
 
-所有写入与测试发送按账号 + IP 双维度限流：`alert-channel-write`（120 次/分钟）覆盖渠道写操作与路由更新，`alert-channel-test`（20 次/分钟）独立覆盖测试发送，在解密/step-up/出站请求之前检查。审计动作加入 `AUDIT_ACTIONS` 白名单，走既有哈希链（S6），只记录动作、渠道 ID 与来源标签，不含 URL/令牌。
+所有写入与测试发送按账号 + IP 双维度限流：`alert-channel-write`（120 次/分钟）覆盖渠道写操作与路由更新，`alert-channel-test`（20 次/分钟）独立覆盖测试发送，在解密/step-up/出站请求之前检查。审计动作加入 `AUDIT_ACTIONS` 白名单，走既有哈希链（S6），只记录动作、渠道 ID 与来源标签，不含 URL/令牌。也可通过 Remote MCP `alert_channels` 工具只读查询渠道列表/单条与事件路由（仅掩码 URL 与 `hasToken`，需要 `read` 令牌）。
 
 ## 事件路由与发送语义
 
