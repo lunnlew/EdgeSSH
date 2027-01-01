@@ -3,16 +3,20 @@ import type { Database, DeploymentSettings } from './deployment-config.ts';
 
 export interface DeploymentWorkspaceState {
   accountId: string;
-  authProvider?: 'cloudflare' | 'github';
+  authProvider?: 'cloudflare' | 'github' | 'oidc';
   authRevision: number;
   accessNotBefore: number;
   githubAdminId?: string;
   accessAdminEmail?: string;
+  oidcAdminSub?: string;
+  oidcIssuer?: string;
 }
 
 export interface DeploymentAdministrators {
   githubAdminId?: string;
   accessAdminEmail?: string;
+  oidcAdminSub?: string;
+  oidcIssuer?: string;
 }
 
 interface StateRow {
@@ -22,6 +26,8 @@ interface StateRow {
   access_not_before: number;
   github_admin_id: string | null;
   access_admin_email?: string | null;
+  oidc_admin_sub?: string | null;
+  oidc_issuer?: string | null;
 }
 
 interface QueryResult<T> { success: boolean; results: T[] }
@@ -66,13 +72,14 @@ export async function readWorkspaceState(
     const rows = await query<StateRow>(api, settings, database, 'SELECT * FROM workspace_state WHERE id = 1');
     const row = rows[0];
     if (row) {
-      if (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github') {
+      if (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github' && row.auth_provider !== 'oidc') {
         throw new Error('管理员工作区中的认证方式无效，请检查数据库状态。');
       }
       if (owners[0] && owners[0].account_id !== row.account_id) {
         throw new Error('数据库资料所有者与固定管理员工作区不一致，停止自动部署。');
       }
       const accessAdminEmail = normalizeEmail(row.access_admin_email);
+      const oidcIssuer = row.oidc_issuer?.trim().replace(/\/+$/, '') || undefined;
       return {
         accountId: row.account_id,
         authProvider: row.auth_provider,
@@ -80,6 +87,8 @@ export async function readWorkspaceState(
         accessNotBefore: row.access_not_before,
         githubAdminId: row.github_admin_id ?? undefined,
         ...(accessAdminEmail ? { accessAdminEmail } : {}),
+        ...(row.oidc_admin_sub ? { oidcAdminSub: row.oidc_admin_sub } : {}),
+        ...(oidcIssuer ? { oidcIssuer } : {}),
       };
     }
   }
@@ -119,20 +128,31 @@ export async function updateWorkspaceState(
   if (settings.authProvider === 'cloudflare' && !retainedAccessEmail) {
     throw new Error('Cloudflare Access 管理员邮箱尚未固定，停止部署。');
   }
+  const retainedOidcSub = settings.authProvider === 'oidc'
+    ? administrators.oidcAdminSub ?? settings.oidcAdminSub : (current.oidc_admin_sub ?? undefined);
+  const retainedOidcIssuer = settings.authProvider === 'oidc'
+    ? administrators.oidcIssuer ?? settings.oidcIssuer : (current.oidc_issuer ?? undefined);
+  if (settings.authProvider === 'oidc' && (!retainedOidcSub || !retainedOidcIssuer)) {
+    throw new Error('OIDC 管理员 sub 与 issuer 尚未固定，停止部署。');
+  }
   const providerChanged = current.auth_provider !== settings.authProvider;
   const githubAdminChanged = settings.authProvider === 'github'
     && current.github_admin_id !== null && current.github_admin_id !== retainedGitHubId;
   // 固定邮箱的首次写入、修改或移除都会提升 revision，并让旧 Access JWT 不再通过 accessNotBefore。
   const accessAdminChanged = settings.authProvider === 'cloudflare'
     && currentAccessEmail !== retainedAccessEmail;
-  const revision = current.auth_revision + (providerChanged || githubAdminChanged || accessAdminChanged ? 1 : 0);
+  const oidcAdminChanged = settings.authProvider === 'oidc'
+    && current.oidc_admin_sub !== null
+    && (current.oidc_admin_sub !== retainedOidcSub || (current.oidc_issuer ?? undefined) !== retainedOidcIssuer);
+  const revision = current.auth_revision + (providerChanged || githubAdminChanged || accessAdminChanged || oidcAdminChanged ? 1 : 0);
   const accessNotBefore = providerChanged || accessAdminChanged ? now + 1 : current.access_not_before;
   await query(api, settings, database,
     `UPDATE workspace_state
-     SET auth_provider = ?, auth_revision = ?, access_not_before = ?, github_admin_id = ?, access_admin_email = ?
+     SET auth_provider = ?, auth_revision = ?, access_not_before = ?, github_admin_id = ?, access_admin_email = ?,
+         oidc_admin_sub = ?, oidc_issuer = ?
      WHERE id = 1 AND account_id = ?`,
     [settings.authProvider, revision, accessNotBefore, retainedGitHubId ?? null,
-      retainedAccessEmail ?? null, previous.accountId]);
+      retainedAccessEmail ?? null, retainedOidcSub ?? null, retainedOidcIssuer ?? null, previous.accountId]);
   return {
     accountId: previous.accountId,
     authProvider: settings.authProvider,
@@ -140,5 +160,7 @@ export async function updateWorkspaceState(
     accessNotBefore,
     ...(retainedGitHubId ? { githubAdminId: retainedGitHubId } : {}),
     ...(retainedAccessEmail ? { accessAdminEmail: retainedAccessEmail } : {}),
+    ...(retainedOidcSub ? { oidcAdminSub: retainedOidcSub } : {}),
+    ...(retainedOidcIssuer ? { oidcIssuer: retainedOidcIssuer } : {}),
   };
 }

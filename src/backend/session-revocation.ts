@@ -73,7 +73,7 @@ export async function cliTokenRevokedInStore(
      JOIN workspace_state w ON w.id = 1
      WHERE t.id = ? AND t.account_id = ? AND t.expires_at > ?
        AND t.auth_revision = w.auth_revision AND w.account_id = t.account_id
-       AND w.auth_provider = 'github'`,
+       AND w.auth_provider IN ('github', 'oidc')`,
   ).bind(tokenId.toLowerCase(), accountId, nowMs).first<{ valid: number }>();
   return row === null;
 }

@@ -222,7 +222,7 @@ export class ConnectionPipeline {
     const sftpAudit = this.sftpAuditSink(host, auditAccountId, previousAttachment);
     const auditSource = previousAttachment?.role === 'main' && previousAttachment.cliTokenId
       ? 'cli'
-      : host.env.AUTH_PROVIDER === 'github' ? 'web' : 'access';
+      : (host.env.AUTH_PROVIDER === 'github' || host.env.AUTH_PROVIDER === 'oidc') ? 'web' : 'access';
     const auditProcessLogs = auditAccountId
       ? (info: { pid: number; source: 'journal' | 'file'; target: string }) => {
         const summary = `host:${hostId ?? '-'};pid:${info.pid};${info.target}`.slice(0, 128);

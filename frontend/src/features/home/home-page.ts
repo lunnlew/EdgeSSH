@@ -112,13 +112,16 @@ export class HomePage {
       refreshHosts: () => { void this.refresh(true); },
     });
 
-    this.get('#open-security').addEventListener('click', () => { void this.openSecurityDialog(); });
-    this.get('#open-backup').addEventListener('click', () => { void this.openBackup(); });
-    this.get('#open-import-hosts').addEventListener('click', () => { void this.openImportWizard(); });
-    this.get('#open-known-hosts').addEventListener('click', () => { void this.openKnownHosts(); });
-    this.get('#toggle-host-bulk').addEventListener('click', () => { void this.list.toggleSelectionMode(); });
-    this.get('#export-hosts-csv').addEventListener('click', () => { void this.exportHosts('csv'); });
-    this.get('#export-hosts-ssh').addEventListener('click', () => { void this.exportHosts('ssh-config'); });
+    const onClick = (selector: string, handler: () => void): void => {
+      this.get(selector).addEventListener('click', handler);
+    };
+    onClick('#open-security', () => { void this.openSecurityDialog(); });
+    onClick('#open-backup', () => { void this.openBackup(); });
+    onClick('#open-import-hosts', () => { void this.openImportWizard(); });
+    onClick('#open-known-hosts', () => { void this.openKnownHosts(); });
+    onClick('#toggle-host-bulk', () => { void this.list.toggleSelectionMode(); });
+    onClick('#export-hosts-csv', () => { void this.exportHosts('csv'); });
+    onClick('#export-hosts-ssh', () => { void this.exportHosts('ssh-config'); });
     this.get('#account-action').addEventListener('click', async (event) => {
       if (!this.authenticated) return;
       event.preventDefault();
@@ -183,7 +186,6 @@ export class HomePage {
     this.authProvider = provider;
     this.get('#account-label').textContent = account.username;
     this.get('.account-avatar').textContent = account.username.slice(0, 1).toUpperCase();
-    this.get('#auth-provider-label').textContent = provider === 'github' ? 'GitHub' : 'Access';
     const action = this.get<HTMLAnchorElement>('#account-action');
     action.textContent = bilingual('退出', "Sign out"); action.title = bilingual('退出登录', "Sign out"); action.href = '/api/auth/logout';
   }

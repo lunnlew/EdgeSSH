@@ -133,6 +133,12 @@ export interface Env {
   GH_CLIENT_ID?: string;
   GH_CLIENT_SECRET?: string;
   GH_ADMIN_ID?: string;
+  /** 通用 OpenID Connect 登录（AUTH_PROVIDER=oidc）：Issuer 为 https URL，无 query/fragment。 */
+  OIDC_ISSUER?: string;
+  OIDC_CLIENT_ID?: string;
+  OIDC_CLIENT_SECRET?: string;
+  /** 部署时固定的管理员 OIDC `sub`（与 issuer 一起固定，不随用户名/邮箱变化）。 */
+  OIDC_ADMIN_SUB?: string;
   SSH_SESSIONS: DurableObjectNamespace;
   /** 主机健康历史聚合 Durable Object；未绑定时 cron 回退为直接批量写 D1。 */
   HOST_HEALTH?: DurableObjectNamespace;

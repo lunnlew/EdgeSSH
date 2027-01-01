@@ -111,8 +111,9 @@ export class SecurityDialog {
     this.resetPasskeyView();
     this.resetRecoveryView();
     this.resetPushView();
-    this.get('#session-revoke-github').hidden = this.provider() !== 'github';
-    this.get('#session-revoke-access').hidden = this.provider() === 'github';
+    const webLogin = this.provider() === 'github' || this.provider() === 'oidc';
+    this.get('#session-revoke-github').hidden = !webLogin;
+    this.get('#session-revoke-access').hidden = webLogin;
     this.resetAuditView();
     this.setStatus('#audit-status', bilingual('正在加载审计记录…', "Loading audit entries…"));
     this.get('#audit-list').replaceChildren();
@@ -1221,7 +1222,7 @@ export class SecurityDialog {
     const github = this.get('#cli-token-github');
     const refresh = this.root.querySelector<HTMLButtonElement>('#cli-token-refresh')!;
     const status = this.get('#cli-tokens-status');
-    if (provider !== 'github') {
+    if (provider !== 'github' && provider !== 'oidc') {
       access.hidden = false;
       github.hidden = true;
       refresh.hidden = true;

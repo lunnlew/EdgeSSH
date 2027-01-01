@@ -30,6 +30,7 @@ const migrations = [
   '0001_accounts.sql', '0002_workspace_state.sql', '0005_keychain.sql', '0006_security_audit.sql', '0007_access_admin.sql',
   '0010_host_metadata.sql', '0012_audit_retention.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018c_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql', '0031_audit_details.sql',
+  '0033_workspace_state_oidc.sql',
 ];
 
 function fixture() {

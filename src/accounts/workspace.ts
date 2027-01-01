@@ -1,12 +1,15 @@
 import type { Env } from '../types.ts';
 import { APIError } from './http.ts';
+import type { AuthProviderName } from './auth-provider.ts';
 
 export interface WorkspaceState {
   accountId: string;
-  authProvider: 'cloudflare' | 'github';
+  authProvider: AuthProviderName;
   authRevision: number;
   accessNotBefore: number;
   accessAdminEmail?: string;
+  oidcAdminSub?: string;
+  oidcIssuer?: string;
 }
 
 interface WorkspaceRow {
@@ -15,6 +18,8 @@ interface WorkspaceRow {
   auth_revision: number;
   access_not_before: number;
   access_admin_email: string | null;
+  oidc_admin_sub?: string | null;
+  oidc_issuer?: string | null;
 }
 
 interface SessionWorkspaceRow extends WorkspaceRow {
@@ -25,8 +30,10 @@ export interface SessionWorkspaceState extends WorkspaceState {
   sessionRevoked: boolean;
 }
 
+const WORKSPACE_COLUMNS = 'account_id, auth_provider, auth_revision, access_not_before, access_admin_email, oidc_admin_sub, oidc_issuer';
+
 function workspaceFromRow(row: WorkspaceRow | null): WorkspaceState {
-  if (!row || (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github')) {
+  if (!row || (row.auth_provider !== 'cloudflare' && row.auth_provider !== 'github' && row.auth_provider !== 'oidc')) {
     throw new APIError('管理员工作区尚未完成部署初始化。', 503);
   }
   return {
@@ -35,12 +42,14 @@ function workspaceFromRow(row: WorkspaceRow | null): WorkspaceState {
     authRevision: row.auth_revision,
     accessNotBefore: row.access_not_before,
     ...(row.access_admin_email ? { accessAdminEmail: row.access_admin_email.trim().toLowerCase() } : {}),
+    ...(row.oidc_admin_sub ? { oidcAdminSub: row.oidc_admin_sub } : {}),
+    ...(row.oidc_issuer ? { oidcIssuer: row.oidc_issuer.trim().replace(/\/+$/, '') } : {}),
   };
 }
 
 export async function workspaceState(env: Pick<Env, 'DB'>): Promise<WorkspaceState> {
   const row = await env.DB.prepare(
-    'SELECT account_id, auth_provider, auth_revision, access_not_before, access_admin_email FROM workspace_state WHERE id = 1',
+    `SELECT ${WORKSPACE_COLUMNS} FROM workspace_state WHERE id = 1`,
   ).first<WorkspaceRow>();
   return workspaceFromRow(row);
 }
@@ -55,6 +64,7 @@ export async function workspaceStateForSession(
 ): Promise<SessionWorkspaceState> {
   const row = await env.DB.prepare(
     `SELECT w.account_id, w.auth_provider, w.auth_revision, w.access_not_before, w.access_admin_email,
+       w.oidc_admin_sub, w.oidc_issuer,
        CASE WHEN ? IS NOT NULL AND EXISTS (
          SELECT 1 FROM revoked_sessions r
          WHERE r.jti = ? AND r.account_id = w.account_id AND r.expires_at > ?

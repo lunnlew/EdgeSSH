@@ -57,7 +57,7 @@ const migrationNames = [
   '0018c_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
   '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
   '0026_host_certificates.sql', '0027_folder_exports.sql', '0029_folder_export_encryption.sql',
-  '0031_audit_details.sql', '0032_alert_channels.sql',
+  '0031_audit_details.sql', '0032_alert_channels.sql', '0033_workspace_state_oidc.sql',
 ];
 
 const hostAConfig = {

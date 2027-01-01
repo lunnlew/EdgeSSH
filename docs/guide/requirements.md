@@ -12,10 +12,11 @@
 
 | 选择 | 额外准备 | 不需要 |
 | --- | --- | --- |
-| `AUTH_PROVIDER=cloudflare` | 已启用 Zero Trust；管理员邮箱；Token 的 Access/IdP 权限 | GitHub OAuth App |
-| `AUTH_PROVIDER=github` | GitHub OAuth App 的 Client ID、Client Secret；管理员 GitHub 用户名 | Zero Trust、Team Domain、AUD、OTP |
+| `AUTH_PROVIDER=cloudflare` | 已启用 Zero Trust；管理员邮箱；Token 的 Access/IdP 权限 | GitHub OAuth App、OIDC Provider |
+| `AUTH_PROVIDER=github` | GitHub OAuth App 的 Client ID、Client Secret；管理员 GitHub 用户名 | Zero Trust、Team Domain、AUD、OTP、OIDC Provider |
+| `AUTH_PROVIDER=oidc` | 支持授权码 + PKCE 的 OIDC Provider、Client ID 与 Client Secret、回调地址 `https://<入口>/auth/callback`、管理员固定 `sub` | Zero Trust、Team Domain、AUD、OTP、GitHub OAuth App |
 
-不想开通 Zero Trust 的用户可选择 GitHub 登录。它绕开的是 Zero Trust 的开户流程，不代表绕过 Cloudflare Workers 自身的账户要求、配额或收费规则。
+不想开通 Zero Trust 的用户可选择 GitHub 登录或通用 OIDC 登录。它们绕开的是 Zero Trust 的开户流程，不代表绕过 Cloudflare Workers 自身的账户要求、配额或收费规则。
 
 ::: tip 不需要在本机部署
 只使用 Actions 时无需安装 Node.js。开发时才需要 Node.js 22.12.0 或更高版本。

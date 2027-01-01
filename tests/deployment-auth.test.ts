@@ -13,6 +13,12 @@ const environment = {
   GH_CLIENT_ID: 'test-client', GH_CLIENT_SECRET: 'test-client-secret', GH_ADMIN: 'admin',
 };
 const settings = readDeploymentSettings(template, environment);
+const oidcEnvironment = {
+  CLOUDFLARE_API_TOKEN: 'cf-token', AUTH_PROVIDER: 'oidc',
+  OIDC_ISSUER: 'https://idp.example.com/', OIDC_CLIENT_ID: 'oidc-client',
+  OIDC_ADMIN_SUB: 'admin-sub', OIDC_CLIENT_SECRET: 'oidc-client-secret',
+};
+const oidcSettings = readDeploymentSettings(template, oidcEnvironment);
 const database = { uuid: 'test-db', name: settings.databaseName };
 const envelope = (result: unknown) => Response.json({ success: true, result });
 const queryEnvelope = (results: unknown[]) => envelope([{ success: true, results }]);
@@ -189,6 +195,8 @@ function workspaceApi(options: { owners?: string[]; state?: DeploymentWorkspaceS
     access_not_before: options.state.accessNotBefore,
     github_admin_id: options.state.githubAdminId ?? null,
     access_admin_email: options.state.accessAdminEmail ?? null,
+    oidc_admin_sub: options.state.oidcAdminSub ?? null,
+    oidc_issuer: options.state.oidcIssuer ?? null,
   } : undefined;
   const api = new CloudflareApi('token', async (_url, init) => {
     const { sql, params = [] } = JSON.parse(String(init?.body)) as { sql: string; params?: unknown[] };
@@ -198,11 +206,13 @@ function workspaceApi(options: { owners?: string[]; state?: DeploymentWorkspaceS
     if (sql.includes('SELECT DISTINCT account_id')) return queryEnvelope((options.owners ?? []).map((account_id) => ({ account_id })));
     if (sql.includes('FROM workspace_state')) return queryEnvelope(memory ? [{ ...memory }] : []);
     if (sql.startsWith('UPDATE workspace_state')) {
-      memory!.auth_provider = params[0] as 'cloudflare' | 'github';
+      memory!.auth_provider = params[0] as NonNullable<DeploymentWorkspaceState['authProvider']>;
       memory!.auth_revision = params[1] as number;
       memory!.access_not_before = params[2] as number;
       memory!.github_admin_id = params[3] as string | null;
       memory!.access_admin_email = params[4] as string | null;
+      memory!.oidc_admin_sub = params[5] as string | null;
+      memory!.oidc_issuer = params[6] as string | null;
       return queryEnvelope([]);
     }
     throw Error(`unexpected SQL: ${sql}`);
@@ -266,4 +276,95 @@ test('Cloudflare administrator email is pinned in D1 and rotation revokes old Ac
   assert.equal(firstPin.authRevision, 3);
   assert.equal(firstPin.accessNotBefore, 101);
   assert.equal(firstPin.accessAdminEmail, 'admin@example.com');
+});
+
+test('oidc deployment config requires and validates issuer, client id, admin sub and secret', () => {
+  assert.equal(oidcSettings.authProvider, 'oidc');
+  assert.equal(oidcSettings.oidcIssuer, 'https://idp.example.com');
+  assert.equal(oidcSettings.oidcClientId, 'oidc-client');
+  assert.equal(oidcSettings.oidcAdminSub, 'admin-sub');
+  assert.deepEqual(requiredAuthSecrets('oidc'), ['OIDC_CLIENT_SECRET']);
+  for (const field of ['OIDC_ISSUER', 'OIDC_CLIENT_ID', 'OIDC_ADMIN_SUB', 'OIDC_CLIENT_SECRET']) {
+    assert.throws(() => readDeploymentSettings(template, { ...oidcEnvironment, [field]: '' }), new RegExp(field), field);
+  }
+  for (const issuer of [
+    'http://idp.example.com', 'https://idp.example.com?tenant=1', 'https://idp.example.com#fragment',
+    'https://user:pass@idp.example.com', 'https://idp.example.com/path with space', 'not a url',
+  ]) {
+    assert.throws(() => readDeploymentSettings(template, { ...oidcEnvironment, OIDC_ISSUER: issuer }), /OIDC_ISSUER/, issuer);
+  }
+  assert.throws(() => readDeploymentSettings(template, { ...oidcEnvironment, OIDC_CLIENT_ID: 'a'.repeat(257) }), /OIDC_CLIENT_ID/);
+  assert.throws(() => readDeploymentSettings(template, { ...oidcEnvironment, OIDC_CLIENT_ID: 'client\u0001id' }), /OIDC_CLIENT_ID/);
+  assert.throws(() => readDeploymentSettings(template, { ...oidcEnvironment, OIDC_ADMIN_SUB: 'a'.repeat(513) }), /OIDC_ADMIN_SUB/);
+  assert.throws(() => readDeploymentSettings(template, { ...oidcEnvironment, OIDC_ADMIN_SUB: 'sub\u007f' }), /OIDC_ADMIN_SUB/);
+  const config = createDeploymentConfig(template, oidcSettings, database, { hostname: 'ssh.example.com' });
+  const vars = config.vars as Record<string, string>;
+  assert.equal(vars.AUTH_PROVIDER, 'oidc');
+  assert.equal(vars.OIDC_ISSUER, 'https://idp.example.com');
+  assert.equal(vars.OIDC_CLIENT_ID, 'oidc-client');
+  assert.equal(vars.OIDC_ADMIN_SUB, 'admin-sub');
+  assert.equal(vars.GH_CLIENT_ID, undefined);
+  assert.equal(vars.APP_ORIGIN, 'https://ssh.example.com');
+  assert.equal(stringify(config).includes(oidcEnvironment.OIDC_CLIENT_SECRET), false);
+});
+
+test('first OIDC deployment passes only the OIDC secret and never calls GitHub or Zero Trust APIs', async () => {
+  const cloudflare = new CloudflareApi('token', async () => { throw Error('must not call Zero Trust'); });
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (url) => { calls.push(String(url)); return new Response('', { status: 401 }); };
+  const prepared = await prepareAuthentication(cloudflare, oidcSettings, 'ssh.example.com', { fetcher });
+  assert.deepEqual(calls, ['https://ssh.example.com/api/auth/me']);
+  assert.equal(prepared.githubAdminId, undefined);
+  assert.deepEqual(prepared.secrets, { OIDC_CLIENT_SECRET: 'oidc-client-secret' });
+  const retained = await prepareAuthentication(cloudflare, { ...oidcSettings, secrets: {} }, 'ssh.example.com', {
+    existingSecrets: new Set(['OIDC_CLIENT_SECRET']), fetcher,
+  });
+  assert.deepEqual(retained, { secrets: {} });
+  await assert.rejects(prepareAuthentication(cloudflare, { ...oidcSettings, secrets: {} }, 'ssh.example.com', {
+    fetcher,
+  }), /OIDC_CLIENT_SECRET/);
+  await assert.rejects(prepareAuthentication(cloudflare, oidcSettings, 'ssh.example.com', {
+    fetcher: async () => new Response(null, {
+      status: 302, headers: { Location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login' },
+    }),
+  }), /解除.*OIDC/);
+});
+
+test('OIDC workspace state pins sub and issuer, normalizes issuer and bumps auth_revision on rotation', async () => {
+  const initial: DeploymentWorkspaceState = {
+    accountId: 'legacy-owner', authProvider: 'github', authRevision: 4, accessNotBefore: 10, githubAdminId: '123',
+  };
+  const { api } = workspaceApi({ owners: [], state: initial });
+  const loaded = await readWorkspaceState(api, oidcSettings, database);
+  const switched = await updateWorkspaceState(api, oidcSettings, database, loaded, {}, 100);
+  assert.deepEqual(switched, {
+    accountId: 'legacy-owner', authProvider: 'oidc', authRevision: 5, accessNotBefore: 101, githubAdminId: '123',
+    oidcAdminSub: 'admin-sub', oidcIssuer: 'https://idp.example.com',
+  });
+  const rehydrated = await readWorkspaceState(api, oidcSettings, database);
+  assert.equal(rehydrated.oidcAdminSub, 'admin-sub');
+  assert.equal(rehydrated.oidcIssuer, 'https://idp.example.com');
+  const unchanged = await updateWorkspaceState(api, oidcSettings, database, rehydrated, {}, 150);
+  assert.equal(unchanged.authRevision, 5);
+  assert.equal(unchanged.accessNotBefore, 101);
+  const rotatedSub = await updateWorkspaceState(api, { ...oidcSettings, oidcAdminSub: 'new-admin-sub' }, database, rehydrated, {}, 200);
+  assert.equal(rotatedSub.authRevision, 6);
+  assert.equal(rotatedSub.oidcAdminSub, 'new-admin-sub');
+  const rotatedIssuer = await updateWorkspaceState(api, {
+    ...oidcSettings, oidcAdminSub: 'new-admin-sub', oidcIssuer: 'https://idp2.example.com',
+  }, database, rotatedSub, {}, 300);
+  assert.equal(rotatedIssuer.authRevision, 7);
+  assert.equal(rotatedIssuer.oidcIssuer, 'https://idp2.example.com');
+
+  const unpinned = workspaceApi({ owners: [], state: {
+    accountId: 'legacy-owner', authProvider: 'oidc', authRevision: 2, accessNotBefore: 0,
+  } });
+  await assert.rejects(updateWorkspaceState(unpinned.api, { ...oidcSettings, oidcAdminSub: undefined }, database, {
+    accountId: 'legacy-owner', authRevision: 2, accessNotBefore: 0,
+  }, {}, 100), /OIDC 管理员 sub 与 issuer 尚未固定/);
+  const trailing = workspaceApi({ owners: [], state: {
+    accountId: 'legacy-owner', authProvider: 'oidc', authRevision: 2, accessNotBefore: 0,
+    oidcAdminSub: 'admin-sub', oidcIssuer: 'https://idp.example.com///',
+  } });
+  assert.equal((await readWorkspaceState(trailing.api, oidcSettings, database)).oidcIssuer, 'https://idp.example.com');
 });

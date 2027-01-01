@@ -12,7 +12,7 @@ CLI 本身仍不是 stdio MCP Server，也不内置 AI。本地 Agent 可以继�
 
 ## 使用前准备
 
-1. 服务端使用 **GitHub OAuth 登录模式**（`AUTH_PROVIDER=github`）；Cloudflare Access 模式不创建 CLI 令牌，`/mcp` 返回 401。
+1. 服务端使用 **GitHub OAuth 或通用 OIDC 登录模式**（`AUTH_PROVIDER=github` 或 `AUTH_PROVIDER=oidc`）；Cloudflare Access 模式不创建 CLI 令牌，`/mcp` 返回 401。
 2. 在网页「安全与审计 → CLI 令牌」创建令牌，按最小权限选择操作与主机范围，并妥善保存只显示一次的明文令牌。
 3. 确认目标主机已在网页保存凭据并核实主机指纹；MCP 拒绝未受信任的主机密钥，不会自动接受新指纹。
 
@@ -115,7 +115,7 @@ HTTP/1.1 401 Unauthorized
 WWW-Authenticate: Bearer realm="edgessh-mcp", resource_metadata="https://ssh.example.com/.well-known/oauth-protected-resource"
 ```
 
-缺少令牌、令牌格式错误、过期、已撤销、`authRevision` 不匹配，或部署为 Cloudflare Access 模式（不创建 CLI 令牌）时，`/mcp` 返回 401 并附带上述 `WWW-Authenticate` 头（仅当 `APP_ORIGIN` 或请求 origin 可用时）。
+缺少令牌、令牌格式错误、过期、已撤销、`authRevision` 不匹配，或部署为 Cloudflare Access 模式（不创建 CLI 令牌）时，`/mcp` 返回 401 并附带上述 `WWW-Authenticate` 头（仅当 `APP_ORIGIN` 或请求 origin 可用时）。GitHub 与 OIDC 模式均支持 Remote MCP；OIDC 模式同样以 CLI 令牌鉴权。
 
 ## 支持的 MCP 方法
 

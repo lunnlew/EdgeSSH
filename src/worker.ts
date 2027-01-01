@@ -69,7 +69,8 @@ function applySessionRefresh(response: Response, cookie: string | undefined): Re
  * 仍由 DO 在连接建立时按票据中的 cliTokenId/jti/authRevision 点查校验。
  */
 async function verifiedUpgradeTicket(request: Request, env: Env): Promise<WorkspaceAccount | null> {
-  if (authProvider(env) !== 'github') return null;
+  const provider = authProvider(env);
+  if (provider !== 'github' && provider !== 'oidc') return null;
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return null;
   const url = new URL(request.url);
   const ticket = url.searchParams.get('ticket');

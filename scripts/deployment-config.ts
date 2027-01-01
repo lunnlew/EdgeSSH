@@ -4,7 +4,7 @@ import { normalizeSessionSigningKeySecret, parseSessionSigningKeyEntries } from 
 
 export const runtimeSecretNames = [
   'ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS',
-  'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD', 'GH_CLIENT_SECRET',
+  'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD', 'GH_CLIENT_SECRET', 'OIDC_CLIENT_SECRET',
 ] as const;
 export type RuntimeSecrets = Record<(typeof runtimeSecretNames)[number], string>;
 
@@ -18,10 +18,13 @@ export interface DeploymentSettings {
   previewDomain?: string;
   deployPreview?: boolean;
   observabilityEnabled: boolean;
-  authProvider: 'cloudflare' | 'github';
+  authProvider: 'cloudflare' | 'github' | 'oidc';
   githubClientId?: string;
   githubAdmin?: string;
   githubAdminId?: string;
+  oidcIssuer?: string;
+  oidcClientId?: string;
+  oidcAdminSub?: string;
   adminEmail?: string;
   identityProviderIds: string[];
   auditLimit?: string;
@@ -42,8 +45,14 @@ export function readDeploymentSettings(
   env: NodeJS.ProcessEnv,
 ): DeploymentSettings {
   const authProvider = env.AUTH_PROVIDER?.trim() || 'cloudflare';
-  if (authProvider !== 'cloudflare' && authProvider !== 'github') throw new Error('AUTH_PROVIDER 只能是 cloudflare 或 github。');
-  const required = ['CLOUDFLARE_API_TOKEN', ...(authProvider === 'github' ? ['GH_CLIENT_ID', 'GH_CLIENT_SECRET'] : [])];
+  if (authProvider !== 'cloudflare' && authProvider !== 'github' && authProvider !== 'oidc') {
+    throw new Error('AUTH_PROVIDER 只能是 cloudflare、github 或 oidc。');
+  }
+  const required = [
+    'CLOUDFLARE_API_TOKEN',
+    ...(authProvider === 'github' ? ['GH_CLIENT_ID', 'GH_CLIENT_SECRET'] : []),
+    ...(authProvider === 'oidc' ? ['OIDC_ISSUER', 'OIDC_CLIENT_ID', 'OIDC_ADMIN_SUB', 'OIDC_CLIENT_SECRET'] : []),
+  ];
   const missing = required.filter((name) => !env[name]?.trim());
   if (missing.length) throw new Error(`缺少部署配置：${missing.join(', ')}。请在 GitHub Actions 中配置。`);
 
@@ -119,9 +128,20 @@ export function readDeploymentSettings(
   if (githubAdminId && !/^[1-9]\d*$/.test(githubAdminId)) {
     throw new Error('GH_ADMIN_ID 必须是 GitHub 个人账号的数字用户 ID。');
   }
+  const oidcIssuer = authProvider === 'oidc' ? normalizeOidcIssuer(env.OIDC_ISSUER!.trim()) : undefined;
+  const oidcClientId = authProvider === 'oidc' ? env.OIDC_CLIENT_ID!.trim() : undefined;
+  if (oidcClientId && (oidcClientId.length > 256 || /[\u0000-\u001f\u007f]/.test(oidcClientId))) {
+    throw new Error('OIDC_CLIENT_ID 不能超过 256 个字符或包含控制字符。');
+  }
+  const oidcAdminSub = authProvider === 'oidc' ? env.OIDC_ADMIN_SUB!.trim() : undefined;
+  if (oidcAdminSub && (oidcAdminSub.length > 512 || /[\u0000-\u001f\u007f]/.test(oidcAdminSub))) {
+    throw new Error('OIDC_ADMIN_SUB 不能超过 512 个字符或包含控制字符。');
+  }
   const selectedSecrets = authProvider === 'github'
     ? ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS', 'GH_CLIENT_SECRET']
-    : ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
+    : authProvider === 'oidc'
+      ? ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS', 'OIDC_CLIENT_SECRET']
+      : ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'SESSION_SIGNING_KEY', 'SESSION_SIGNING_KEYS', 'ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
   const secrets = Object.fromEntries(selectedSecrets
     .filter((name) => env[name]?.trim())
     .map((name) => [name, env[name]!.trim()])) as Partial<RuntimeSecrets>;
@@ -185,8 +205,19 @@ export function readDeploymentSettings(
     accountId, apiToken: env.CLOUDFLARE_API_TOKEN!.trim(), workerName,
     databaseName, databaseId, customDomain, previewDomain, deployPreview, observabilityEnabled,
     authProvider, githubClientId, githubAdmin, githubAdminId,
+    oidcIssuer, oidcClientId, oidcAdminSub,
     adminEmail, identityProviderIds, auditLimit, auditSessionCreate, sessionIdleTimeoutMinutes, secrets,
   };
+}
+
+function normalizeOidcIssuer(raw: string): string {
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error('OIDC_ISSUER 必须是 https URL。'); }
+  if (url.protocol !== 'https:' || url.search || url.hash || raw.includes('?') || raw.includes('#')
+    || url.username || url.password || raw.length > 2048 || /[\u0000-\u001f\u007f\s]/.test(raw)) {
+    throw new Error('OIDC_ISSUER 必须是 https URL，且不能包含 query、fragment、凭据或空白字符。');
+  }
+  return raw.replace(/\/+$/, '');
 }
 
 /**
@@ -230,6 +261,11 @@ export function createDeploymentConfig(
       ...(settings.authProvider === 'github' ? {
         GH_CLIENT_ID: settings.githubClientId!,
         ...(runtime?.githubAdminId ? { GH_ADMIN_ID: runtime.githubAdminId } : {}),
+      } : {}),
+      ...(settings.authProvider === 'oidc' ? {
+        OIDC_ISSUER: settings.oidcIssuer!,
+        OIDC_CLIENT_ID: settings.oidcClientId!,
+        OIDC_ADMIN_SUB: settings.oidcAdminSub!,
       } : {}),
     },
     ...(settings.customDomain ? { routes: [{ pattern: settings.customDomain, custom_domain: true }] } : {}),

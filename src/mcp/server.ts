@@ -1433,15 +1433,15 @@ export async function mcpRoute(request: Request, env: Env): Promise<Response> {
   if (!ipOutcome.allowed) return rateLimitResponse(ipOutcome.retryAfter, responseProtocol);
   const rawToken = extractBearer(request);
   if (!rawToken) return authFailure(request, env, '缺少 Authorization: Bearer CLI 令牌。', responseProtocol);
-  let provider: 'cloudflare' | 'github';
+  let provider: 'cloudflare' | 'github' | 'oidc';
   try {
     provider = authProvider(env);
   } catch (error) {
     const message = error instanceof APIError ? error.message : '登录方式配置无效。';
     return send(503, rpcError(null, MCP_JSONRPC_ERRORS.internalError, message));
   }
-  if (provider !== 'github') {
-    return authFailure(request, env, 'Remote MCP 仅在 GitHub 登录模式下可用。', responseProtocol);
+  if (provider !== 'github' && provider !== 'oidc') {
+    return authFailure(request, env, 'Remote MCP 仅在 GitHub 或 OIDC 登录模式下可用。', responseProtocol);
   }
   let workspace: Awaited<ReturnType<typeof workspaceState>>;
   try {
