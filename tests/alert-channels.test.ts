@@ -145,8 +145,8 @@ test('告警渠道 CRUD：掩码、v2 加密存储、密钥轮换可解密、留
   const serialized = JSON.stringify(createdBody);
   assert.equal(serialized.includes('SUPERSECRETPATH'), false);
   assert.equal(serialized.includes(token), false);
-  const baseUrlPattern = new RegExp(baseChannel.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  assert.equal(baseUrlPattern.test(serialized), false);
+  const baseUrl = new URL(baseChannel.url);
+  assert.equal(serialized.includes(baseUrl.pathname), false);
 
   // D1 只保存 v2 密文（含 kid），无明文 URL/令牌。
   const row = f.sqlite.prepare('SELECT * FROM alert_channels WHERE id = ?').get(channel.id) as any;
@@ -365,9 +365,10 @@ test('发送路径：平台载荷、模板占位符、失败隔离、有限重�
     const logs = errors.join('\n');
     assert.match(logs, /alert_channel\.send_failed/);
     assert.match(logs, /http_500/);
-    const secretPattern = new RegExp(secretUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    assert.equal(secretPattern.test(logs), false);
-    assert.equal(/secret-path-xyz/.test(logs), false);
+    const secretUrlParts = new URL(secretUrl);
+    assert.equal(logs.includes('://'), false);
+    assert.equal(logs.includes(secretUrlParts.hostname), false);
+    assert.equal(logs.includes(secretUrlParts.pathname), false);
     assert.equal(logs.includes(secretToken), false);
     assert.equal(logs.includes('RESPONSE_SECRET_BODY'), false);
 
