@@ -28,6 +28,7 @@ export const SOURCE_ROUTE_FILES = [
   'src/schedule/scheduled-routes.ts',
   'src/notifications/push-subscriptions.ts',
   'src/notifications/alert-channels.ts',
+  'src/notifications/event-webhooks.ts',
   'src/mcp/discovery.ts',
 ];
 
@@ -55,6 +56,7 @@ export const TAGS = [
   { name: 'Mesh', description: 'Cloudflare Mesh 节点管理' },
   { name: 'Process Logs', description: '进程监控 WebSocket 中的受限日志跟随（C10）' },
   { name: 'Alert Channels', description: '账户级告警渠道配置与事件路由（C7）' },
+  { name: 'Event Subscriptions', description: '账户级审计事件 Webhook 订阅、HMAC 签名与出箱投递（D2）' },
   { name: 'MCP', description: 'Remote MCP Streamable HTTP 与 RFC 9728 发现' },
 ];
 
@@ -676,6 +678,50 @@ export const API_ROUTES = [
     tag: 'Alert Channels', summary: '重写告警事件路由', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
     rateLimit: 'alertChannelWrite', audit: ['alert_routes.update'], request: body(object({ routes: { type: 'object' } }, ['routes'])),
     responses: { 200: ok('事件路由', object({ events: { type: 'array', items: { type: 'string' } }, routes: { type: 'object' } })), 400: ERROR_RESPONSES[400], 404: ERROR_RESPONSES[404] },
+  }),
+
+  // --- Event Subscriptions ---
+  route('GET', '/api/event-subscriptions', {
+    tag: 'Event Subscriptions', summary: '列出事件订阅（URL 仅返回掩码，不返回签名密钥）', auth: 'either', tokenAction: 'read', source: 'src/notifications/event-webhooks.ts',
+    responses: { 200: ok('事件订阅列表', object({ subscriptions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'string' } }, limit: { type: 'integer' } })) },
+  }),
+  route('POST', '/api/event-subscriptions', {
+    tag: 'Event Subscriptions', summary: '创建事件订阅（签名密钥仅此响应返回一次）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/event-webhooks.ts',
+    rateLimit: 'eventSubscriptionWrite', stepUp: true, audit: ['event_subscription.create'], request: body(ref('JsonObject')),
+    responses: { 201: ok('已创建', object({ subscription: { type: 'object' }, secret: { type: 'string' } })), 400: ERROR_RESPONSES[400], 409: ERROR_RESPONSES[409] },
+  }),
+  route('GET', '/api/event-subscriptions/{id}', {
+    tag: 'Event Subscriptions', summary: '查询事件订阅（不返回签名密钥）', auth: 'either', tokenAction: 'read', source: 'src/notifications/event-webhooks.ts',
+    responses: { 200: ok('事件订阅', object({ subscription: { type: 'object' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('PUT', '/api/event-subscriptions/{id}', {
+    tag: 'Event Subscriptions', summary: '更新事件订阅（URL 留空保持原值，密钥不变）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/event-webhooks.ts',
+    rateLimit: 'eventSubscriptionWrite', stepUp: true, audit: ['event_subscription.update'], request: body(ref('JsonObject')),
+    responses: { 200: ok('已更新', object({ subscription: { type: 'object' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('PATCH', '/api/event-subscriptions/{id}', {
+    tag: 'Event Subscriptions', summary: '部分更新事件订阅（URL 留空保持原值，密钥不变）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/event-webhooks.ts',
+    rateLimit: 'eventSubscriptionWrite', stepUp: true, audit: ['event_subscription.update'], request: body(ref('JsonObject')),
+    responses: { 200: ok('已更新', object({ subscription: { type: 'object' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('DELETE', '/api/event-subscriptions/{id}', {
+    tag: 'Event Subscriptions', summary: '删除事件订阅', auth: 'either', tokenAction: 'manage', source: 'src/notifications/event-webhooks.ts',
+    rateLimit: 'eventSubscriptionWrite', stepUp: true, audit: ['event_subscription.delete'],
+    responses: { 200: ok('已删除', object({ ok: { type: 'boolean' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('POST', '/api/event-subscriptions/{id}/rotate-secret', {
+    tag: 'Event Subscriptions', summary: '轮换事件订阅签名密钥（新密钥仅此响应返回一次）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/event-webhooks.ts',
+    rateLimit: 'eventSubscriptionWrite', stepUp: true, audit: ['event_subscription.secret_rotate'],
+    responses: { 200: ok('新密钥', object({ subscription: { type: 'object' }, secret: { type: 'string' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('POST', '/api/event-subscriptions/{id}/test', {
+    tag: 'Event Subscriptions', summary: '发送签名测试事件（不返回 URL/密钥/响应体）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/event-webhooks.ts',
+    rateLimit: 'eventSubscriptionTest', stepUp: true, audit: ['event_subscription.test'],
+    responses: { 200: ok('测试结果', object({ sent: { type: 'boolean' }, status: { type: 'integer' }, type: { type: 'string' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('GET', '/api/event-subscriptions/{id}/deliveries', {
+    tag: 'Event Subscriptions', summary: '查询该订阅相关的最近出箱/投递状态（最多 50 条）', auth: 'either', tokenAction: 'read', source: 'src/notifications/event-webhooks.ts',
+    responses: { 200: ok('投递状态', object({ deliveries: { type: 'array', items: { type: 'object' } }, limit: { type: 'integer' } })), 404: ERROR_RESPONSES[404] },
   }),
 
   // --- Mesh ---

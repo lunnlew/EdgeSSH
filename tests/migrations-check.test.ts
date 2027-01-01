@@ -15,12 +15,12 @@ import {
 const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
 const checkScript = fileURLToPath(new URL('../scripts/check-migrations.mjs', import.meta.url));
 
-test('当前 migrations 目录通过编号校验，0018 历史文件为 0018a/b/c 且下一个编号为 0033', () => {
+test('当前 migrations 目录通过编号校验，0018 历史文件为 0018a/b/c 且下一个编号为 0035', () => {
   const result = checkMigrationsDir(migrationsDir);
   assert.deepEqual(result.errors, []);
   assert.equal(result.ok, true);
-  assert.equal(result.maxNumber, '0032');
-  assert.equal(result.nextNumber, '0033');
+  assert.equal(result.maxNumber, '0034');
+  assert.equal(result.nextNumber, '0035');
 
   const names = readdirSync(migrationsDir).filter((name) => name.endsWith('.sql'));
   for (const legacy of LEGACY_SHARED_FILES) assert.ok(names.includes(legacy), legacy);
@@ -67,5 +67,5 @@ test('校验脚本对当前仓库迁移目录以零退出', () => {
   const result = spawnSync(process.execPath, [checkScript], { encoding: 'utf8' });
   assert.equal(result.status, 0);
   assert.match(result.stdout, /迁移文件名检查通过/);
-  assert.match(result.stdout, /下一个编号 0033/);
+  assert.match(result.stdout, /下一个编号 0035/);
 });

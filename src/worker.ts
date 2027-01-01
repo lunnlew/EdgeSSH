@@ -38,6 +38,7 @@ import { ScheduledJobsDO } from './schedule/scheduled-jobs-do';
 import { runScheduledDispatch } from './schedule/scheduled-cron';
 import { scheduledRoute } from './schedule/scheduled-routes';
 import { alertChannelsRoute } from './notifications/alert-channels';
+import { eventSubscriptionsRoute, runEventOutbox } from './notifications/event-webhooks';
 
 export { SSHSessionDO, HostHealthDO, AuditChainDO, ScheduledJobsDO };
 
@@ -294,6 +295,10 @@ async function handleRequest(
     // 告警渠道（C7）：GET 需 read 令牌，写入/删除/测试/事件路由需 manage 令牌，写操作按敏感操作要求 step-up。
     return corsResponse(await alertChannelsRoute(request, env, account!.id, url.pathname, cliToken));
   }
+  if (url.pathname === '/api/event-subscriptions' || url.pathname.startsWith('/api/event-subscriptions/')) {
+    // 事件 Webhook 订阅（D2）：GET 需 read 令牌，其余写操作需 manage 令牌并要求 step-up（在路由函数内检查）。
+    return corsResponse(await eventSubscriptionsRoute(request, env, account!.id, url.pathname, cliToken));
+  }
   if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
   if (url.pathname.startsWith('/api/host-health/')) {
     return await hostHealthRoute(request, env, account!.id, url.pathname, cliToken);
@@ -452,6 +457,20 @@ export default {
           event: 'scheduled.dispatch_failed',
           level: 'error',
           stage: 'scheduled',
+          errorKind: failure.errorKind,
+          errorCode: failure.errorCode,
+          retryable: failure.retryable,
+        });
+      }
+      // 事件 Webhook 出箱（D2）：即使 CRON_ENABLED=false 也排空到期出箱行，失败只记受控日志。
+      try {
+        await runEventOutbox(env, { now: event.scheduledTime ?? Date.now() });
+      } catch (error) {
+        const failure = classifyWorkerError(error);
+        logObservabilityEvent({
+          event: 'event_outbox.drain_failed',
+          level: 'error',
+          stage: 'event_outbox',
           errorKind: failure.errorKind,
           errorCode: failure.errorCode,
           retryable: failure.retryable,

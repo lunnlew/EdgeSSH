@@ -276,8 +276,14 @@ test('审计写入只执行单条 INSERT，不再附带 DELETE 清理语句', as
   for (let index = 0; index < 205; index++) {
     await recordAudit(wrappedEnv, 'owner', 'session.create', 'host', `host-${index}`);
   }
-  assert.equal(executed.length, 205);
-  assert.equal(executed.every((sql) => /^\s*INSERT INTO audit_log\b/i.test(sql)), true);
+  // 每条审计：1 条 audit_log INSERT + 1 条条件出箱 INSERT ... SELECT ... WHERE EXISTS（无订阅时不写行）。
+  const auditInserts = executed.filter((sql) => /audit_log/i.test(sql));
+  assert.equal(auditInserts.length, 205);
+  assert.equal(auditInserts.every((sql) => /^\s*INSERT INTO audit_log\b/i.test(sql)), true);
+  const outboxInserts = executed.filter((sql) => /event_outbox/i.test(sql));
+  assert.equal(outboxInserts.length, 205);
+  assert.equal(outboxInserts.every((sql) => /^\s*INSERT OR IGNORE INTO event_outbox\b/i.test(sql)
+    && /WHERE EXISTS \(SELECT 1 FROM event_subscriptions WHERE account_id = \? AND enabled = 1\)/.test(sql)), true);
   assert.equal(executed.some((sql) => /\bDELETE\b/i.test(sql)), false);
   const entries = await listAudit(wrappedEnv, 'owner');
   assert.equal(entries.length, AUDIT_LIMIT);
