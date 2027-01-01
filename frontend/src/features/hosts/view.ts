@@ -24,6 +24,7 @@ export function hostEditorTemplate(): string {
             <label class="wide" id="cloud-mode-field">连接方式<select name="onboardingMode"><option value="direct">常规 SSH 主机</option><option value="mesh">Mesh 节点（自动入网）</option><option value="jump">公网跳板机 → 内网主机</option></select></label>
             <label>名称<input name="name" maxlength="80" placeholder="例如：Tokyo VPS" required></label>
             <label>分组<input name="group" maxlength="40" value="个人" list="host-groups"><datalist id="host-groups"></datalist></label>
+            <label class="wide">标签<input name="tags" maxlength="700" placeholder="prod,web（逗号分隔，最多 20 个；留空表示清除）" spellcheck="false"><small class="credential-help">逗号分隔，保存时整体替换该主机的标签；单个标签不超过 32 个字符。</small></label>
             <label class="wide">主机地址<input name="host" maxlength="253" placeholder="IP 地址或域名" required spellcheck="false"></label>
             <label>SSH 用户名<input name="username" value="root" maxlength="128" required spellcheck="false"></label>
             <label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label>

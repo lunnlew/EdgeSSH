@@ -30,6 +30,8 @@ const BUDGETS = {
   // 按先例上调 totalJs 16 KiB 至 2056 KiB、defaultJsChunk 12 KiB 至 116 KiB。
   // C9 SFTP 增强（chown/解压/保留 mtime）：文件管理器操作控制器、工具栏按钮与状态提示位于既有
   // manager/actions chunk（+约 0.2 KiB），实测总 JS 略超 2056 KiB；按先例上调 8 KiB 至 2064 KiB。
+  // C4 主机标签编辑与 CSV 导入导出补齐：编辑器标签输入/解析与导入向导新列展示、host-csv 解析校验/序列化
+  // 均为懒加载模块，实测总 JS 2061.07 KiB（无新增首屏/入口代码），仍在 2064 KiB 预算内。
   totalJs: 2064,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。

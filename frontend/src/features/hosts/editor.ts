@@ -12,6 +12,7 @@ import { HostSshImport } from './editor-ssh-import';
 import { HostHealthPanel } from './health-panel';
 import { inspectCertificate } from './certificate-expiry';
 import { certificateHint } from './certificate-expiry-labels';
+import { formatHostTags, parseHostTagsInput } from './tags';
 
 export interface HostEditorDependencies {
   root: HTMLElement;
@@ -132,6 +133,7 @@ export class HostEditor {
     for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'hostPublicKey', 'initialCommand', 'termType', 'encoding'] as const) {
       if (host) this.dom.field(name).value = String(host[name] ?? '');
     }
+    this.dom.field('tags').value = formatHostTags(host?.tags);
     this.dom.field('sessionPlacement').value = host?.sessionPlacement ?? 'auto';
     const locationHostSelect = this.dom.field('locationHostId') as HTMLSelectElement;
     locationHostSelect.replaceChildren(new Option('无（按目标、首跳与请求来源自动推导）', ''));
@@ -265,6 +267,11 @@ export class HostEditor {
     if (dom.field('onboardingMode').value === 'mesh' && !this.mesh.ip) {
       this.mesh.showStatus('请先创建 Mesh 节点并等待其上线。'); return;
     }
+    const tags = parseHostTagsInput(dom.field('tags').value);
+    if (tags.error) {
+      dom.showResult(tags.error, false);
+      return;
+    }
     this.busy = true;
     const button = dom.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = '加密保存中…';
     try {
@@ -273,6 +280,8 @@ export class HostEditor {
       const input: HostInput = {
         name: value('name'), group: value('group'), host: value('host').trim(), port: Number(value('port')),
         username: value('username').trim(), authMethod: value('authMethod') === 'password' ? 'password' : 'publickey',
+        // 标签提交最终值（空数组表示清除），与批量 PATCH 的「并集」语义区分。
+        tags: tags.tags,
         fingerprint: value('fingerprint').trim(), hostCaKey: value('hostCaKey').trim(),
         hostPublicKey: value('hostPublicKey').trim(),
         initialCommand: value('initialCommand'), termType: value('termType'), encoding: value('encoding'),

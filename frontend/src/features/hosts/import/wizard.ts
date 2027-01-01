@@ -182,7 +182,10 @@ export class HostImportWizard {
     for (const { row, issue } of rows) {
       const tr = document.createElement('tr');
       tr.dataset.importLine = String(row.line);
-      for (const value of [String(row.line), row.name, row.host, row.port, row.username, row.group, row.tags]) {
+      for (const value of [
+        String(row.line), row.name, row.host, row.port, row.username, row.group, row.tags,
+        row.jump ?? '', row.fingerprint ?? '', row.hostCaKey ?? '',
+      ]) {
         const td = document.createElement('td');
         td.textContent = value;
         tr.append(td);

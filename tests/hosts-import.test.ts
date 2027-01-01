@@ -9,9 +9,10 @@ import { test } from 'node:test';
 import { build } from 'esbuild';
 import type { Env } from '../src/types.ts';
 import {
-  HOST_CSV_MAX_ROWS, HostExportSerializeError, hostCsvIdentityKey, parseHostCsv,
-  serializeHostCsv, serializeSshConfig,
+  HOST_CSV_EXPORT_COLUMNS, HOST_CSV_MAX_ROWS, HostExportSerializeError, hostCsvIdentityKey, parseHostCsv,
+  parseHostCsvJump, serializeHostCsv, serializeSshConfig,
 } from '../src/shared/host-csv.ts';
+import { createCertificateAuthority } from './fixtures/ssh-certificates.ts';
 
 const bundle = await build({
   stdin: {
@@ -196,6 +197,237 @@ test('导入：合法 CSV 全部落库、无凭据、标签生效并记录计数
   assert.equal(audits[0].target_type, 'host');
   assert.equal(audits[0].target_id, '2');
   assert.equal(audits[0].source, 'access');
+});
+
+test('CSV 解析：可选 jump/fingerprint/hostCaKey 列、别名与格式错误（报行号）', () => {
+  const ca = createCertificateAuthority('ed25519');
+  const fingerprint = `SHA256:${'A'.repeat(43)}`;
+  const csv = [
+    'name,host,port,username,group,tags,jump,fingerprint,hostCaKey',
+    `app,10.0.0.5,22,deploy,生产环境,"prod,web",bastion@203.0.113.5:2201|inner@10.0.0.8,${fingerprint},${ca.publicKey}`,
+  ].join('\n');
+  const parsed = parseHostCsv(csv);
+  assert.deepEqual(parsed.headerErrors, []);
+  assert.deepEqual(parsed.rowErrors, []);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0]!.jump, 'bastion@203.0.113.5:2201|inner@10.0.0.8');
+  assert.equal(parsed.rows[0]!.fingerprint, fingerprint);
+  assert.equal(parsed.rows[0]!.hostCaKey, ca.publicKey);
+
+  // 中文别名与旧 CSV（无新列）兼容；缺省端口为 22，IPv6 用方括号。
+  const aliased = parseHostCsv(`名称,地址,端口,用户,标签,跳板链,主机指纹,主机 CA 公钥\nbox,10.0.0.6,22,root,prod,ops@bastion,,`);
+  assert.deepEqual(aliased.rowErrors, []);
+  assert.equal(aliased.rows[0]!.jump, 'ops@bastion');
+  assert.equal(aliased.rows[0]!.fingerprint, undefined);
+  const old = parseHostCsv('name,host,port,username\nbox,203.0.113.1,22,root\n');
+  assert.equal(old.rows[0]!.jump, undefined);
+  assert.equal(old.rows[0]!.fingerprint, undefined);
+  assert.equal(old.rows[0]!.hostCaKey, undefined);
+
+  const ipv6 = parseHostCsvJump('ops@[2001:db8::1]:2200|root@bastion');
+  assert.equal(ipv6.ok, true);
+  assert.deepEqual(ipv6.ok ? ipv6.hops : null, [
+    { host: '2001:db8::1', port: 2200, username: 'ops' },
+    { host: 'bastion', port: 22, username: 'root' },
+  ]);
+  assert.equal(parseHostCsvJump('a@b|c@d|e@f|g@h|i@j').ok, false);
+  assert.equal(parseHostCsvJump('a@b@c:22').ok, false);
+  assert.equal(parseHostCsvJump('a@b:70000').ok, false);
+  assert.equal(parseHostCsvJump('a@b:25').ok, false);
+  assert.equal(parseHostCsvJump('a@b:22|a@b:22').ok, false);
+  assert.equal(parseHostCsvJump('2001:db8::1').ok, false);
+
+  const bad = parseHostCsv([
+    'name,host,port,username,jump,fingerprint,hostCaKey',
+    'ok,10.0.0.5,22,root,,,',
+    'bad-jump,10.0.0.6,22,root,not-a-token,,',
+    'too-many-hops,10.0.0.7,22,root,a@b|c@d|e@f|g@h|i@j,,',
+    'bad-fp,10.0.0.8,22,root,,SHA256:short,',
+    `long-fp,10.0.0.9,22,root,,${'A'.repeat(129)},`,
+    `bad-ca,10.0.0.10,22,root,,,${'x'.repeat(8193)}`,
+    'bad-ca-type,10.0.0.11,22,root,,,ssh-dss AAAA',
+  ].join('\n'));
+  assert.equal(bad.rows.length, 1);
+  assert.deepEqual(bad.rowErrors.map((error) => error.line), [3, 4, 5, 6, 7, 8]);
+  assert.match(bad.rowErrors[0]!.reason, /跳板链格式无效/);
+  assert.match(bad.rowErrors[1]!.reason, /最多 4 跳/);
+  assert.match(bad.rowErrors[2]!.reason, /主机指纹/);
+  assert.match(bad.rowErrors[3]!.reason, /不能超过 128/);
+  assert.match(bad.rowErrors[4]!.reason, /不能超过 8192/);
+  assert.match(bad.rowErrors[5]!.reason, /类型不受支持/);
+});
+
+test('导入：jump/fingerprint/hostCaKey 写入载荷且无凭据，非法行报行号', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const ca = createCertificateAuthority('ed25519');
+  const fingerprint = `SHA256:${'B'.repeat(43)}`;
+  const csv = [
+    'name,host,port,username,group,tags,jump,fingerprint,hostCaKey',
+    `App,10.0.0.5,2222,deploy,生产环境,"prod,web",bastion@8.8.8.8:2201|inner@10.0.0.8:2222,${fingerprint},${ca.publicKey}`,
+    'bad-public-target,8.8.4.4,22,root,测试,,bastion@8.8.8.8:2201,,',
+    'bad-first-hop,10.0.0.9,22,root,测试,,10.0.0.20:22,,',
+    'bad-ca-blob,10.0.0.10,22,root,测试,,,ed25519 AAAA',
+  ].join('\n');
+  const response = await f.importCsv(csv);
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.imported, 1);
+  assert.equal(body.total, 4);
+  assert.equal(body.failed.length, 3);
+  assert.deepEqual(body.failed.map((item: any) => item.line).sort(), [3, 4, 5]);
+  assert.ok(body.failed.every((item: any) => typeof item.reason === 'string' && item.reason.length > 0));
+
+  const rows = f.hostRows();
+  assert.equal(rows.length, 1);
+  const payload = await decryptHost(rows[0]!.encrypted_payload, encryptionKey, 'owner', rows[0]!.id) as any;
+  assert.equal(payload.host, '10.0.0.5');
+  assert.equal(payload.fingerprint, fingerprint);
+  assert.equal(payload.hostCaKey, ca.publicKey);
+  assert.deepEqual(payload.tags, ['prod', 'web']);
+  assert.equal(payload.password, undefined);
+  assert.equal(payload.jump.host, '8.8.8.8');
+  assert.equal(payload.jump.port, 2201);
+  assert.equal(payload.jump.username, 'bastion');
+  assert.equal(payload.jump.authMethod, 'password');
+  assert.equal(payload.jump.password, undefined);
+  assert.equal(payload.jump.privateKey, undefined);
+  assert.equal(payload.jump.fingerprint, '');
+  assert.equal(payload.jump.jump.host, '10.0.0.8');
+  assert.equal(payload.jump.jump.port, 2222);
+  assert.equal(payload.jump.jump.username, 'inner');
+  assert.equal(payload.jump.jump.password, undefined);
+  assert.equal(payload.jump.jump.jump, undefined);
+
+  const list = await f.listHosts();
+  const app = list.hosts.find((host) => host.name === 'App') as any;
+  assert.equal(app.hasCredential, false);
+  assert.equal(app.jump.hasCredential, false);
+  assert.equal(app.jump.jump.hasCredential, false);
+  assert.equal(app.jump.fingerprint, '');
+  assert.equal(app.hostCaKey, ca.publicKey);
+  assert.equal(app.fingerprint, fingerprint);
+});
+
+test('导出 CSV：包含 jump/fingerprint/hostCaKey 且不含凭据，导出后再导入元数据一致', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const ca = createCertificateAuthority('ed25519');
+  const fingerprint = `SHA256:${'C'.repeat(43)}`;
+  const id = hostUuid(71);
+  const jumpPassword = ['jump', 'pass', 'one'].join('-');
+  const jumpKey = ['JUMP', 'PRIVATE', 'KEY', 'MATERIAL'].join('-');
+  const targetKey = ['TARGET', 'PRIVATE', 'KEY', 'MATERIAL'].join('-');
+  const jump = {
+    host: '8.8.8.8', port: 2201, username: 'bastion', authMethod: 'password',
+    password: jumpPassword, fingerprint: '', hasCredential: true,
+    jump: {
+      host: '10.0.0.8', port: 2222, username: 'inner', authMethod: 'publickey',
+      privateKey: jumpKey, fingerprint: '', hasCredential: true,
+    },
+  };
+  await f.insertHost(id, {
+    ...basePayload('10.0.0.5', 2222, 'deploy'),
+    name: 'Tokyo VPS', group: '生产环境', tags: ['prod', 'web'],
+    authMethod: 'publickey', password: undefined, privateKey: targetKey,
+    fingerprint, hostCaKey: ca.publicKey, jump,
+  });
+
+  const response = await f.route('GET', '/api/hosts/export?format=csv');
+  assert.equal(response.status, 200);
+  const exported = await response.text();
+  assert.match(exported, new RegExp(`^${HOST_CSV_EXPORT_COLUMNS.join(',')}\\r\\n`));
+  for (const value of [jumpPassword, jumpKey, targetKey, 'saved-password']) {
+    assert.equal(exported.includes(value), false);
+  }
+
+  const parsed = parseHostCsv(exported);
+  assert.deepEqual(parsed.headerErrors, []);
+  assert.deepEqual(parsed.rowErrors, []);
+  const row = parsed.rows[0]!;
+  assert.equal(row.jump, 'bastion@8.8.8.8:2201|inner@10.0.0.8:2222');
+  assert.equal(row.fingerprint, fingerprint);
+  assert.equal(row.hostCaKey, ca.publicKey);
+
+  const g = await fixture();
+  context.after(() => g.sqlite.close());
+  const reimport = await g.importCsv(exported);
+  assert.equal(reimport.status, 200);
+  assert.deepEqual(await reimport.json(), { imported: 1, total: 1, failed: [] });
+  const original = (await f.listHosts()).hosts[0] as any;
+  const roundtrip = (await g.listHosts()).hosts[0] as any;
+  const pick = (host: any) => ({
+    name: host.name, host: host.host, port: host.port, username: host.username,
+    group: host.group, tags: host.tags, fingerprint: host.fingerprint, hostCaKey: host.hostCaKey,
+    jump: host.jump && {
+      host: host.jump.host, port: host.jump.port, username: host.jump.username,
+      jump: host.jump.jump && {
+        host: host.jump.jump.host, port: host.jump.jump.port, username: host.jump.jump.username,
+      },
+    },
+  });
+  assert.deepEqual(pick(roundtrip), pick(original));
+  assert.equal(original.jump.hasCredential, true);
+  assert.equal(original.jump.jump.hasCredential, true);
+  assert.equal(roundtrip.hasCredential, false);
+  assert.equal(roundtrip.jump.hasCredential, false);
+  assert.equal(roundtrip.jump.jump.hasCredential, false);
+});
+
+test('导出 CSV 边界：非法 jump/fingerprint/hostCaKey 报错而非静默改写', () => {
+  const base = { name: 'ok', host: '203.0.113.1', port: 22, username: 'root' };
+  const ca = createCertificateAuthority('ed25519');
+  assert.throws(() => serializeHostCsv([{ ...base, fingerprint: 'SHA256:short' }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, fingerprint: 'SHA256:x\n' }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, hostCaKey: `${ca.publicKey}\nsecond` }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, hostCaKey: 'ssh-dss AAAA' }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{ ...base, jump: { host: 'bad host', port: 22, username: 'root' } }]), HostExportSerializeError);
+  assert.throws(() => serializeHostCsv([{
+    ...base,
+    jump: { host: '203.0.113.5', port: 22, username: 'root', jump: { host: '10.0.0.1', port: 22, username: 'root', jump: { host: '10.0.0.2', port: 22, username: 'root', jump: { host: '10.0.0.3', port: 22, username: 'root', jump: { host: '10.0.0.4', port: 22, username: 'root' } } } } },
+  }]), HostExportSerializeError);
+  // 合法跳板链与 CA 正常导出，CA 注释中的逗号/引号按 RFC 4180 转义并可回环解析。
+  const quotedCa = `${ca.publicKey.split(' ')[0]} ${ca.publicKey.split(' ')[1]} comment, "quoted"`;
+  const csv = serializeHostCsv([{ ...base, jump: { host: '203.0.113.5', port: 2201, username: 'bastion' }, hostCaKey: quotedCa }]);
+  const parsed = parseHostCsv(csv);
+  assert.deepEqual(parsed.rowErrors, []);
+  assert.equal(parsed.rows[0]!.jump, 'bastion@203.0.113.5:2201');
+  assert.equal(parsed.rows[0]!.hostCaKey, quotedCa);
+});
+
+test('单主机创建/更新标签为最终值（替换/清除），批量 PATCH 仍为并集', async (context) => {
+  const f = await fixture();
+  context.after(() => f.sqlite.close());
+  const base = {
+    name: 'Tags', group: '测试', host: '10.0.4.1', port: 22, username: 'root',
+    authMethod: 'password', password: 'secret', initialCommand: '', termType: 'xterm-256color', encoding: 'utf-8',
+  };
+  const created = await f.route('POST', '/api/hosts', { ...base, tags: ['prod', 'web'] });
+  assert.equal(created.status, 201);
+  const host = (await created.json() as any).host;
+  assert.deepEqual(host.tags, ['prod', 'web']);
+  const id = host.id as string;
+
+  const updated = await f.route('PUT', `/api/hosts/${id}`, { ...base, name: 'Tags 2', tags: ['db'] });
+  assert.equal(updated.status, 200);
+  assert.deepEqual((await updated.json() as any).host.tags, ['db']);
+  const readPayload = async () => {
+    const row = f.sqlite.prepare('SELECT encrypted_payload FROM hosts WHERE id = ?').get(id) as { encrypted_payload: string };
+    return await decryptHost(row.encrypted_payload, encryptionKey, 'owner', id) as any;
+  };
+  assert.deepEqual((await readPayload()).tags, ['db']);
+
+  const cleared = await f.route('PUT', `/api/hosts/${id}`, { ...base, name: 'Tags 2', tags: [] });
+  assert.equal(cleared.status, 200);
+  assert.equal((await cleared.json() as any).host.tags, undefined);
+  assert.equal((await readPayload()).tags, undefined);
+
+  const bulk = await f.route('PATCH', '/api/hosts/bulk', { ids: [id], tags: ['prod'] });
+  assert.equal(bulk.status, 200);
+  assert.deepEqual((await readPayload()).tags, ['prod']);
+  const bulkAgain = await f.route('PATCH', '/api/hosts/bulk', { ids: [id], tags: ['prod', 'web'] });
+  assert.equal(bulkAgain.status, 200);
+  assert.deepEqual((await readPayload()).tags, ['prod', 'web']);
 });
 
 test('导入：失败行单独回执且不落库（端口/地址/重复/配额）', async (context) => {
