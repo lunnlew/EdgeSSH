@@ -379,7 +379,6 @@ try {
         throw usageError('--name must be 1..80 characters without control characters');
       }
     }
-    if (options.host !== undefined && !gitSsh && !(command === 'folder-exports' && args[0] === 'list')) throw usageError('--host is only valid with git-ssh or folder-exports list');
     const runbookCommand = command === 'runbook';
     const scheduledCommand = command === 'scheduled';
     const historyCommand = command === 'history';
@@ -397,6 +396,7 @@ try {
     const logsCommand = command === 'logs';
     const observabilityQueryCommand = alertChannelsCommand || (folderExportsCommand && !folderExportDownload);
     const readonlyQueryCommand = snippetsCommand || keychainCommand || recordingsCommand || healthCommand || forwardRulesCommand;
+    if (options.host !== undefined && !gitSsh && !folderExportsList) throw usageError('--host is only valid with git-ssh or folder-exports list');
     if (options.watch !== undefined && !processesCommand) throw usageError('--watch is only valid with processes');
     if ((options.lines !== undefined || options.follow !== undefined || options.source !== undefined || options.path !== undefined)
       && !logsCommand) {
