@@ -606,7 +606,7 @@ test('D7 旧快照（无 alertChannels 段）恢复成功且不动现有渠道',
   const legacyData = {
     format: 'edgessh-backup-data', version: 1, exportedAt: new Date(NOW).toISOString(),
     hosts: [{
-      id: ids.host, name: '旧主机', group: '', host: '10.0.0.9', port: 22, username: 'ops',
+      id: ids.host, name: '旧主机', group: '', host: '192.0.2.11', port: 22, username: 'ops',
       authMethod: 'password', password: 'legacy', initialCommand: '',
       termType: 'xterm-256color', encoding: 'utf-8', fingerprint: '',
     }],
