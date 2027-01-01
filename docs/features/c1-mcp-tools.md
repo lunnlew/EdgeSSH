@@ -2,6 +2,8 @@
 
 Remote MCP 此前只有 8 个工具（`exec`/`ls`/`read`/`get`/`put`/`forward`/`hosts`/`session`），全部是单主机、一次性操作。本能力把工具数补到 12 个：新增批量执行工具 `runbook` 与三个只读运维查询工具 `health`、`recordings`、`audit`，让 AI Agent 在令牌主机范围内具备「批量跑命令 + 查健康/录制/审计」能力，并与 CLI `edgessh runbook`、`POST /api/batch/exec` 形成服务端等价通道。前端不涉及，后端不新增存储表。
 
+> 后续波次继续补充只读工具：C3 新增 `snippets`/`keychain`，D6 新增 `alert_channels`/`folder_exports`/`forward_rules`，当前共 22 个工具（完整列表见 [MCP 使用文档](/usage/mcp)）。
+
 ## runbook：批量执行（复用 batch-exec 通道）
 
 `runbook` 接收 `hostIds`（1–20 台，主机 ID 或唯一名称）加 `command` 或 `runbookId` 二选一，以及 `params`、`concurrency`（1–5）、`timeoutMs`、`taskTimeoutMs`、`maxOutputBytes` 与 `confirmDangerous`。服务端把参数转换后内部调用既有 `batchRoute`（`POST /api/batch/exec` 的处理函数），因此完整复用：

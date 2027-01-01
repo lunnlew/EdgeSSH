@@ -49,6 +49,8 @@ Remote MCP 原先只支持 `POST /mcp` 的单一 JSON 响应（`Content-Type` �
 - `snippets`：只读分页列出当前账户已保存片段（`id`/`name`/`hasCommand`/`hasRunbook`/字节数/`updatedAt`），或按 `id` 读取 `command`/`runbook` 正文；账户隔离（跨账号/不存在返回 404），正文每个字段按 16 KiB UTF-8 字节上限截断并以 `truncated`/`commandTruncated`/`runbookTruncated`/`*OriginalBytes` 显式标记。列表不初始化默认片段库、不写 D1（`listSnippetsReadOnly`），也绝不创建/修改/删除片段。
 - `keychain`：只读密钥链元数据概览（名称、公钥、指纹、`hasCertificate`、`updatedAt`，可分页或按 `keyId` 查看证书正文）；优先读取账户级加密元数据索引（`readMetadataIndex`，只读不回填），索引缺失/过期时只解密该密钥行并仅提取公开字段，**永不返回私钥或口令**。公钥 4 KiB、证书 8 KiB 字节上限截断并显式标记；账户隔离、不写 D1。
 
+> 后续 D6 波次再新增 `alert_channels`、`folder_exports`、`forward_rules` 三个只读工具（均要求 `read`），当前共 22 个工具，见 [MCP 使用文档](/usage/mcp)。
+
 ## 测试与文档
 
 - 单测：`tests/mcp.test.ts` 新增 Accept JSON/SSE 协商与 406、SSE 格式（`event: message` + `data:` 可解析）与 `q` 权重、`notifications/initialized` → 202、`GET`/`DELETE` 405、`MCP-Protocol-Version` 合法/非法、401 带 `WWW-Authenticate` 与 `resource_metadata`、`/.well-known/oauth-protected-resource` 及 `/mcp` 变体字段与 origin 回退、`snippets`/`keychain` 分页/隔离/截断/不泄露私钥与只读无写入；既有 S10 限流与 MCP 工具测试全部保留。

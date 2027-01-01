@@ -53,3 +53,7 @@ export const MCP_KEYCHAIN_MAX_LIMIT = 100;
 export const MCP_KEYCHAIN_MAX_OFFSET = 10_000;
 export const MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES = 4 * 1024;
 export const MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES = 8 * 1024;
+
+/** folder_exports 只读工具列表页大小上限（REST 路由本身最多返回 100 条）。 */
+export const MCP_FOLDER_EXPORTS_DEFAULT_LIMIT = 20;
+export const MCP_FOLDER_EXPORTS_MAX_LIMIT = 50;

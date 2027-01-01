@@ -1,5 +1,5 @@
 ---
-description: 通过 EdgeSSH Worker 的 /mcp Remote MCP 端点（Streamable HTTP，JSON/SSE 协商），用 CLI 令牌让 AI Agent 批量执行命令（runbook），查询历史、定时任务、运维/备份状态、片段与密钥链元数据，并通过 RFC 9728 发现元数据定位资源。
+description: 通过 EdgeSSH Worker 的 /mcp Remote MCP 端点（Streamable HTTP，JSON/SSE 协商），用 CLI 令牌让 AI Agent 批量执行命令（runbook），查询历史、定时任务、运维/备份状态、片段、密钥链元数据、告警渠道、文件夹导出任务与转发规则，并通过 RFC 9728 发现元数据定位资源。
 ---
 
 # Remote MCP（AI Agent 集成）
@@ -35,6 +35,9 @@ CLI 令牌操作与 MCP 工具的对应关系：
 | `backups` | `read` | 只读查询备份开关、配置摘要与最近备份元数据 |
 | `snippets` | `read` | 只读分页列出/按 `id` 读取已保存片段（`command`/`runbook`），按账户隔离并截断 |
 | `keychain` | `read` | 只读密钥链元数据概览（公钥、指纹、证书），永不返回私钥/口令 |
+| `alert_channels` | `read` | 只读查询告警渠道（仅掩码 URL 与 `hasToken`，永不返回完整 URL/令牌）与事件路由 |
+| `folder_exports` | `read` | 只读查询后台文件夹导出任务元数据/进度/状态（不含下载内容） |
+| `forward_rules` | `read` | 只读查询转发规则元数据（`id`/`name`/`hostId`/`port`/`mode`/`updatedAt`），不含凭据 |
 | `session` | `manage` | 查看令牌范围、最近审计与 `session.create` 记录 |
 
 非 `read` 操作会自动包含 `read`；`manage` 仅允许全部主机令牌。非 `manage` 令牌始终受 `hostIds` 主机范围限制：MCP 工具对范围外主机 ID 返回 403（JSON-RPC `-32003`），名称选择器只在令牌范围内解析，未知或范围外名称与既有 API 一致返回 404，不泄露存在性。`history` 与 `scheduled` 采用“任务全部主机都在令牌范围内才可见”的语义：含范围外主机的任务不出现在列表，详情返回 403；未知、已过期或跨账号任务返回 404。
@@ -126,7 +129,7 @@ WWW-Authenticate: Bearer realm="edgessh-mcp", resource_metadata="https://ssh.exa
 
 ## 工具说明
 
-每个工具在 `tools/list` 中都声明 `inputSchema`（JSON Schema），当前共 19 个工具。所有工具调用只使用服务端保存的主机配置，客户端只能传 `hostId`，不能指定目标地址、端口或凭据。
+每个工具在 `tools/list` 中都声明 `inputSchema`（JSON Schema），当前共 22 个工具。所有工具调用只使用服务端保存的主机配置，客户端只能传 `hostId`，不能指定目标地址、端口或凭据。
 
 | 工具 | 主要参数 | 返回与限制 |
 | --- | --- | --- |
@@ -148,6 +151,9 @@ WWW-Authenticate: Bearer realm="edgessh-mcp", resource_metadata="https://ssh.exa
 | `backups` | 无参数 | 文本 JSON：备份 `enabled`/`configured`、间隔、保留份数与最近 20 条备份元数据（含失败记录）。不提供触发或下载；大响应与 step-up/manage 边界保留在 REST 和网页 |
 | `snippets` | 可选 `id`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 只读访问当前账户已保存片段（与 `/api/runbooks`、`/api/snippets` 同一批记录，账户隔离）。省略 `id` 返回元数据摘要（`hasCommand`/`hasRunbook`、字节数、`updatedAt`）与分页；提供 `id` 返回 `command`/`runbook` 正文，每个字段按 16 KiB 字节上限截断并以 `truncated`/`commandTruncated`/`runbookTruncated` 等显式标记。不初始化默认片段库、不写 D1，也绝不创建/修改/删除片段；管理操作仍留在网页/REST 的 manage 边界 |
 | `keychain` | 可选 `keyId`；列表可选 `limit`（1–100，默认 50）、`offset`（0–10000） | 只读密钥链元数据概览（id、名称、公钥、指纹、`hasCertificate`、`updatedAt`），支持分页或按 `keyId` 查看单个密钥（含证书正文），**永不返回私钥或口令**，也不返回导出材料；公钥按 4 KiB、证书按 8 KiB 字节上限截断并显式标记。只读、账户隔离、不写 D1；创建/编辑/删除/导出私钥仍留在 REST/网页的 manage + step-up 边界 |
+| `alert_channels` | 可选 `id`（UUID）；可选 `routes: true` | 省略 `id` 返回 `{ channels, events, types, limit }`（与 `GET /api/alert-channels` 相同，渠道视图只含 `maskedUrl`/`urlHost`/`hasToken`，**永不返回完整 URL 或令牌**）；提供 `id` 返回 `{ channel }`，不存在或跨账户返回 404；`routes: true` 返回 `{ events, routes }` 事件路由映射（`GET /api/alert-routes`）。账户隔离，绝不创建/修改/测试/删除渠道 |
+| `folder_exports` | 可选 `id`；列表可选 `hostId`、`limit`（1–50，默认 20） | 只读后台导出任务元数据/进度/状态（`status`、`sizeBytes`、`processedBytes`、`fileCount`、`processedFiles` 等），**不返回下载内容或存储对象键**。省略 `id` 列出当前账户未过期任务（按令牌主机范围过滤，传 `hostId` 时先校验范围，范围外 403），按 `limit` 截断并附带 `total`；提供 `id` 查询单条（范围外 403，未知/跨账户 404） |
+| `forward_rules` | 可选 `hostId` | 只读转发规则元数据：`{ rules: [{ id, name, hostId, port, mode, updatedAt }], total }`，**不含任何凭据字段**；按令牌 `hostIds` 范围过滤，传 `hostId` 时范围外返回 403。复用 `GET /api/forward-rules`，绝不创建/更新/删除规则 |
 | `session` | 可选 `limit`（1–50，默认 20） | 文本 JSON：当前令牌元数据、最近审计与 `session.create` 记录；仅 `manage` 令牌可用 |
 
 执行失败（SSH/SFTP 错误、主机密钥不受信任、超时、超限等）以 MCP 工具结果 `isError: true` 返回（HTTP 200）；参数校验错误返回 JSON-RPC `-32602`；认证失败返回 HTTP 401，越权返回 HTTP 403，主机不存在返回 HTTP 404，限流返回 HTTP 429（附 `Retry-After`，JSON-RPC error）。端点按来源 IP 限流 120 次/分钟（令牌校验前），鉴权后按账号限流 60 次/分钟，超限均返回 429 + `Retry-After`。
@@ -164,14 +170,15 @@ runbook 结果中的 `skipped` 表示因条件（`when.tags`/`hostType` 等）�
 
 ## 只读运维查询
 
-`hosts`、`health`、`recordings`、`audit`、`history`、`scheduled`、`ops`、`backups`、`snippets`、`keychain` 仅做只读查询，都需要 `read` 令牌操作（`session` 仍需 `manage`）：
+`hosts`、`health`、`recordings`、`audit`、`history`、`scheduled`、`ops`、`backups`、`snippets`、`keychain`、`alert_channels`、`folder_exports`、`forward_rules` 仅做只读查询，都需要 `read` 令牌操作（`session` 仍需 `manage`）：
 
 - `health` 复用主机健康历史查询，`recordings` 只返回录制元数据（不返回回放事件与正文），`audit` 复用 `/api/audit` 的动作白名单、时间窗与分页语义；
 - `history` 复用批量历史列表/详情并按令牌主机范围过滤（任务带 `scheduledJobId`，定时任务运行非空、手动批量为 `null`），服务端对 D1 中的敏感字段密文透明解密后返回、损坏行带 `corrupted: true`；`scheduled` 复用定时任务列表/详情（含 `recentRuns` 与 `stats7d`，支持一次性 `once` 调度）并采用同样的全主机范围语义，`ops` 复用运维状态汇总（含 `scheduledTasks`）；
 - `backups` 只调用备份列表入口，返回配置摘要与最近 20 条元数据，不触发快照、不读取或下载 R2 对象；
 - `snippets` 只读列出/读取片段（不初始化默认片段库、不写 D1），`keychain` 只读密钥链元数据（优先解密账户级元数据索引，不回填、不写 D1，绝不返回私钥/口令）。两者均按账户隔离，内容/公钥/证书有明确字节上限与截断标记。
+- `alert_channels` 复用 `/api/alert-channels` 与 `/api/alert-routes`（仅掩码 URL/`hasToken`，不含 URL/令牌明文）；`folder_exports` 复用 `/api/folder-exports` 列表/单条（只返回任务元数据/进度，按令牌主机范围过滤，不含下载内容）；`forward_rules` 复用 `/api/forward-rules` 列表（仅白名单映射 `id`/`name`/`hostId`/`port`/`mode`/`updatedAt`，不含凭据，按令牌主机范围过滤）。三者的账户隔离由对应路由保证，跨账户或未知详情返回 404，范围外主机返回 403。
 
-MCP 的只读入口显式关闭 REST 读取路径中的维护写入：不清理过期历史/录制，不同步审计保留窗口，也不回填主机元数据索引。因此除每次调用必需的 `mcp.tool.call` 审计与 CLI 令牌最后使用时间的既有节流更新外，只读工具不写 D1、不调用 Durable Object；`scheduled_run` 是唯一新增的写/执行工具。跨账号数据不会出现在列表结果中，范围外详情返回 403，未知或跨账号详情返回 404。
+MCP 的只读入口显式关闭 REST 读取路径中的维护写入：不清理过期历史/录制，不同步审计保留窗口，也不回填主机元数据索引。`folder_exports` 列表沿用既有 `/api/folder-exports` 路由按账户有界清理过期导出任务的行为（与网页/CLI 只读查询一致）；除此之外，除每次调用必需的 `mcp.tool.call` 审计与 CLI 令牌最后使用时间的既有节流更新外，只读工具不写 D1、不调用 Durable Object；`scheduled_run` 是唯一新增的写/执行工具。跨账号数据不会出现在列表结果中，范围外详情返回 403，未知或跨账号详情返回 404。
 
 ## curl 示例
 
@@ -282,7 +289,7 @@ curl -sS "$SITE/mcp" \
 - Remote MCP 是无状态的：每次 `exec` 或 SFTP 工具调用在服务端按需创建一个一次性 Durable Object 会话，复用现有 `ConnectionPipeline`、`SSHSession` 与 SFTP 控制器，调用结束即清理，不保持交互终端或长连接；每次调用都会新建一次 SSH 连接，不跨请求复用。需要持久终端、交互式会话或长期本地隧道时请使用网页工作台或 CLI。
 - `runbook` 工具把多台主机的执行计划交给单个 Durable Object 的 `/batch-exec` 入口并行执行（与网页批量控制台同一条路径），D1 只聚合写入 `batch.exec` / `batch.exec.host_ok` / `batch.exec.host_failed` / `dangerous_command` 审计；批量审计经 `AUDIT_CHAIN` 原子批量追加进入账号防篡改哈希链。
 - `forward` 工具只保存转发规则，不建立活隧道。
-- 令牌校验复用现有 `workspace_state` 与 `cli_tokens`（2 次 D1 读，`last_used_at` 沿用 60 秒节流写）；`hosts` 只解密账户级加密元数据索引，MCP 只读模式不会回填缺失索引；`exec`/SFTP 每次按需读取目标主机密文 1 次，会话内不逐帧查 D1；`history`/`scheduled`/`ops`/`backups`/`snippets`/`keychain` 均为既有 SELECT/索引读取族查询；不新增后台任务、cron、存储表或持久化 MCP 会话。
+- 令牌校验复用现有 `workspace_state` 与 `cli_tokens`（2 次 D1 读，`last_used_at` 沿用 60 秒节流写）；`hosts` 只解密账户级加密元数据索引，MCP 只读模式不会回填缺失索引；`exec`/SFTP 每次按需读取目标主机密文 1 次，会话内不逐帧查 D1；`history`/`scheduled`/`ops`/`backups`/`snippets`/`keychain`/`alert_channels`/`folder_exports`/`forward_rules` 均为既有 SELECT/索引读取族查询（`folder_exports` 沿用路由的过期任务有界清理）；不新增后台任务、cron、存储表或持久化 MCP 会话。
 - Streamable HTTP 传输无持久连接：SSE 响应只输出单条 JSON-RPC 消息事件后立即结束，不保持 GET SSE 流，也不签发/校验 `Mcp-Session-Id`；`GET`/`DELETE` 返回 405。这样不占用 Cloudflare 长连接/DO 时长配额，也无需清理会话状态。
 - 发现元数据 `GET /.well-known/oauth-protected-resource`（及 `/mcp` 变体）是公开只读响应，仅包含 `resource`、`resource_name`、`resource_documentation`、`bearer_methods_supported`、`scopes_supported` 等公开字段；`authorization_servers` 为空数组（无 OAuth 授权服务器/DCR 端点）。origin 优先 `APP_ORIGIN`，缺省回退请求 origin；元数据不包含任何账号、令牌或密钥。
 - `snippets` 列表不触发默认片段库的首次写入（全新账户在网页首次打开前可能返回空列表），按 `id` 读取时 `command`/`runbook` 各截断到 16 KiB 字节；`keychain` 只读元数据索引，公钥截断到 4 KiB、证书全文截断到 8 KiB，始终不返回私钥、口令或导出材料。

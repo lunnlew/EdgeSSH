@@ -39,7 +39,8 @@ import {
   MCP_HISTORY_DEFAULT_LIMIT, MCP_HISTORY_DETAIL_MAX_BYTES, MCP_HISTORY_HOST_OUTPUT_BYTES, MCP_HISTORY_MAX_LIMIT,
   MCP_HISTORY_MAX_OFFSET,
   MCP_KEYCHAIN_CERTIFICATE_MAX_BYTES, MCP_KEYCHAIN_DEFAULT_LIMIT, MCP_KEYCHAIN_MAX_LIMIT, MCP_KEYCHAIN_MAX_OFFSET,
-  MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES, MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT,
+  MCP_KEYCHAIN_PUBLIC_KEY_MAX_BYTES, MCP_FOLDER_EXPORTS_DEFAULT_LIMIT, MCP_FOLDER_EXPORTS_MAX_LIMIT,
+  MCP_MAX_BODY_BYTES, MCP_MAX_HOSTS_PROBE, MCP_MAX_SESSION_AUDIT_LIMIT,
   MCP_MAX_TIMEOUT_MS,
   MCP_RUNBOOK_DEFAULT_CONCURRENCY, MCP_RUNBOOK_DEFAULT_OUTPUT_BYTES, MCP_RUNBOOK_DEFAULT_TASK_TIMEOUT_MS,
   MCP_RUNBOOK_DEFAULT_TOTAL_TIMEOUT_MS, MCP_RUNBOOK_MAX_CONCURRENCY, MCP_RUNBOOK_MAX_HOSTS,
@@ -52,6 +53,7 @@ import {
   selectProtocolVersion, type JsonRpcId, type McpContent, type McpToolResult,
 } from './protocol';
 import { mcpWwwAuthenticate } from './discovery';
+import { runAlertChannelsTool, runFolderExportsTool, runForwardRulesTool } from './readonly-tools';
 
 const encoder = new TextEncoder();
 const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -79,6 +81,9 @@ const TOOL_ACTIONS: Record<string, CliTokenAction> = {
   backups: 'read',
   snippets: 'read',
   keychain: 'read',
+  alert_channels: 'read',
+  folder_exports: 'read',
+  forward_rules: 'read',
   session: 'manage',
 };
 
@@ -111,7 +116,10 @@ type ToolArguments =
   | { tool: 'ops' }
   | { tool: 'backups' }
   | { tool: 'snippets'; id?: string; limit: number; offset: number }
-  | { tool: 'keychain'; keyId?: string; limit: number; offset: number };
+  | { tool: 'keychain'; keyId?: string; limit: number; offset: number }
+  | { tool: 'alert_channels'; id?: string; routes: boolean }
+  | { tool: 'folder_exports'; id?: string; hostId?: string; limit: number }
+  | { tool: 'forward_rules'; hostId?: string };
 
 interface AuditRow {
   id: string;
@@ -600,6 +608,34 @@ function parseToolArguments(name: string, raw: Record<string, unknown>): ToolArg
       throw new McpInvalidParams('提供 keyId 读取密钥时不能同时传入 limit 或 offset。');
     }
     return { tool: 'keychain', limit, offset, ...(keyId !== undefined ? { keyId } : {}) };
+  }
+  if (name === 'alert_channels') {
+    ensureAllowed(raw, ['id', 'routes']);
+    const id = readOptionalUuid(raw, 'id', 'id');
+    const routes = readBoolean(raw, 'routes', false);
+    if (id !== undefined && routes) {
+      throw new McpInvalidParams('提供 id 查询渠道时不能同时传入 routes。');
+    }
+    return { tool: 'alert_channels', routes, ...(id !== undefined ? { id } : {}) };
+  }
+  if (name === 'folder_exports') {
+    ensureAllowed(raw, ['id', 'hostId', 'limit']);
+    const id = readOptionalUuid(raw, 'id', 'id');
+    const hostId = readHostId(raw, false);
+    const limit = readInteger(raw, 'limit', 1, MCP_FOLDER_EXPORTS_MAX_LIMIT) ?? MCP_FOLDER_EXPORTS_DEFAULT_LIMIT;
+    if (id !== undefined && (hostId !== undefined || raw.limit !== undefined)) {
+      throw new McpInvalidParams('提供 id 查询导出任务时不能同时传入 hostId 或 limit。');
+    }
+    return {
+      tool: 'folder_exports', limit,
+      ...(id !== undefined ? { id } : {}),
+      ...(hostId !== undefined ? { hostId } : {}),
+    };
+  }
+  if (name === 'forward_rules') {
+    ensureAllowed(raw, ['hostId']);
+    const hostId = readHostId(raw, false);
+    return { tool: 'forward_rules', ...(hostId !== undefined ? { hostId } : {}) };
   }
   if (name === 'ops' || name === 'backups') {
     ensureAllowed(raw, []);
@@ -1220,6 +1256,9 @@ async function runTool(
   if (args.tool === 'backups') return await runBackupsTool(env, accountId, token);
   if (args.tool === 'snippets') return await runSnippetsTool(env, accountId, args);
   if (args.tool === 'keychain') return await runKeychainTool(env, accountId, args);
+  if (args.tool === 'alert_channels') return await runAlertChannelsTool(env, accountId, token, args);
+  if (args.tool === 'folder_exports') return await runFolderExportsTool(env, accountId, token, args);
+  if (args.tool === 'forward_rules') return await runForwardRulesTool(env, accountId, token, args);
 
   assertHostScope(token, args.hostId);
 
@@ -1346,7 +1385,7 @@ function initializeResult(params: unknown): Record<string, unknown> {
     protocolVersion: selectProtocolVersion(record.protocolVersion),
     capabilities: { tools: { listChanged: false } },
     serverInfo: MCP_SERVER_INFO,
-    instructions: 'EdgeSSH Remote MCP（Streamable HTTP：POST /mcp 按 Accept 返回 application/json 或 text/event-stream）：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、history、scheduled、ops、backups、snippets、keychain、session；scheduled_run 需要 manage。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认）；history/scheduled/ops/backups/snippets/keychain 为只读查询（snippets 不初始化默认库、keychain 仅元数据），history 详情与 snippets/keychain 内容受 MCP 响应限幅；每次调用写入 mcp.tool.call 审计。',
+    instructions: 'EdgeSSH Remote MCP（Streamable HTTP：POST /mcp 按 Accept 返回 application/json 或 text/event-stream）：使用 CLI 令牌（Authorization: Bearer <token>）调用 exec、runbook、ls、read、get、put、forward、hosts、health、recordings、audit、history、scheduled、ops、backups、snippets、keychain、alert_channels、folder_exports、forward_rules、session；scheduled_run 需要 manage。runbook 复用批量执行通道（受令牌主机范围约束，危险命令需显式确认）；history/scheduled/ops/backups/snippets/keychain/alert_channels/folder_exports/forward_rules 为只读查询（snippets 不初始化默认库、keychain 仅元数据，alert_channels 仅掩码 URL、folder_exports 不含下载内容、forward_rules 仅元数据），history 详情与 snippets/keychain 内容受 MCP 响应限幅；每次调用写入 mcp.tool.call 审计。',
   };
 }
 

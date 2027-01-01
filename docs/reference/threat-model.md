@@ -103,7 +103,7 @@ Durable Object（隔离每 SSH 会话）
 | 审计链头锚定边界：`AuditChainDO` 的只读 `GET /head` 锚点仅在 DO 存储已写入（至少经 DO 成功追加一次）且 DO 可达时可发现 D1 侧回滚/截断/改写链头/绕过 DO 追加；升级后首次校验或 DO 存储为空（`anchor.source='d1'/'genesis'`）及 DO 不可达/超时/非 2xx（`anchor.source='unavailable'`）时不判篡改，仅依赖 D1 行与 `audit_chain_heads` 自洽 | D4 | 已接受：拥有 D1 写权限但无 DO 存储/Worker 权限者无法同时改写 DO 锚点，D1 回滚/截断/改写链头报 `anchor_mismatch`、D1 链头领先锚点（绕过 DO 追加）报 `anchor_ahead`；下一次经 DO 成功追加后即写入锚点；建议将 D1 管理面与 DO 存储/Worker 权限分离；若攻击者同时失陷 Cloudflare 账户/DO 存储或链密钥仍可伪造整链 |
 | 基础设施元数据（主机地址/用户名/端口/证书/指纹/跳板链）明文列 | — | **已解决**（S-1 加密元数据索引）：迁移 `0016` 后元数据合并为每账户 AES-256-GCM 加密索引，旧明文列回填后置 NULL（保留列结构便于回滚），见「资产清单」主机元数据行 |
 | 无第三方渗透测试/正式审计；无自动依赖/代码安全扫描 | — | **本任务补齐一部分**：Dependabot/CodeQL 工作流将在 PR 中上线 |
-| CLI 令牌治理：每账号最多 50 个有效令牌，manage 只能配全部主机；`manage` 令牌创建时顺带清理过期与旧 revision 行 | — | 已接受；无短期扩大上限计划 |
+| CLI 令牌治理：每账号最多 50 个有效令牌，manage 只能配全部主机；`manage` 令牌创建时顺带清理过期与旧 revision 行 | — | 已接受；无短期扩大上限计划。只读查询（含 `GET /api/forward-rules` 与 MCP 只读工具）要求 `read`，写操作仍要求 `manage`；转发规则载荷仅 `name`/`hostId`/`port`/`mode` 元数据，不含凭据 |
 | 启用 TOTP 或 Passkey 后修改主机连接目标、认证方式、凭据、证书、指纹、主机 CA 或跳板机链需 `X-Step-Up-Token`；`X-Step-Up-Token` 为 5 分钟短期 HMAC JWT，网页只存页面内存、CLI 只存当前进程内存 | — | 已接受；机制已设计防重放（lastUsedStep、WebAuthn signCount 递增与 challenge 单次消费） |
 | Cloudflare Free plan 对 Durable Object 单次请求 10ms 配额；带口令私钥 bcrypt KDF 约 0.2–0.4 秒 CPU，超出 Free 限制；PKCS#8 PBKDF2 2048 次约 0.7–1.2ms，100000 次约 25ms | — | 建议 Workers Paid 或改用无口令私钥；实测优化文档见 `/development/crypto-cpu` |
 | ProxyJump 最多 4 跳：第一跳必须是公网主机，后续跳板机与最终目标必须是私网 IP 字面量或 `.internal`/`.local`/`.localhost` 后缀域名（不能是 Mesh 地址或公网地址）；链路中不得重复 `host:port`；任一跳故障或取消会清理整条链路 | — | 已接受；链路安全建议逐跳 `PermitOpen` 收敛 |

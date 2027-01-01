@@ -334,7 +334,13 @@ async function handleRequest(
     return await backupsRoute(request, env, account!.id, url.pathname, cliToken);
   }
   if (url.pathname.startsWith('/api/forward-rules')) {
-    assertCliTokenAction(cliToken, 'manage');
+    // 转发规则列表仅含 name/hostId/port/mode/updatedAt 元数据（无凭据），只读放宽为 read 令牌，
+    // 与 C6 `edgessh forward-rules list` 只读命令一致；创建/更新/删除/导入仍要求 manage。
+    if (url.pathname !== '/api/forward-rules/import' && request.method === 'GET') {
+      assertCliTokenAction(cliToken, 'read');
+    } else {
+      assertCliTokenAction(cliToken, 'manage');
+    }
     return await forwardRulesRoute(request, env, account!.id, url.pathname);
   }
   if (url.pathname.startsWith('/api/mesh/')) {
