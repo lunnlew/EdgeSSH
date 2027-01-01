@@ -21,7 +21,7 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ├─ features/agent-cli/：Agent CLI 接入说明页与视图模板
   ├─ features/security/：安全设置对话框、视图模板与审计格式化
   ├─ features/recordings/：会话录制回放页（page.ts 列表/播放器/xterm 按时间戳回放，page.css 样式）
-  ├─ features/processes/：进程管理器、按需装配器 workspace.ts、结束确认对话框控制器、面板与确认结束对话框模板、进程快照校验、格式化与时间解析模型
+  ├─ features/processes/：进程管理器、按需装配器 workspace.ts、结束确认对话框控制器、日志抽屉控制器与前端日志状态机（process-logs-panel.ts / logs-model.ts）、面板与确认/日志对话框模板、进程快照校验、格式化与时间解析模型
   └─ public/sw.js / pwa-sw-policy.js：只缓存同源静态外壳，跳过所有 API/认证/转发请求
   ▼ HTTPS / WebSocket
 Worker（src/worker.ts）
@@ -47,7 +47,7 @@ SSHSession（src/backend/session.ts）
   ├─ SSHClient（src/ssh/client.ts）：协议状态机
   ├─ SftpController（src/backend/sftp-controller.ts）+ sftp-control-parser.ts / sftp-task-scheduler.ts：SFTP 附着、控制校验与任务调度
   ├─ RawSftpBridge（src/backend/sftp-raw-bridge.ts）：现有 `/api/sftp` 附件上的原始 SFTP 子系统透传、信用/输出流控与退出码回传（CLI `edgessh-sftp` 适配器）
-  ├─ ProcessController（src/backend/process-controller.ts）：进程面板与 kill 通道
+  ├─ ProcessController（src/backend/process-controller.ts）：进程面板、kill 通道与进程日志跟随（process-logs.ts / process-logs-command.ts）
   ├─ SystemProbeController（src/backend/system-probe-controller.ts）：系统探测辅助通道
   ├─ TerminalInputQueue（src/backend/input-queue.ts）：终端/exec 输入排队与背压
   ├─ ForwardBridge（src/backend/forward-bridge.ts）：CLI 本地 TCP/SOCKS5 复用 direct-tcpip
@@ -98,6 +98,12 @@ SSHSession（src/backend/session.ts）
 ### `src/backend/process-controller.ts`：进程面板附着通道
 
 负责进程监控 WebSocket、`top` 帧解码与采样、输出缓冲上限以及进程/系统采集命令通道；逐次 kill 的独立 exec 通道、超时、stderr/stdout 限长聚合与结果回包拆在 `src/backend/process-kill.ts` 的 `ProcessKillController`。它通过 `ProcessControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道，并直接把 JSON 控制报文写到附着 WebSocket。
+
+进程日志跟随（C10）在 `process_logs` / `process_logs_stop` 控制消息上复用同一附着 WebSocket：`src/backend/process-logs-command.ts` 负责请求校验（pid/lines/source/`/var/log/` 路径白名单与穿越拒绝）、受限命令构造（`journalctl _PID=<pid>`、`tail -n <lines> -f/-F`、`readlink -f` 二次防符号链接逃逸）、stderr 错误映射与 UTF-8 安全分块/速率/总字节限制；`src/backend/process-logs.ts` 的 `ProcessLogsController` 为每条日志流打开独立 exec 通道，处理打开超时、10 分钟上限、最多 4 条并发、停止与断开清理，并在打开成功时通过 `SSHSession` 注入的 `auditProcessLogs` 钩子写入 `process.logs` 审计（`src/backend/connection-pipeline.ts` 按会话账户与来源组装 `host:<id>;pid:<pid>;<target>` 摘要，不写日志内容）。前端 `frontend/src/features/processes/process-logs-panel.ts` 是抽屉控制器，`logs-model.ts` 是无 DOM 的会话状态机（暂停/继续/清空/停止、256K 字符前端缓冲上限与错误码中英文映射），随进程管理器一起按需动态加载。
+
+### OpenAPI 与 API 参考生成（C10）
+
+`scripts/openapi-routes.mjs` 是 REST/WebSocket/MCP 路由的唯一元数据清单（方法、路径、标签、认证方式、CLI 令牌动作、限流规则名、step-up、审计动作与实现文件），并负责渲染 OpenAPI 3.1 YAML 与可浏览 Markdown 参考页。`scripts/gen-openapi.mjs` 生成 `docs/api/openapi.yaml` 与 `docs/api/index.md`（纯 JS 手写 YAML 序列化，重复运行逐字节一致）；`scripts/check-openapi.mjs` 校验清单合法性、两份产物与生成器输出一致，并从 `src/worker.ts` 与各路由模块解析 `/api`、`/mcp`、`/.well-known`、`/auth`、`/cli-auth`、`/__cron`、`/_forward` 字面量，任何未被清单覆盖的路由或过期的文档都会失败。`npm run docs:openapi` 重新生成，`npm run docs:openapi:check` 单独校验，`npm run test:docs` 在文档构建前自动执行校验；`tests/openapi.test.ts` 覆盖可重复生成、文档篡改与缺漏路由失败用例。
 
 ### `src/observability/`：可选可观测性与结构化日志
 
@@ -229,7 +235,7 @@ S20 新增批量端点 `POST /api/hosts/status`（`src/accounts/hosts.ts` 的 `b
 
 ### `src/shared/protocol.ts`：SFTP 与进程控制消息
 
-`SftpClientMessage` / `SftpServerMessage` 与 `ProcessClientMessage` / `ProcessServerMessage` 固定 WebSocket 文本控制帧的 `type`、请求 ID 和字段类型；`ProcessSnapshot` 等后端解析模型也从这里导出，前端 `features/processes/manager.ts` 直接复用。前端发送 SFTP 控制消息时以 `SftpClientMessage` 约束参数，后端 `SFTPHandler` / `SftpController` / `ProcessController` 发送消息时以服务端联合类型约束。新增字段时先更新契约，再改前后端和处理函数；传入的消息首先仍是 `unknown`，必须继续按现有规则做运行时校验，不能因为有了类型就跳过边界检查。
+`SftpClientMessage` / `SftpServerMessage` 与 `ProcessClientMessage` / `ProcessServerMessage` 固定 WebSocket 文本控制帧的 `type`、请求 ID 和字段类型；进程日志跟随的 `process_logs` / `process_logs_stop` 与 `process_logs_start|chunk|end|error` 也在同一联合类型中（`ProcessLogSource`、`ProcessLogErrorCode`、`ProcessLogEndReason` 由共享协议导出）；`ProcessSnapshot` 等后端解析模型也从这里导出，前端 `features/processes/manager.ts` 直接复用。前端发送 SFTP 控制消息时以 `SftpClientMessage` 约束参数，后端 `SFTPHandler` / `SftpController` / `ProcessController` 发送消息时以服务端联合类型约束。新增字段时先更新契约，再改前后端和处理函数；传入的消息首先仍是 `unknown`，必须继续按现有规则做运行时校验，不能因为有了类型就跳过边界检查。
 
 ### 文件列表的两套渲染器
 
@@ -245,7 +251,7 @@ S20 新增批量端点 `POST /api/hosts/status`（`src/accounts/hosts.ts` 的 `b
 - 服务器发起的 rekey 使用延迟出站队列并设有字节上限，顺序刷出，不能借 rekey 绕过状态检查。
 - 主机信任失败、认证失败属于不可重试的认证缺陷，不再自动重试；临时传输失败沿用既有重试策略。
 - 认证成功后立即清除配置中的口令、私钥、证书与 Agent 公钥引用。
-- SFTP 上传排队字节、进程监控缓冲、系统探测、键盘交互轮次与响应长度、延迟出站均有明确上限。
+- SFTP 上传排队字节、进程监控缓冲与日志流（每块 ≤4096 字符、64 KiB/s、总 1 MiB、最长 10 分钟、每会话最多 4 条并发）、系统探测、键盘交互轮次与响应长度、延迟出站均有明确上限。
 - 批量执行固定为单 DO 内全局并发 1..5（默认 4）、最多 20 台主机、单命令超时与整批总超时、每主机输出默认 64 KiB / 最高 256 KiB（超限截断并标记），runbook 限 32 KiB / 100 步骤 / 深度 6 / 32 参数 / 64 变量；危险命令默认拒绝，需 step-up 或显式确认并写审计。
 - EdgeSSH 不重新实现 `cat`、`mkdir -p`、`cp`、`scp`、`rsync` 等通用工具；它提供的是让这些工具/现有 SSH 能力在浏览器工作区中可用所需的通道、文件操作与转发支持。
 
@@ -274,6 +280,8 @@ S20 新增批量端点 `POST /api/hosts/status`（`src/accounts/hosts.ts` 的 `b
 `tests/ssh-protocol-hardening.test.ts` 与 `tests/ssh-client-hardening.test.ts` 覆盖畸形帧、截断 KEX/扩展消息、非法字段、控制消息校验、版本横幅上限与通道消息路由。其余协议测试分布在：
 
 - `tests/ssh-session-failure.test.ts`：认证缺陷、主机信任、strict KEX、rekey 延迟出站与临时密钥清理。
+- `tests/process-logs.test.ts`、`tests/process-logs-model.test.ts`：进程日志跟随命令/路径校验、分块与上限、审计/权限与前端日志抽屉状态机。
+- `tests/openapi.test.ts`：OpenAPI/API 参考生成可重复性与路由缺漏/文档篡改校验失败。
 - `tests/ssh-kex.test.ts`、`tests/ssh-mlkem768x25519.test.ts`：算法协商与混合后量子 KEX。
 - `tests/ssh-etm.test.ts`：EtM 与 GCM 认证帧。
 - `tests/sftp-*.test.ts`、`tests/process-monitor-cpu.test.ts`、`tests/cli-session.test.ts`：控制器与通道行为。

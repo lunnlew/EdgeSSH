@@ -27,6 +27,46 @@ export function processManagerPanelTemplate(): string {
 </section>`;
 }
 
+export function processLogsDialogTemplate(): string {
+  return `<dialog id="process-logs-dialog" class="process-logs-dialog" aria-labelledby="process-logs-title">
+  <div class="process-logs-shell">
+    <header class="process-logs-header">
+      <div>
+        <p class="eyebrow" data-i18n-zh="进程日志" data-i18n-en="Process logs">进程日志</p>
+        <h2 id="process-logs-title" data-i18n-zh="查看进程日志" data-i18n-en="View process logs">查看进程日志</h2>
+        <p class="process-logs-target"><span data-i18n-zh="PID" data-i18n-en="PID">PID</span> <strong id="process-logs-pid">--</strong> · <span id="process-logs-command">--</span></p>
+      </div>
+      <button id="process-logs-close" class="secondary-button" type="button" data-i18n-zh="关闭" data-i18n-en="Close">关闭</button>
+    </header>
+    <div class="process-logs-controls">
+      <label><span data-i18n-zh="来源" data-i18n-en="Source">来源</span>
+        <select id="process-logs-source">
+          <option value="auto" data-i18n-zh="自动（journal 优先）" data-i18n-en="Auto (journal first)">自动（journal 优先）</option>
+          <option value="journal" data-i18n-zh="journald" data-i18n-en="journald">journald</option>
+          <option value="file" data-i18n-zh="日志文件" data-i18n-en="Log file">日志文件</option>
+        </select>
+      </label>
+      <label class="process-logs-path-field"><span data-i18n-zh="路径" data-i18n-en="Path">路径</span>
+        <input id="process-logs-path" type="text" autocomplete="off" spellcheck="false" placeholder="/var/log/syslog" aria-label="/var/log/ path">
+      </label>
+      <label><span data-i18n-zh="行数" data-i18n-en="Lines">行数</span>
+        <input id="process-logs-lines" type="number" min="1" max="2000" value="200" inputmode="numeric">
+      </label>
+      <label class="process-logs-check"><input id="process-logs-follow" type="checkbox" checked>
+        <span data-i18n-zh="跟随" data-i18n-en="Follow">跟随</span>
+      </label>
+      <button id="process-logs-start" class="primary-button" type="button" data-i18n-zh="开始读取" data-i18n-en="Start">开始读取</button>
+      <button id="process-logs-pause" class="secondary-button" type="button" data-i18n-zh="暂停" data-i18n-en="Pause">暂停</button>
+      <button id="process-logs-clear" class="secondary-button" type="button" data-i18n-zh="清空" data-i18n-en="Clear">清空</button>
+      <button id="process-logs-stop" class="secondary-button" type="button" data-i18n-zh="停止" data-i18n-en="Stop">停止</button>
+    </div>
+    <div id="process-logs-status" class="process-logs-status" role="status" aria-live="polite"></div>
+    <div id="process-logs-error" class="process-logs-error" role="alert" hidden></div>
+    <pre id="process-logs-output" class="process-logs-output" tabindex="0" aria-label="Process log output"></pre>
+  </div>
+</dialog>`;
+}
+
 export function processKillDialogTemplate(): string {
   return `<dialog id="process-kill-dialog" class="process-kill-dialog" aria-labelledby="process-kill-title">
   <form method="dialog">

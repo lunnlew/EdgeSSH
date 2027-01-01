@@ -8,6 +8,7 @@ import { PROCESS_MONITOR_COMMAND, PROCESS_SNAPSHOT_MARKER } from './process-moni
 import { retainTrailingMarkerPrefix } from './process-framing';
 import type { ProcessServerMessage } from '../shared/protocol';
 import { ProcessKillController } from './process-kill';
+import { ProcessLogsController } from './process-logs';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -25,6 +26,7 @@ export interface ProcessControllerHost {
   unregisterChannel(channelID: number): void;
   sendEncrypted(payload: Uint8Array): Promise<void>;
   closeAuxiliaryChannel(channel: SSHChannel): Promise<void>;
+  auditProcessLogs?(info: { pid: number; source: 'journal' | 'file'; target: string }): void;
 }
 
 /**
@@ -41,6 +43,7 @@ export class ProcessController {
   private decoder = new TextDecoder();
   private pendingOpen: PendingChannelOpen | null = null;
   private readonly kills: ProcessKillController;
+  private readonly logs: ProcessLogsController;
 
   constructor(host: ProcessControllerHost) {
     this.host = host;
@@ -53,6 +56,17 @@ export class ProcessController {
       sendEncrypted: (payload) => host.sendEncrypted(payload),
       closeAuxiliaryChannel: (channel) => host.closeAuxiliaryChannel(channel),
       send: (value) => this.send(value),
+    });
+    this.logs = new ProcessLogsController({
+      isReady: () => host.isReady(),
+      isMonitorAttached: () => this.webSocket !== null,
+      allocateChannelID: () => host.allocateChannelID(),
+      registerChannel: (channelID, channel) => host.registerChannel(channelID, channel),
+      unregisterChannel: (channelID) => host.unregisterChannel(channelID),
+      sendEncrypted: (payload) => host.sendEncrypted(payload),
+      closeAuxiliaryChannel: (channel) => host.closeAuxiliaryChannel(channel),
+      send: (value) => this.send(value),
+      ...(host.auditProcessLogs ? { auditProcessLogs: host.auditProcessLogs } : {}),
     });
   }
 
@@ -77,9 +91,10 @@ export class ProcessController {
     if (this.webSocket !== ws) return;
     this.webSocket = null;
     void this.closeChannel();
-    // Outstanding kill requests cannot deliver their result back without the monitor socket;
+    // Outstanding kill/log requests cannot deliver their result back without the monitor socket;
     // close them so the server releases the SSH channels.
     this.kills.onMonitorDetach();
+    this.logs.onMonitorDetach();
   }
 
   async handleClientMessage(message: string | ArrayBuffer): Promise<void> {
@@ -104,6 +119,8 @@ export class ProcessController {
       await this.kills.open(pid, requestId);
       return;
     }
+    if (value.type === 'process_logs') { await this.logs.open(value); return; }
+    if (value.type === 'process_logs_stop') { await this.logs.stop(value); return; }
     throw new Error('Unsupported process-monitor message');
   }
 
@@ -221,6 +238,7 @@ export class ProcessController {
 
   async handleOpenConfirmation(channel: SSHChannel, channelID: number): Promise<boolean> {
     if (await this.kills.handleOpenConfirmation(channel, channelID)) return true;
+    if (await this.logs.handleOpenConfirmation(channel, channelID)) return true;
     if (channel === this.channel && this.webSocket && !this.pendingOpen?.cancelled) {
       try {
         await this.host.sendEncrypted(channel.buildExecRequest(PROCESS_MONITOR_COMMAND));
@@ -242,11 +260,14 @@ export class ProcessController {
       this.sendError('SSH server rejected the process-monitor channel');
       return true;
     }
+    if (this.logs.handleOpenFailure(channel, channelID)) return true;
     return this.kills.handleOpenFailure(channelID);
   }
 
   handleRequestResult(channel: SSHChannel, type: number): boolean {
-    if (channel !== this.channel) return false;
+    if (channel !== this.channel) {
+      return this.logs.handleRequestResult(channel, type === SSH_MSG_CHANNEL_SUCCESS);
+    }
     this.clearPendingOpen(channel);
     if (type === SSH_MSG_CHANNEL_FAILURE) {
       this.channel = null;
@@ -263,6 +284,7 @@ export class ProcessController {
       this.consumeOutput(output);
       return true;
     }
+    if (this.logs.handleData(channel, output)) return true;
     return this.kills.handleData(channelID, output);
   }
 
@@ -272,10 +294,12 @@ export class ProcessController {
       if (message) this.sendError(message.slice(0, 512));
       return true;
     }
+    if (this.logs.handleExtendedData(channel, output)) return true;
     return this.kills.handleExtendedData(channelID, output);
   }
 
   handleEof(channel: SSHChannel): boolean {
+    if (this.logs.handleEof(channel)) return true;
     if (channel !== this.channel) return false;
     this.flushBuffer();
     return true;
@@ -289,6 +313,7 @@ export class ProcessController {
       this.sendError('The process monitor stopped');
       return true;
     }
+    if (this.logs.handleClose(channel, channelID)) return true;
     return this.kills.handleClose(channelID);
   }
 
@@ -299,6 +324,7 @@ export class ProcessController {
     this.buffer = '';
     this.sampler.reset();
     this.kills.shutdown();
+    this.logs.shutdown();
     try { this.webSocket?.close(normal ? 1000 : 1011, normal ? 'SSH session closed' : 'SSH session failed'); } catch { /* already closed */ }
     this.webSocket = null;
   }

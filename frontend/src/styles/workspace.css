@@ -1886,8 +1886,10 @@
 .process-kill-cell {
   padding: 0 4px;
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   align-items: center;
+  gap: 4px;
 }
 
 .process-copyable {
@@ -2064,6 +2066,171 @@
   border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
   background: var(--danger-dim);
   color: var(--danger);
+}
+
+.process-logs-button {
+  display: inline-grid;
+  min-width: 50px;
+  height: 20px;
+  padding: 0 8px;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: 5px;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--sans);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.process-logs-button:hover,
+.process-logs-button:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  outline: none;
+}
+
+.process-logs-button:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.process-logs-dialog {
+  width: min(860px, calc(100vw - 28px));
+  max-height: calc(100dvh - 28px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
+  color: var(--text);
+}
+
+.process-logs-dialog::backdrop {
+  background: rgba(2, 6, 9, 0.76);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+}
+
+.process-logs-shell {
+  display: grid;
+  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  gap: 10px;
+  max-height: calc(100dvh - 30px);
+  padding: 18px 20px 20px;
+}
+
+.process-logs-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.process-logs-header .eyebrow {
+  margin: 0 0 4px;
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.process-logs-header h2 {
+  margin: 0 0 4px;
+  font-size: 17px;
+}
+
+.process-logs-target {
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.process-logs-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.process-logs-controls label {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.process-logs-controls select,
+.process-logs-controls input[type='text'],
+.process-logs-controls input[type='number'] {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+}
+
+.process-logs-path-field input {
+  width: min(240px, 40vw);
+}
+
+.process-logs-controls input[type='number'] {
+  width: 82px;
+}
+
+.process-logs-check {
+  display: flex !important;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding-bottom: 2px;
+}
+
+.process-logs-status {
+  min-height: 16px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.process-logs-error {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 48%, var(--border));
+  border-radius: 8px;
+  background: var(--danger-dim);
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.process-logs-output {
+  min-height: 220px;
+  max-height: min(52dvh, 520px);
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 760px) {
+  .process-logs-path-field input {
+    width: 100%;
+  }
 }
 
 @media (max-width: 760px) {

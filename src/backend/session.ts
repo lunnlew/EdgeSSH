@@ -117,6 +117,8 @@ export class SSHSession {
       audit?: SftpAuditSink;
       /** 连接阶段计时跟踪器；未传入时仅为本会话创建本地计时。 */
       timings?: ConnectionTimingTracker;
+      /** 进程日志跟随审计钩子（仅摘要，不含日志内容）。 */
+      auditProcessLogs?: (info: { pid: number; source: 'journal' | 'file'; target: string }) => void;
     },
   ) {
     this.ws = ws;
@@ -154,6 +156,7 @@ export class SSHSession {
       unregisterChannel: (id) => { this.channels.delete(id); },
       sendEncrypted: (payload) => this.client.sendEncrypted(payload),
       closeAuxiliaryChannel: (channel) => this.client.closeAuxiliaryChannel(channel),
+      ...(options?.auditProcessLogs ? { auditProcessLogs: options.auditProcessLogs } : {}),
     });
     this.client = new SSHClient(socket, config, {
       status: (event, message) => this.status(event, message),

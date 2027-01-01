@@ -60,17 +60,52 @@ export interface ProcessKillResultMessage {
   stderr: string;
 }
 
+export type ProcessLogSource = 'auto' | 'journal' | 'file';
+
+export type ProcessLogErrorCode =
+  | 'invalid_request'
+  | 'path_not_allowed'
+  | 'tool_missing'
+  | 'not_found'
+  | 'permission_denied'
+  | 'limit'
+  | 'timeout'
+  | 'internal';
+
+export type ProcessLogEndReason = 'complete' | 'stopped' | 'closed' | 'limit';
+
 export type ProcessClientMessage =
   | { type: 'ping' }
   | { type: 'process_start' }
   | { type: 'process_stop' }
-  | { type: 'process_kill'; pid: number; requestId: string };
+  | { type: 'process_kill'; pid: number; requestId: string }
+  | {
+    type: 'process_logs';
+    requestId: string;
+    pid: number;
+    lines?: number;
+    follow?: boolean;
+    source?: ProcessLogSource;
+    path?: string;
+  }
+  | { type: 'process_logs_stop'; requestId: string };
 
 export type ProcessServerMessage =
   | { type: 'pong' }
   | { type: 'process_ready' }
   | ProcessSnapshotMessage
   | ProcessKillResultMessage
+  | {
+    type: 'process_logs_start';
+    requestId: string;
+    pid: number;
+    source: 'journal' | 'file';
+    target: string;
+    follow: boolean;
+  }
+  | { type: 'process_logs_chunk'; requestId: string; data: string; truncated?: boolean }
+  | { type: 'process_logs_end'; requestId: string; reason: ProcessLogEndReason }
+  | { type: 'process_logs_error'; requestId: string; code: ProcessLogErrorCode; message: string }
   | { type: 'process_error'; message: string };
 
 export interface SftpUploadStartMessage {
