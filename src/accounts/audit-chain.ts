@@ -17,6 +17,8 @@ export interface AuditChainRecordInput {
   targetId: string | null;
   createdAt: number;
   source: string | null;
+  /** 可选结构化摘要（C5，例如恢复各表计数）；仅非空时追加到规范序列末尾，旧记录哈希保持不变。 */
+  details?: string | null;
 }
 
 export interface AuditChainHead {
@@ -41,6 +43,7 @@ export interface AuditLogRow {
   target_id: string | null;
   created_at: number;
   source: string | null;
+  details?: string | null;
   seq: number | null;
   prev_hash: string | null;
   hash: string | null;
@@ -102,7 +105,7 @@ export interface AuditChainVerification {
  * 数组形式同时避免 undefined 字段被省略造成歧义（source/targetId 显式使用 null）。
  */
 export function canonicalAuditRecord(record: AuditChainRecordInput & { seq: number; prevHash: string }): string {
-  return JSON.stringify([
+  const fields: unknown[] = [
     record.seq,
     record.id,
     record.accountId,
@@ -112,7 +115,10 @@ export function canonicalAuditRecord(record: AuditChainRecordInput & { seq: numb
     record.createdAt,
     record.source,
     record.prevHash,
-  ]);
+  ];
+  // details 为可选扩展：仅非空时追加，保证迁移 0031 之前/historical 记录的哈希规范完全不变。
+  if (typeof record.details === 'string' && record.details.length > 0) fields.push(record.details);
+  return JSON.stringify(fields);
 }
 
 async function chainSigningKey(secret: string): Promise<CryptoKey> {
@@ -203,14 +209,14 @@ export function resetAuditChainFallbackForTests(): void {
 }
 
 export const INSERT_CHAINED_AUDIT_SQL =
-  'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source, seq, prev_hash, hash, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+  'INSERT INTO audit_log(id, account_id, action, target_type, target_id, created_at, source, details, seq, prev_hash, hash, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 
 export async function insertChainedAudit(
   env: Pick<Env, 'DB'>, record: AuditChainRecordInput, fields: AuditChainFields,
 ): Promise<void> {
   await env.DB.prepare(INSERT_CHAINED_AUDIT_SQL).bind(
     record.id, record.accountId, record.action, record.targetType, record.targetId, record.createdAt,
-    record.source, fields.seq, fields.prevHash, fields.hash, fields.keyId,
+    record.source, record.details ?? null, fields.seq, fields.prevHash, fields.hash, fields.keyId,
   ).run();
 }
 
@@ -226,7 +232,7 @@ export async function insertChainedAuditBatch(
     const entry = fields[index]!;
     return env.DB.prepare(INSERT_CHAINED_AUDIT_SQL).bind(
       record.id, record.accountId, record.action, record.targetType, record.targetId, record.createdAt,
-      record.source, entry.seq, entry.prevHash, entry.hash, entry.keyId,
+      record.source, record.details ?? null, entry.seq, entry.prevHash, entry.hash, entry.keyId,
     );
   });
   if (typeof env.DB.batch === 'function') await env.DB.batch(statements);
@@ -265,6 +271,7 @@ async function verifyArchiveRows(
       targetId: row.targetId,
       createdAt: row.createdAt,
       source: row.source,
+      details: row.details ?? null,
       seq: row.seq,
       prevHash: row.prevHash,
     });
@@ -289,7 +296,7 @@ export async function verifyAuditChain(
 ): Promise<AuditChainVerification> {
   const tampered: AuditChainVerification['tampered'] = [];
   const rows = await env.DB.prepare(
-    `SELECT id, action, target_type, target_id, created_at, source, seq, prev_hash, hash, key_id
+    `SELECT id, action, target_type, target_id, created_at, source, details, seq, prev_hash, hash, key_id
      FROM audit_log WHERE account_id = ? AND seq IS NOT NULL ORDER BY seq ASC`,
   ).bind(accountId).all<AuditLogRow>();
   const legacyRow = await env.DB.prepare(
@@ -352,6 +359,7 @@ export async function verifyAuditChain(
           targetId: row.target_id,
           createdAt: Number(row.created_at),
           source: row.source,
+          details: row.details ?? null,
           seq: row.seq,
           prevHash: row.prev_hash ?? '',
         });

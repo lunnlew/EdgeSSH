@@ -45,7 +45,7 @@ function fixture(overrides: Partial<Env> = {}) {
     '0007_access_admin.sql', '0008_cli_auth_codes.sql', '0009_cli_tokens.sql', '0010_host_metadata.sql',
     '0011_rate_limits.sql', '0012_audit_retention.sql', '0013_cli_token_last_used.sql',
     '0014_revoked_sessions.sql', '0015_audit_source.sql', '0016_metadata_index.sql',
-    '0020_audit_chain_and_recordings.sql',
+    '0020_audit_chain_and_recordings.sql', '0031_audit_details.sql',
   ]) {
     sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   }
@@ -88,6 +88,15 @@ test('规范序列化与 HMAC 哈希确定、字段顺序无关且随任一字�
   assert.equal(canonical, JSON.stringify([
     1, 'a1', 'owner', 'host.update', 'host', 'h1', 1000, 'web', GENESIS_HASH,
   ]));
+  // details 为可选扩展：null/undefined 时保持旧 9 字段规范；非空时追加到末尾参与哈希。
+  assert.equal(canonicalAuditRecord({ ...record, details: null }), canonical);
+  assert.equal(canonicalAuditRecord({ ...record, details: '{"ok":true,"tables":{}}' }), JSON.stringify([
+    1, 'a1', 'owner', 'host.update', 'host', 'h1', 1000, 'web', GENESIS_HASH, '{"ok":true,"tables":{}}',
+  ]));
+  assert.notEqual(
+    await computeAuditHash(keyA, { ...record, details: '{"ok":true}' }),
+    await computeAuditHash(keyA, { ...record, details: '{"ok":false}' }),
+  );
   const first = await computeAuditHash(keyA, record);
   const second = await computeAuditHash(keyA, { ...record });
   assert.equal(first, second);
@@ -129,6 +138,30 @@ test('recordAudit 生成单调哈希链，verify 校验通过并维护链头', a
   assert.equal(head.seq, 3);
   assert.equal(head.hash, list[2].hash);
   assert.equal(head.key_id, list[2].key_id);
+});
+
+test('recordAudit 详情 details 写入审计并经哈希链校验；篡改或删除详情被检测', async (context) => {
+  const f = fixture();
+  context.after(() => f.sqlite.close());
+  resetAuditChainFallbackForTests();
+  const details = JSON.stringify({ ok: true, snapshotId: 'b1', tables: { hosts: { toAdd: 1 } } });
+  await recordAudit(f.env, 'owner', 'backup.restore', 'backup', 'b1', 'web', details);
+  const row = f.sqlite.prepare('SELECT details, hash FROM audit_log WHERE account_id = ?').get('owner') as any;
+  assert.equal(row.details, details);
+  const verification = await verifyAuditChain(f.env, 'owner');
+  assert.equal(verification.valid, true, JSON.stringify(verification.tampered));
+
+  // 篡改详情：哈希不匹配。
+  f.sqlite.prepare('UPDATE audit_log SET details = ? WHERE account_id = ?').run('{"ok":false}', 'owner');
+  const tampered = await verifyAuditChain(f.env, 'owner');
+  assert.equal(tampered.valid, false);
+  assert.equal(tampered.tampered[0].reason, 'hash_mismatch');
+
+  // 删除详情：同样导致哈希不匹配（不能把带详情的记录降级成旧 9 字段规范）。
+  f.sqlite.prepare('UPDATE audit_log SET details = NULL WHERE account_id = ?').run('owner');
+  const stripped = await verifyAuditChain(f.env, 'owner');
+  assert.equal(stripped.valid, false);
+  assert.equal(stripped.tampered[0].reason, 'hash_mismatch');
 });
 
 test('旧的无链审计记录标记为 legacy，并使校验明确失败/告警', async (context) => {

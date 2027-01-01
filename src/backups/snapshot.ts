@@ -2,6 +2,7 @@ import type { Env } from '../types.ts';
 import { decryptHost, decryptBytes, encryptBytes, encryptHost } from '../accounts/crypto.ts';
 import { APIError } from '../accounts/http.ts';
 import type { HostPayload, JumpPayload } from '../accounts/host-payload.ts';
+import { MAX_HOST_TAGS, MAX_HOST_TAG_LENGTH, parseHostPublicKeyValue } from '../accounts/host-payload.ts';
 import { isSessionPlacement } from '../accounts/session-placement.ts';
 import { SSHAuth } from '../ssh/auth.ts';
 import { computeNextRunAt, type ScheduleSpec } from '../schedule/schedule-time.ts';
@@ -90,7 +91,12 @@ export interface BackupSnapshotHost {
   encoding?: string;
   fingerprint?: string;
   hostCaKey?: string;
+  /** C5 完整性：主机信任公钥（OpenSSH 公钥行）与标签随快照保存，恢复后不丢失。 */
+  hostPublicKey?: string;
+  tags?: string[];
   sessionPlacement?: string;
+  /** C5 完整性：放置参考主机 ID；恢复时仅保留指向本快照内主机且非自身的引用，避免悬挂。 */
+  locationHostId?: string;
   jump?: BackupSnapshotJump;
 }
 
@@ -301,7 +307,10 @@ function toSnapshotHost(payload: HostPayload, id: string): BackupSnapshotHost {
     encoding: typeof payload.encoding === 'string' && payload.encoding ? payload.encoding : 'utf-8',
     fingerprint: typeof payload.fingerprint === 'string' ? payload.fingerprint : '',
     ...(typeof payload.hostCaKey === 'string' && payload.hostCaKey ? { hostCaKey: payload.hostCaKey } : {}),
+    ...(typeof payload.hostPublicKey === 'string' && payload.hostPublicKey ? { hostPublicKey: payload.hostPublicKey } : {}),
+    ...(Array.isArray(payload.tags) && payload.tags.length > 0 ? { tags: [...payload.tags] } : {}),
     ...(typeof payload.sessionPlacement === 'string' ? { sessionPlacement: payload.sessionPlacement } : {}),
+    ...(typeof payload.locationHostId === 'string' && payload.locationHostId ? { locationHostId: payload.locationHostId } : {}),
     ...(payload.jump ? { jump: toSnapshotJump(payload.jump) } : {}),
   };
 }
@@ -861,6 +870,8 @@ function restoreDataError(): APIError {
   return new APIError('备份快照数据无效，无法恢复。', 500, 'backup_invalid_data');
 }
 
+const HOST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
 function validateRestoreJump(jump: unknown, depth = 0): void {
   if (jump === undefined || jump === null) return;
   if (depth >= MAX_BACKUP_SNAPSHOT_JUMP_HOPS) throw restoreDataError();
@@ -888,6 +899,19 @@ export function validateRestoreData(data: BackupSnapshotData): void {
     if ((host.id !== undefined && !isNonEmptyString(host.id)) || !isNonEmptyString(host.name) || !isNonEmptyString(host.host)
       || typeof host.port !== 'number' || !Number.isInteger(host.port) || host.port < 1 || host.port > 65535
       || !isNonEmptyString(host.username) || (host.authMethod !== 'password' && host.authMethod !== 'publickey')) {
+      throw restoreDataError();
+    }
+    if (host.hostPublicKey !== undefined) {
+      if (typeof host.hostPublicKey !== 'string' || !host.hostPublicKey) throw restoreDataError();
+      try { parseHostPublicKeyValue(host.hostPublicKey, '主机公钥'); } catch { throw restoreDataError(); }
+    }
+    if (host.tags !== undefined) {
+      if (!Array.isArray(host.tags) || host.tags.length > MAX_HOST_TAGS
+        || host.tags.some((tag) => typeof tag !== 'string' || tag.length < 1 || tag.length > MAX_HOST_TAG_LENGTH
+          || /[\u0000-\u001f\u007f]/.test(tag))) throw restoreDataError();
+    }
+    if (host.locationHostId !== undefined
+      && (typeof host.locationHostId !== 'string' || !HOST_ID_PATTERN.test(host.locationHostId))) {
       throw restoreDataError();
     }
     validateRestoreJump(host.jump);
@@ -937,7 +961,7 @@ export function validateRestoreData(data: BackupSnapshotData): void {
 }
 
 /** 重建主机加密载荷（快照字段白名单之外的可选字段以默认值回填；位置/系统信息由读取路径重新探测）。 */
-function buildHostPayloadForRestore(host: BackupSnapshotHost): HostPayload {
+function buildHostPayloadForRestore(host: BackupSnapshotHost, hostId: string, snapshotHostIds: ReadonlySet<string>): HostPayload {
   const toJump = (jump: BackupSnapshotJump): JumpPayload => ({
     host: jump.host,
     port: jump.port,
@@ -952,6 +976,12 @@ function buildHostPayloadForRestore(host: BackupSnapshotHost): HostPayload {
     ...(typeof jump.hostCaKey === 'string' && jump.hostCaKey ? { hostCaKey: jump.hostCaKey } : {}),
     ...(jump.jump ? { jump: toJump(jump.jump) } : {}),
   });
+  // 放置参考主机必须存在于本次恢复后的主机集且不能指向自身；否则丢弃引用，避免恢复后出现悬挂 locationHostId。
+  const locationHostId = typeof host.locationHostId === 'string'
+    && host.locationHostId.toLowerCase() !== hostId.toLowerCase()
+    && snapshotHostIds.has(host.locationHostId.toLowerCase())
+    ? host.locationHostId
+    : undefined;
   return {
     name: host.name,
     group: host.group ?? '',
@@ -969,7 +999,10 @@ function buildHostPayloadForRestore(host: BackupSnapshotHost): HostPayload {
     encoding: typeof host.encoding === 'string' && host.encoding ? host.encoding : 'utf-8',
     fingerprint: typeof host.fingerprint === 'string' ? host.fingerprint : '',
     ...(typeof host.hostCaKey === 'string' && host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
+    ...(typeof host.hostPublicKey === 'string' && host.hostPublicKey ? { hostPublicKey: host.hostPublicKey } : {}),
+    ...(Array.isArray(host.tags) && host.tags.length > 0 ? { tags: [...host.tags] } : {}),
     ...(typeof host.sessionPlacement === 'string' && isSessionPlacement(host.sessionPlacement) ? { sessionPlacement: host.sessionPlacement } : {}),
+    ...(locationHostId ? { locationHostId } : {}),
     location: null,
     ...(host.jump ? { jump: toJump(host.jump) } : {}),
   };
@@ -1063,18 +1096,29 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
       keychainStatements.push({ sql: 'DELETE FROM keychain WHERE id = ? AND account_id = ?', params: [id, accountId] });
     }
   }
+  // 0010 的旧明文元数据列不再是读取依据；恢复后清空当前账户的明文列，确保元数据索引重建时解密恢复后的载荷，
+  // 不继续展示恢复前残留的名称/地址/密钥引用（旧格式快照与增量更新都适用）。
+  keychainStatements.push({
+    sql: `UPDATE keychain SET name = NULL, key_type = NULL, public_key = NULL, fingerprint = NULL,
+            certificate = NULL, has_certificate = NULL
+          WHERE account_id = ? AND (name IS NOT NULL OR key_type IS NOT NULL OR public_key IS NOT NULL
+            OR fingerprint IS NOT NULL OR certificate IS NOT NULL OR has_certificate IS NOT NULL)`,
+    params: [accountId],
+  });
 
   // ---- hosts（有稳定 id，按 id 增改删；旧格式快照缺 id 时生成新 id 作为新增） ----
   const hostStatements: RestoreStatement[] = [];
-  const snapshotHostIds = new Set<string>();
+  const resolvedHosts = snapshotHosts.map((host) => ({
+    host,
+    hostId: isNonEmptyString(host.id) ? host.id : crypto.randomUUID(),
+  }));
+  const snapshotHostIdsLower = new Set(resolvedHosts.map((entry) => entry.hostId.toLowerCase()));
   const deletedHostIds: string[] = [];
   let hostAdd = 0;
   let hostUpdate = 0;
   let hostDelete = 0;
-  for (const host of snapshotHosts) {
-    const hostId = isNonEmptyString(host.id) ? host.id : crypto.randomUUID();
-    snapshotHostIds.add(hostId);
-    const encrypted = await encryptHost(buildHostPayloadForRestore(host), env, accountId, hostId);
+  for (const { host, hostId } of resolvedHosts) {
+    const encrypted = await encryptHost(buildHostPayloadForRestore(host, hostId, snapshotHostIdsLower), env, accountId, hostId);
     if (currentHosts.has(hostId)) {
       hostUpdate += 1;
       hostStatements.push({ sql: 'UPDATE hosts SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?', params: [encrypted, now, hostId, accountId] });
@@ -1084,12 +1128,22 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
     }
   }
   for (const id of currentHosts) {
-    if (!snapshotHostIds.has(id)) {
+    if (!snapshotHostIdsLower.has(id.toLowerCase())) {
       hostDelete += 1;
       deletedHostIds.push(id);
       hostStatements.push({ sql: 'DELETE FROM hosts WHERE id = ? AND account_id = ?', params: [id, accountId] });
     }
   }
+  hostStatements.push({
+    sql: `UPDATE hosts SET name = NULL, group_name = NULL, host = NULL, port = NULL, username = NULL,
+            auth_method = NULL, keychain_id = NULL, keychain_refs = NULL, has_certificate = NULL,
+            location_checked_at = NULL, metadata_json = NULL
+          WHERE account_id = ? AND (name IS NOT NULL OR group_name IS NOT NULL OR host IS NOT NULL
+            OR port IS NOT NULL OR username IS NOT NULL OR auth_method IS NOT NULL OR keychain_id IS NOT NULL
+            OR keychain_refs IS NOT NULL OR has_certificate IS NOT NULL OR location_checked_at IS NOT NULL
+            OR metadata_json IS NOT NULL)`,
+    params: [accountId],
+  });
 
   // ---- snippets（有稳定 id，按 id 增改删；旧快照无该段时保持现状） ----
   const snippetStatements: RestoreStatement[] = [];
@@ -1180,8 +1234,12 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
   }
 
   const post: RestoreStatement[] = [];
+  // 证书到期观测绑定恢复前的主机/证书内容：恢复后整体清空当前账户观测，由后续连接/巡检重新观测。
+  post.push({ sql: 'DELETE FROM host_certificates WHERE account_id = ?', params: [accountId] });
+  // 被删除主机的当前状态缓存一并清理，避免宿主状态/健康状态按已不存在的 host_id 残留悬挂。
   for (const id of deletedHostIds) {
-    post.push({ sql: 'DELETE FROM host_certificates WHERE account_id = ? AND host_id = ?', params: [accountId, id.toLowerCase()] });
+    post.push({ sql: 'DELETE FROM cron_host_status WHERE account_id = ? AND host_id = ?', params: [accountId, id] });
+    post.push({ sql: 'DELETE FROM host_health_state WHERE account_id = ? AND host_id = ?', params: [accountId, id] });
   }
   // 账户元数据索引是派生数据：恢复后清除，读取路径按行 updated_at 自愈重建。
   post.push({ sql: 'DELETE FROM account_metadata_index WHERE account_id = ?', params: [accountId] });

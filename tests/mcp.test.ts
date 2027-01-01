@@ -56,7 +56,7 @@ const migrationNames = [
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018a_cron.sql', '0018b_host_health.sql',
   '0018c_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
   '0021_batch_jobs.sql', '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
-  '0026_host_certificates.sql',
+  '0026_host_certificates.sql', '0031_audit_details.sql',
 ];
 
 const hostAConfig = {

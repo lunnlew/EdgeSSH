@@ -16,8 +16,10 @@ const MAX_JUMP_HOPS = 4;
 const HOST_FIELDS = [
   'name', 'group', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey',
   'certificate', 'keychainId', 'keyPassphrase', 'initialCommand', 'termType', 'encoding',
-  'fingerprint', 'hostCaKey', 'sessionPlacement',
+  'fingerprint', 'hostCaKey', 'hostPublicKey', 'sessionPlacement',
 ];
+const MAX_HOST_TAGS = 20;
+const MAX_HOST_TAG_LENGTH = 32;
 const SESSION_PLACEMENTS = new Set([
   'auto', 'wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'apac-ne', 'apac-se', 'oc', 'afr', 'me',
 ]);
@@ -95,7 +97,22 @@ function sanitizeScalarFields(raw, fields, label) {
   if (typeof result.keyPassphrase === 'string' && (result.keyPassphrase.length < 1 || result.keyPassphrase.length > 1024)) throw new Error(`Invalid backup ${label} key passphrase`);
   if (typeof result.keychainId === 'string' && result.keychainId.length > 64) throw new Error(`Invalid backup ${label} keychain reference`);
   if (result.sessionPlacement !== undefined && !SESSION_PLACEMENTS.has(result.sessionPlacement)) throw new Error(`Invalid backup ${label} session placement`);
+  if (typeof result.hostPublicKey === 'string' && (result.hostPublicKey.length < 1 || result.hostPublicKey.length > 8192
+    || /[\r\n\0]/.test(result.hostPublicKey))) throw new Error(`Invalid backup ${label} host public key`);
   return result;
+}
+
+function sanitizeHostTags(raw) {
+  if (!isRecord(raw) || raw.tags === undefined) return undefined;
+  if (!Array.isArray(raw.tags) || raw.tags.length > MAX_HOST_TAGS) throw new Error('Invalid backup host tags');
+  const tags = [];
+  for (const item of raw.tags) {
+    if (typeof item !== 'string' || item.length < 1 || item.length > MAX_HOST_TAG_LENGTH || /[\u0000-\u001f\u007f]/.test(item)) {
+      throw new Error('Invalid backup host tags');
+    }
+    if (!tags.includes(item)) tags.push(item);
+  }
+  return tags.length ? tags : undefined;
 }
 
 function sanitizeJump(raw, keychainIds, depth = 0) {
@@ -146,6 +163,8 @@ function sanitizeBackupData(raw) {
     }
     if (sanitized.keychainId !== undefined && !keychainIds.has(sanitized.keychainId)) throw new Error('Backup host references a missing keychain key');
     if (entry.jump !== undefined) sanitized.jump = sanitizeJump(entry.jump, keychainIds);
+    const tags = sanitizeHostTags(entry);
+    if (tags) sanitized.tags = tags;
     return sanitized;
   });
   return { keychain, hosts };
@@ -332,6 +351,9 @@ async function collectHostsBackup(client) {
       encoding: typeof host.encoding === 'string' ? host.encoding : 'utf-8',
       fingerprint: typeof host.fingerprint === 'string' ? host.fingerprint : '',
       ...(typeof host.hostCaKey === 'string' && host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
+      ...(typeof host.hostPublicKey === 'string' && host.hostPublicKey ? { hostPublicKey: host.hostPublicKey } : {}),
+      ...(Array.isArray(host.tags) && host.tags.length > 0
+        ? { tags: host.tags.filter((tag) => typeof tag === 'string') } : {}),
       ...(typeof host.sessionPlacement === 'string' && SESSION_PLACEMENTS.has(host.sessionPlacement)
         ? { sessionPlacement: host.sessionPlacement } : {}),
       ...(authMethod === 'publickey'

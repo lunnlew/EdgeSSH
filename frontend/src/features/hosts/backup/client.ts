@@ -110,6 +110,9 @@ async function collectHostsBackup(onProgress?: BackupProgress): Promise<BackupHo
       encoding: typeof host.encoding === 'string' ? host.encoding : 'utf-8',
       fingerprint: typeof host.fingerprint === 'string' ? host.fingerprint : '',
       ...(typeof host.hostCaKey === 'string' && host.hostCaKey ? { hostCaKey: host.hostCaKey } : {}),
+      ...(typeof host.hostPublicKey === 'string' && host.hostPublicKey ? { hostPublicKey: host.hostPublicKey } : {}),
+      ...(Array.isArray(host.tags) && host.tags.length > 0
+        ? { tags: host.tags.filter((tag): tag is string => typeof tag === 'string') } : {}),
       ...(typeof host.sessionPlacement === 'string' && SESSION_PLACEMENTS.has(host.sessionPlacement)
         ? { sessionPlacement: host.sessionPlacement } : {}),
       ...(authMethod === 'publickey'

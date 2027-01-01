@@ -1,13 +1,16 @@
 /**
- * C1：云端快照一键恢复测试。
+ * C1/C5：云端快照一键恢复测试。
  *
  * 使用真实 D1 迁移（node:sqlite）+ 事务性 batch 替身，覆盖：
- * - 快照→改删数据→恢复→数据还原；审计保留并新增链式 backup.restore；
- * - 其他账户与快照外的表（cli_tokens / workspace_security / cron_state）不受影响；
+ * - 快照→改删数据→恢复→数据还原；审计保留并新增链式 backup.restore（details 含快照 ID 与各表计数）；
+ * - 其他账户与快照外的表（cli_tokens / workspace_security / workspace_state / 会话吊销 / WebAuthn / push /
+ *   backup_jobs 等）不受影响；
  * - dryRun 不写库且统计正确；缺 confirm 400；跨账户/不存在 404；
  * - 篡改/截断/错误密钥/未来版本/非法数据拒绝且无 D1 写入；
- * - MFA step-up、S10 限流规则、ENCRYPTION_KEYS 轮换后旧快照仍可恢复；
- * - 元数据索引缓存重建；once 调度过期降级为禁用；应用失败写失败审计。
+ * - MFA step-up（含 dryRun 与 preview 语义）、S10 限流规则（与 host-status-batch 共存）、
+ *   ENCRYPTION_KEYS 轮换后旧快照仍可恢复；
+ * - 主机 tags/hostPublicKey/locationHostId 完整性，悬挂放置引用丢弃，旧明文元数据列与派生缓存清理；
+ * - once 调度过期降级为禁用；应用失败写失败审计（details 含错误摘要）。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,7 +51,7 @@ const {
   backupsRoute, readBackupSnapshot, collectSnapshotData, encryptSnapshot, decryptHost, encryptHost, encryptBytes,
   recordAudit, verifyAuditChain, resetAuditChainFallbackForTests,
   enableOtp, issueStepUpToken, generateTotpSecret, totpCode, ensureMetadataIndex,
-  RATE_LIMIT_RULES, protectedRateLimit, consumeRateLimit, createRateLimitState, resetRateLimitForTests,
+  RATE_LIMIT_RULES, protectedRateLimit, consumeRateLimit, createRateLimitState, resetRateLimitForTests, rateLimitKey,
   apiFailure,
 } = server;
 
@@ -139,6 +142,7 @@ function hostPayload(overrides: Record<string, unknown> = {}) {
     name: '生产 Web', group: '生产', host: '192.0.2.10', port: 22, username: 'deploy',
     authMethod: 'publickey', keychainId: ids.key, initialCommand: 'uptime', termType: 'xterm-256color',
     encoding: 'utf-8', fingerprint: 'SHA256:host-a', location: null, sessionPlacement: 'apac',
+    hostPublicKey: pem.publicKey, tags: ['prod', 'web'],
     ...overrides,
   };
 }
@@ -156,10 +160,11 @@ async function seedOwner(sqlite: DatabaseSync, key = KEY): Promise<void> {
   await putEncrypted(sqlite, 'keychain', ids.key, {
     name: '部署密钥', privateKey: pem.pem, publicKey: pem.publicKey, fingerprint: pem.fingerprint,
   }, `keychain:${ids.key}`, OWNER, key);
-  await putEncrypted(sqlite, 'hosts', ids.hostA, hostPayload(), ids.hostA, OWNER, key);
+  await putEncrypted(sqlite, 'hosts', ids.hostA, hostPayload({ locationHostId: ids.hostB }), ids.hostA, OWNER, key);
   await putEncrypted(sqlite, 'hosts', ids.hostB, hostPayload({
     name: '生产 DB', host: '192.0.2.20', port: 2222, username: 'dba', authMethod: 'password',
     password: 'db-secret', keychainId: undefined, fingerprint: '', sessionPlacement: 'auto',
+    locationHostId: ids.hostA,
   }), ids.hostB, OWNER, key);
   await putEncrypted(sqlite, 'snippets', ids.snippetRunbook, {
     name: '磁盘巡检', command: '', runbook: runbookYaml,
@@ -208,6 +213,13 @@ function captureNonSnapshot(sqlite: DatabaseSync) {
     cliTokens: sqlite.prepare('SELECT * FROM cli_tokens ORDER BY id').all(),
     cronState: sqlite.prepare('SELECT * FROM cron_state ORDER BY task').all(),
     security: sqlite.prepare('SELECT * FROM workspace_security ORDER BY account_id').all(),
+    workspace: sqlite.prepare('SELECT * FROM workspace_state ORDER BY id').all(),
+    revokedSessions: sqlite.prepare('SELECT * FROM revoked_sessions ORDER BY jti').all(),
+    webauthn: sqlite.prepare('SELECT * FROM webauthn_credentials ORDER BY id').all(),
+    push: sqlite.prepare('SELECT * FROM push_subscriptions ORDER BY id').all(),
+    recoveryCodes: sqlite.prepare('SELECT * FROM recovery_codes ORDER BY id').all(),
+    stepUpUses: sqlite.prepare('SELECT * FROM step_up_uses ORDER BY jti').all(),
+    auditArchives: sqlite.prepare('SELECT * FROM audit_archives ORDER BY id').all(),
   };
 }
 
@@ -273,8 +285,47 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
      VALUES ('hash-1', 'token-1', ?, 'administrator', 'restore bot', '["read","manage"]', NULL, 1, ?, ?)`,
   ).run(OWNER, NOW + 86_400_000, NOW);
   f.sqlite.prepare("INSERT INTO cron_state(task, last_run_at, last_status) VALUES ('scheduled:keep', ?, 'ok')").run(NOW);
+  // 快照外数据：会话吊销、WebAuthn、push、恢复码、step-up 使用记录、审计归档清单。
+  f.sqlite.prepare("INSERT INTO revoked_sessions(jti, account_id, expires_at, revoked_at) VALUES ('jti-keep', ?, ?, ?)").run(OWNER, NOW + 1000, NOW);
+  f.sqlite.prepare(
+    `INSERT INTO webauthn_credentials(id, account_id, public_key, alg, counter, name, transports, created_at)
+     VALUES ('cred-1', ?, 'pk', -7, 0, 'Passkey', 'internal', ?)`,
+  ).run(OWNER, NOW);
+  f.sqlite.prepare(
+    `INSERT INTO push_subscriptions(id, account_id, endpoint, p256dh, auth, created_at, last_seen_at)
+     VALUES ('push-1', ?, 'https://push.example.com/1', 'p256dh', 'auth', ?, ?)`,
+  ).run(OWNER, NOW, NOW);
+  f.sqlite.prepare(
+    `INSERT INTO recovery_codes(id, account_id, code_hash, created_at, used_at) VALUES ('rc-1', ?, 'hash-rc', ?, NULL)`,
+  ).run(OWNER, NOW);
+  f.sqlite.prepare("INSERT INTO step_up_uses(jti, account_id, expires_at) VALUES ('step-jti-1', ?, ?)").run(OWNER, NOW + 1000);
+  f.sqlite.prepare(
+    `INSERT INTO audit_archives(id, account_id, object_key, bucket, format_version, from_seq, to_seq,
+       prev_hash, first_hash, last_hash, row_count, size_bytes, kid, created_at, pruned_at)
+     VALUES ('archive-1', ?, 'audit/owner/archive-1.json', 'BACKUPS', 1, 100, 100, 'prev', 'first', 'last', 1, 10, 'k1', ?, ?)`,
+  ).run(OWNER, NOW, NOW);
+  // 旧明文元数据列（0010）：模拟恢复前已回填的旧值，恢复后必须清空并从恢复载荷重建索引。
+  f.sqlite.prepare(
+    `UPDATE hosts SET name = '恢复前旧名', group_name = '旧分组', host = '198.51.100.1', port = 22,
+       username = 'old', auth_method = 'password', keychain_id = 'stale-key', keychain_refs = '["stale-key"]',
+       has_certificate = 0, location_checked_at = ?, metadata_json = '{"name":"恢复前旧名","host":"198.51.100.1"}'
+     WHERE id = ? AND account_id = ?`,
+  ).run(NOW, ids.hostA, OWNER);
+  f.sqlite.prepare(
+    `UPDATE keychain SET name = '恢复前旧密钥', key_type = 'ssh-rsa', public_key = 'ssh-rsa stale',
+       fingerprint = 'SHA256:stale', certificate = NULL, has_certificate = 0 WHERE id = ? AND account_id = ?`,
+  ).run(ids.key, OWNER);
+  // 证书到期观测（派生）：owner 与 other 各一条。
+  const insertCert = (accountId: string, hostId: string, fingerprint: string) => f.sqlite.prepare(
+    `INSERT INTO host_certificates(account_id, host_id, fingerprint, ca_fingerprint, key_type, cert_type, serial,
+       valid_after, valid_before, observed_at, updated_at)
+     VALUES (?, ?, ?, 'ca', 'ssh-ed25519', 'user', '1', '1', '2', ?, ?)`,
+  ).run(accountId, hostId, fingerprint, NOW, NOW);
+  insertCert(OWNER, ids.hostA, 'fp-a');
+  insertCert(OTHER, ids.hostOther, 'fp-other');
   await recordAudit(f.env, OWNER, 'host.create', 'host', 'seed-audit');
   const otherBefore = captureAccount(f.sqlite, OTHER);
+  const otherCertBefore = f.sqlite.prepare('SELECT * FROM host_certificates WHERE account_id = ? ORDER BY host_id').all(OTHER);
 
   const { jobId, data: originalData } = await createSnapshot(f);
   assert.equal(originalData.hosts.length, 2);
@@ -289,6 +340,13 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
   f.sqlite.prepare('DELETE FROM hosts WHERE id = ?').run(ids.hostB);
   const hostC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   await putEncrypted(f.sqlite, 'hosts', hostC, hostPayload({ name: '新增主机', host: '203.0.113.10' }), hostC);
+  // hostC 的当前状态/健康缓存（派生）：恢复删除 hostC 后必须一并清理，避免按已不存在主机悬挂。
+  f.sqlite.prepare(
+    "INSERT INTO cron_host_status(host_id, account_id, status, consecutive_failures, last_checked_at) VALUES (?, ?, 'offline', 2, ?)",
+  ).run(hostC, OWNER, NOW);
+  f.sqlite.prepare(
+    'INSERT INTO host_health_state(host_id, account_id, status, updated_at) VALUES (?, ?, ?, ?)',
+  ).run(hostC, OWNER, 'offline', NOW);
   f.sqlite.prepare('DELETE FROM snippets WHERE id = ?').run(ids.snippetCommand);
   f.sqlite.prepare('DELETE FROM forward_rules WHERE id = ?').run(ids.rule);
   f.sqlite.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(ids.job);
@@ -299,6 +357,7 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
 
   const beforeDryRun = captureAccount(f.sqlite);
   const nonSnapshotBefore = captureNonSnapshot(f.sqlite);
+  const backupJobsBefore = f.sqlite.prepare('SELECT * FROM backup_jobs ORDER BY id').all();
 
   // dryRun：返回每表增量摘要且不写库。
   const dryResponse = await callRoute(f.env, OWNER, 'POST', `/api/backups/${jobId}/restore`, { confirm: true, dryRun: true });
@@ -347,19 +406,43 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
   assert.equal(keyPayload.publicKey, pem.publicKey);
   assert.equal(keyPayload.fingerprint, pem.fingerprint);
 
-  // 元数据索引已清除并可按恢复后的行重建。
+  // 元数据索引已清除并可按恢复后的行重建；旧明文列已清空，不展示恢复前残留值。
+  const staleHostRow = f.sqlite.prepare('SELECT name, host, metadata_json FROM hosts WHERE id = ? AND account_id = ?').get(ids.hostA, OWNER) as any;
+  assert.deepEqual({ ...staleHostRow }, { name: null, host: null, metadata_json: null });
+  const staleKeyRow = f.sqlite.prepare('SELECT name, public_key, fingerprint FROM keychain WHERE id = ? AND account_id = ?').get(ids.key, OWNER) as any;
+  assert.deepEqual({ ...staleKeyRow }, { name: null, public_key: null, fingerprint: null });
   const index = await ensureMetadataIndex(f.env, OWNER);
   assert.deepEqual(Object.keys(index.hosts).sort(), [ids.hostA, ids.hostB].sort());
   assert.deepEqual(Object.keys(index.keychain).sort(), [ids.key]);
+  assert.equal(index.hosts[ids.hostA].metadata.name, '生产 Web');
+  assert.equal(index.hosts[ids.hostA].metadata.locationHostId, ids.hostB);
+  assert.deepEqual(index.hosts[ids.hostA].metadata.tags, ['prod', 'web']);
+  assert.equal(index.hosts[ids.hostA].metadata.hostPublicKey, pem.publicKey);
+  assert.equal(index.keychain[ids.key].metadata.name, '部署密钥');
+
+  // 派生缓存清理：owner 的证书观测整体清空、被删 hostC 的状态/健康缓存清理；other 不受影响。
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS total FROM host_certificates WHERE account_id = ?').get(OWNER) as any).total, 0);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS total FROM cron_host_status WHERE host_id = ?').get(hostC) as any).total, 0);
+  assert.equal((f.sqlite.prepare('SELECT COUNT(*) AS total FROM host_health_state WHERE host_id = ?').get(hostC) as any).total, 0);
+  assert.deepEqual(f.sqlite.prepare('SELECT * FROM host_certificates WHERE account_id = ? ORDER BY host_id').all(OTHER), otherCertBefore);
 
   // 其他账户数据不受影响。
   assert.deepEqual(captureAccount(f.sqlite, OTHER), otherBefore, '其他账户数据不应被修改');
 
-  // 快照外表未被清空/改写，审计保留旧行并新增一条链式 backup.restore。
+  // 快照外表未被清空/改写，审计保留旧行并新增一条链式 backup.restore（details 含快照 ID 与各表计数）。
+  const backupJobsAfter = f.sqlite.prepare('SELECT * FROM backup_jobs ORDER BY id').all();
+  assert.deepEqual(backupJobsAfter, backupJobsBefore, '恢复不应改写备份任务记录');
   const nonSnapshotAfter = captureNonSnapshot(f.sqlite);
   assert.deepEqual(nonSnapshotAfter.cliTokens, nonSnapshotBefore.cliTokens);
   assert.deepEqual(nonSnapshotAfter.cronState, nonSnapshotBefore.cronState);
   assert.deepEqual(nonSnapshotAfter.security, nonSnapshotBefore.security);
+  assert.deepEqual(nonSnapshotAfter.workspace, nonSnapshotBefore.workspace);
+  assert.deepEqual(nonSnapshotAfter.revokedSessions, nonSnapshotBefore.revokedSessions);
+  assert.deepEqual(nonSnapshotAfter.webauthn, nonSnapshotBefore.webauthn);
+  assert.deepEqual(nonSnapshotAfter.push, nonSnapshotBefore.push);
+  assert.deepEqual(nonSnapshotAfter.recoveryCodes, nonSnapshotBefore.recoveryCodes);
+  assert.deepEqual(nonSnapshotAfter.stepUpUses, nonSnapshotBefore.stepUpUses);
+  assert.deepEqual(nonSnapshotAfter.auditArchives, nonSnapshotBefore.auditArchives);
   assert.equal(nonSnapshotAfter.audit.length, nonSnapshotBefore.audit.length + 1);
   assert.deepEqual(nonSnapshotAfter.audit.slice(0, nonSnapshotBefore.audit.length), nonSnapshotBefore.audit, '既有审计行不应被修改或删除');
   const lastAudit = nonSnapshotAfter.audit[nonSnapshotAfter.audit.length - 1] as any;
@@ -367,6 +450,10 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
   assert.equal(lastAudit.target_type, 'backup');
   assert.equal(lastAudit.target_id, jobId);
   assert.equal(lastAudit.prev_hash, (nonSnapshotBefore.audit[nonSnapshotBefore.audit.length - 1] as any).hash, '新审计应接续既有哈希链');
+  const auditDetails = JSON.parse(lastAudit.details);
+  assert.equal(auditDetails.ok, true);
+  assert.equal(auditDetails.snapshotId, jobId);
+  assert.deepEqual(auditDetails.tables, dry.tables);
   const chain = await verifyAuditChain(f.env, OWNER);
   assert.equal(chain.valid, true, JSON.stringify(chain.tampered));
 });
@@ -431,6 +518,10 @@ test('confirm 缺失 400、未知字段 400、不支持方法 405', async (conte
   assert.equal(wrongMethod.status, 405);
   const wrongPreviewMethod = await callRoute(f.env, OWNER, 'POST', `/api/backups/${jobId}/preview-restore`, {});
   assert.equal(wrongPreviewMethod.status, 405);
+  const tooLarge = await callRoute(f.env, OWNER, 'POST', `/api/backups/${jobId}/restore`, {
+    confirm: true, padding: 'x'.repeat(5000),
+  });
+  assert.equal(tooLarge.status, 413);
   assert.deepEqual(captureAccount(f.sqlite), before);
   assert.deepEqual(captureNonSnapshot(f.sqlite).audit, auditBefore);
 });
@@ -487,6 +578,10 @@ test('篡改/截断/错误密钥/未来版本/非法数据/不存在/跨账户�
   // 不存在与跨账户（快照归属 other 账户时 owner 读取应与不存在一致 404）。
   await expectRejected(f.env, '00000000-0000-4000-8000-000000000000', /不存在/, 404);
   await expectRejected(f.env, otherJobId, /不存在/, 404);
+  for (const id of ['00000000-0000-4000-8000-000000000000', otherJobId]) {
+    const preview = await callRoute(f.env, OWNER, 'GET', `/api/backups/${id}/preview-restore`);
+    assert.equal(preview.status, 404);
+  }
   // 结构与校验：主机条目缺少必填字段。
   const invalidJobId = await createRawSnapshot(f, OWNER, JSON.stringify({
     ...wrapper,
@@ -496,6 +591,22 @@ test('篡改/截断/错误密钥/未来版本/非法数据/不存在/跨账户�
     })), f.env, OWNER),
   }));
   await expectRejected(f.env, invalidJobId, /数据无效/);
+  // 结构校验：非法主机公钥 / 标签 / locationHostId 同样整体拒绝且不写 D1。
+  for (const hostOverrides of [
+    { hostPublicKey: 'not-a-key' },
+    { tags: ['x'.repeat(33)] },
+    { tags: 'not-array' },
+    { locationHostId: 'not-a-uuid' },
+  ]) {
+    const rawJob = await createRawSnapshot(f, OWNER, JSON.stringify({
+      ...wrapper,
+      payload: await encryptBytes222(new TextEncoder().encode(JSON.stringify({
+        format: 'edgessh-backup-data', version: 1, exportedAt: new Date(NOW).toISOString(),
+        hosts: [{ ...hostPayload(hostOverrides), id: ids.hostA }], keychain: [],
+      })), f.env, OWNER),
+    }));
+    await expectRejected(f.env, rawJob, /数据无效/);
+  }
 
   assert.deepEqual(captureAccount(f.sqlite), before, '校验失败不应写任何数据表');
   assert.deepEqual(captureNonSnapshot(f.sqlite), nonSnapshotBefore, '校验失败不应写审计或快照外表');
@@ -523,6 +634,17 @@ test('MFA 启用时恢复要求 step-up，缺少/重复使用被拒，通过后�
   assert.equal((await denied.json() as any).code, 'step_up_required');
   assert.deepEqual(captureAccount(f.sqlite), dataBefore, '未通过 step-up 不应写入');
 
+  const constrained = await callRoute(f.env, OWNER, 'POST', `/api/backups/${jobId}/restore`, {
+    confirm: true, dryRun: true,
+  });
+  assert.equal(constrained.status, 403);
+  assert.equal((await constrained.json() as any).code, 'step_up_required');
+  // 只读预览不要求 step-up（仅返回计数，不暴露凭据）。
+  const preview = await callRoute(f.env, OWNER, 'GET', `/api/backups/${jobId}/preview-restore`);
+  assert.equal(preview.status, 200);
+  assert.equal((await preview.json() as any).dryRun, true);
+  assert.deepEqual(captureAccount(f.sqlite), dataBefore, '未通过 step-up 不应写入');
+
   const issueAt = now + 30_000;
   const token = (await issueStepUpToken(f.env, OWNER, await totpCode(secret, issueAt), issueAt)).token;
   // 签发 step-up 令牌会更新 workspace_security 的 lastUsedStep/失败计数；以此为基线验证恢复不改写安全设置。
@@ -541,7 +663,7 @@ test('MFA 启用时恢复要求 step-up，缺少/重复使用被拒，通过后�
   assert.equal(after.snippets?.some((snippet) => snippet.id === ids.snippetCommand), true);
 });
 
-test('S10 限流：恢复路由映射到账号 + IP 维度的 backup-restore 规则并命中上限', async (context) => {
+test('S10 限流：恢复路由映射到账号 + IP 维度的 backup-restore 规则并命中上限，与 host-status-batch 规则共存', async (context) => {
   const id = '11111111-1111-4111-8111-111111111111';
   assert.deepEqual(protectedRateLimit('POST', `/api/backups/${id}/restore`),
     { rule: RATE_LIMIT_RULES.backupRestore, dimensions: ['ip', 'account'] });
@@ -550,6 +672,12 @@ test('S10 限流：恢复路由映射到账号 + IP 维度的 backup-restore 规
   assert.equal(protectedRateLimit('POST', `/api/backups/${id}/download`), null);
   assert.equal(protectedRateLimit('GET', `/api/backups/${id}/restore`), null);
   assert.equal(RATE_LIMIT_RULES.backupRestore.limit, 10);
+  assert.equal(RATE_LIMIT_RULES.backupRestore.name, 'backup-restore');
+  // S20 批量状态探测使用独立规则与命名空间，两条规则同时存在且互不覆盖。
+  assert.equal(RATE_LIMIT_RULES.hostStatusBatch.name, 'host-status-batch');
+  assert.equal(RATE_LIMIT_RULES.hostStatusBatch.limit, 60);
+  assert.deepEqual(protectedRateLimit('POST', '/api/hosts/status'),
+    { rule: RATE_LIMIT_RULES.hostStatusBatch, dimensions: ['ip', 'account'] });
 
   const f = fixture();
   context.after(() => f.sqlite.close());
@@ -562,6 +690,20 @@ test('S10 限流：恢复路由映射到账号 + IP 维度的 backup-restore 规
   const limited = await consumeRateLimit(f.env, RATE_LIMIT_RULES.backupRestore, 'account', OWNER, base + 100, state);
   assert.equal(limited.allowed, false);
   assert.ok(limited.retryAfter > 0);
+  // backup-restore 已耗尽额度时，host-status-batch 仍按自己的桶放行（独立命名空间）。
+  const batchDecision = await consumeRateLimit(f.env, RATE_LIMIT_RULES.hostStatusBatch, 'account', OWNER, base + 100, state);
+  assert.equal(batchDecision.allowed, true);
+  // 反向：host-status-batch 达到上限不影响恢复规则。
+  for (let i = 1; i < RATE_LIMIT_RULES.hostStatusBatch.limit; i++) {
+    const decision = await consumeRateLimit(f.env, RATE_LIMIT_RULES.hostStatusBatch, 'account', OWNER, base + 100 + i, state);
+    assert.equal(decision.allowed, true, `批量状态第 ${i + 1} 次应放行`);
+  }
+  const batchLimited = await consumeRateLimit(f.env, RATE_LIMIT_RULES.hostStatusBatch, 'account', OWNER, base + 1000, state);
+  assert.equal(batchLimited.allowed, false);
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.backupRestore, 'account', OWNER),
+    `backup-restore:account:${OWNER}`);
+  assert.equal(rateLimitKey(RATE_LIMIT_RULES.hostStatusBatch, 'account', OWNER),
+    `host-status-batch:account:${OWNER}`);
 });
 
 test('ENCRYPTION_KEYS 轮换后旧快照仍可恢复，且恢复数据用新的写密钥重新加密', async (context) => {
@@ -653,8 +795,46 @@ test('恢复写入失败：明确报错并记录失败审计，既有数据在�
   const lastAudit = auditAfter[auditAfter.length - 1] as any;
   assert.equal(lastAudit.action, 'backup.restore');
   assert.equal(lastAudit.target_id, jobId);
+  const failDetails = JSON.parse(lastAudit.details);
+  assert.equal(failDetails.ok, false);
+  assert.equal(failDetails.snapshotId, jobId);
+  assert.match(failDetails.error, /simulated batch failure/);
+  assert.equal(failDetails.tables.hosts.snapshot, 2);
   const chain = await verifyAuditChain(f.env, OWNER);
   assert.equal(chain.valid, true, JSON.stringify(chain.tampered));
+});
+
+test('C5 主机字段完整性：tags/hostPublicKey/locationHostId 保留，悬挂/自引用放置引用恢复时丢弃', async (context) => {
+  const f = fixture();
+  context.after(() => f.sqlite.close());
+  await seedOwner(f.sqlite);
+  // hostA 的放置参考指向快照外主机（悬挂）；hostB 自引用；两者均不应在恢复后保留。
+  const danglingId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const updateHost = async (id: string, payload: unknown) => {
+    const encrypted = await encryptHost(payload, KEY, OWNER, id);
+    f.sqlite.prepare('UPDATE hosts SET encrypted_payload = ?, updated_at = ? WHERE id = ? AND account_id = ?')
+      .run(encrypted, NOW, id, OWNER);
+  };
+  await updateHost(ids.hostA, hostPayload({
+    name: '生产 Web', locationHostId: danglingId, tags: ['prod', 'web'], hostPublicKey: pem.publicKey,
+  }));
+  await updateHost(ids.hostB, hostPayload({
+    name: '生产 DB', host: '192.0.2.20', keychainId: undefined, password: 'p', authMethod: 'password',
+    locationHostId: ids.hostB, tags: ['db'], hostPublicKey: pem.publicKey,
+  }));
+  const { jobId } = await createSnapshot(f);
+  f.sqlite.prepare('DELETE FROM hosts WHERE id = ?').run(ids.hostB);
+  const restored = await callRoute(f.env, OWNER, 'POST', `/api/backups/${jobId}/restore`, { confirm: true });
+  assert.equal(restored.status, 200);
+  const after = await collectSnapshotData(f.env, OWNER, NOW + 1_000);
+  const hostA = after.hosts.find((host) => host.id === ids.hostA)!;
+  const hostB = after.hosts.find((host) => host.id === ids.hostB)!;
+  assert.equal(hostA.locationHostId, undefined, '悬挂的 locationHostId 不应恢复');
+  assert.equal(hostB.locationHostId, undefined, '自引用 locationHostId 不应恢复');
+  assert.deepEqual(hostA.tags, ['prod', 'web']);
+  assert.deepEqual(hostB.tags, ['db']);
+  assert.equal(hostA.hostPublicKey, pem.publicKey);
+  assert.equal(hostB.hostPublicKey, pem.publicKey);
 });
 
 test('权限边界：CLI 只读令牌被 manage 门禁拒绝且不写库', async (context) => {

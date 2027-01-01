@@ -46,6 +46,8 @@ export interface AuditArchiveRow {
   targetId: string | null;
   createdAt: number;
   source: string | null;
+  /** C5 起可选结构化摘要；旧归档行没有该字段，哈希校验按原规范序列处理。 */
+  details?: string | null;
   seq: number;
   prevHash: string;
   hash: string;
@@ -138,6 +140,7 @@ interface AuditLogRow {
   target_id: string | null;
   created_at: number;
   source: string | null;
+  details?: string | null;
   seq: number | null;
   prev_hash: string | null;
   hash: string | null;
@@ -218,7 +221,8 @@ function parseArchiveRow(value: unknown): AuditArchiveRow {
     || typeof row.createdAt !== 'number' || !Number.isFinite(row.createdAt)
     || typeof row.seq !== 'number' || !Number.isSafeInteger(row.seq) || row.seq < 1
     || (row.targetId !== null && !isString(row.targetId))
-    || (row.source !== null && !isString(row.source))) {
+    || (row.source !== null && !isString(row.source))
+    || (row.details !== undefined && row.details !== null && !isString(row.details))) {
     throw new Error('Invalid audit archive row');
   }
   return {
@@ -229,6 +233,7 @@ function parseArchiveRow(value: unknown): AuditArchiveRow {
     targetId: row.targetId,
     createdAt: row.createdAt,
     source: row.source,
+    ...(typeof row.details === 'string' ? { details: row.details } : {}),
     seq: row.seq,
     prevHash: row.prevHash,
     hash: row.hash,
@@ -337,6 +342,7 @@ function toArchiveRow(row: ChainedAuditRow, accountId: string): AuditArchiveRow 
     targetId: row.target_id ?? null,
     createdAt: Number(row.created_at),
     source: row.source ?? null,
+    ...(row.details ? { details: row.details } : {}),
     seq: Number(row.seq),
     prevHash: row.prev_hash,
     hash: row.hash,
@@ -516,7 +522,7 @@ export async function runAuditArchiveForAccount(
     if (!atOrAboveThreshold || excess <= 0) break;
     const take = Math.min(excess, config.batchSize);
     const rows = (await env.DB.prepare(
-      `SELECT id, action, target_type, target_id, created_at, source, seq, prev_hash, hash, key_id
+      `SELECT id, action, target_type, target_id, created_at, source, details, seq, prev_hash, hash, key_id
        FROM audit_log WHERE account_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`,
     ).bind(accountId, take).all<AuditLogRow>()).results ?? [];
     if (rows.length === 0) break;

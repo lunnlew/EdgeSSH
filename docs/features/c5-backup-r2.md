@@ -10,7 +10,7 @@
   - `snippets`（片段/Runbook 库，≤200）：`id`、`name`、`command`、`runbook`；
   - `forwardRules`（转发规则，≤200）：`name`、`hostId`、`port`、`mode`；
   - `scheduledJobs`（定时任务，≤200）：调度、主机集、加密载荷解密后的命令 / Runbook 引用与参数、并发与超时上限、危险命令确认标记；Runbook 引用额外记录快照时的名称（`runbookName`），供恢复时重解析。
-  - 主机条目额外携带源 `id`，仅用于恢复时重映射转发规则与定时任务的主机引用；口令备份与 CLI 导出不含该字段。
+  - 主机条目额外携带源 `id`，仅用于恢复时重映射转发规则与定时任务的主机引用；口令备份与 CLI 导出不含该字段。C5 起额外携带 `tags`、`hostPublicKey`（主机信任公钥）与 `locationHostId`（放置参考主机 ID）；恢复/导入时 `locationHostId` 只保留指向本快照内主机且非自身的引用，悬挂或自引用一律丢弃，避免恢复后出现悬挂引用。
   - 任一记录解密失败即整体失败并在 `backup_jobs` 记录原因（`backup_decrypt_failed`），不产出静默缺记录的快照；任一类资产超过上限或行数据不完整同样整体失败，不静默截断。
 - **加密与存储**：快照用部署密钥派生的 v2 envelope（AES-256-GCM，AAD 绑定账户与 `backup:snapshot:v1`）加密，外层 wrapper `{format:"edgessh-r2-backup", version, accountId, createdAt, payload}` 写入 BACKUPS 桶 `backups/<accountId>/<jobId>.json`；明文上限 32 MiB，超限直接失败不截断。
 - **元数据**：每次快照在 `backup_jobs` 记录时间、大小、主机/密钥链计数、触发方式与结果（`migrations/0022_backup_jobs.sql`）；自动化资产三段不入库，只存在于快照密文内（下载后可核对）。R2 写入失败记 `failed` 行；元数据写入失败会回滚删除已上传对象。
@@ -32,7 +32,7 @@
 下载得到 `edgessh-backup-data-*.json` 数据文件后，在首页「备份与恢复」对话框直接导入：该文件无需口令，走与口令备份相同的字段白名单、密钥链引用与跳板链深度校验（`sanitizeBackupData`），随后按以下顺序重建（不覆盖已有记录，不是事务）：
 
 1. 密钥链：逐条新建并记录 `旧 ID → 新 ID`；
-2. 主机：重映射 `keychainId`（含跳板链）后新建，记录 `旧主机 ID → 新主机 ID`；
+2. 主机：重映射 `keychainId`（含跳板链）后新建，记录 `旧主机 ID → 新主机 ID`；快照主机条目的 `tags` 与 `hostPublicKey` 随导入保留，`locationHostId` 在客户端逐台新建主机时无法安全重映射，导入时丢弃（服务端一键恢复会保留指向本快照内主机的有效引用）；
 3. 片段 / Runbook：新建并记录 `旧片段 ID → 新片段 ID`；
 4. 转发规则：`hostId` 重映射到新主机后新建；
 5. 定时任务：`hostIds` 重映射到新主机；Runbook 引用按名称在已恢复片段中重解析（同名多条时优先取快照中 ID 与任务引用一致的那条）；危险命令确认沿用创建时的记录，创建接口仍会重新检测并写审计，启用 MFA（TOTP 或 Passkey）时仍要求 step-up。
@@ -46,13 +46,13 @@
 - **恢复范围（只恢复快照覆盖的表）**：`hosts`、`keychain`、`snippets`、`forward_rules`、`scheduled_jobs`。`hosts` / `keychain` / `snippets` 按快照中的原始 `id` 做增/改/删（保留快照源 ID，确保 `keychainId`、`hostId`、`hostIds`、`runbookId` 引用继续成立；旧格式快照主机缺 `id` 时生成新 ID 作为新增）；`forward_rules` 与 `scheduled_jobs` 在快照中不含稳定 ID，按「全删 + 重建」写入新 UUID，引用仍指向被保留的快照主机/片段 ID。
 - **旧格式快照**：缺少 `snippets` / `forwardRules` / `scheduledJobs` 任一段（`undefined`）时该表**保持现状、不删除**，摘要中按 `toAdd=toUpdate=toDelete=0` 呈现；显式空数组则按空表恢复。`hosts` 与 `keychain` 始终覆盖。
 - **绝不触碰的表**：`audit_log`（审计日志绝不回滚或删除）、`workspace_state`、`workspace_security`（MFA/Passkey/恢复码等安全设置）、`cli_tokens`、`cli_auth_codes`、`sessions` 相关表、`recordings` / `recording_chunks`、`batch_jobs`、`backup_jobs`、`folder_exports`、`cron_state` / `cron_host_status`、`host_health*` 等快照外数据全部保留。当前管理员登录态、CLI 令牌与 MFA 设置保持有效，恢复后按快照内容生效的只有上述五张表。
-- **缓存与派生数据**：恢复后清除当前账户的 `account_metadata_index`（主机/密钥链加密元数据索引），下次列表读取按行 `updated_at` 自愈重建；删除主机时清理对应 `host_certificates` 观测；`snippet_libraries` 标记在恢复片段时确保存在，避免下次列表补回默认片段造成重复。密钥链公钥/指纹由恢复时的私钥重新派生（带口令密钥沿用保存路径的 DO 校验）。
+- **缓存与派生数据（C5 完整性）**：恢复后清除当前账户的 `account_metadata_index`（主机/密钥链加密元数据索引）；同时清空 `hosts` 与 `keychain` 在迁移 0010 遗留的明文元数据列（`name`/`group_name`/`host`/`port`/`username`/`auth_method`/`keychain_id`/`keychain_refs`/`has_certificate`/`location_checked_at`/`metadata_json` 及密钥链对应列），确保索引重建解密恢复后的载荷，不继续展示恢复前残留的名称/地址/密钥引用；整体清空当前账户的 `host_certificates` 证书到期观测（证书轮换后由后续连接/巡检重新观测）；对被删除的主机清理 `cron_host_status` 与 `host_health_state` 当前状态缓存；`snippet_libraries` 标记在恢复片段时确保存在，避免下次列表补回默认片段造成重复。密钥链公钥/指纹由恢复时的私钥重新派生（带口令密钥沿用保存路径的 DO 校验）。主机恢复时 `tags` 与 `hostPublicKey` 随快照还原，`location` 重置为 `null`，`locationHost`/`locationCheckedAt`/`system` 等派生观测不随快照回滚；`locationHostId` 仅保留指向本快照内其他主机且非自身的引用（悬挂/自引用丢弃），DO 会话放置按恢复后的 `sessionPlacement`/GeoIP 重新推导，不会出现悬挂引用。
 - **加密与密钥轮换**：快照以 `v2.<kid>` 信封按 `ENCRYPTION_KEYS` 解密（只要旧 `kid` 仍在列表中即可读旧快照），写回 D1 时用当前活跃写密钥重新加密全部凭据载荷；恢复后可移除旧密钥而新数据仍可读。损坏/篡改/截断/密钥不匹配/未来版本（外层或内层 `version` 过新）/跨账户/不存在/非法条目/超过大小上限（信封 48 MiB、明文 32 MiB、各表行数上限）均在写入前明确拒绝；**预检失败不写 D1、不写审计**。
 - **原子性与批次**：所有校验与重新加密在写入前完成；写入按外键依赖顺序分表调用 D1 `batch()`（`keychain → hosts → snippets → forward_rules → scheduled_jobs`），每表批内原子。跨表失败时已提交的前置表保留、不会自动跨表回滚（与现有恢复语义一致），并记录失败审计；调用方应先用 `dryRun` 核对再执行。
 - **定时任务 `once` 调度**：恢复时重新计算下一次触发时间；`once` 任务的 `runAt` 已过执行时刻时以禁用（`enabled=0`、`next_run_at=NULL`）恢复，不会因恢复而立即触发；`interval`/`cron` 按当前时间重新排程。
 - **dryRun / preview**：`POST /api/backups/:id/restore` 带 `{ confirm: true, dryRun: true }`，或只读 `GET /api/backups/:id/preview-restore`，返回每张覆盖表的 `{ current, snapshot, toAdd, toUpdate, toDelete }`，不写任何 D1 表、不写审计、不改索引。`dryRun` 仍要求 `confirm: true` 与（启用 MFA 时的）step-up；`GET preview-restore` 仅要求 `manage`。
-- **权限、step-up 与限流**：恢复路由（含 `dryRun`）要求 `manage` 级权限（CLI 令牌需 `manage`，浏览器会话同现有备份管理边界）；启用 MFA（TOTP/Passkey）时要求 `X-Step-Up-Token`，令牌单次使用；命中 S10 `backup-restore`（账号 + IP 维度，10 次/分钟）限流返回 429。缺 `confirm: true` 返回 400（`backup_restore_confirmation_required`）并明确提示破坏性。
-- **审计**：执行成功与**写入阶段失败**都会写 `backup.restore` 审计（目标类型 `backup`、目标 ID 为快照 ID、来源按现有 `web`/`access`/`cli:<名称>` 归类），经 S6 审计哈希链追加，不修改/删除任何既有审计行；预检类失败（参数/权限/decrypt/校验）不写 D1 也不写审计。各表变更计数随恢复响应 `tables` 返回（dryRun 与执行结果同结构）。
+- **权限、step-up 与限流**：恢复路由（含 `dryRun`）要求 `manage` 级权限（CLI 令牌需 `manage`，浏览器会话同现有备份管理边界）；启用 MFA（TOTP/Passkey）时要求 `X-Step-Up-Token`，令牌单次使用；命中 S10 `backup-restore`（账号 + IP 维度，10 次/分钟）限流返回 429。S20 的 `host-status-batch`（`POST /api/hosts/status`，60 次/分钟）使用独立规则名与计数键，两条规则共存互不覆盖。缺 `confirm: true` 返回 400（`backup_restore_confirmation_required`）并明确提示破坏性。
+- **审计（C1 + C5 详情）**：执行成功与**写入阶段失败**都会写 `backup.restore` 审计（目标类型 `backup`、目标 ID 为快照 ID、来源按现有 `web`/`access`/`cli:<名称>` 归类），经 S6 审计哈希链追加，不修改/删除任何既有审计行；预检类失败（参数/权限/decrypt/校验）不写 D1 也不写审计。C5 起迁移 `0031_audit_details.sql` 为 `audit_log` 增加可空 `details` 列：`backup.restore` 的 `details` 为 JSON `{ ok, snapshotId, tables, error? }`（含快照 ID 与各表 `{ current, snapshot, toAdd, toUpdate, toDelete }` 计数；失败时 `ok=false` 并附错误摘要，≤2048 字符）。详情仅在非空时追加到哈希链规范序列末尾参与 HMAC，旧记录与旧归档行保持原 9 字段规范可校验，篡改/删除详情会触发 `hash_mismatch`；`GET /api/audit` 与 JSON 导出在存在时返回 `details`（CSV 列保持不变）。各表变更计数同时随恢复响应 `tables` 返回（dryRun 与执行结果同结构）。
 
 ## 接口
 
@@ -81,7 +81,8 @@
 - `CRON_BACKUP_INTERVAL_MINUTES`：默认 1440；
 - `CRON_BACKUP_RETENTION`：默认 7；
 - 备份任务独立于 `CRON_ENABLED`：只开备份时告警巡检（offline/cert/anomaly/cleanup）保持跳过，不为其启用探测/通知链路。
-- 恢复上限沿用快照上限（主机 ≤200、密钥链 ≤100、片段/Runbook ≤200、转发规则 ≤200、定时任务 ≤200；明文 ≤32 MiB、R2 信封 ≤48 MiB），单次恢复按表分批写入、每表批内原子（最多约 200 条语句/表）；限流 `backup-restore` 10 次/分钟（账号 + IP）。
+- 恢复上限沿用快照上限（主机 ≤200、密钥链 ≤100、片段/Runbook ≤200、转发规则 ≤200、定时任务 ≤200；明文 ≤32 MiB、R2 信封 ≤48 MiB），单次恢复按表分批写入、每表批内原子（最多约 200 条语句/表）；限流 `backup-restore` 10 次/分钟（账号 + IP，独立于 `host-status-batch`）。
+- 迁移：`migrations/0031_audit_details.sql` 为 `audit_log` 增加 `details TEXT`（C5）；`0022_backup_jobs.sql` 为备份元数据表（Q1 与 C1 只读现有表，无其他新增迁移）。
 
 ## 实现位置
 
@@ -91,7 +92,7 @@
 - 审计：`src/shared/audit-actions.ts` / `frontend/src/features/security/audit-format.ts`（`backup.restore` 动作与标签）
 - 定时任务：`src/observability/cron.ts`（`backup` 任务，复用每轮 cron_state 配额模式）
 - 定时任务密文上下文：`src/schedule/scheduled-context.ts`（快照只读路径与调度 DO 共用同一 AAD 标识）
-- 迁移：`migrations/0022_backup_jobs.sql`（Q1 与 C1 只读现有表，无新增迁移）
+- 迁移：`migrations/0022_backup_jobs.sql`（Q1 与 C1 只读现有表）；`migrations/0031_audit_details.sql`（C5 审计详情列）
 - 部署：`wrangler.toml`（BACKUPS R2 绑定）、`scripts/cloudflare-r2.ts` / `scripts/deploy.ts`（确保桶存在）
 - 前端：`frontend/src/features/security/`（备份分区）、`frontend/src/shared/cloud-api.ts`、`frontend/src/features/hosts/backup/`（数据文件导入、自动化资产重建）
-- 测试：`tests/backup-crypto.test.ts`、`tests/backup-restore.test.ts`、`tests/cron.test.ts`
+- 测试：`tests/backup-crypto.test.ts`、`tests/backup-restore.test.ts`、`tests/audit-chain.test.ts`（含 details 哈希链校验）、`tests/cron.test.ts`

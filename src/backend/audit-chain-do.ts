@@ -21,6 +21,7 @@ function parseAuditRecord(value: unknown): AuditChainRecordInput | null {
   }
   if (record.targetId !== undefined && record.targetId !== null && typeof record.targetId !== 'string') return null;
   if (record.source !== undefined && record.source !== null && typeof record.source !== 'string') return null;
+  if (record.details !== undefined && record.details !== null && typeof record.details !== 'string') return null;
   return {
     id: record.id,
     accountId: record.accountId,
@@ -29,6 +30,7 @@ function parseAuditRecord(value: unknown): AuditChainRecordInput | null {
     targetId: typeof record.targetId === 'string' ? record.targetId : null,
     createdAt: record.createdAt,
     source: typeof record.source === 'string' ? record.source : null,
+    details: typeof record.details === 'string' ? record.details : null,
   };
 }
 
