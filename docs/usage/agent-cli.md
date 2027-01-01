@@ -4,7 +4,7 @@ description: 安装 EdgeSSH Agent CLI，通过 GitHub OAuth 或 Cloudflare Acces
 
 # Agent CLI
 
-EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、原生 `sftp`/`scp -S` 适配、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据；并提供只读查询命令查看已保存片段、密钥链元数据、会话录制列表、主机健康历史与端口转发规则。CLI 不内置 AI，也不是 stdio MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。服务端另提供无状态 Remote MCP（`POST /mcp`），支持 Streamable HTTP 的 AI 客户端可携带 CLI 令牌直接连接，详见 [Remote MCP](/usage/mcp)。
+EdgeSSH CLI 让本地 AI Agent 通过现有 EdgeSSH 工作区执行 SSH 命令、单文件 SFTP 文件操作、原生 `sftp`/`scp -S` 适配、本地回环 TCP/SOCKS5 转发与本地加密的主机库备份恢复，复用网页已保存的主机与凭据；并提供只读查询命令查看已保存片段、密钥链元数据、会话录制列表、主机健康历史、端口转发规则、告警渠道/事件路由、后台文件夹导出任务、进程快照与进程日志。CLI 不内置 AI，也不是 stdio MCP Server；Codex、Claude Code 等能执行本地命令的 Agent 可以直接调用它。服务端另提供无状态 Remote MCP（`POST /mcp`），支持 Streamable HTTP 的 AI 客户端可携带 CLI 令牌直接连接，详见 [Remote MCP](/usage/mcp)。
 
 ## 使用前准备
 
@@ -60,6 +60,7 @@ edgessh hosts
 用 edgessh ls/get/put 处理文件；需要 Git 智能传输时用 edgessh git-ssh --host HOST_ID 作为 GIT_SSH_COMMAND（配 GIT_SSH_VARIANT=simple，不用 --json 包装），按需缩小输出并检查退出码。
 需要跨多台主机执行同一任务时用 edgessh runbook：本地 YAML/JSON Runbook 用 edgessh runbook --file ./runbook.yaml --hosts HOST_ID_1,HOST_ID_2（--file 与已保存名称/--command 互斥，文件 ≤64 KiB，语法错误以服务端返回的消息为准）；管理定时任务用 edgessh scheduled list|show|toggle <JOB_ID> --enable|--disable|run，查询批量历史用 edgessh history list [--limit N]|show <JOB_ID>，导出会话录制用 edgessh record export RECORDING_ID -o session.cast（asciicast v2）。
 只读查询用 edgessh snippets list|show <id|name>、keychain list|show <id>|diagnostics（只输出元数据，绝不读取私钥/口令）、recordings list [--limit N]|show <id>（不导出）、health <host> [--range 24h|7d|30d|90d]、forward-rules list（不输出凭据）；加 --json 获取完整字段。
+观测与导出只读查询用 edgessh alert-channels list|show <id>|routes（只显示掩码 URL，不输出明文 URL/令牌）、folder-exports list [--host <host>]|show <id>|download <id> <local> [--force]（下载走流式 .part 临时文件与原子落位，'-' 写 stdout）、processes [snapshot] <host> [--json] [--watch]（使用 connect 会话 + process_attach 附件，只发 process_start）、logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]（只发 process_logs/process_logs_stop，绝不调用 process_kill）；hosts 输出包含 tags/locationHostId/updatedAt 且始终剥离凭据。
 需要从本机回环端口访问远端服务时，可用 edgessh forward HOST_ID --local 本地端口:远端主机:远端端口 或 --socks 本地端口；需要把内网端口暴露给远端时可用 --remote 远端端口:本机回环/内网目标:端口（反向隧道，受远端 sshd AllowTcpForwarding/GatewayPorts/PermitListen 约束）。forward 只监听回环地址、SOCKS5 仅 CONNECT、--remote 目标仅限回环/内网、最多 24 个并发连接且最长 600 秒，不支持 UDP，用完立即 Ctrl+C 退出，不要尝试暴露到局域网。
 已安装 OpenSSH 且必须使用原生客户端时，可用 sftp -S edgessh-sftp HOST_ID 或 OpenSSH 9+ 的 scp -S edgessh-sftp 传输（目标主机不是 EdgeSSH 主机名时用 EDGESSH_HOST=HOST_ID 指定）；仅支持 SFTP 子系统，单次最长 600 秒、不续传/不重试，不支持旧式 scp 协议或 -i。
 只访问当前 CLI 令牌允许的主机和操作。
@@ -287,6 +288,28 @@ edgessh forward-rules list [--json]
 - `forward-rules list`：读取 `GET /api/forward-rules`（服务端要求 `manage` 令牌），只输出规则元数据 `{ id, name, hostId, port, mode, updatedAt }`，**不输出任何凭据/口令**；规则创建/修改/删除仍只在网页或既有接口完成。
 - 只读边界与组合校验：上述命令均不接受 `--force`、`--agent` 等写/连接选项（联网前以 `usage` 2 拒绝）；`--limit` 仅用于 `history list` 与 `recordings list`，`--range` 仅用于 `health`；401/403 权限不足归 `auth` 3，404/429/5xx 与网络错误归 `remote` 4。
 
+### 观测、告警与文件夹导出只读命令（alert-channels / folder-exports / processes / logs）
+
+以下命令复用现有服务端只读接口与进程监控协议，不新增服务端路由、不提供任何创建/修改/删除、取消、重试或 `process_kill` 写操作；默认输出人类可读文本，`--json` 输出结构化字段（`logs --json` 为 NDJSON 事件流），错误按 `usage` 2 / `auth` 3 / `remote` 4（下载本地覆盖/写入错误另用 `transfer` 5）分类。`hosts` 继续输出 JSON，并补充白名单元数据 `tags`（仅非空时存在）、`locationHostId`（仅配置了位置参考主机时）与 `updatedAt`，`jump` 递归剥离所有凭据字段；缺失 `tags` 可按空数组处理。
+
+```sh
+edgessh alert-channels list [--json]
+edgessh alert-channels show <id> [--json]
+edgessh alert-channels routes [--json]
+edgessh folder-exports list [--host <selector>] [--json]
+edgessh folder-exports show <id> [--json]
+edgessh folder-exports download <id> <local> [--force]   # '-' 写 stdout 原始 ZIP
+edgessh processes [snapshot] <host> [--json] [--watch]
+edgessh logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]
+```
+
+- `alert-channels list|show|routes`：只调用 `GET /api/alert-channels`、`GET /api/alert-channels/<id>` 与 `GET /api/alert-routes`（CLI 令牌需 `read` 动作；`routes` 的 `routes[event]` 包含禁用渠道 ID，便于与网页一致查看）。输出白名单字段 `id`/`name`/`type`/`enabled`/`events`/`maskedUrl`/`urlHost`/`hasToken`/`chatId`（如有）/`createdAt`/`updatedAt`/`lastTestAt`/`lastResult`（如有）；**绝不输出 URL 明文、令牌明文、模板或扩展字段**。`show` 的 `<id>` 必须是 UUID；创建/修改/删除/测试与路由写入需 `manage` 与 step-up，留在网页完成。
+- `folder-exports list|show`：只调用 `GET /api/folder-exports[?hostId=]` 与 `GET /api/folder-exports/<id>`（需 `read`）。`--host <selector>` 接受主机 UUID 或唯一名称（名称先经 `GET /api/hosts` 解析为 `hostId` 查询参数）。输出 `id`/`hostId`/`path`/`filename`/`status`（`pending`/`running`/`ready`/`failed`/`cancelled`/`expired`）/`processedFiles`/`fileCount`/`processedBytes`/`sizeBytes`/`error`/`etag`/`createdAt`/`startedAt`/`finishedAt`/`expiresAt`/`updatedAt`；人类可读按固定上限截断路径/错误。创建、取消、重试仍只在网页或既有接口完成。
+- `folder-exports download <id> <local> [--force]`：调用 `GET /api/folder-exports/<id>/download`（需 `sftp` 令牌动作，启用 MFA 时可通过 `EDGESSH_STEP_UP_CODE` 自动完成 step-up 并重试一次）。响应经流式通道直写本地 `${local}.<随机>.part` 临时文件，核对 `Content-Length` 后原子落位（新文件 0600，`--force` 覆盖保留原权限位），任何失败/中断/未就绪都会清理 `.part` 且保持已有目标不变；为支持大文件不整块读入内存，下载与 `record export` 一样直连 transport、不经 daemon 整包缓冲。`<local>` 为 `-` 时写原始 ZIP 到 stdout 且不接受 `--json`/`--force`；否则 stdout 输出 `{ ok, id, file, bytes, filename, contentType }`。HTTP 401/403 → `auth` 3；404/409（未就绪/失败/已取消）/410（过期）/429/5xx、网络中断与长度不完整 → `remote` 4；本地覆盖冲突或文件写入错误 → `transfer` 5。默认/最长时限 21600/86400 秒（`--timeout` 1..86400）。
+- `processes [snapshot] <host> [--json] [--watch]`：先经 `POST /api/connect` 以 `mode=connect`（需 `connect` 动作）建立交互模式 SSH 会话，收到 `ready` 后服务端下发的 `process_attach` URL 再打开 `/api/processes` 附件 WebSocket（服务端要求 `manage` 动作，因此令牌需同时具备 `connect` 与 `manage`）；仅发送 `process_start`，接收 `process_ready`/`process_snapshot`/`process_error`。默认收到第一帧后关闭；人类可读输出 CPU/负载、内存/交换、网络摘要和 PID/USER/CPU%/MEM%/MEM/COMMAND 表（命令按 120 字节截断并追加 `…`，最多显示 500 行并提示剩余数量，完整进程数仍保留在 `--json`）。`--json` 原样输出快照对象 `{ type:"process_snapshot", metrics, processes, timestamp }`；`--watch` 持续刷新服务端后续推送的快照（`--json` 为每帧一行 NDJSON），Ctrl+C 退出（SIGINT 130 / SIGTERM 143）。
+- `logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]`：复用相同的 `mode=connect` 会话与 `/api/processes` 附件（需 `connect`+`manage`），发送 `process_logs`：`pid` 需为 1..2147483647 的整数，`--lines` 1..2000（默认 200），`source` 为 `auto`（默认，优先 journalctl，缺失且提供 path 时回退受限 tail）/`journal`/`file`；`--source file` 必须提供 `--path`，路径仅允许 `/var/log/` 下 `[A-Za-z0-9._/-]` 且不得包含 `.`/`..`/空段/控制字符（本地先校验并以 `usage` 2 拒绝，服务端仍二次校验符号链接与白名单）。人类可读将 chunk 原样写 stdout；`--json` 输出 NDJSON：`{"type":"start",requestId,pid,source,target,follow}`、`{"type":"chunk",requestId,data,truncated?}`、`{"type":"end",requestId,reason}`，错误仍按统一约定写到 stderr（已输出的 chunk 不会被撤回）。`--follow` 下 Ctrl+C/SIGTERM 会先行发送 `process_logs_stop` 并干净退出（130/143）。服务端沿用 200/2000 行、单块 4096 字符、64 KiB/s 速率（超出标记 `truncated`）、总字节 1 MiB、最长 10 分钟与每会话 4 条并发流上限，超限以 `process_logs_end: limit` 结束。错误码映射：`invalid_request`/`path_not_allowed` → `usage` 2；`tool_missing`/`not_found`/`permission_denied`/`limit`/`timeout`/`internal` → `remote` 4；`process_error` 与连接/认证错误按现有 `remote`/`auth` 分类。每次成功打开日志流由服务端写 `process.logs` 审计（仅主机/pid/来源摘要，不含日志内容）。
+- 组合校验：`--lines`/`--follow`/`--source`/`--path` 仅适用于 `logs`，`--watch` 仅适用于 `processes`，`--host` 仅适用于 `git-ssh` 或 `folder-exports list`，`--force` 仅适用于 `folder-exports download`；`alert-channels`/`folder-exports` 不接受 `--agent`。`--timings` 对 `alert-channels`/`folder-exports list|show` 增加 `query` 阶段、对 `folder-exports download` 增加 `download` 阶段，同时保留连接/认证阶段且不改变 stdout。
+
 ### Git 智能传输（git-ssh）
 
 CLI **0.24.0+** 提供 `git-ssh` 子命令，作为 Git 的 SSH transport adapter，把 `git-upload-pack` / `git-receive-pack` 的原始二进制标准输入、输出和错误经现有**有界流式 `exec`** 透传，不需要新增 Worker、Durable Object、端口或后台连接：
@@ -499,8 +522,8 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 
 | 项目 | 行为 |
 | --- | --- |
-| 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`；CLI 0.25.0+ 使用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明令牌，默认令牌 30 天有效、全部主机与操作（含 `credentials`），单账号最多 50 个有效令牌；`connect`/`exec`/`sftp` 可连接对应模式，新版 CLI 经 `POST /api/connect` 由服务端解析凭据、无需 `credentials` 作用域，显式凭据读取/备份导出仍需 `credentials` 或 `manage`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
-| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 默认 21600 秒（含重试与续传），最多 86400 秒 |
+| 认证 | GitHub OAuth（回环浏览器登录 / `--token` / `EDGESSH_TOKEN`；CLI 0.25.0+ 使用命名、可限定主机与操作、独立有效期、可在网页撤销的不透明令牌，默认令牌 30 天有效、全部主机与操作（含 `credentials`），单账号最多 50 个有效令牌；`connect`/`exec`/`sftp` 可连接对应模式，新版 CLI 经 `POST /api/connect` 由服务端解析凭据、无需 `credentials` 作用域，显式凭据读取/备份导出仍需 `credentials` 或 `manage`；`processes`/`logs` 需同时具备 `connect` 与 `manage`）或 Cloudflare Access；`--agent` / `--agent-socket` / `--agent-key` 使用本机 SSH agent 公钥认证（ProxyJump 目标主机可用、跳板机 hop 仍用已保存凭据；网页端不支持） |
+| 时限 | exec 默认 60 秒，交互/其他默认 600 秒，最多 600 秒；get/put 与 folder-exports download 默认 21600 秒（含重试与续传），最多 86400 秒 |
 | 命令长度 | 可包含换行，UTF-8 最多 4096 字节且不含 NUL；较长脚本可先上传再执行 |
 | 命令环境 | `--env KEY=VALUE` 可重复，最多 32 项、单值 4096 字节、合计 8192 字节；是否生效取决于 sshd `AcceptEnv` 等策略 |
 | 命令输入 | 默认 stdin 立即 EOF；`--stdin` / `--stdin-file` 默认 16 MiB，`--max-stdin` 最高 64 MiB；64 KiB 分块，最多 512 KiB 在途；超限或读取失败报错 |
@@ -510,6 +533,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | 批量执行历史（`history`） | CLI 0.28.0+；只读 `GET /api/batch/history`（`--limit` 1..50，默认 20）与 `GET /api/batch/history/<id>`；需 `read` 令牌，范围令牌越权任务 403 → `auth` 3、未知/过期 404 → `remote` 4；每主机输出为截断摘要（单流 ≤32 KiB，`truncated` 标记）；保留期默认 30 天 |
 | 会话录制导出（`record export`） | `GET /api/recording/<id>/export`；需 `read` 令牌并按主机范围过滤，跨账号/不存在/过期 404 → `remote` 4、越权 403 → `auth` 3；启用 MFA 时要求 step-up（`EDGESSH_STEP_UP_CODE`）；`-o/--output` 必填（`-` 写 stdout，与 `--json` 互斥），文件摘要为 `{ ok, file, bytes, filename, contentType }`；导出 asciicast v2（`version:2`、80×24、`[time,"o",data]`），写 `recording.export` 审计 |
 | 只读查询（`snippets`/`keychain`/`recordings`/`health`/`forward-rules`） | 仅发 `GET`，不建 SSH/DO、不写数据、不提供导出或写操作；`snippets list/show` 读 `GET /api/snippets[/<id>]`（服务端要求 `read`），人类可读 `show` 对正文按 16 KiB 截断；`keychain list/show` 仅元数据、`show` 按列表过滤（服务端无单条路由），`keychain diagnostics` 需 `manage` 且 MFA 时 step-up，公钥/证书人类可读按 4/8 KiB 截断，**永不输出私钥/口令**；`recordings list`（`--limit` 1..50，默认 20）/`show` 需 `read` 按主机范围过滤，`show` 只给事件摘要；`health <host>` 读 `GET /api/host-health/<hostId>?range=24h\|7d\|30d\|90d`（默认 7d，需 `read` 与主机范围）；`forward-rules list` 读 `GET /api/forward-rules`（需 `read`，无凭据）；默认人类可读，`--json` 完整字段 |
+| 观测与导出只读查询（`alert-channels`/`folder-exports`/`processes`/`logs`） | `alert-channels list/show/routes` 读 `GET /api/alert-channels[/<id>]` 与 `/api/alert-routes`（`read`），仅输出掩码 URL/hasToken 等白名单字段，永不输出明文 URL/令牌/模板/扩展字段；`folder-exports list [--host]`（按主机名解析为 hostId）/`show` 读 `GET /api/folder-exports[/<id>]`（`read`）；`folder-exports download <id> <local> [--force]` 读 `GET /api/folder-exports/<id>/download`（`sftp`，MFA 需 step-up），流式写 `.part` 后原子落位、`-` 写 stdout，本地覆盖/写入错误 `transfer` 5；`processes`/`logs` 使用 `POST /api/connect` 的 `connect` 模式（`connect` 动作）+ `/api/processes` 附件（`manage` 动作），只发 `process_start`/`process_logs`/`process_logs_stop`，绝不 `process_kill`；`logs` 行数 1..2000（默认 200）、路径限 `/var/log/`、`--json` 为 NDJSON start/chunk/end，错误码 `invalid_request`/`path_not_allowed`→`usage` 2、其余→`remote` 4；`hosts` 输出含 `tags`/`locationHostId`/`updatedAt` 且始终剥离凭据 |
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
 | 本地转发与反向隧道（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local`、SOCKS5 CONNECT-only `--socks` 与反向隧道 `--remote`（CLI 0.28.0+）均可重复；`--remote` 目标仅限回环/内网（localhost、127/8、::1、10/8、172.16/12、192.168/16、fc00::/7），远端绑定地址默认 `127.0.0.1`；最多 24 并发通道（本地+反向合计），每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接与反向绑定；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 查主机解析、本地端口占用并校验 `--remote` 配置、不建 SSH 会话 |

@@ -71,6 +71,13 @@ edgessh recordings list --limit 10
 edgessh recordings show RECORDING_ID --json
 edgessh health HOST_ID --range 24h
 edgessh forward-rules list --json
+edgessh alert-channels list --json
+edgessh alert-channels routes
+edgessh folder-exports list --host HOST_ID
+edgessh folder-exports show EXPORT_ID
+edgessh folder-exports download EXPORT_ID ./export.zip
+edgessh processes HOST_ID --watch
+edgessh logs HOST_ID 1234 --lines 200 --follow
 edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
@@ -214,6 +221,28 @@ edgessh forward-rules list [--json]
 - `health <host>`：读取 `GET /api/host-health/<hostId>?range=24h|7d|30d|90d`（需 `read` 令牌，账号隔离并按令牌主机范围过滤）；`<host>` 支持主机 ID 或唯一名称（名称先经 `GET /api/hosts` 解析），`--range` 默认 `7d`。人类可读输出在线率、延迟分位（avg/p50/p95）与离线事件摘要；`--json` 返回完整历史（summary/daily/weekly/events）。
 - `forward-rules list`：读取 `GET /api/forward-rules`（服务端要求 `manage` 令牌），只输出规则元数据（id/name/hostId/port/mode/updatedAt），**不输出任何凭据**；规则创建/修改/删除仍只在网页或既有接口完成。
 - 错误与退出码沿用统一约定：参数错误 `usage` 2；登录/令牌失效或 403 权限不足 `auth` 3（`--json` 时 stderr 为 `{"error","kind"}`）；404/429/5xx 与网络错误 `remote` 4。`--force`、`--agent` 等不适用于只读查询的组合在联网前以 `usage` 2 拒绝。
+
+## 观测、告警与文件夹导出只读命令（alert-channels / folder-exports / processes / logs）
+
+以下命令复用现有服务端只读查询、告警渠道、异步文件夹导出与进程监控协议，不新增服务端路由、不写审计以外的数据，也不提供任何创建/修改/删除、重试、取消或 `process_kill` 操作；默认输出人类可读文本，`--json` 输出完整结构化字段（`logs --json` 为 NDJSON 事件流）。`hosts` 继续输出 JSON，并补充 `tags`（有标签时）、`locationHostId`（有位置参考主机时）与 `updatedAt`，仍严格白名单剥离任何密码/私钥/口令/令牌字段。
+
+```sh
+edgessh alert-channels list [--json]          # GET /api/alert-channels (read)
+edgessh alert-channels show <id> [--json]     # GET /api/alert-channels/<id> (read)
+edgessh alert-channels routes [--json]        # GET /api/alert-routes (read)
+edgessh folder-exports list [--host <selector>] [--json]  # GET /api/folder-exports[?hostId=] (read)
+edgessh folder-exports show <id> [--json]     # GET /api/folder-exports/<id> (read)
+edgessh folder-exports download <id> <local> [--force]    # GET /api/folder-exports/<id>/download (sftp)
+edgessh processes [snapshot] <host> [--json] [--watch]    # POST /api/connect + /api/processes
+edgessh logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]
+```
+
+- `alert-channels list|show|routes`：只调用 `GET /api/alert-channels`、`GET /api/alert-channels/<id>` 与 `GET /api/alert-routes`（CLI 令牌需 `read` 动作；路由响应包含禁用渠道，便于与网页一致地查看事件映射）。只输出白名单字段 `id`/`name`/`type`/`enabled`/`events`/`maskedUrl`/`urlHost`/`hasToken`/`chatId`（如有）/`createdAt`/`updatedAt`/`lastTestAt`/`lastResult`（如有）；**绝不输出 URL 明文、令牌明文、模板或扩展字段**。`show` 的 `<id>` 必须是 UUID；创建/修改/删除/测试与路由写入仍需 `manage`+step-up，只在网页提供。
+- `folder-exports list|show`：只调用 `GET /api/folder-exports[?hostId=]` 与 `GET /api/folder-exports/<id>`（需 `read`）。`--host <selector>` 支持主机 UUID 或唯一名称（名称先经 `GET /api/hosts` 解析后作为 `hostId` 查询参数；校验失败/重名按 usage）。输出任务 `id`/`hostId`/`path`/`filename`/`status`/`processedFiles`/`fileCount`/`processedBytes`/`sizeBytes`/`error`/`etag`/`createdAt`/`startedAt`/`finishedAt`/`expiresAt`/`updatedAt`；人类可读按固定上限截断路径与错误。创建、取消与重试仍只在网页或既有接口完成。
+- `folder-exports download <id> <local> [--force]`：调用 `GET /api/folder-exports/<id>/download`（需 `sftp` 令牌动作，启用 MFA 时可用 `EDGESSH_STEP_UP_CODE` 自动完成 step-up 并重试一次）。下载经客户端流式传输直接写入本地 `${local}.<随机>.part` 临时文件，完成后核对 `Content-Length` 并原子落位（新文件 0600，`--force` 覆盖时保留原文件权限位），失败/中断/未就绪时清理临时文件且不破坏已有目标；不经过 daemon 整包缓冲（与 `record export`/`download` 一致），大文件不整块读入内存。`<local>` 为 `-` 时把 ZIP 原始字节写到 stdout（不接受 `--json` 或 `--force`），否则 stdout 输出 JSON 摘要 `{ ok, id, file, bytes, filename, contentType }`。服务端 401/403 归 `auth` 3；404/409（未就绪/失败/已取消）/410（过期）/429/5xx/网络中断/长度不完整归 `remote` 4；本地覆盖冲突或文件写入错误归 `transfer` 5。默认/最长时限与 `get/put` 相同（21600/86400 秒，`--timeout` 调整）。
+- `processes [snapshot] <host> [--json] [--watch]`：复用 `POST /api/connect` 的 `mode=connect`（需 `connect` 动作）建立交互式模式 SSH 会话，接收服务端 `ready` 后下发的 `process_attach` URL 并打开第二条 `/api/processes` 附件 WebSocket（服务端 `/api/processes` 要求 `manage` 动作，因此令牌需同时具备 `connect` 与 `manage`）；协议仅发送 `process_start`（不使用 `process_kill` 等写操作），接收 `process_ready`/`process_snapshot`/`process_error`。默认读取第一帧快照后关闭；人类可读输出 CPU/负载、内存/交换、网络（如有）与进程表（PID/用户/CPU%/内存/命令，命令按 120 字节截断并标记 `…`，最多显示 500 行并提示剩余数量）。`--json` 原样输出服务端快照对象（含 `type:"process_snapshot"`、`metrics`、`processes`、`timestamp`）；`--watch` 持续显示服务端后续推送的快照（`--json` 时为每帧一行的 NDJSON），Ctrl+C 退出（SIGINT 130 / SIGTERM 143）。
+- `logs <host> <pid> [--lines N] [--follow] [--source auto|journal|file] [--path P] [--json]`：同样使用 `mode=connect` 会话与 `/api/processes` 附件（需 `connect` + `manage`），发送 `process_logs`（`requestId`、`pid`、`lines` 1..2000 默认 200、`follow`、`source` 默认 `auto`、可选 `path`），处理 `process_logs_start`/`process_logs_chunk`/`process_logs_end`/`process_logs_error`。`--path` 必须是 `/var/log/` 下的普通字符路径且不含 `.`/`..`/空段（本地先行校验为 `usage` 2）；`--source file` 必须提供 `--path`。人类可读把日志 chunk 原样写 stdout；`--json` 输出 NDJSON 事件：`{"type":"start",requestId,pid,source,target,follow}`、`{"type":"chunk",requestId,data,truncated?}`、`{"type":"end",requestId,reason}`（错误仍按统一约定写 stderr，已输出的 chunk 保留）。`--follow` 下 Ctrl+C/SIGTERM 会尽力发送 `process_logs_stop` 并干净退出（130/143）；服务端继续执行 200 行默认/2000 最大、总字节 1 MiB、速率 64 KiB/s、10 分钟时长与每会话 4 流上限，超限时以 `process_logs_end: limit` 结束。错误码映射：`invalid_request`/`path_not_allowed` → `usage` 2；`tool_missing`/`not_found`/`permission_denied`/`limit`/`timeout`/`internal` → `remote` 4；`process_error` 与连接错误归 `remote` 4；认证/升级失败归 `auth` 3，网络/WS 中断归 `remote` 4。
+- 组合校验：`--lines`/`--follow`/`--source`/`--path` 仅适用于 `logs`，`--watch` 仅适用于 `processes`，`--host` 仅适用于 `git-ssh` 或 `folder-exports list`，`--force` 仅适用于 `folder-exports download`（其余新只读命令在联网前以 `usage` 2 拒绝）；`alert-channels`/`folder-exports` 不接受 `--agent`。`--timings` 对 `alert-channels`/`folder-exports list|show` 追加 `query` 阶段，对 `folder-exports download` 追加 `download` 阶段，对 `processes`/`logs` 沿用连接阶段计时，stdout 内容不变。daemon 可用于所有 JSON 请求与 SSH/process WebSocket 中继，下载仍直连 transport 以支持流式写盘。
 
 ## 加密备份与恢复（export/import）
 
@@ -403,7 +432,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 
 ## Shell 补全（completions）
 
-`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward`/`scheduled`/`history`/`record`/`snippets`/`keychain`/`recordings`/`forward-rules` 子命令以及 `--on-conflict`/`--range` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
+`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward`/`scheduled`/`history`/`record`/`snippets`/`keychain`/`recordings`/`forward-rules`/`alert-channels`/`folder-exports` 子命令以及 `--on-conflict`/`--range`/`--source` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
 
 ```sh
 # bash
@@ -424,11 +453,11 @@ edgessh completions fish > ~/.config/fish/completions/edgessh.fish
 - `git-ssh` 不启动常驻守护进程或额外通道；每次 Git 传输建立一条有界 `exec` SSH 会话，与 `exec` 共用 600 秒时限、输入 64 MiB、stdout+stderr 输出合计 64 MiB 硬上限和服务端流控确认，不重试、不落盘。Git 退出或终止子进程后本地 WebSocket/SSH 会话随 CLI 关闭清理。
 - `forward` 不启动常驻守护进程，每次运行只建立一条 `forward` 模式 SSH 会话（不打开 PTY、Shell 或系统信息探测），复用该会话的 `direct-tcpip` 通道；本地只监听回环地址，最多 24 个并发通道，每方向 256 KiB 流控窗口、单帧最多 64 KiB，默认/最长 600 秒。Ctrl+C、超时、SSH 断开或 CLI 退出都会关闭所有本地监听和连接并释放会话；不写 D1/审计、不留下后台转发或定时任务。每条活跃通道随 SSH 会话计入 Durable Object 存活时间，请按需设置 `--timeout` 或用完后立即 Ctrl+C。
 - `edgessh-sftp` 不常驻、不轮询主机，每次 OpenSSH 调用只建立一条 `sftp` 模式 SSH 会话与现有 `/api/sftp` 附件；单次硬时限 600 秒、原始 SFTP 数据按 64 KiB 分块与 256 KiB 窗口流控，不自动重试/续传、不落盘、不写审计或后台任务。OpenSSH 退出、超时、Ctrl+C 或断线会关闭 WebSocket 与 SSH 会话；活跃期间仍计入 Durable Object 存活时间，大文件或批量目录请改用可续传的 `get/put`。
-- `hosts` 只调用现有主机列表 API，不建立 SSH 连接。该接口原有的缺失地理信息回填逻辑保持不变。
+- `hosts` 只调用现有主机列表 API，不建立 SSH 连接。该接口原有的缺失地理信息回填逻辑保持不变。输出为 JSON，包含白名单元数据（含 `tags`、`locationHostId`、`updatedAt` 与递归剥离凭据的 `jump` 摘要；`tags` 缺省时省略），绝不输出密码、私钥、口令或任何凭据字段。
 - 一次远端操作通常调用主机列表、凭据读取、会话票据三个 HTTP 接口，再创建一个 SSH WebSocket / Durable Object。SFTP 在同一 SSH TCP 连接上附加一个文件 WebSocket 和 SFTP 子通道。
 - `exec` 和 SFTP 模式不打开 PTY、Shell、系统信息探测或进程监控。交互式 `connect` 沿用网页终端行为。
 - 成功、错误、超时、SIGINT/SIGTERM 都会关闭本地 WebSocket，复用 Durable Object 原有的关闭清理释放 SSH TCP。SSH 命令结束也会主动关闭服务端会话。
-- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，并对单次单文件/目录 ZIP 下载施加 24 小时硬限制和同一 SFTP 会话单任务并发限制；客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
+- `exec` 默认最长 60 秒，交互和其他命令默认 600 秒，均可用 `--timeout 1..600` 调整。`get/put` 与 `folder-exports download` 默认 6 小时（21600 秒，含重试与续传），可用 `--timeout 1..86400` 调整，包含认证与建连时间。服务端同样执行会话期限，并对单次单文件/目录 ZIP 下载施加 24 小时硬限制和同一 SFTP 会话单任务并发限制；客户端强制退出或断网时也有最长存活边界。SSH 的握手、加密、传输依然消耗 Workers/DO 资源；大文件、密集命令和长期交互不会免费。
 - CLI 默认最多接收 1 MiB 命令输出，`--max-output` 可调整到最高 64 MiB；服务端硬上限同为 64 MiB（未指定时默认 16 MiB）。输出由 SSH 通道经 WebSocket 原始二进制帧透传，客户端每处理 512 KiB 返回确认后才补充 SSH 本地窗口；超限会报错并断开，不把截断结果标成成功。Agent 应优先用 `tail`、`head` 等缩小输出，长任务或超长输出交给远端文件/`tmux`。
 - `exec --stdin` / `--stdin-file` 默认最多发送 16 MiB，可用 `--max-stdin` 调高到最高 64 MiB；64 KiB 分块、最多 512 KiB 在途，服务端按帧限 64 KiB、队列限 1 MiB 并确认写入 SSH 后回报进度。超限、本地读取失败或输入中连接断开都会中止，不重试、不自动截断。输入不是交互式认证；需要密码或 MFA 输入时仍应使用 `connect`。
 - 单文件上传与下载最多 2 GiB；网页目录 ZIP 下载单独保持 64 MiB 合计上限。上传按 64 KiB 流式读取，服务端协商后最多 8 块（512 KiB）在途，只有收到全部写入确认才提交成功，不按文件体积预分配内存；上传先写目标目录下的隐藏临时文件（`.cf-webssh-upload-*`）再落位。下载按 64 KiB 流式读取并在服务端使用最多 8 块有界预读，同一 SFTP 会话同一时间只允许一个下载/在线文本读取任务；下载到本地文件时成功后才原子落到目标路径，并按上述元数据规则设置权限，失败删除 `.part` 临时文件；`get <host> <remote> -` 直接向 stdout 流式写原始字节，不创建本地临时文件，同样受 2 GiB 上限和连接中断续传约束，但不接受 `--json`/`--force`。上传下载到本地文件默认拒绝覆盖，显式 `--force` 才允许覆盖普通文件；重定向到本地文件时的覆盖语义由本机 Shell 决定。
@@ -437,6 +466,7 @@ edgessh completions fish > ~/.config/fish/completions/edgessh.fish
 - `export/import` 使用本地 `scrypt` + `AES-256-GCM` 加密/解密备份，输出文件权限尽量设为 0600；口令只从 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file` 读取，不进入命令行参数、配置或网络请求；导入 dry-run 不发写入请求。备份包含所有主机与密钥链凭据，访问文件即等同访问这些秘密。
 - `record export` 只调用现有 `GET /api/recording/<id>/export`，不建立 SSH 会话或 Durable Object；服务端逐分片解密并流式输出，单录制大小受既有 `RECORDING_MAX_BYTES`（默认 1 MiB、硬上限 5 MiB）约束；导出会写 `recording.export` 审计（仅录制 ID 与来源，不含内容）。
 - `snippets`/`keychain`/`recordings`/`health`/`forward-rules` 只读查询只调用对应 `GET` 接口，不建立 SSH 会话或 Durable Object；daemon 启用时复用同一 HTTP 连接池与 `--timings` 阶段，`recordings show` 不返回事件正文，`keychain` 永不读取或输出私钥/口令。
+- `alert-channels`/`folder-exports list|show` 只调用对应只读 `GET` 接口，不建立 SSH/DO 会话也不含凭据；`folder-exports download` 流式读取服务端 `GET /api/folder-exports/<id>/download`（每任务上限默认 1 GiB、账户配额 2 GiB），本地经 `.part` 临时文件与原子改名落位，失败清理；`processes`/`logs` 建立一条 `connect` 模式 SSH 会话及 `/api/processes` 附件 WebSocket，只发送 `process_start`/`process_logs`/`process_logs_stop`（不发送 `process_kill`），日志内容仅流式转发不落盘，服务端写 `process.logs` 审计（仅主机/pid/来源摘要）。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar

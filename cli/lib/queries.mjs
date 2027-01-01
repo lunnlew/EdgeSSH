@@ -19,9 +19,10 @@ export const KEYCHAIN_PUBLIC_KEY_MAX_BYTES = 4 * 1024;
 export const KEYCHAIN_CERTIFICATE_MAX_BYTES = 8 * 1024;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const CLI_UUID_PATTERN = UUID_PATTERN;
 const RECORDING_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
-function validateSelector(value, label) {
+export function validateSelector(value, label) {
   if (typeof value !== 'string') throw usageError(`Invalid ${label} selector`);
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 255 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
@@ -30,7 +31,7 @@ function validateSelector(value, label) {
   return trimmed;
 }
 
-function normalizeUuid(value, label) {
+export function normalizeUuid(value, label) {
   if (typeof value !== 'string' || !UUID_PATTERN.test(value)) {
     throw usageError(`Invalid ${label} id: expected a UUID`);
   }
@@ -139,21 +140,21 @@ function appendTruncated(text, maxBytes, label) {
   return `${clipped}\n… [${label} truncated: showing first ${maxBytes} of ${originalBytes} bytes (${omitted} bytes omitted)]`;
 }
 
-function formatTime(ms) {
+export function formatTime(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return 'unknown';
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return String(ms);
   return date.toISOString();
 }
 
-function formatBytes(bytes) {
+export function formatBytes(bytes) {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return 'unknown';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-function formatPercent(rate) {
+export function formatPercent(rate) {
   return typeof rate === 'number' && Number.isFinite(rate) ? `${(rate * 100).toFixed(1)}%` : 'n/a';
 }
 

@@ -58,6 +58,10 @@
 - 前端：`frontend/src/features/files/folder-export-api.ts`、`folder-export-controller.ts`、`manager.ts`、`controls-controller.ts`、`view.ts`、`elements.ts`、`page.ts`、`page.css`
 - 测试：`tests/folder-export.test.ts`、`tests/sftp-download-stream.test.ts`
 
+## CLI 只读入口（D5）
+
+- `edgessh folder-exports list [--host <selector>] [--json]`、`show <id> [--json]` 读取 `GET /api/folder-exports[?hostId=]` 与 `GET /api/folder-exports/<id>`（需 `read` 令牌，按主机范围过滤）；`download <id> <local> [--force]` 读取 `GET /api/folder-exports/<id>/download`（需 `sftp`，MFA 启用时通过 `EDGESSH_STEP_UP_CODE` 完成 step-up），以流式传输写入本地 `.part` 临时文件后原子落位（`-` 写 stdout），失败/未就绪（409/410）清理临时文件并保留已有目标；不提供创建/取消/重试写操作（留在网页）。
+
 ## 配额与计费提示
 
 Cloudflare 免费套餐的 R2 存储与 D1 配额有限，且 `BACKUPS` 桶同时承载云端加密备份（C5）、`RECORDINGS` 桶承载会话录制。后台导出默认每账户并发 1 个、单包 1 GiB、账户配额 2 GiB、保留 24 小时，过期对象由路由入口有界清理；配额按明文 ZIP 大小计算，加密信封在 R2 中另增 64 B 头部与每 1 MiB 块 16 B tag（可忽略）。如需更大规模导出，请结合免费套餐 10 GB 共享额度评估 `FOLDER_EXPORT_*` 配置，避免与备份/录制争用存储或触发 Worker CPU/内存限制。

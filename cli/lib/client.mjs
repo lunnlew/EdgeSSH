@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import { cliError, withErrorKind } from './errors.mjs';
+import { cliError, hasErrorKind, withErrorKind } from './errors.mjs';
 import { AGENT_SIGNAL_OPTION, originTransport } from './transport.mjs';
 import { DaemonResponse } from './daemon-client.mjs';
 
@@ -233,6 +233,93 @@ export class Client {
   async download(path, timeoutMs = 60_000) {
     return this.withAuthRefresh(() => this.downloadOnce(path, timeoutMs));
   }
+  /**
+   * 流式下载（如文件夹导出 ZIP）：沿用 auth/step-up 与错误分类，但不整块读入内存。
+   * 与 download() 一样直连 transport，避免 daemon 把大文件整包 base64 缓存在 IPC 中。
+   */
+  async downloadStream(path, timeoutMs = 60_000) {
+    return this.withAuthRefresh(() => this.downloadStreamOnce(path, timeoutMs));
+  }
+  async downloadStreamOnce(path, timeoutMs = 60_000) {
+    const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
+    const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
+    const authError = (message = 'Login is required or expired; run edgessh login --url <site>') => {
+      this.stepUpToken = null;
+      return cliError('auth', message, { authRefreshable: true });
+    };
+    const discard = async (response) => {
+      try { await response.body?.cancel(); } catch { /* best-effort */ }
+    };
+    let response = await this.send(path, undefined, null, timeoutMs, { direct: true });
+    if (isAuthStatus(response) || isNonJSONAuth(response)) {
+      await discard(response);
+      throw authError();
+    }
+    if (response.status === 403) {
+      const data = await response.json().catch(() => ({}));
+      if (data.code === 'step_up_required' || data.stepUp === 'otp') {
+        const token = await this.verifyStepUp();
+        response = await this.send(path, undefined, token, timeoutMs, { direct: true });
+        if (isAuthStatus(response) || isNonJSONAuth(response)) {
+          await discard(response);
+          throw authError();
+        }
+      } else {
+        this.stepUpToken = null;
+        throw authError(typeof data.error === 'string' && data.error ? data.error : 'Access denied');
+      }
+    }
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      const message = typeof data.error === 'string' && data.error ? data.error : `HTTP ${response.status}`;
+      if (response.status === 401 || response.status === 403) throw authError(message);
+      throw cliError('remote', message, { status: response.status });
+    }
+    this.stepUpToken = null;
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const rawLength = response.headers.get('content-length');
+    const lengthText = rawLength === null ? '' : rawLength.trim();
+    const contentLength = /^\d+$/.test(lengthText) ? Number(lengthText) : undefined;
+    const signal = this.signal;
+    return {
+      status: response.status,
+      filename: match?.[1] ?? 'edgessh-download.bin',
+      contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+      ...(Number.isSafeInteger(contentLength) && contentLength >= 0 ? { contentLength } : {}),
+      stream: () => this.streamResponse(response, signal),
+    };
+  }
+  async *streamResponse(response, signal) {
+    try {
+      const reader = response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
+      if (reader) {
+        try {
+          for (;;) {
+            if (signal?.aborted) throw signal.reason ?? new Error('Interrupted');
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.length) yield Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          }
+        } finally {
+          try { await reader.cancel(); } catch { /* best-effort */ }
+          try { reader.releaseLock?.(); } catch { /* already released */ }
+        }
+        if (signal?.aborted) throw signal.reason ?? new Error('Interrupted');
+        return;
+      }
+      if (typeof response.stream === 'function') {
+        yield* response.stream();
+        if (signal?.aborted) throw signal.reason ?? new Error('Interrupted');
+        return;
+      }
+      const buffer = Buffer.from(await response.bytes());
+      if (buffer.length) yield buffer;
+    } catch (error) {
+      if (hasErrorKind(error)) throw error;
+      throw withErrorKind(error, 'remote');
+    }
+  }
   async downloadOnce(path, timeoutMs = 60_000) {
     const isAuthStatus = (response) => response.status >= 300 && response.status < 400 || response.status === 401;
     const isNonJSONAuth = (response) => response.status === 403 && !response.headers.get('content-type')?.includes('application/json');
@@ -281,7 +368,7 @@ export class Client {
     let url;
     try { url = new URL(path, this.origin); }
     catch (error) { throw withErrorKind(error, 'remote'); }
-    if (url.origin !== this.origin || !['/api/ssh', '/api/sftp'].includes(url.pathname)) throw cliError('remote', 'Invalid WebSocket attachment URL');
+    if (url.origin !== this.origin || !['/api/ssh', '/api/sftp', '/api/processes'].includes(url.pathname)) throw cliError('remote', 'Invalid WebSocket attachment URL');
     if (this.daemon) {
       let relay = null;
       try { relay = this.daemon.openWs(this.origin, url, this.headers); } catch { relay = null; }
