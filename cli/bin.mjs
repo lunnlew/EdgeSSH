@@ -20,6 +20,9 @@ import {
 import { buildScheduledRequest, parseScheduledArgs, scheduledRunFailed } from './lib/scheduled.mjs';
 import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
 import { parseRecordArgs } from './lib/record.mjs';
+import {
+  executeReadonlyQuery, parseForwardRulesArgs, parseHealthArgs, parseKeychainArgs, parseRecordingsArgs, parseSnippetsArgs,
+} from './lib/queries.mjs';
 import { CliTiming, timingEnabled } from './lib/timing.mjs';
 import { clearDnsCache } from './lib/transport.mjs';
 import { DaemonClient } from './lib/daemon-client.mjs';
@@ -51,6 +54,17 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh history list [--limit N]           List batch execution history (JSON, limit 1..50)
   edgessh history show <jobId>               Show one batch job with per-host truncated output (JSON)
   edgessh record export <id> -o <file.cast>  Export one recording as asciicast v2 (.cast; '-' = stdout)
+  edgessh snippets list [--json]             List saved snippets (read-only)
+  edgessh snippets show <id|name> [--json]   Show one saved snippet (read-only)
+  edgessh keychain list [--json]             List keychain metadata (never private keys or passphrases)
+  edgessh keychain show <id> [--json]        Show one keychain key metadata (never private keys or passphrases)
+  edgessh keychain diagnostics [--json]      Read-only keychain diagnostics (may require step-up)
+  edgessh recordings list [--limit N] [--json]
+                                             List unexpired recordings metadata (read-only, no export)
+  edgessh recordings show <id> [--json]      Show recording metadata and event summary (no export)
+  edgessh health <host> [--range 24h|7d|30d|90d] [--json]
+                                             Show host health history summary (read-only)
+  edgessh forward-rules list [--json]        List cloud port-forward rules metadata (no credentials)
   edgessh git-ssh --host <host>              Git SSH transport adapter over bounded streaming exec
   edgessh forward <host> --local 8080:127.0.0.1:80 [--socks 1080] [--remote 8080:127.0.0.1:80]
                                               Local TCP/SOCKS5 loopback forwarding and remote (-R) reverse tunnel (Ctrl+C exits)
@@ -111,7 +125,8 @@ Options:
   --concurrency <n>        runbook: max concurrent commands 1..5 (default 4)
   --task-timeout <seconds> runbook: per-command timeout 1..300 (default 30)
   --confirm-dangerous      runbook: explicitly confirm commands detected as dangerous (OTP disabled mode)
-  --limit <n>              history list: page size 1..50 (default 20)
+  --limit <n>              history list / recordings list: page size 1..50 (default 20)
+  --range <range>          health: history window 24h|7d|30d|90d (default 7d)
   -o, --output <file>      record export: output .cast file ('-' = stdout)
   --enable                 scheduled toggle: enable the job
   --disable                scheduled toggle: disable the job
@@ -229,7 +244,7 @@ try {
       hosts: { type: 'string', multiple: true }, param: { type: 'string', multiple: true },
       command: { type: 'string' }, file: { type: 'string' }, concurrency: { type: 'string' }, 'task-timeout': { type: 'string' },
       'confirm-dangerous': { type: 'boolean' },
-      limit: { type: 'string' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
+      limit: { type: 'string' }, range: { type: 'string' }, enable: { type: 'boolean' }, disable: { type: 'boolean' },
       output: { type: 'string', short: 'o' },
     } });
   } catch (error) { throw withErrorKind(error, 'usage'); }
@@ -246,6 +261,7 @@ try {
     const arity = {
       login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], audit: [1, 1], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
       runbook: [0, 1], scheduled: [0, 2], history: [0, 2], record: [2, 2],
+      snippets: [1, 2], keychain: [1, 2], recordings: [1, 2], health: [1, 1], 'forward-rules': [1, 2],
       connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3],
       chown: [3, 4], completions: [1, 1],
     }[command] ?? (command === 'forward'
@@ -288,19 +304,27 @@ try {
     const scheduledCommand = command === 'scheduled';
     const historyCommand = command === 'history';
     const recordCommand = command === 'record';
+    const snippetsCommand = command === 'snippets';
+    const keychainCommand = command === 'keychain';
+    const recordingsCommand = command === 'recordings';
+    const healthCommand = command === 'health';
+    const forwardRulesCommand = command === 'forward-rules';
+    const readonlyQueryCommand = snippetsCommand || keychainCommand || recordingsCommand || healthCommand || forwardRulesCommand;
     const runbookOnlyOptions = ['hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'confirm-dangerous'];
     if (!runbookCommand && runbookOnlyOptions.some(key => options[key] !== undefined)) {
       throw usageError('--hosts, --param, --command, --file, --concurrency, --task-timeout and --confirm-dangerous are only valid with runbook');
     }
-    if (options.limit !== undefined && !(historyCommand && args[0] === 'list')) {
-      throw usageError('--limit is only valid with history list');
+    if (options.limit !== undefined && !(historyCommand && args[0] === 'list') && !(recordingsCommand && args[0] === 'list')) {
+      throw usageError('--limit is only valid with history list or recordings list');
     }
+    if (options.range !== undefined && !healthCommand) throw usageError('--range is only valid with health');
     if ((options.enable !== undefined || options.disable !== undefined) && !(scheduledCommand && args[0] === 'toggle')) {
       throw usageError('--enable and --disable are only valid with scheduled toggle');
     }
     if (options.enable !== undefined && options.disable !== undefined) throw usageError('Use either --enable or --disable, not both');
     if ((scheduledCommand || historyCommand) && options.force) throw usageError('--force is not valid with scheduled or history');
     if (recordCommand && options.force) throw usageError('--force is not valid with record');
+    if (readonlyQueryCommand && options.force) throw usageError('--force is not valid with read-only query commands');
     if (options.output !== undefined && !recordCommand) throw usageError('-o/--output is only valid with record export');
     if (runbookCommand && options.agent) throw usageError('--agent is not supported with runbook');
     if (gitSsh && options.json) throw usageError('--json is not valid with git-ssh; Git transport writes raw binary output');
@@ -342,7 +366,7 @@ try {
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
     if ((options['agent-socket'] !== undefined || options['agent-key'] !== undefined) && !options.agent) throw usageError('--agent-socket and --agent-key require --agent');
-    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history', 'record'].includes(command)) throw usageError('--agent is only valid for host connection commands');
+    if (options.agent && ['login', 'logout', 'status', 'hosts', 'audit', 'export', 'import', 'scheduled', 'history', 'record', 'snippets', 'keychain', 'recordings', 'health', 'forward-rules'].includes(command)) throw usageError('--agent is only valid for host connection commands');
     if (options['passphrase-file'] !== undefined && !['export', 'import'].includes(command)) throw usageError('--passphrase-file is only valid with export or import');
     const longLived = fileTransfer;
     const maxTimeout = longLived ? 86_400 : 600;
@@ -359,7 +383,7 @@ try {
     for (const key of ['fingerprint', 'jump-fingerprint']) {
       if (options[key] && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(options[key])) throw usageError(`Invalid ${key}`);
     }
-    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest, recordRequest;
+    let gitHost, gitCommand, forwardConfig, forwardName, savedForwardHost, runbookRequest, scheduledRequest, historyRequest, recordRequest, readonlyQuery;
     if (runbookCommand) {
       let selector;
       if (args.length === 1) {
@@ -397,6 +421,11 @@ try {
     if (historyCommand) historyRequest = buildHistoryRequest(parseHistoryArgs(args), { limit: options.limit });
     if (recordCommand) recordRequest = parseRecordArgs(args, { output: options.output });
     if (recordRequest?.output === '-' && options.json) throw usageError('--json cannot be used when record export writes to stdout');
+    if (snippetsCommand) readonlyQuery = parseSnippetsArgs(args);
+    else if (keychainCommand) readonlyQuery = parseKeychainArgs(args);
+    else if (recordingsCommand) readonlyQuery = parseRecordingsArgs(args, { limit: options.limit });
+    else if (healthCommand) readonlyQuery = parseHealthArgs(args, { range: options.range });
+    else if (forwardRulesCommand) readonlyQuery = parseForwardRulesArgs(args);
     if (gitSsh) {
       if (options.host !== undefined) {
         gitHost = options.host.trim();
@@ -469,7 +498,17 @@ try {
         const daemon = await DaemonClient.ensure(process.env, { cliVersion: await daemonCliVersion(), noDaemon: options['no-daemon'] === true });
         client = new Client(origin, session.auth.token, controller.signal, session.auth.mode, { refreshAuth: session.refreshAuth, daemon });
         timing?.end('auth discover');
-        if (command === 'runbook') {
+        if (readonlyQueryCommand) {
+          timing?.begin('query');
+          let outcome;
+          try {
+            outcome = await executeReadonlyQuery(command, readonlyQuery, client);
+          } finally {
+            timing?.end('query');
+            timing?.flush();
+          }
+          process.stdout.write(json ? `${JSON.stringify(outcome.value)}\n` : outcome.text);
+        } else if (command === 'runbook') {
           const result = await client.request('/api/batch/exec', runbookRequest, (options.timeout + 5) * 1000);
           process.stdout.write(`${JSON.stringify(result)}\n`);
           if (runbookBatchFailed(result)) {

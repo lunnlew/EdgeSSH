@@ -96,8 +96,14 @@ export async function snippetsRoute(request: Request, env: Env, accountId: strin
   const match = /^\/api\/snippets(?:\/([a-f0-9-]{36}))?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const id = match[1];
-  if (!id && request.method === 'GET') {
-    return json({ snippets: await listSnippets(env, accountId) });
+  if (request.method === 'GET') {
+    const snippets = await listSnippets(env, accountId);
+    if (id) {
+      const snippet = snippets.find((item) => item.id === id);
+      if (!snippet) throw new APIError('片段不存在，请刷新列表。', 404);
+      return json({ snippet });
+    }
+    return json({ snippets });
   }
   if (id && request.method === 'DELETE') {
     const result = await env.DB.prepare('DELETE FROM snippets WHERE id = ? AND account_id = ?').bind(id, accountId).run();

@@ -298,7 +298,9 @@ async function handleRequest(
     return await opsStatusRoute(request, env, account!.id, cliToken);
   }
   if (url.pathname.startsWith('/api/snippets')) {
-    assertCliTokenAction(cliToken, 'manage');
+    // 只读查询（列表/单条）只需 read；创建/修改/删除仍要求 manage。
+    if (request.method === 'GET') assertCliTokenAction(cliToken, 'read');
+    else assertCliTokenAction(cliToken, 'manage');
     return await snippetsRoute(request, env, account!.id, url.pathname);
   }
   if (url.pathname === '/api/batch/exec' || url.pathname === '/api/batch/history'

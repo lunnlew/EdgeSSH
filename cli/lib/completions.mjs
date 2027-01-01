@@ -4,7 +4,8 @@ export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 
 export const CLI_COMMANDS = [
   'login', 'status', 'logout', 'hosts', 'audit', 'export', 'import', 'exec', 'git-ssh',
-  'runbook', 'scheduled', 'history', 'record', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'chown',
+  'runbook', 'scheduled', 'history', 'record', 'snippets', 'keychain', 'recordings', 'health', 'forward-rules',
+  'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'chown',
   'completions', 'help',
 ];
 
@@ -14,13 +15,17 @@ export const CLI_OPTIONS = [
   '--force', '--preserve-mtime', '--no-preserve-mtime', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
   '--local', '--socks', '--hosts', '--param', '--command', '--file', '--concurrency',
-  '--task-timeout', '--confirm-dangerous', '--limit', '--enable', '--disable', '--output', '--help',
+  '--task-timeout', '--confirm-dangerous', '--limit', '--range', '--enable', '--disable', '--output', '--help',
 ];
 
 const FORWARD_SUBCOMMANDS = ['save', 'list', 'run', 'check', 'remove', 'export', 'import'];
 const SCHEDULED_SUBCOMMANDS = ['list', 'show', 'toggle', 'run'];
 const HISTORY_SUBCOMMANDS = ['list', 'show'];
 const RECORD_SUBCOMMANDS = ['export'];
+const SNIPPETS_SUBCOMMANDS = ['list', 'show'];
+const KEYCHAIN_SUBCOMMANDS = ['list', 'show', 'diagnostics'];
+const RECORDINGS_SUBCOMMANDS = ['list', 'show'];
+const FORWARD_RULES_SUBCOMMANDS = ['list'];
 const IMPORT_CONFLICT_STRATEGIES = ['create', 'skip', 'overwrite', 'rename'];
 
 function bashScript() {
@@ -72,6 +77,30 @@ _edgessh_completions() {
     record)
       if [[ $COMP_CWORD -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "${RECORD_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    snippets)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${SNIPPETS_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    keychain)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${KEYCHAIN_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    recordings)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${RECORDINGS_SUBCOMMANDS.join(' ')}" -- "$cur") )
+        return 0
+      fi
+      ;;
+    forward-rules)
+      if [[ $COMP_CWORD -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "${FORWARD_RULES_SUBCOMMANDS.join(' ')}" -- "$cur") )
         return 0
       fi
       ;;
@@ -134,7 +163,8 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--concurrency[runbook: max concurrent commands 1..5]:count:' \\
     '--task-timeout[runbook: per-command timeout in seconds]:seconds:' \\
     '--confirm-dangerous[runbook: explicitly confirm dangerous commands]' \\
-    '--limit[history list: page size 1..50]:count:' \\
+    '--limit[history list / recordings list: page size 1..50]:count:' \\
+    '--range[health: history window 24h|7d|30d|90d]:range:(24h 7d 30d 90d)' \\
     '--enable[scheduled toggle: enable the job]' \\
     '--disable[scheduled toggle: disable the job]' \\
     '(-o --output)'{-o,--output}'[record export: output .cast file]:file:_files' \\
@@ -180,6 +210,26 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
             _values 'record command' ${RECORD_SUBCOMMANDS.join(' ')}
           fi
           ;;
+        snippets)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'snippets command' ${SNIPPETS_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
+        keychain)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'keychain command' ${KEYCHAIN_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
+        recordings)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'recordings command' ${RECORDINGS_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
+        forward-rules)
+          if [[ $CURRENT -eq 2 ]]; then
+            _values 'forward-rules command' ${FORWARD_RULES_SUBCOMMANDS.join(' ')}
+          fi
+          ;;
         export|import)
           _files
           ;;
@@ -207,6 +257,11 @@ function fishScript() {
     scheduled: 'List, show, toggle or run scheduled batch jobs',
     history: 'List batch execution history or show one job',
     record: 'Export a session recording as asciicast v2 (.cast)',
+    snippets: 'List or show saved snippets (read-only)',
+    keychain: 'List keychain metadata, show one key or run diagnostics (read-only)',
+    recordings: 'List recordings or show one recording summary (read-only)',
+    health: 'Show host health history summary (read-only)',
+    'forward-rules': 'List cloud port-forward rules metadata (read-only)',
     forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
     connect: 'Interactive terminal',
     ls: 'List remote directory',
@@ -256,7 +311,8 @@ function fishScript() {
     '--concurrency': 'runbook: max concurrent commands 1..5',
     '--task-timeout': 'runbook: per-command timeout in seconds',
     '--confirm-dangerous': 'runbook: confirm dangerous commands',
-    '--limit': 'history list: page size 1..50',
+    '--limit': 'history list / recordings list: page size 1..50',
+    '--range': 'health: history window 24h|7d|30d|90d',
     '--enable': 'scheduled toggle: enable the job',
     '--disable': 'scheduled toggle: disable the job',
     '--output': 'record export: output .cast file',
@@ -273,7 +329,9 @@ function fishScript() {
       'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit', 'output']
       .includes(long) ? ' -r' : '';
     const description = optionDescriptions[option] ?? 'Show help';
-    const values = option === '--on-conflict' ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'` : '';
+    const values = option === '--on-conflict'
+      ? ` -x -a '${IMPORT_CONFLICT_STRATEGIES.join(' ')}'`
+      : option === '--range' ? ` -x -a '${['24h', '7d', '30d', '90d'].join(' ')}'` : '';
     lines.push(`complete -c edgessh ${flags}${needsArg}${values} -d '${description}'`);
   }
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from completions' -a '${COMPLETION_SHELLS.join(' ')}'`);
@@ -282,6 +340,10 @@ function fishScript() {
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from scheduled' -n 'not __fish_seen_subcommand_from ${SCHEDULED_SUBCOMMANDS.join(' ')}' -a '${SCHEDULED_SUBCOMMANDS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from history' -n 'not __fish_seen_subcommand_from ${HISTORY_SUBCOMMANDS.join(' ')}' -a '${HISTORY_SUBCOMMANDS.join(' ')}'`);
   lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from record' -n 'not __fish_seen_subcommand_from ${RECORD_SUBCOMMANDS.join(' ')}' -a '${RECORD_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from snippets' -n 'not __fish_seen_subcommand_from ${SNIPPETS_SUBCOMMANDS.join(' ')}' -a '${SNIPPETS_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from keychain' -n 'not __fish_seen_subcommand_from ${KEYCHAIN_SUBCOMMANDS.join(' ')}' -a '${KEYCHAIN_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from recordings' -n 'not __fish_seen_subcommand_from ${RECORDINGS_SUBCOMMANDS.join(' ')}' -a '${RECORDINGS_SUBCOMMANDS.join(' ')}'`);
+  lines.push(`complete -c edgessh -n '__fish_seen_subcommand_from forward-rules' -n 'not __fish_seen_subcommand_from ${FORWARD_RULES_SUBCOMMANDS.join(' ')}' -a '${FORWARD_RULES_SUBCOMMANDS.join(' ')}'`);
   return `${lines.join('\n')}\n`;
 }
 
