@@ -8,7 +8,7 @@ import { icon, icons } from '../../shared/icons';
 import { jumpChainHops } from './jump';
 import { routePath } from '../../app/routes';
 import { countryFlag } from '../../shared/country-flag';
-import { hasSystemIcons, loadSystemIcons, systemIcon } from './os-icons';
+import { applySystemIconColors, hasSystemIcons, loadSystemIcons, systemIcon } from './os-icons';
 import { inspectCertificate } from './certificate-expiry';
 import { certificateExpiryBadge } from './certificate-expiry-labels';
 import type { HostBulkPanel } from './bulk/panel';
@@ -187,7 +187,10 @@ export class HostListView {
     for (const row of this.deps.root.querySelectorAll<HTMLElement>('.host-row[data-host-id]')) {
       const host = hosts.get(row.dataset.hostId ?? '');
       const symbol = row.querySelector<HTMLElement>('.host-symbol');
-      if (host?.system && symbol) symbol.innerHTML = systemIcon(host.system, icon('server'));
+      if (host?.system && symbol) {
+        symbol.innerHTML = systemIcon(host.system, icon('server'));
+        applySystemIconColors(symbol);
+      }
     }
   }
 
@@ -210,6 +213,7 @@ export class HostListView {
     }
     const symbol = document.createElement('span'); symbol.className = 'host-symbol';
     symbol.innerHTML = systemIcon(host.system, icon('server'));
+    applySystemIconColors(symbol);
     const systemLabel = host.system
       ? [host.system.name, host.system.version, host.system.architecture].filter(Boolean).join(' · ')
       : bilingual('连接主机后自动探测操作系统', "Detect the OS automatically after connecting");

@@ -35,5 +35,15 @@ export function systemIcon(system: HostSystemInfo | null, fallback: string): str
   if (!brand) return fallback;
   const colorKey = system?.family === 'linux' ? system.distribution || 'linux' : system?.family ?? '';
   const color = TILE_COLORS[colorKey] ?? brand.hex;
-  return `<span class="host-os-tile" style="--host-os-color:#${color}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${brand.path}"/></svg></span>`;
+  return `<span class="host-os-tile" data-os="#${color}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${brand.path}"/></svg></span>`;
+}
+
+/**
+ * 将 data-os 十六进制颜色经 CSSOM 设置到图标背景（CSSOM 不受 style-src 'self' 限制）。
+ * 内联 style 属性会被 CSP 拦截，因此图标 HTML 只携带受控颜色数据，挂载后再写入背景色。
+ */
+export function applySystemIconColors(root: ParentNode): void {
+  const tile = root.children[0] as HTMLElement | undefined;
+  const color = tile?.dataset.os;
+  if (color && /^#[\da-f]{6}$/i.test(color)) tile!.style.background = color;
 }
