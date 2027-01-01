@@ -48,6 +48,8 @@ tags:
     description: "Cloudflare Mesh 节点管理"
   - name: "Process Logs"
     description: "进程监控 WebSocket 中的受限日志跟随（C10）"
+  - name: "Alert Channels"
+    description: "账户级告警渠道配置与事件路由（C7）"
   - name: "MCP"
     description: "Remote MCP Streamable HTTP 与 RFC 9728 发现"
 paths:
@@ -155,6 +157,424 @@ paths:
           "$ref": "#/components/responses/NotFound"
       x-cli-token-action: "public"
       x-actor: "public"
+  "/api/alert-channels":
+    get:
+      operationId: "get_api_alert_channels"
+      tags:
+        - "Alert Channels"
+      summary: "列出告警渠道（URL/令牌仅返回掩码）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "告警渠道列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  channels:
+                    type: "array"
+                    items:
+                      type: "object"
+                  events:
+                    type: "array"
+                    items:
+                      type: "string"
+                  types:
+                    type: "array"
+                    items:
+                      type: "string"
+                  limit:
+                    type: "integer"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_alert_channels"
+      tags:
+        - "Alert Channels"
+      summary: "创建告警渠道"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  channel:
+                    type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "alertChannelWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "alert_channel.create"
+      x-actor: "browser-session | cli-token"
+  "/api/alert-channels/{id}":
+    delete:
+      operationId: "delete_api_alert_channels_id"
+      tags:
+        - "Alert Channels"
+      summary: "删除告警渠道"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "alertChannelWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "alert_channel.delete"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_alert_channels_id"
+      tags:
+        - "Alert Channels"
+      summary: "查询告警渠道"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "告警渠道"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  channel:
+                    type: "object"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    patch:
+      operationId: "patch_api_alert_channels_id"
+      tags:
+        - "Alert Channels"
+      summary: "部分更新告警渠道（URL/令牌留空保持原值）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  channel:
+                    type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "alertChannelWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "alert_channel.update"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_alert_channels_id"
+      tags:
+        - "Alert Channels"
+      summary: "更新告警渠道（URL/令牌留空保持原值）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  channel:
+                    type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "alertChannelWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "alert_channel.update"
+      x-actor: "browser-session | cli-token"
+  "/api/alert-channels/{id}/test":
+    post:
+      operationId: "post_api_alert_channels_id_test"
+      tags:
+        - "Alert Channels"
+      summary: "发送测试告警（不返回 URL/令牌/响应体）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "测试结果"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  sent:
+                    type: "boolean"
+                  attempts:
+                    type: "integer"
+                  status:
+                    type: "integer"
+                  result:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "alertChannelTest"
+      x-step-up: true
+      x-audit-actions:
+        - "alert_channel.test"
+      x-actor: "browser-session | cli-token"
+  "/api/alert-routes":
+    get:
+      operationId: "get_api_alert_routes"
+      tags:
+        - "Alert Channels"
+      summary: "查询告警事件路由"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "事件路由"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  events:
+                    type: "array"
+                    items:
+                      type: "string"
+                  routes:
+                    type: "object"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_alert_routes"
+      tags:
+        - "Alert Channels"
+      summary: "重写告警事件路由"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              properties:
+                routes:
+                  type: "object"
+              required:
+                - "routes"
+      responses:
+        "200":
+          description: "事件路由"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  events:
+                    type: "array"
+                    items:
+                      type: "string"
+                  routes:
+                    type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "alertChannelWrite"
+      x-audit-actions:
+        - "alert_routes.update"
+      x-actor: "browser-session | cli-token"
   "/api/audit":
     get:
       operationId: "get_api_audit"

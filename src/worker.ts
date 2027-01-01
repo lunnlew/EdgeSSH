@@ -37,6 +37,7 @@ import { cronRoute, runCron } from './observability/cron';
 import { ScheduledJobsDO } from './schedule/scheduled-jobs-do';
 import { runScheduledDispatch } from './schedule/scheduled-cron';
 import { scheduledRoute } from './schedule/scheduled-routes';
+import { alertChannelsRoute } from './notifications/alert-channels';
 
 export { SSHSessionDO, HostHealthDO, AuditChainDO, ScheduledJobsDO };
 
@@ -288,6 +289,10 @@ async function handleRequest(
   }
   if (url.pathname === '/api/recordings' || url.pathname.startsWith('/api/recording/')) {
     return corsResponse(await recordingRoute(request, env, account!.id, url.pathname, cliToken));
+  }
+  if (url.pathname === '/api/alert-routes' || url.pathname.startsWith('/api/alert-channels')) {
+    // 告警渠道（C7）：GET 需 read 令牌，写入/删除/测试/事件路由需 manage 令牌，写操作按敏感操作要求 step-up。
+    return corsResponse(await alertChannelsRoute(request, env, account!.id, url.pathname, cliToken));
   }
   if (url.pathname.startsWith('/api/hosts')) return await hostsRoute(request, env, account!.id, url.pathname, cliToken, ctx);
   if (url.pathname.startsWith('/api/host-health/')) {

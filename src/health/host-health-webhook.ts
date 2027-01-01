@@ -2,6 +2,9 @@ import type { Env } from '../types.ts';
 import { hostHash, logObservabilityEvent } from '../observability/log.ts';
 import { intEnv } from './host-health-config.ts';
 import type { HostHealthAlert } from './host-health.ts';
+import {
+  sendAlertEventToAccount, type AlertDispatchResult, type AlertEventType,
+} from '../notifications/alert-channels.ts';
 
 /**
  * 主机健康提醒 Webhook：
@@ -18,6 +21,13 @@ export interface HostHealthWebhookResult {
   skipped?: string;
   type?: HostHealthWebhookType;
   status?: number;
+  /** UI 告警渠道发送摘要（C7）；仅当事件路由命中至少一个启用渠道时出现。 */
+  channels?: {
+    matched: number;
+    sent: number;
+    failed: number;
+    attempts: number;
+  };
 }
 
 export interface HostHealthWebhookAlert {
@@ -139,8 +149,69 @@ export function buildHostHealthWebhookPayload(
   }
 }
 
-/** 发送主机健康提醒；无告警不发送，配置缺失/非 HTTPS 时跳过并记结构化日志。 */
+export function alertEventForHostHealth(type: HostHealthAlert['type']): AlertEventType {
+  if (type === 'offline') return 'host_offline';
+  if (type === 'recovered') return 'host_recovered';
+  return 'host_health_degraded';
+}
+
+/** 发送主机健康提醒：无告警不发送；事件路由命中启用 UI 渠道时发往渠道，否则回退环境变量 Webhook。 */
 export async function sendHostHealthWebhook(
+  env: Partial<Env>, alerts: readonly HostHealthAlert[], now: number,
+  options: HostHealthWebhookOptions = {},
+): Promise<HostHealthWebhookResult> {
+  if (!alerts.length) return { sent: false, attempts: 0, skipped: 'no_alerts' };
+  const fallbackAlerts: HostHealthAlert[] = [];
+  let matched = 0;
+  let uiSent = 0;
+  let uiFailed = 0;
+  let uiAttempts = 0;
+  if (env.DB) {
+    // 按「账户 × 路由事件」分组：命中启用 UI 渠道的告警发往渠道，未命中的告警回退环境变量配置。
+    const groups = new Map<string, { accountId: string; event: AlertEventType; alerts: HostHealthAlert[] }>();
+    for (const alert of alerts) {
+      const event = alertEventForHostHealth(alert.type);
+      const key = `${alert.accountId}\u0000${event}`;
+      const group = groups.get(key) ?? { accountId: alert.accountId, event, alerts: [] };
+      group.alerts.push(alert);
+      groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      let result: AlertDispatchResult;
+      try {
+        result = await sendAlertEventToAccount(
+          env, group.accountId, group.event, buildHostHealthNotification(group.alerts, now), options,
+        );
+      } catch {
+        result = { configured: false, matched: 0, sent: 0, failed: 0, attempts: 0 };
+      }
+      if (result.matched > 0) {
+        matched += result.matched;
+        uiSent += result.sent;
+        uiFailed += result.failed;
+        uiAttempts += result.attempts;
+      } else {
+        fallbackAlerts.push(...group.alerts);
+      }
+    }
+  } else {
+    fallbackAlerts.push(...alerts);
+  }
+  const envResult = fallbackAlerts.length
+    ? await sendHostHealthEnvWebhook(env, fallbackAlerts, now, options)
+    : undefined;
+  if (matched === 0) return envResult ?? { sent: false, attempts: 0, skipped: 'not_configured' };
+  return {
+    sent: uiSent > 0 || Boolean(envResult?.sent),
+    attempts: uiAttempts + (envResult?.attempts ?? 0),
+    ...(envResult?.type ? { type: envResult.type } : {}),
+    ...(envResult?.status === undefined ? {} : { status: envResult.status }),
+    channels: { matched, sent: uiSent, failed: uiFailed, attempts: uiAttempts },
+  };
+}
+
+/** 既有环境变量 Webhook 发送路径（HOST_HEALTH_WEBHOOK_* 优先，回退 CRON_WEBHOOK_*），行为保持不变。 */
+async function sendHostHealthEnvWebhook(
   env: Partial<Env>, alerts: readonly HostHealthAlert[], now: number,
   options: HostHealthWebhookOptions = {},
 ): Promise<HostHealthWebhookResult> {

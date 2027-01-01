@@ -268,6 +268,22 @@ Cloudflare Mesh 节点管理
 | DELETE | `/api/mesh/nodes/{id}` | 删除 Mesh 节点 | 浏览器会话 / CLI Bearer | manage | — | — |
 | GET | `/api/mesh/nodes/{id}` | 查询 Mesh 节点状态 | 浏览器会话 / CLI Bearer | manage | — | — |
 
+### Alert Channels
+
+账户级告警渠道配置与事件路由（C7）
+
+| 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
+| --- | --- | --- | --- | --- | --- | --- |
+| GET | `/api/alert-channels` | 列出告警渠道（URL/令牌仅返回掩码） | 浏览器会话 / CLI Bearer | read | — | — |
+| POST | `/api/alert-channels` | 创建告警渠道 | 浏览器会话 / CLI Bearer | manage | alertChannelWrite | 需要 |
+| DELETE | `/api/alert-channels/{id}` | 删除告警渠道 | 浏览器会话 / CLI Bearer | manage | alertChannelWrite | 需要 |
+| GET | `/api/alert-channels/{id}` | 查询告警渠道 | 浏览器会话 / CLI Bearer | read | — | — |
+| PATCH | `/api/alert-channels/{id}` | 部分更新告警渠道（URL/令牌留空保持原值） | 浏览器会话 / CLI Bearer | manage | alertChannelWrite | 需要 |
+| PUT | `/api/alert-channels/{id}` | 更新告警渠道（URL/令牌留空保持原值） | 浏览器会话 / CLI Bearer | manage | alertChannelWrite | 需要 |
+| POST | `/api/alert-channels/{id}/test` | 发送测试告警（不返回 URL/令牌/响应体） | 浏览器会话 / CLI Bearer | manage | alertChannelTest | 需要 |
+| GET | `/api/alert-routes` | 查询告警事件路由 | 浏览器会话 / CLI Bearer | read | — | — |
+| PUT | `/api/alert-routes` | 重写告警事件路由 | 浏览器会话 / CLI Bearer | manage | alertChannelWrite | — |
+
 ### MCP
 
 Remote MCP Streamable HTTP 与 RFC 9728 发现

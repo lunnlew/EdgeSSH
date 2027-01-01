@@ -16,7 +16,7 @@ npx wrangler d1 migrations apply DB --remote
 
   ```bash
   ls migrations | sort | tail -1
-  # 当前最大：0031_audit_details.sql → 下一个编号：0032
+  # 当前最大：0032_alert_channels.sql → 下一个编号：0033
   ```
 
   推荐使用 `npx wrangler d1 migrations create DB <描述>`，Wrangler 会自动按最大编号 +1 命名。
@@ -29,7 +29,7 @@ npx wrangler d1 migrations apply DB --remote
 npm run check:migrations
 ```
 
-该命令也已包含在 `npm run lint` 与 CI 的 Lint 步骤中，会检查格式、重复编号、旧 0018 文件名回退与非法字母后缀。当前最大编号 `0031`，下一个可用编号 `0032`。
+该命令也已包含在 `npm run lint` 与 CI 的 Lint 步骤中，会检查格式、重复编号、旧 0018 文件名回退与非法字母后缀。当前最大编号 `0032`，下一个可用编号 `0033`。
 
 ## 0018 历史与兼容性
 

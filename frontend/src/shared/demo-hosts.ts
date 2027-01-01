@@ -87,7 +87,139 @@ function demoHostStatus(host: CloudHost): HostStatusResult {
   };
 }
 
+const DEMO_ALERT_EVENTS = [
+  'host_offline', 'host_recovered', 'host_health_degraded', 'cert_expiring',
+  'cert_expired', 'cron_alert', 'scheduled_batch_failed', 'scheduled_batch_success',
+];
+const DEMO_ALERT_TYPES = ['generic', 'feishu', 'slack', 'discord', 'telegram'];
+
+interface DemoAlertChannel {
+  id: string;
+  name: string;
+  type: string;
+  enabled: boolean;
+  events: string[];
+  maskedUrl: string;
+  urlHost: string;
+  hasToken: boolean;
+  chatId?: string;
+  template?: string;
+  createdAt: number;
+  updatedAt: number;
+  lastTestAt?: number;
+  lastResult?: string;
+}
+
+const demoAlertChannels: DemoAlertChannel[] = [{
+  id: 'demo-alert-channel-1',
+  name: '运维告警群',
+  type: 'slack',
+  enabled: true,
+  events: ['host_offline', 'host_recovered'],
+  maskedUrl: 'https://hooks.slack.com/services/****',
+  urlHost: 'hooks.slack.com',
+  hasToken: false,
+  createdAt: Date.now() - 86_400_000,
+  updatedAt: Date.now() - 86_400_000,
+}];
+
+function demoMaskedAlertUrl(raw: unknown): { maskedUrl: string; urlHost: string } {
+  try {
+    const parsed = new URL(String(raw ?? ''));
+    const base = `${parsed.protocol}//${parsed.host}`;
+    const host = parsed.hostname.toLowerCase();
+    let maskedUrl = `${base}/****`;
+    if (host === 'slack.com' || host.endsWith('.slack.com')) maskedUrl = `${base}/services/****`;
+    else if (host === 'discord.com' || host.endsWith('.discord.com')) maskedUrl = `${base}/api/webhooks/****`;
+    else if (host.endsWith('.feishu.cn') || host.endsWith('.larksuite.com')) maskedUrl = `${base}/open-apis/bot/****`;
+    return { maskedUrl, urlHost: parsed.host };
+  } catch {
+    return { maskedUrl: '****', urlHost: '' };
+  }
+}
+
+function demoAlertRoutes(): Record<string, string[]> {
+  const routes: Record<string, string[]> = Object.fromEntries(DEMO_ALERT_EVENTS.map((event) => [event, [] as string[]]));
+  for (const channel of demoAlertChannels) {
+    for (const event of channel.events) if (routes[event]) routes[event].push(channel.id);
+  }
+  return routes;
+}
+
+function demoAlertApi(path: string, method: string, body?: unknown): unknown {
+  const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  if (path === '/api/alert-routes' && method === 'GET') {
+    return { events: DEMO_ALERT_EVENTS, routes: demoAlertRoutes() };
+  }
+  if (path === '/api/alert-routes' && method === 'PUT') {
+    const routes = (payload.routes && typeof payload.routes === 'object' ? payload.routes : {}) as Record<string, unknown>;
+    for (const channel of demoAlertChannels) {
+      channel.events = DEMO_ALERT_EVENTS.filter((event) => Array.isArray(routes[event]) && (routes[event] as unknown[]).includes(channel.id));
+    }
+    return { events: DEMO_ALERT_EVENTS, routes: demoAlertRoutes() };
+  }
+  if (path === '/api/alert-channels' && method === 'GET') {
+    return { channels: demoAlertChannels, events: DEMO_ALERT_EVENTS, types: DEMO_ALERT_TYPES, limit: 10 };
+  }
+  if (path === '/api/alert-channels' && method === 'POST') {
+    const now = Date.now();
+    const { maskedUrl, urlHost } = demoMaskedAlertUrl(payload.url);
+    const channel: DemoAlertChannel = {
+      id: `demo-alert-channel-${demoAlertChannels.length + 1}`,
+      name: String(payload.name ?? 'Demo channel'),
+      type: String(payload.type ?? 'generic'),
+      enabled: payload.enabled !== false,
+      events: Array.isArray(payload.events) ? payload.events.filter((item): item is string => typeof item === 'string') : [],
+      maskedUrl, urlHost, hasToken: Boolean(payload.token),
+      ...(typeof payload.chatId === 'string' && payload.chatId ? { chatId: payload.chatId } : {}),
+      ...(typeof payload.template === 'string' && payload.template ? { template: payload.template } : {}),
+      createdAt: now, updatedAt: now,
+    };
+    demoAlertChannels.push(channel);
+    return { channel };
+  }
+  const testMatch = /^\/api\/alert-channels\/([^/]+)\/test$/.exec(path);
+  if (testMatch && method === 'POST') {
+    const channel = demoAlertChannels.find((item) => item.id === decodeURIComponent(testMatch[1]!));
+    if (!channel) return undefined;
+    channel.lastTestAt = Date.now();
+    channel.lastResult = 'ok';
+    return { sent: true, attempts: 1, status: 200, result: 'ok' };
+  }
+  const channelMatch = /^\/api\/alert-channels\/([^/]+)$/.exec(path);
+  if (channelMatch) {
+    const index = demoAlertChannels.findIndex((item) => item.id === decodeURIComponent(channelMatch[1]!));
+    if (index < 0) return undefined;
+    const channel = demoAlertChannels[index]!;
+    if (method === 'DELETE') {
+      demoAlertChannels.splice(index, 1);
+      return { ok: true };
+    }
+    if (method === 'PUT' || method === 'PATCH') {
+      if (typeof payload.name === 'string') channel.name = payload.name;
+      if (typeof payload.type === 'string') channel.type = payload.type;
+      if (typeof payload.enabled === 'boolean') channel.enabled = payload.enabled;
+      if (Array.isArray(payload.events)) channel.events = payload.events.filter((item): item is string => typeof item === 'string');
+      if (typeof payload.url === 'string' && payload.url) {
+        const { maskedUrl, urlHost } = demoMaskedAlertUrl(payload.url);
+        channel.maskedUrl = maskedUrl; channel.urlHost = urlHost;
+      }
+      if (typeof payload.token === 'string' && payload.token) channel.hasToken = true;
+      if (payload.clearToken === true) channel.hasToken = false;
+      if (typeof payload.chatId === 'string') channel.chatId = payload.chatId || undefined;
+      if (typeof payload.template === 'string') channel.template = payload.template || undefined;
+      channel.updatedAt = Date.now();
+      return { channel };
+    }
+  }
+  return undefined;
+}
+
 export function demoApiResult(path: string, method: string, body?: unknown): unknown | undefined {
+  if (path === '/api/alert-channels' || path.startsWith('/api/alert-channels/') || path === '/api/alert-routes') {
+    const result = demoAlertApi(path, method, body);
+    if (result !== undefined) return result;
+  }
   if (method === 'POST' && path === '/api/hosts/status') {
     const ids: unknown[] = body && typeof body === 'object' && Array.isArray((body as { ids?: unknown }).ids)
       ? (body as { ids: unknown[] }).ids : [];

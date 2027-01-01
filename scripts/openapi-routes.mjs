@@ -27,6 +27,7 @@ export const SOURCE_ROUTE_FILES = [
   'src/forwarding/routes.ts',
   'src/schedule/scheduled-routes.ts',
   'src/notifications/push-subscriptions.ts',
+  'src/notifications/alert-channels.ts',
   'src/mcp/discovery.ts',
 ];
 
@@ -53,6 +54,7 @@ export const TAGS = [
   { name: 'Ops', description: '只读运维状态汇总' },
   { name: 'Mesh', description: 'Cloudflare Mesh 节点管理' },
   { name: 'Process Logs', description: '进程监控 WebSocket 中的受限日志跟随（C10）' },
+  { name: 'Alert Channels', description: '账户级告警渠道配置与事件路由（C7）' },
   { name: 'MCP', description: 'Remote MCP Streamable HTTP 与 RFC 9728 发现' },
 ];
 
@@ -630,6 +632,50 @@ export const API_ROUTES = [
   route('GET', '/api/ops/status', {
     tag: 'Ops', summary: '只读运维状态汇总', auth: 'either', tokenAction: 'read', source: 'src/ops/ops-status.ts',
     responses: { 200: ok('运维状态汇总', ref('OpsStatus')) },
+  }),
+
+  // --- Alert Channels ---
+  route('GET', '/api/alert-channels', {
+    tag: 'Alert Channels', summary: '列出告警渠道（URL/令牌仅返回掩码）', auth: 'either', tokenAction: 'read', source: 'src/notifications/alert-channels.ts',
+    responses: { 200: ok('告警渠道列表', object({ channels: { type: 'array', items: { type: 'object' } }, events: { type: 'array', items: { type: 'string' } }, types: { type: 'array', items: { type: 'string' } }, limit: { type: 'integer' } })) },
+  }),
+  route('POST', '/api/alert-channels', {
+    tag: 'Alert Channels', summary: '创建告警渠道', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
+    rateLimit: 'alertChannelWrite', stepUp: true, audit: ['alert_channel.create'], request: body(ref('JsonObject')),
+    responses: { 201: ok('已创建', object({ channel: { type: 'object' } })), 400: ERROR_RESPONSES[400], 409: ERROR_RESPONSES[409] },
+  }),
+  route('GET', '/api/alert-channels/{id}', {
+    tag: 'Alert Channels', summary: '查询告警渠道', auth: 'either', tokenAction: 'read', source: 'src/notifications/alert-channels.ts',
+    responses: { 200: ok('告警渠道', object({ channel: { type: 'object' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('PUT', '/api/alert-channels/{id}', {
+    tag: 'Alert Channels', summary: '更新告警渠道（URL/令牌留空保持原值）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
+    rateLimit: 'alertChannelWrite', stepUp: true, audit: ['alert_channel.update'], request: body(ref('JsonObject')),
+    responses: { 200: ok('已更新', object({ channel: { type: 'object' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('PATCH', '/api/alert-channels/{id}', {
+    tag: 'Alert Channels', summary: '部分更新告警渠道（URL/令牌留空保持原值）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
+    rateLimit: 'alertChannelWrite', stepUp: true, audit: ['alert_channel.update'], request: body(ref('JsonObject')),
+    responses: { 200: ok('已更新', object({ channel: { type: 'object' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('DELETE', '/api/alert-channels/{id}', {
+    tag: 'Alert Channels', summary: '删除告警渠道', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
+    rateLimit: 'alertChannelWrite', stepUp: true, audit: ['alert_channel.delete'],
+    responses: { 200: ok('已删除', object({ ok: { type: 'boolean' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('POST', '/api/alert-channels/{id}/test', {
+    tag: 'Alert Channels', summary: '发送测试告警（不返回 URL/令牌/响应体）', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
+    rateLimit: 'alertChannelTest', stepUp: true, audit: ['alert_channel.test'],
+    responses: { 200: ok('测试结果', object({ sent: { type: 'boolean' }, attempts: { type: 'integer' }, status: { type: 'integer' }, result: { type: 'string' } })), 404: ERROR_RESPONSES[404] },
+  }),
+  route('GET', '/api/alert-routes', {
+    tag: 'Alert Channels', summary: '查询告警事件路由', auth: 'either', tokenAction: 'read', source: 'src/notifications/alert-channels.ts',
+    responses: { 200: ok('事件路由', object({ events: { type: 'array', items: { type: 'string' } }, routes: { type: 'object' } })) },
+  }),
+  route('PUT', '/api/alert-routes', {
+    tag: 'Alert Channels', summary: '重写告警事件路由', auth: 'either', tokenAction: 'manage', source: 'src/notifications/alert-channels.ts',
+    rateLimit: 'alertChannelWrite', audit: ['alert_routes.update'], request: body(object({ routes: { type: 'object' } }, ['routes'])),
+    responses: { 200: ok('事件路由', object({ events: { type: 'array', items: { type: 'string' } }, routes: { type: 'object' } })), 400: ERROR_RESPONSES[400], 404: ERROR_RESPONSES[404] },
   }),
 
   // --- Mesh ---
