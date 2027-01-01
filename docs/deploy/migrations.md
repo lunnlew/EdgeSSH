@@ -10,13 +10,13 @@ npx wrangler d1 migrations apply DB --remote
 
 ## 编号规则
 
-- 文件名格式为 `NNNN_snake_case.sql`（4 位零填充数字 + 下划线 + 小写描述），例如 `0030_audit_archives.sql`。
+- 文件名格式为 `NNNN_snake_case.sql`（4 位零填充数字 + 下划线 + 小写描述），例如 `0031_audit_details.sql`。
 - **编号必须唯一，禁止同号。** Wrangler 按编号排序执行，重复编号会让执行顺序、`d1_migrations` 追踪与人工核对产生歧义。
 - 新增迁移取当前最大编号 +1：
 
   ```bash
   ls migrations | sort | tail -1
-  # 当前最大：0030_audit_archives.sql → 下一个编号：0031
+  # 当前最大：0031_audit_details.sql → 下一个编号：0032
   ```
 
   推荐使用 `npx wrangler d1 migrations create DB <描述>`，Wrangler 会自动按最大编号 +1 命名。
@@ -29,7 +29,7 @@ npx wrangler d1 migrations apply DB --remote
 npm run check:migrations
 ```
 
-该命令也已包含在 `npm run lint` 与 CI 的 Lint 步骤中，会检查格式、重复编号、旧 0018 文件名回退与非法字母后缀。当前最大编号 `0030`，下一个可用编号 `0031`。
+该命令也已包含在 `npm run lint` 与 CI 的 Lint 步骤中，会检查格式、重复编号、旧 0018 文件名回退与非法字母后缀。当前最大编号 `0031`，下一个可用编号 `0032`。
 
 ## 0018 历史与兼容性
 

@@ -38,7 +38,7 @@ function fixture() {
     '0007_access_admin.sql', '0009_cli_tokens.sql', '0010_host_metadata.sql', '0011_rate_limits.sql',
     '0012_audit_retention.sql', '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql',
     '0015_audit_source.sql', '0017_step_up_uses.sql', '0018c_webauthn_credentials.sql', '0019_recovery_codes.sql',
-    '0020_audit_chain_and_recordings.sql',
+    '0020_audit_chain_and_recordings.sql', '0031_audit_details.sql',
   ]) sqlite.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'));
   sqlite.prepare(`UPDATE workspace_state SET account_id = 'owner', auth_provider = 'github',
     auth_revision = 1, access_not_before = 0, access_admin_email = 'admin@example.com', github_admin_id = '123'

@@ -122,13 +122,22 @@ export async function backupsRoute(
     if (dryRun) {
       return json({ ok: true, dryRun: true, snapshotId: id, restoredAt: now, tables: plan.preview, applied: [] }, 200);
     }
+    // 审计 details 记录快照 ID、结果与各表增删改计数（失败时附错误摘要），不包含任何凭据内容。
+    const restoreAuditDetails = (ok: boolean, error?: unknown): string => JSON.stringify({
+      ok,
+      snapshotId: id,
+      tables: plan.preview,
+      ...(error === undefined ? {} : {
+        error: (error instanceof Error ? error.message : 'restore_failed').slice(0, 200),
+      }),
+    });
     try {
       await applyRestorePlan(env, plan);
     } catch (error) {
-      await recordAudit(env, accountId, 'backup.restore', 'backup', id, auditSource);
+      await recordAudit(env, accountId, 'backup.restore', 'backup', id, auditSource, restoreAuditDetails(false, error));
       throw error;
     }
-    await recordAudit(env, accountId, 'backup.restore', 'backup', id, auditSource);
+    await recordAudit(env, accountId, 'backup.restore', 'backup', id, auditSource, restoreAuditDetails(true));
     return json({ ok: true, dryRun: false, snapshotId: id, restoredAt: now, tables: plan.preview, applied: plan.coveredTables }, 200);
   }
   if (id && action === 'preview-restore' && request.method === 'GET') {

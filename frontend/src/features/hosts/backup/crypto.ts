@@ -30,8 +30,10 @@ const SESSION_PLACEMENTS = new Set([
 const HOST_FIELDS = [
   'id', 'name', 'group', 'host', 'port', 'username', 'authMethod', 'password', 'privateKey',
   'certificate', 'keychainId', 'keyPassphrase', 'initialCommand', 'termType', 'encoding',
-  'fingerprint', 'hostCaKey', 'sessionPlacement',
+  'fingerprint', 'hostCaKey', 'hostPublicKey', 'sessionPlacement',
 ] as const;
+const MAX_HOST_TAGS = 20;
+const MAX_HOST_TAG_LENGTH = 32;
 const JUMP_FIELDS = [
   'host', 'port', 'username', 'authMethod', 'password', 'privateKey', 'certificate',
   'keychainId', 'keyPassphrase', 'fingerprint', 'hostCaKey',
@@ -74,6 +76,8 @@ export interface BackupHostData {
   encoding?: string;
   fingerprint?: string;
   hostCaKey?: string;
+  hostPublicKey?: string;
+  tags?: string[];
   sessionPlacement?: string;
   jump?: BackupJumpData;
 }
@@ -235,7 +239,23 @@ function sanitizeScalarFields(raw: Record<string, unknown>, fields: readonly str
   if (typeof result.keyPassphrase === 'string' && (result.keyPassphrase.length < 1 || result.keyPassphrase.length > 1024)) throw new Error(`备份文件无效：${label} 私钥口令。`);
   if (typeof result.keychainId === 'string' && result.keychainId.length > 64) throw new Error(`备份文件无效：${label} 密钥链引用。`);
   if (result.sessionPlacement !== undefined && !SESSION_PLACEMENTS.has(String(result.sessionPlacement))) throw new Error(`备份文件无效：${label} 会话机房。`);
+  if (typeof result.hostPublicKey === 'string' && (result.hostPublicKey.length < 1 || result.hostPublicKey.length > 8192
+    || /[\r\n\0]/.test(result.hostPublicKey))) throw new Error(`备份文件无效：${label} 主机公钥。`);
   return result;
+}
+
+function sanitizeHostTags(raw: Record<string, unknown>): string[] | undefined {
+  const value = raw.tags;
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_HOST_TAGS) throw new Error('备份文件无效：主机标签。');
+  const tags: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length < 1 || item.length > MAX_HOST_TAG_LENGTH || /[\u0000-\u001f\u007f]/.test(item)) {
+      throw new Error('备份文件无效：主机标签。');
+    }
+    if (!tags.includes(item)) tags.push(item);
+  }
+  return tags.length ? tags : undefined;
 }
 
 function sanitizeJump(raw: unknown, keychainIds: Set<string>, depth = 0): BackupJumpData {
@@ -427,7 +447,8 @@ export function sanitizeBackupData(raw: unknown): BackupPayload {
       throw new Error('备份文件无效：主机引用了不存在的密钥链密钥。');
     }
     const jump = entry.jump !== undefined ? sanitizeJump(entry.jump, keychainIds) : undefined;
-    return { ...sanitized, ...(jump ? { jump } : {}) } as BackupHostData;
+    const tags = sanitizeHostTags(entry);
+    return { ...sanitized, ...(tags ? { tags } : {}), ...(jump ? { jump } : {}) } as BackupHostData;
   });
   return {
     keychain,

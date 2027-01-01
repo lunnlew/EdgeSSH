@@ -29,7 +29,7 @@ const MIGRATIONS = [
   '0001_accounts.sql', '0005_keychain.sql', '0006_security_audit.sql', '0010_host_metadata.sql',
   '0012_audit_retention.sql', '0015_audit_source.sql', '0016_metadata_index.sql', '0017_step_up_uses.sql',
   '0018c_webauthn_credentials.sql', '0019_recovery_codes.sql', '0020_audit_chain_and_recordings.sql',
-  '0025_push_subscriptions.sql',
+  '0025_push_subscriptions.sql', '0031_audit_details.sql',
 ];
 
 async function generateVapid() {

@@ -380,6 +380,8 @@ export interface AuditEntry {
   targetId: string | null;
   createdAt: number;
   source: string | null;
+  /** 可选结构化摘要（C5，例如云端快照恢复各表计数与结果）。 */
+  details?: string | null;
 }
 export interface AuditListResponse {
   entries: AuditEntry[];

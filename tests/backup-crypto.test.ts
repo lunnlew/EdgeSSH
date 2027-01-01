@@ -692,6 +692,28 @@ test('Q1 自动化资产超过上限或数据不完整时整体失败，不静�
   assert.equal(objects.size, 0);
 });
 
+test('C5 主机字段：tags 与 hostPublicKey 随备份导入保留，非法值拒绝', () => {
+  const hostPublicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlyForValidation';
+  const parsed = sanitizeBackupData({
+    format: 'edgessh-backup-data', version: 1, keychain: sampleKeychain,
+    hosts: [{ ...sampleHost, id: 'host-1', tags: ['prod', 'web'], hostPublicKey }],
+  });
+  assert.deepEqual(parsed.hosts[0].tags, ['prod', 'web']);
+  assert.equal(parsed.hosts[0].hostPublicKey, hostPublicKey);
+  assert.throws(() => sanitizeBackupData({
+    format: 'edgessh-backup-data', version: 1, keychain: sampleKeychain,
+    hosts: [{ ...sampleHost, tags: 'prod' }],
+  }), /主机标签/);
+  assert.throws(() => sanitizeBackupData({
+    format: 'edgessh-backup-data', version: 1, keychain: sampleKeychain,
+    hosts: [{ ...sampleHost, tags: ['x'.repeat(33)] }],
+  }), /主机标签/);
+  assert.throws(() => sanitizeBackupData({
+    format: 'edgessh-backup-data', version: 1, keychain: sampleKeychain,
+    hosts: [{ ...sampleHost, hostPublicKey: 'bad\nkey' }],
+  }), /主机公钥/);
+});
+
 test('Q1 自动化资产字段白名单：非法条目整体拒绝，未知字段被丢弃', () => {
   const base = {
     format: 'edgessh-backup-data', version: 1,

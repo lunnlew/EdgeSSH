@@ -28,6 +28,8 @@ export interface AuditEntry {
   targetId: string | null;
   createdAt: number;
   source: string | null;
+  /** 可选结构化摘要（C5）：仅当前记录带摘要时返回，旧记录保持原响应结构。 */
+  details?: string | null;
 }
 
 export interface AuditQuery {
@@ -55,6 +57,7 @@ interface AuditRow {
   target_id: string | null;
   created_at: number;
   source: string | null;
+  details: string | null;
 }
 
 interface AuditFilter {
@@ -67,6 +70,14 @@ interface AuditFilter {
 export function normalizeAuditSource(source: unknown): string | null {
   if (typeof source !== 'string') return null;
   const cleaned = source.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, AUDIT_SOURCE_MAX_LENGTH);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** 审计结构化摘要上限：仅保存操作计数/结果，拒绝控制字符并截断，绝不保存凭据/命令/IP。 */
+export const AUDIT_DETAILS_MAX_LENGTH = 2048;
+export function normalizeAuditDetails(details: unknown): string | null {
+  if (typeof details !== 'string') return null;
+  const cleaned = details.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, AUDIT_DETAILS_MAX_LENGTH);
   return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -134,6 +145,7 @@ export async function recordAudit(
   targetType: string,
   targetId?: string,
   source?: string | null,
+  details?: string | null,
 ): Promise<void> {
   const safeTargetId = typeof targetId === 'string' && targetId.length > 0 && targetId.length <= 128 ? targetId : null;
   const record: AuditChainRecordInput = {
@@ -144,6 +156,7 @@ export async function recordAudit(
     targetId: safeTargetId,
     createdAt: Date.now(),
     source: normalizeAuditSource(source),
+    details: normalizeAuditDetails(details),
   };
   try {
     if (env.AUDIT_CHAIN) {
@@ -178,6 +191,7 @@ export interface AuditBatchEntry {
   action: AuditAction;
   targetType: string;
   targetId?: string;
+  details?: string | null;
 }
 
 /** 单次 DO/DB.batch 追加的最大条数（批量执行实际最多 21 条，留出余量并避免超大 D1 batch）。 */
@@ -209,6 +223,7 @@ export async function recordAuditBatch(
       targetId: safeTargetId,
       createdAt: now,
       source: normalizedSource,
+      details: normalizeAuditDetails(entry.details),
     };
   });
   try {
@@ -306,10 +321,10 @@ export async function queryAudit(
     to: query.to ?? null,
   };
   const { where, binds } = buildFilter(filter);
-  const inner = `SELECT id, action, target_type, target_id, created_at, source, rowid AS rid
+  const inner = `SELECT id, action, target_type, target_id, created_at, source, details, rowid AS rid
     FROM audit_log WHERE account_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`;
   const rows = await env.DB.prepare(
-    `SELECT id, action, target_type, target_id, created_at, source FROM (${inner}) ${where}
+    `SELECT id, action, target_type, target_id, created_at, source, details FROM (${inner}) ${where}
      ORDER BY created_at DESC, rid DESC LIMIT ? OFFSET ?`,
   ).bind(accountId, retentionLimit, ...binds, pageSize, offset).all<AuditRow>();
   const countRow = await env.DB.prepare(
@@ -318,6 +333,7 @@ export async function queryAudit(
   const entries = rows.results.map((row) => ({
     id: row.id, action: row.action, targetType: row.target_type, targetId: row.target_id,
     createdAt: row.created_at, source: row.source ?? null,
+    ...(row.details ? { details: row.details } : {}),
   }));
   const total = Number(countRow?.total ?? 0);
   const nextOffset = offset + entries.length < total ? offset + entries.length : null;
