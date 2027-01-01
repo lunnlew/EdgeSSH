@@ -25,7 +25,7 @@ const serverBundle = await build({
     contents: `export * from './src/backups/snapshot.ts';
       export * from './src/backups/route.ts';
       export * from './src/notifications/alert-channels.ts';
-      export { encryptHost, decryptHost, encryptBytes, decryptBytes } from './src/accounts/crypto.ts';
+      export { encryptHost, encryptBytes, decryptBytes } from './src/accounts/crypto.ts';
       export { apiFailure } from './src/accounts/http.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
@@ -45,7 +45,7 @@ const server = await import(`data:text/javascript;base64,${Buffer.from(serverBun
 const {
   backupsRoute, collectSnapshotData, readBackupSnapshot, encryptSnapshot, decryptSnapshotEnvelope,
   validateRestoreData, runBackupSnapshot, runBackupTask,
-  encryptHost, decryptHost, encryptBytes, decryptBytes,
+  encryptHost, encryptBytes, decryptBytes,
   alertChannelsRoute, sendAlertEventToAccount, sendAlertChannelMessage,
   apiFailure,
 } = server;
