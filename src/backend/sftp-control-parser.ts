@@ -10,7 +10,18 @@ export interface UploadStartFields {
   size: number;
   overwrite: boolean;
   expectedMtime?: number | null;
+  sourceMtime?: number;
   options: UploadResumeOptions;
+}
+
+export interface ChownRequestFields {
+  uid?: number;
+  gid?: number;
+}
+
+export interface ExtractRequestFields {
+  path: string;
+  targetDir?: string;
 }
 
 export interface SearchRequestFields {
@@ -69,16 +80,43 @@ export function parseUploadStart(value: Record<string, unknown>): UploadStartFie
     && (typeof permissions !== 'number' || !Number.isSafeInteger(permissions) || permissions < 0 || permissions > 0o777)) {
     throw new Error('Invalid upload permissions');
   }
+  const sourceMtime = value.sourceMtime;
+  if (sourceMtime !== undefined
+    && (typeof sourceMtime !== 'number' || !Number.isSafeInteger(sourceMtime) || sourceMtime < 0 || sourceMtime > 0xffffffff)) {
+    throw new Error('Invalid source modification time');
+  }
   return {
     size: value.size,
     overwrite: value.overwrite,
     expectedMtime: expectedMtime as number | null | undefined,
+    ...(sourceMtime === undefined ? {} : { sourceMtime }),
     options: {
       uploadId: value.uploadId as string | undefined,
       resume: value.resume === true,
       permissions: permissions as number | undefined,
     },
   };
+}
+
+export function parseUidGid(value: unknown, label: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return value;
+}
+
+export function parseChownRequest(value: Record<string, unknown>): ChownRequestFields {
+  const uid = parseUidGid(value.uid, 'uid');
+  const gid = parseUidGid(value.gid, 'gid');
+  if (uid === undefined && gid === undefined) throw new Error('Invalid uid or gid');
+  return { ...(uid === undefined ? {} : { uid }), ...(gid === undefined ? {} : { gid }) };
+}
+
+export function parseExtractRequest(value: Record<string, unknown>): ExtractRequestFields {
+  const path = parseSftpPath(value.path);
+  const targetDir = value.targetDir === undefined ? undefined : parseSftpPath(value.targetDir);
+  return { path, ...(targetDir === undefined ? {} : { targetDir }) };
 }
 
 export function parsePermissionMode(value: unknown): number {

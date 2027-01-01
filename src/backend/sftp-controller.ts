@@ -5,14 +5,15 @@ import type { DownloadStreamResult } from './sftp-download';
 import type { FolderExportOptions, FolderExportStream } from './sftp-download-read';
 import type { SftpServerMessage } from '../shared/protocol';
 import {
-  parseDownloadRequest, parsePermissionMode, parseSearchRequest, parseSftpPath,
-  parseSftpRequestId, parseSymlinkRequest, parseUploadStart,
+  parseChownRequest, parseDownloadRequest, parseExtractRequest, parsePermissionMode, parseSearchRequest,
+  parseSftpPath, parseSftpRequestId, parseSymlinkRequest, parseUploadStart,
 } from './sftp-control-parser';
 import { SftpTaskScheduler } from './sftp-task-scheduler';
 import { RawSftpBridge } from './sftp-raw-bridge';
 import { readSSHString, readUint32 } from '../ssh/utils';
 import { logObservabilityEvent, OBSERVABILITY_SAMPLE_EVERY } from '../observability/log';
 import { classifySftpMessage, normalizeSftpOperation } from '../observability/classify';
+import type { SftpAuditEvent } from './sftp-types';
 
 interface PendingChannelOpen {
   readonly channelID: number;
@@ -35,6 +36,8 @@ export interface SftpControllerHost {
   closeAuxiliaryChannel(channel: SSHChannel): Promise<void>;
   /** 可观测性日志用的主机标识；输出前会做不可逆哈希。 */
   hostId?: () => string | undefined;
+  /** 敏感 SFTP 操作（chown/extract）的审计写入回调，由会话层提供。 */
+  audit?: (event: SftpAuditEvent) => void;
 }
 
 /**
@@ -241,7 +244,10 @@ export class SftpController {
     }
     if (type === 'sftp_upload_start') {
       const upload = parseUploadStart(value);
-      return this.handler.startUpload(requestId, parseSftpPath(value.path), upload.size, upload.overwrite, upload.expectedMtime, upload.options);
+      return this.handler.startUpload(
+        requestId, parseSftpPath(value.path), upload.size, upload.overwrite, upload.expectedMtime,
+        upload.options, upload.sourceMtime,
+      );
     }
     if (type === 'sftp_upload_end') return this.handler.finishUpload(requestId);
     if (type === 'sftp_upload_cancel') return this.handler.cancelUpload(requestId);
@@ -253,6 +259,14 @@ export class SftpController {
     if (type === 'sftp_rename') return this.handler.rename(requestId, parseSftpPath(value.oldPath), parseSftpPath(value.newPath));
     if (type === 'sftp_chmod') {
       return this.handler.chmod(requestId, parseSftpPath(value.path), parsePermissionMode(value.mode));
+    }
+    if (type === 'sftp_chown') {
+      const chown = parseChownRequest(value);
+      return this.handler.chown(requestId, parseSftpPath(value.path), chown.uid, chown.gid);
+    }
+    if (type === 'sftp_extract') {
+      const extract = parseExtractRequest(value);
+      return this.handler.extract(requestId, extract.path, extract.targetDir);
     }
     if (type === 'sftp_symlink') {
       const symlink = parseSymlinkRequest(value);
@@ -288,6 +302,10 @@ export class SftpController {
         (target, chunk) => this.host.sendChannelData(target, chunk),
         (message) => this.sendJson(message),
         (data) => this.sendBinary(data),
+        {
+          ...(this.host.audit ? { audit: this.host.audit } : {}),
+          ...(this.host.hostId ? { hostId: this.host.hostId } : {}),
+        },
       );
     }
     const pending: PendingChannelOpen = {

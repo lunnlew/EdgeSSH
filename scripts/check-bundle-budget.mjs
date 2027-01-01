@@ -28,7 +28,9 @@ const BUDGETS = {
   // chunk）与懒加载 folder-export-api（约 2.2 KiB），加工具栏/队列模板与控件约 15.6 KiB；
   // 在 B3 基础上实测总 JS 2046.64 KiB、manager chunk 111.94 KiB（无新增首屏/入口代码），
   // 按先例上调 totalJs 16 KiB 至 2056 KiB、defaultJsChunk 12 KiB 至 116 KiB。
-  totalJs: 2056,
+  // C9 SFTP 增强（chown/解压/保留 mtime）：文件管理器操作控制器、工具栏按钮与状态提示位于既有
+  // manager/actions chunk（+约 0.2 KiB），实测总 JS 略超 2056 KiB；按先例上调 8 KiB 至 2064 KiB。
+  totalJs: 2064,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。

@@ -37,6 +37,8 @@ export interface FileControlsDeps {
   search: () => void;
   renameSelected: () => void;
   chmodSelected: () => void;
+  chownSelected: () => void;
+  extractSelected: () => void;
   deleteSelected: () => void;
   bindBrowser: (signal: AbortSignal) => void;
 }
@@ -92,6 +94,8 @@ export class FileControlsController {
     elements.search.addEventListener('click', () => this.deps.search(), { signal });
     elements.rename.addEventListener('click', () => this.deps.renameSelected(), { signal });
     elements.chmod.addEventListener('click', () => this.deps.chmodSelected(), { signal });
+    elements.chown.addEventListener('click', () => this.deps.chownSelected(), { signal });
+    elements.extract.addEventListener('click', () => this.deps.extractSelected(), { signal });
     elements.delete.addEventListener('click', () => this.deps.deleteSelected(), { signal });
     this.deps.bindBrowser(signal);
   }
@@ -119,6 +123,8 @@ export class FileControlsController {
     elements.symlink.disabled = !idle;
     elements.readlink.disabled = !idle || multi || selected?.type !== 'symlink';
     elements.chmod.disabled = !idle || multi || !selected || (selected.type !== 'file' && selected.type !== 'directory');
+    elements.chown.disabled = !idle || multi || !selected || (selected.type !== 'file' && selected.type !== 'directory');
+    elements.extract.disabled = !idle || multi || !selected || selected.type !== 'file' || !/\.zip$/i.test(selected.name);
     const downloadableEntries = selectedEntries.filter((entry) => (
       entry.type === 'directory' || (entry.type === 'file' && !sizeExceedsLimit(entry.size))
     ));

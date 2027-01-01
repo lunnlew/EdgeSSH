@@ -128,6 +128,10 @@ export class FileMessageRouter {
       this.deps.connection.close(1000, 'SFTP service closed');
       return;
     }
+    if (type === 'sftp_extract_progress') {
+      this.deps.actions.handleExtractProgress(message);
+      return;
+    }
     if (type === 'sftp_mkdirp_result') {
       if (!this.deps.transfer.handleFolderMkdirpResult(message)) this.deps.actions.handleMutationResult(message);
       return;

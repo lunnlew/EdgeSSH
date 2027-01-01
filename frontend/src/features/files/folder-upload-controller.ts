@@ -1,4 +1,5 @@
 import { planFolderUpload } from './folder-upload-plan';
+import { fileMtimeSeconds } from './single-upload-controller';
 import type { JsonRecord, LocalizedText } from './model';
 import type {
   FileTransferDeps, FolderUploadEntry, FolderUploadState, TransferHost, UploadState,
@@ -208,12 +209,14 @@ export class FolderUploadController {
     if (!this.deps.isReady() || !this.deps.isSocketOpen() || this.host.uploadState()) return;
     const requestId = this.deps.createRequest('upload', entry.remotePath);
     const displayName = `${folder.rootName}/${entry.relative}`;
+    const sourceMtime = fileMtimeSeconds(entry.file.lastModified);
     const state: UploadState = {
       generation: this.deps.generation(),
       requestId,
       uploadId: this.host.createUploadId(),
       overwrite: folder.overwrite,
       displayName,
+      ...(sourceMtime === undefined ? {} : { sourceMtime }),
       source: {
         name: entry.file.name,
         size: entry.size,

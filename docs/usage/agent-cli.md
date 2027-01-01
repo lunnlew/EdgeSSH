@@ -372,12 +372,13 @@ edgessh get HOST_ID /var/log/app.log - | tail -n 100
 edgessh mkdir HOST_ID /tmp/my-agent-task
 edgessh put HOST_ID ./config.json /tmp/my-agent-task/config.json
 edgessh mv HOST_ID /tmp/my-agent-task/config.json /tmp/my-agent-task/config.saved.json
+edgessh chown HOST_ID /tmp/my-agent-task/config.json 1000 1000
 edgessh rm HOST_ID /tmp/my-agent-task/config.saved.json
 tar czf - ./project | edgessh exec HOST_ID --stdin -- 'tar xzf - -C /tmp/my-agent-task'
 edgessh get HOST_ID /tmp/my-agent-task/config.json - | jq .
 ```
 
-`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 2 GiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。目录和归档通过与 `tar`/`jq`、`exec --stdin` 等本地工具管道协作处理，不尝试把 `get/put` 变成递归复制或同步命令。`rmdir` 只删除空目录；需要递归删除目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
+`get/put` 只传输单个文件；除 `get ... -` 直接输出原始字节外，文件操作结果为 JSON。`get/put` 默认尽力保留源文件 mtime（上传发送 `sourceMtime` 由服务端 `SETSTAT` 设置远端时间，下载落位后用本地 `utimes` 设置源 mtime），可用 `--no-preserve-mtime` 关闭；mtime 设置失败不影响传输成功结果。`get HOST_ID <remote> -` 不写本地目标或 `.part` 临时文件，可按已输出偏移续传，最多 2 GiB；stdout 只包含文件内容，不接受 `--json`/`--force`，重试提示和错误只写 stderr，下游管道提前关闭会中止且不重试（stdout 可能已有部分内容）。目录和归档通过与 `tar`/`jq`、`exec --stdin` 等本地工具管道协作处理，不尝试把 `get/put` 变成递归复制或同步命令。`rmdir` 只删除空目录；`chown` 只接受数字 `uid`/`gid`（`gid` 可省略以沿用当前组，需要远端 root/`CAP_CHOWN` 与 `sftp` 令牌动作，成功写 `sftp.chown` 审计）；需要递归删除目录或修改权限时，请使用网页文件管理器或现有工具。`mv` 不覆盖已存在的目标。
 
 上传与下载**默认拒绝覆盖**。确认目标内容已备份后，显式传 `--force` 才覆盖：
 
@@ -388,7 +389,7 @@ edgessh get HOST_ID /tmp/my-agent-task/config.json ./config.json --force
 
 覆盖上传使用隐藏临时文件（`.cf-webssh-upload-*`）和 OpenSSH `posix-rename@openssh.com` v1 原子落位；服务器不支持时拒绝覆盖并保留原文件，不先删除目标。非覆盖上传同样先写隐藏临时文件，落位前确认目标仍不存在，再以 SFTP v3 RENAME 落位。下载完成并核对长度后才落到目标文件，失败清理本地 `.part` 文件。连接中断时同一 `get/put` 命令会自动重连续传，具体偏移与重试上限见下节。
 
-文件权限与元数据语义：新建目标使用源文件普通权限位（`0777`，剥离特殊位）按接收端 umask 裁剪（`put` 用远端、`get` 用本机）；`--force` 覆盖已有普通文件时保留目标原权限位。不复制 mtime、属主、ACL、xattr（落位时间为当前时间，与未启用 `-p`/`-t` 的 `scp`/`rsync` 默认一致；size/mtime 只用于续传冲突检测）。`get` 只读普通文件（远端符号链接源会跟随到目标），`--force` 替换本地目标符号链接本身而不写入原链接目标（类似 `rsync`，与 `scp`/`cp` 默认不同）；`put` 拒绝把远端符号链接、目录或特殊文件作为覆盖目标，本地目录或特殊文件在传输前明确拒绝。需要保留时间或做目录同步时，组合 `tar`/`touch` 或远端已有工具，不要预期 `get/put` 静默跳过非普通文件。
+文件权限与元数据语义：新建目标使用源文件普通权限位（`0777`，剥离特殊位）按接收端 umask 裁剪（`put` 用远端、`get` 用本机）；`--force` 覆盖已有普通文件时保留目标原权限位。默认尽力保留 mtime（`--no-preserve-mtime` 关闭；size/mtime 仍用于续传冲突检测）；不复制属主、ACL、xattr。`get` 只读普通文件（远端符号链接源会跟随到目标），`--force` 替换本地目标符号链接本身而不写入原链接目标（类似 `rsync`，与 `scp`/`cp` 默认不同）；`put` 拒绝把远端符号链接、目录或特殊文件作为覆盖目标，本地目录或特殊文件在传输前明确拒绝。需要批量时间或做目录同步时，组合 `tar`/`touch` 或远端已有工具，不要预期 `get/put` 静默跳过非普通文件。
 
 ### 与现有工具协作
 
@@ -415,7 +416,7 @@ edgessh get HOST_ID /var/log/app.log - | gzip > app.log.gz
 | `rsync` 同步 | 不实现增量同步、校验和、`--delete`、硬链接/符号链接或 ACL/xattr 镜像。网页递归上传/下载是一次性传输，不删除目标中多余文件；需要同步策略时在目标机器运行已有工具或自行组合脚本。 |
 | `git` SSH 传输 | CLI 0.24.0+ 的 `git-ssh` 适配器通过 `GIT_SSH_COMMAND`/`core.sshCommand`（配 simple 变体）透传 `git-upload-pack`/`git-receive-pack` 原始二进制流；Git URL 的 host/user/port 被忽略，实际连接使用所选 EdgeSSH 主机；每次传输默认输入最多 64 MiB、stdout+stderr 输出合计最多 64 MiB、最长 600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权与任意远端命令。 |
 | `ssh -L` / `ssh -D` / `ssh -R` 转发 | CLI 0.26.0+ `forward` 只监听回环地址，支持 TCP `--local` 与 SOCKS5 无认证 CONNECT `--socks`；CLI 0.28.0+ 新增 `--remote` 反向隧道（远端 sshd 监听，流量桥回本机回环/内网目标，绑定地址默认 `127.0.0.1`、显式 `[0.0.0.0]` 需服务端 `GatewayPorts` 允许）。单条 forward SSH 会话复用最多 24 个通道（本地+反向合计），每方向 256 KiB 窗口、单帧 64 KiB，默认/最长 600 秒；不支持 UDP 与 SOCKS5 用户名密码；两端目标与绑定均受远端 SSH 服务器转发策略（`AllowTcpForwarding`/`PermitOpen`/`PermitListen`/`GatewayPorts`）控制。 |
-| `mkdir -p` / `chmod` / `touch` | CLI 只保留单路径 `ls`/`mkdir`/`mv`/`rm`/`rmdir` 的便捷 SFTP 控制；递归目录、权限位和时间戳由远端现有命令或网页文件管理器处理。网页新建文件夹支持多级路径，但不负责保留或批量设置元数据。 |
+| `mkdir -p` / `chmod` / `touch` | CLI 只保留单路径 `ls`/`mkdir`/`mv`/`rm`/`rmdir`/`chown` 的便捷 SFTP 控制（`chown` 仅数字 uid/gid）；递归目录、权限位、ZIP 解压与任意时间戳由远端现有命令或网页文件管理器处理。网页新建文件夹支持多级路径，并支持修改属主、解压远端 ZIP 与默认尽力保留 mtime。 |
 
 ### 大文件上传
 
@@ -485,7 +486,7 @@ edgessh exec HOST_ID --fingerprint 'SHA256:替换为已核实的指纹' --json -
 | Git 传输（`git-ssh`） | 只透传单行 `git-upload-pack`/`git-receive-pack`（≤4096 字节）；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB（可调低）、时限 600 秒；无 PTY、无重试、无续传；`--host` 或 Git 主机名（去 `user@`）选择 EdgeSSH 主机，URL 的 host/user/port 被忽略 |
 | 原生 SFTP 适配（`edgessh-sftp`） | CLI 0.27.0+；OpenSSH `sftp -S` / 9+ SFTP 模式 `scp -S`；仅 `-s` + `sftp` 子系统，拒绝 `-i`、`scp -O` 与 exec；复用现有 `sftp` 会话与 `/api/sftp` 附件，原始字节 64 KiB 分块、256 KiB 信用/确认窗口；硬时限 600 秒，无重试/续传/后台任务/审计；`EDGESSH_HOST` 优先否则取目标主机名去 `user@` |
 | 本地转发与反向隧道（`forward`） | 一条 forward 模式 SSH 会话；仅回环监听（`127.0.0.1`/`::1`/`localhost`），TCP `--local`、SOCKS5 CONNECT-only `--socks` 与反向隧道 `--remote`（CLI 0.28.0+）均可重复；`--remote` 目标仅限回环/内网（localhost、127/8、::1、10/8、172.16/12、192.168/16、fc00::/7），远端绑定地址默认 `127.0.0.1`；最多 24 并发通道（本地+反向合计），每方向 256 KiB 流控、单帧 64 KiB；默认/最长 600 秒；无 UDP、无 `--json`/`--force`/`--env`；SSH 断开或 Ctrl+C 清理全部本地连接与反向绑定；`forward save/list/run/check/remove` 支持本地命名配置（`forwards` 映射，无凭据），`check` 查主机解析、本地端口占用并校验 `--remote` 配置、不建 SSH 会话 |
-| 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件 |
+| 文件大小 | 单文件上传与下载均最多 2 GiB；64 KiB 分块，上传最多 512 KiB 在途；支持断点续传与自动重试（`--retries`，默认 3、最多 10）；`get ... -` 直接流式写 stdout，不落本地临时文件；`get/put` 默认尽力保留源 mtime（`--no-preserve-mtime` 关闭）；网页端远端 ZIP 解压另限压缩包/总量/单条目各 64 MiB、2000 条目、64 层、100:1 压缩比 |
 | 文件元数据 | `get/put` 只处理普通文件；新目标按源普通权限位经接收端 umask 裁剪，覆盖已有普通文件保留目标权限；不保留 mtime/属主/ACL/xattr/新文件特殊位；符号链接、目录和特殊文件按上文规则拒绝或跟随 |
 | 连接 | 每个操作建立独立 SSH，SFTP 复用该连接，成功/失败后释放；`forward` 单会话复用最多 24 个并发本地连接，退出/超时/断线释放；`edgessh-sftp` 每次 OpenSSH 调用复用一条 sftp 模式会话与附件，退出/超时/断线释放 |
 | 本地连接池（daemon） | CLI 0.28.0+ 默认启用（`EDGESSH_NO_DAEMON=1` / `--no-daemon` 关闭；测试环境默认关闭）；daemon 空闲 5 分钟退出（`EDGESSH_DAEMON_IDLE_MS` 可调）、启动超时约 1 秒回退直连；单实例，按用户/配置隔离；IPC 仅本机（Unix 0700 目录 + 0600 socket / Windows 命名管道）+ 0600 token；WS 中继仅 `127.0.0.1`；IPC 请求体上限 16 MiB、WS 消息上限 4 MiB；不落盘凭据，不跨命令复用 SSH 会话 |

@@ -124,6 +124,10 @@ export async function downloadSFTP(
       'X-Content-Type-Options': 'nosniff',
       'Accept-Ranges': 'bytes',
     });
+    // 单文件下载附带 Last-Modified，供客户端/下载管理器保留源 mtime（浏览器原生保存不保证写入磁盘时间）。
+    if (kind === 'file' && download.mtime !== null && Number.isFinite(download.mtime)) {
+      headers.set('Last-Modified', new Date(download.mtime * 1000).toUTCString());
+    }
     let status = 200;
     if (rangeRequested && kind === 'file' && download.size !== null) {
       status = 206;

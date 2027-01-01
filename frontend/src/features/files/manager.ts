@@ -272,6 +272,8 @@ export class FileManager {
       search: () => this.browser.startRemoteSearch(),
       renameSelected: () => { void this.actions.renameSelected(); },
       chmodSelected: () => { void this.actions.chmodSelected(); },
+      chownSelected: () => { void this.actions.chownSelected(); },
+      extractSelected: () => { void this.actions.extractSelected(); },
       deleteSelected: () => { void this.actions.deleteSelected(); },
       bindBrowser: (signal) => this.browser.bind(signal),
     });

@@ -7,6 +7,7 @@ import {
 } from '../ssh/sftp';
 import {
   SFTPConflictError,
+  SftpOperationError,
   SearchCancelledError,
   SearchTimeoutError,
 } from './sftp-errors';
@@ -25,7 +26,7 @@ import {
   SEARCH_PROGRESS_INTERVAL_MS,
 } from './sftp-limits';
 import type { SftpSearchMatch } from '../shared/protocol';
-import type { SendJSON } from './sftp-types';
+import { sftpAuditTargetId, type SftpAuditSink, type SendJSON } from './sftp-types';
 
 const encoder = new TextEncoder();
 
@@ -117,7 +118,7 @@ function explainSymlinkStatus(error: unknown): unknown {
 }
 
 /** 写 / 删 / 递归路径的每一级已存在祖先必须是真实目录，绝不借助软链父目录越界。 */
-async function assertNoSymlinkAncestors(client: SFTPClient, path: string): Promise<void> {
+export async function assertNoSymlinkAncestors(client: SFTPClient, path: string): Promise<void> {
   const trimmed = path.replace(/\/+$/, '');
   let slash = trimmed.lastIndexOf('/');
   while (slash > 0) {
@@ -150,6 +151,8 @@ export interface SftpDirectoryHost {
   validatePath(path: string): void;
   reportError(operation: string, error: unknown, requestId?: string): void;
   sendJSON: SendJSON;
+  audit?: SftpAuditSink;
+  hostId?: () => string | undefined;
 }
 
 /** 远端目录变更操作：删除、递归删除、建目录、重命名与权限修改，带目录存在缓存。 */
@@ -363,6 +366,89 @@ export class SftpDirectoryOperations {
     }
   }
 
+
+  /**
+   * 修改属主/属组：SFTP v3 通过 SETSTAT 的 UID_GID 属性提交（该属性要求 uid/gid 同时给出，
+   * 缺省的一方沿用当前 lstat 值）。权限不足、服务器不支持、路径不存在都映射为明确错误码，
+   * 绝不静默成功；拒绝跟随符号链接修改目标所有权。
+   */
+  async chown(requestId: string, path: string, uidInput?: number, gidInput?: number): Promise<void> {
+    let uid = uidInput;
+    let gid = gidInput;
+    try {
+      this.host.assertReady();
+      this.host.validatePath(path);
+      assertSafeRemotePathSyntax(path, 'remote path');
+      const validateId = (value: unknown, label: string): number | undefined => {
+        if (value === undefined) return undefined;
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
+          throw new SftpOperationError('chown_invalid_id', `Invalid ${label}`);
+        }
+        return value;
+      };
+      uid = validateId(uid, 'uid');
+      gid = validateId(gid, 'gid');
+      if (uid === undefined && gid === undefined) throw new SftpOperationError('chown_invalid_id', 'Invalid uid or gid');
+      await assertNoSymlinkAncestors(this.host.client(), path);
+      let attrs: SFTPAttrs;
+      try {
+        attrs = await this.host.client().lstat(path);
+      } catch (error) {
+        throw this.explainChownStatus(error, uid, gid);
+      }
+      if (getSFTPFileKind(attrs) === 'symlink') {
+        throw new SftpOperationError('chown_symlink_refused', 'Refusing to change ownership of a symbolic link');
+      }
+      if (uid === undefined) {
+        if (attrs.uid === undefined) throw new SftpOperationError('chown_unsupported', 'SFTP server did not report the current uid');
+        uid = attrs.uid;
+      }
+      if (gid === undefined) {
+        if (attrs.gid === undefined) throw new SftpOperationError('chown_unsupported', 'SFTP server did not report the current gid');
+        gid = attrs.gid;
+      }
+      try {
+        await this.host.client().chown(path, uid, gid);
+      } catch (error) {
+        throw this.explainChownStatus(error, uid, gid);
+      }
+      this.host.sendJSON({ type: 'sftp_chown_result', requestId, path, uid, gid, success: true });
+      this.host.audit?.({
+        action: 'sftp.chown',
+        targetType: 'sftp',
+        targetId: sftpAuditTargetId(this.host.hostId?.(), [`u=${uid}`, `g=${gid}`, `p=${path}`]),
+      });
+    } catch (error) {
+      this.host.reportError('chown', error, requestId);
+    }
+  }
+
+  /** 将 SFTP STATUS/网络错误映射为前端可判定的受控错误码与明确文案。 */
+  private explainChownStatus(error: unknown, uid: number | undefined, gid: number | undefined): unknown {
+    if (error instanceof SftpOperationError) return error;
+    if (!(error instanceof SFTPStatusError)) return error;
+    const text = `${error.description}`;
+    if (error.code === SFTP_STATUS.PERMISSION_DENIED
+      || (error.code === SFTP_STATUS.FAILURE && /permission|denied|not permitted/i.test(text))) {
+      return new SftpOperationError(
+        'chown_permission_denied',
+        `Permission denied: changing ownership of uid ${uid ?? '?'} gid ${gid ?? '?'} requires root or CAP_CHOWN`,
+        error.code,
+      );
+    }
+    if (error.code === SFTP_STATUS.OP_UNSUPPORTED
+      || (error.code === SFTP_STATUS.FAILURE && /unsupport|not supported|not implemented/i.test(text))) {
+      return new SftpOperationError(
+        'chown_unsupported',
+        'This SFTP server does not support changing file ownership',
+        error.code,
+      );
+    }
+    if (error.code === SFTP_STATUS.NO_SUCH_FILE) {
+      return new SftpOperationError('chown_not_found', 'Remote path does not exist', error.code);
+    }
+    return error;
+  }
 
   /**
    * 有界递归文件名搜索：深度命中、条数、总条目与时间任一超限即显式报错；

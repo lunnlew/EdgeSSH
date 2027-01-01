@@ -42,6 +42,8 @@ export const AUDIT_ACTIONS = [
   'folder_export.download',
   'folder_export.cancel',
   'folder_export.retry',
+  'sftp.chown',
+  'sftp.extract',
   'audit.archive.download',
 ] as const;
 
@@ -88,6 +90,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'folder_export.download': '下载目录后台导出',
   'folder_export.cancel': '取消目录后台导出',
   'folder_export.retry': '重试目录后台导出',
+  'sftp.chown': '修改文件属主',
+  'sftp.extract': '解压远端压缩包',
   'audit.archive.download': '下载审计归档',
 };
 
@@ -106,6 +110,7 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   folder_export: '目录导出',
   audit_archive: '审计归档',
   push: 'Web Push',
+  sftp: 'SFTP 文件',
 };
 
 export function auditActionLabel(action: string): string {

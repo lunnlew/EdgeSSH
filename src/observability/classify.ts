@@ -90,7 +90,7 @@ export function classifySshError(error: unknown, phase: string | undefined, even
 
 const SFTP_OPERATIONS = new Set([
   'list', 'read_text', 'download', 'upload', 'upload_start', 'upload_end', 'upload_cancel',
-  'delete', 'rmdir', 'rmtree', 'mkdir', 'mkdirp', 'rename', 'chmod', 'init', 'close',
+  'delete', 'rmdir', 'rmtree', 'mkdir', 'mkdirp', 'rename', 'chmod', 'chown', 'extract', 'init', 'close',
   'raw', 'raw_init', 'protocol', 'download_cancel',
   'search', 'search_cancel', 'readlink', 'symlink',
 ]);

@@ -8,11 +8,12 @@ import {
   type SFTPDirEntry,
 } from '../ssh/sftp';
 import { TextFileError } from './text-file';
-import { SFTPConflictError, SearchCancelledError } from './sftp-errors';
+import { SFTPConflictError, SearchCancelledError, SftpOperationError } from './sftp-errors';
 import { SftpDownloadManager, type DownloadStreamResult } from './sftp-download';
 import { readRemoteFile, scanFolderZip, type FolderExportOptions, type FolderExportStream } from './sftp-download-read';
 import { SftpUploadManager, type UploadResumeOptions } from './sftp-upload';
 import { SftpDirectoryOperations, parseSymlinkTargetFromLongname } from './sftp-directory-ops';
+import { SftpExtractOperations } from './sftp-extract';
 import { zipArchiveChunks, zipArchiveSize, type ZipStreamEntry } from './zip-stream';
 import {
   MAX_DIRECTORY_ENTRIES,
@@ -20,8 +21,13 @@ import {
   MAX_FILENAME_BYTES,
   MAX_PATH_BYTES,
 } from './sftp-limits';
-import type { SendBinary, SendChannelData, SendJSON } from './sftp-types';
+import type { SendBinary, SendChannelData, SendJSON, SftpAuditSink } from './sftp-types';
 import type { SftpListEntry } from '../shared/protocol';
+
+export interface SFTPHandlerOptions {
+  audit?: SftpAuditSink;
+  hostId?: () => string | undefined;
+}
 
 export class SFTPHandler {
   private readonly channel: SSHChannel;
@@ -36,13 +42,24 @@ export class SFTPHandler {
   private readonly downloads: SftpDownloadManager;
   private readonly uploads: SftpUploadManager;
   private readonly directories: SftpDirectoryOperations;
+  private readonly extracts: SftpExtractOperations;
+  private readonly auditSink?: SftpAuditSink;
+  private readonly hostId?: () => string | undefined;
   private readonly searches = new Map<string, AbortController>();
 
-  constructor(channel: SSHChannel, sendChannelData: SendChannelData, sendJSON: SendJSON, sendBinary: SendBinary) {
+  constructor(
+    channel: SSHChannel,
+    sendChannelData: SendChannelData,
+    sendJSON: SendJSON,
+    sendBinary: SendBinary,
+    options: SFTPHandlerOptions = {},
+  ) {
     this.channel = channel;
     this.sendChannelData = sendChannelData;
     this.sendJSON = sendJSON;
     this.sendBinary = sendBinary;
+    this.auditSink = options.audit;
+    this.hostId = options.hostId;
     this.client = new SFTPClient((data: Uint8Array) => this.enqueue(data));
     this.downloads = new SftpDownloadManager({
       client: () => this.client,
@@ -67,6 +84,17 @@ export class SFTPHandler {
       validatePath: (path) => this.validatePath(path),
       reportError: (operation, error, requestId) => this.reportError(operation, error, requestId),
       sendJSON: (message) => this.sendJSON(message),
+      audit: (event) => this.auditSink?.(event),
+      hostId: () => this.hostId?.(),
+    });
+    this.extracts = new SftpExtractOperations({
+      client: () => this.client,
+      assertReady: () => this.assertReady(),
+      validatePath: (path) => this.validatePath(path),
+      reportError: (operation, error, requestId) => this.reportError(operation, error, requestId),
+      sendJSON: (message) => this.sendJSON(message),
+      audit: (event) => this.auditSink?.(event),
+      hostId: () => this.hostId?.(),
     });
   }
 
@@ -279,8 +307,9 @@ export class SFTPHandler {
     overwrite: boolean,
     expectedMtime?: number | null,
     resumeOptions: UploadResumeOptions = {},
+    sourceMtime?: number,
   ): Promise<void> {
-    return this.uploads.startUpload(requestId, path, size, overwrite, expectedMtime, resumeOptions);
+    return this.uploads.startUpload(requestId, path, size, overwrite, expectedMtime, resumeOptions, sourceMtime);
   }
 
   uploadChunk(data: Uint8Array): Promise<void> {
@@ -317,6 +346,14 @@ export class SFTPHandler {
 
   chmod(requestId: string, path: string, mode: number): Promise<void> {
     return this.directories.chmod(requestId, path, mode);
+  }
+
+  chown(requestId: string, path: string, uid?: number, gid?: number): Promise<void> {
+    return this.directories.chown(requestId, path, uid, gid);
+  }
+
+  extract(requestId: string, path: string, targetDir?: string): Promise<void> {
+    return this.extracts.extract(requestId, path, targetDir);
   }
 
   readlink(requestId: string, path: string): Promise<void> {
@@ -412,9 +449,12 @@ export class SFTPHandler {
 
   private reportError(operation: string, error: unknown, requestId?: string): void {
     const message = error instanceof Error ? error.message : String(error);
-    const code = error instanceof SFTPStatusError ? error.code : undefined;
+    const code = error instanceof SFTPStatusError
+      ? error.code
+      : error instanceof SftpOperationError ? error.code : undefined;
+    const errorCode = error instanceof SftpOperationError ? error.errorCode : undefined;
     const reason = error instanceof TextFileError ? error.reason : undefined;
     const conflict = error instanceof SFTPConflictError ? true : undefined;
-    this.sendJSON({ type: 'sftp_error', requestId, operation, code, reason, conflict, message });
+    this.sendJSON({ type: 'sftp_error', requestId, operation, code, errorCode, reason, conflict, message });
   }
 }

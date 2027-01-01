@@ -287,6 +287,16 @@ export class SFTPClient {
     ]);
   }
 
+  /** SFTP v3 通过 SETSTAT 的 UID_GID 属性修改属主/属组；服务器不支持或权限不足时返回 STATUS 错误。 */
+  chown(path: string, uid: number, gid: number): Promise<void> {
+    return this.setstat(path, { uid, gid });
+  }
+
+  /** SFTP v3 通过 SETSTAT 的 ACMODTIME 属性设置访问/修改时间（Unix 秒）。 */
+  setMtime(path: string, mtime: number): Promise<void> {
+    return this.setstat(path, { atime: mtime, mtime });
+  }
+
   readlink(path: string): Promise<string> {
     return this.request(SFTP_PACKET_TYPES.READLINK, [encodeString(path, 'path')], (type, reader, id) => {
       this.throwStatusOrUnexpected(type, reader, id, SFTP_PACKET_TYPES.NAME);

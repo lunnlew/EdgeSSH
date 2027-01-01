@@ -25,6 +25,18 @@ export class SFTPConflictError extends Error {
   }
 }
 
+/** 带受控错误码的 SFTP 操作错误（不包含远端路径等敏感内容），供前端与日志分类。 */
+export class SftpOperationError extends Error {
+  readonly errorCode: string;
+  readonly code?: number;
+  constructor(errorCode: string, message: string, code?: number) {
+    super(message);
+    this.name = 'SftpOperationError';
+    this.errorCode = errorCode;
+    this.code = code;
+  }
+}
+
 /** 浏览器 Range 续传的起始偏移越界（超出文件末尾或 2 GiB 上限）；HTTP 层映射为 416。 */
 export class SFTPRangeNotSatisfiableError extends Error {
   readonly size: number | null;

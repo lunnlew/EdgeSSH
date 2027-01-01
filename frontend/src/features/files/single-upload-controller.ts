@@ -7,6 +7,13 @@ import {
 } from './model.ts';
 import type { FileTransferDeps, TransferHost, UploadState } from './transfer-types';
 
+/** 浏览器 File.lastModified 毫秒转 Unix 秒；无效/越界时省略（服务端不保留 mtime）。 */
+export function fileMtimeSeconds(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  const seconds = Math.floor(value / 1000);
+  return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 0xffffffff ? seconds : undefined;
+}
+
 /** 单文件与编辑器保存共用的上传状态机：分块窗口、确认进度、续传与取消。 */
 export class SingleUploadController {
   private readonly deps: FileTransferDeps;
@@ -90,11 +97,13 @@ export class SingleUploadController {
     }
     if (generation !== this.deps.generation() || !this.deps.isReady() || this.host.isBusy() || !this.deps.isSocketOpen()) return;
     const requestId = this.deps.createRequest('upload', path);
+    const sourceMtime = fileMtimeSeconds(file.lastModified);
     this.uploadState = {
       generation: this.deps.generation(),
       requestId,
       uploadId: this.createUploadId(),
       overwrite,
+      ...(sourceMtime === undefined ? {} : { sourceMtime }),
       source: { name: file.name, size: file.size, slice: (start, end) => file.slice(start, end).arrayBuffer() },
       path,
       sent: 0,
@@ -188,6 +197,7 @@ export class SingleUploadController {
     };
     // 仅在编辑器保存时设置：undefined 表示不校验版本，null 表示用户已确认强制覆盖。
     if (state.expectedMtime !== undefined) message.expectedMtime = state.expectedMtime;
+    if (state.sourceMtime !== undefined) message.sourceMtime = state.sourceMtime;
     this.deps.send(message);
   }
 
