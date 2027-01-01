@@ -65,7 +65,7 @@ function createDb(): FakeDb {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`CREATE TABLE IF NOT EXISTS hosts (
     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, encrypted_payload TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)`);
-  sqlite.exec(readFileSync(new URL('../migrations/0018_host_health.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0018b_host_health.sql', import.meta.url), 'utf8'));
   const db: FakeDb = {
     batchCalls: 0,
     sqlite,

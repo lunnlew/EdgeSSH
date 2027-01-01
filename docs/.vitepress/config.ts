@@ -79,6 +79,7 @@ export default defineConfig({
         text: 'GitHub Actions 部署',
         items: [
           { text: '完整部署流程', link: '/deploy/actions' },
+          { text: '数据库迁移与编号规范', link: '/deploy/migrations' },
           { text: 'Cloudflare API Token', link: '/deploy/api-token' },
           { text: 'Zero Trust Access', link: '/deploy/zero-trust' },
           { text: 'GitHub OAuth', link: '/deploy/github-oauth' },
