@@ -70,6 +70,19 @@ export interface AuditArchiveError {
   detail: string;
 }
 
+export interface AuditChainAnchorVerification {
+  bound: boolean;
+  source: 'storage' | 'd1' | 'genesis' | 'unavailable';
+  seq: number | null;
+  hash: string | null;
+  /**
+   * D1 链头与 DO 存储锚点一致（`source='storage'` 时严格比较 seq 与 hash）；
+   * 锚点尚未写入（`d1`/`genesis`，升级后首次校验或 DO 存储丢失回退）或 DO 不可达（`unavailable`）时
+   * 为保守值 true，不判篡改，仅在结果中标明锚定状态。
+   */
+  matches: boolean;
+}
+
 export interface AuditChainVerification {
   valid: boolean;
   /** 校验未完全通过（存在篡改/断链、归档异常或未上链的 legacy 行）时为 true，便于 UI/CLI 统一展示告警。 */
@@ -98,6 +111,57 @@ export interface AuditChainVerification {
   archiveComplete: boolean;
   archives: AuditArchiveVerification[];
   archiveErrors: AuditArchiveError[];
+  /** 仅在绑定了 `AUDIT_CHAIN` DO 时出现：DO 存储链头与 D1 链头的交叉校验结果。 */
+  anchor?: AuditChainAnchorVerification;
+}
+
+const AUDIT_CHAIN_ANCHOR_TIMEOUT_MS = 5000;
+
+interface AuditChainAnchorHead {
+  accountId: string;
+  seq: number;
+  hash: string;
+  keyId: string | null;
+  source: 'storage' | 'd1' | 'genesis';
+}
+
+/** 读取 DO 的只读 `/head` 锚点；任何失败/超时/非 2xx/响应格式异常都返回 null（调用方标为 unavailable）。 */
+async function fetchAuditChainAnchorHead(
+  env: Pick<Env, 'AUDIT_CHAIN'>, accountId: string,
+): Promise<AuditChainAnchorHead | null> {
+  const namespace = env.AUDIT_CHAIN;
+  if (!namespace) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const id = namespace.idFromName(accountId);
+    const request = new Request(
+      `https://audit-chain.internal/head?accountId=${encodeURIComponent(accountId)}`,
+      { method: 'GET', signal: AbortSignal.timeout(AUDIT_CHAIN_ANCHOR_TIMEOUT_MS) },
+    );
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), AUDIT_CHAIN_ANCHOR_TIMEOUT_MS);
+    });
+    const response = await Promise.race([namespace.get(id).fetch(request), timeout]);
+    if (!response || !response.ok) return null;
+    const payload = await response.json() as unknown;
+    if (!payload || typeof payload !== 'object') return null;
+    const head = payload as Record<string, unknown>;
+    if (head.accountId !== accountId) return null;
+    if (head.source !== 'storage' && head.source !== 'd1' && head.source !== 'genesis') return null;
+    if (typeof head.seq !== 'number' || !Number.isSafeInteger(head.seq) || head.seq < 0) return null;
+    if (typeof head.hash !== 'string' || head.hash.length === 0) return null;
+    return {
+      accountId,
+      seq: head.seq,
+      hash: head.hash,
+      keyId: typeof head.keyId === 'string' ? head.keyId : null,
+      source: head.source,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -291,7 +355,7 @@ async function verifyArchiveRows(
  * 跨归档或归档与 D1 断链时以 archive_* 原因明确报告失败。
  */
 export async function verifyAuditChain(
-  env: Pick<Env, 'DB'> & AuditChainEnv & Partial<Pick<Env, 'BACKUPS' | 'RECORDINGS'>>,
+  env: Pick<Env, 'DB'> & AuditChainEnv & Partial<Pick<Env, 'BACKUPS' | 'RECORDINGS' | 'AUDIT_CHAIN'>>,
   accountId: string,
 ): Promise<AuditChainVerification> {
   const tampered: AuditChainVerification['tampered'] = [];
@@ -521,6 +585,31 @@ export async function verifyAuditChain(
     tampered.push({ id: 'head', seq: head.seq, reason: 'missing_chain_rows' });
   }
 
+  // DO 存储链头锚点交叉校验（D4）：拥有 D1 写权限者若同时改写审计行与 D1 链头，可在此被发现。
+  // 仅在绑定 AUDIT_CHAIN 时执行；未绑定/不可达/DO 尚未写入锚点时保持原 valid 语义。
+  let anchor: AuditChainAnchorVerification | undefined;
+  if (env.AUDIT_CHAIN) {
+    const anchorHead = await fetchAuditChainAnchorHead(env, accountId);
+    if (!anchorHead) {
+      anchor = { bound: true, source: 'unavailable', seq: null, hash: null, matches: true };
+    } else if (anchorHead.source === 'storage') {
+      const d1Head: AuditChainHead = head ?? { seq: 0, hash: GENESIS_HASH, keyId: null };
+      if (d1Head.seq === anchorHead.seq && d1Head.hash === anchorHead.hash) {
+        anchor = { bound: true, source: 'storage', seq: anchorHead.seq, hash: anchorHead.hash, matches: true };
+      } else if (d1Head.seq < anchorHead.seq
+        || (d1Head.seq === anchorHead.seq && d1Head.hash !== anchorHead.hash)) {
+        anchor = { bound: true, source: 'storage', seq: anchorHead.seq, hash: anchorHead.hash, matches: false };
+        tampered.push({ id: 'anchor', seq: anchorHead.seq, reason: 'anchor_mismatch' });
+      } else {
+        anchor = { bound: true, source: 'storage', seq: anchorHead.seq, hash: anchorHead.hash, matches: false };
+        tampered.push({ id: 'anchor', seq: d1Head.seq, reason: 'anchor_ahead' });
+      }
+    } else {
+      // DO 存储尚未写入锚点（升级后首次校验或存储丢失后回退读 D1）：不判篡改，如实标明来源。
+      anchor = { bound: true, source: anchorHead.source, seq: anchorHead.seq, hash: anchorHead.hash, matches: true };
+    }
+  }
+
   const archiveStartSeq = manifests.length > 0 ? Number(manifests[0].from_seq) : null;
   const archiveEndSeq = manifests.length > 0 ? Number(manifests[manifests.length - 1].to_seq) : null;
   const archivePruned = archives.filter((item) => item.pruned).length;
@@ -563,5 +652,6 @@ export async function verifyAuditChain(
     archiveComplete,
     archives,
     archiveErrors,
+    ...(anchor ? { anchor } : {}),
   };
 }

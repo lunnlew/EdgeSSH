@@ -79,6 +79,29 @@ function rows(sqlite: DatabaseSync, accountId = 'owner'): any[] {
   ).all(accountId) as any[];
 }
 
+function anchorHeadJson(
+  accountId: string, source: 'storage' | 'd1' | 'genesis', seq: number, hash: string, keyId: string | null = null,
+): Response {
+  return Response.json({ accountId, seq, hash, keyId, source });
+}
+
+function withAnchorStub(
+  env: Env,
+  respond: (request: Request) => Promise<Response> | Response,
+): { env: Env; requests: Request[] } {
+  const requests: Request[] = [];
+  const namespace = {
+    idFromName: (name: string) => name,
+    get: () => ({
+      async fetch(request: Request) {
+        requests.push(request);
+        return respond(request);
+      },
+    }),
+  };
+  return { env: { ...env, AUDIT_CHAIN: namespace } as unknown as Env, requests };
+}
+
 test('规范序列化与 HMAC 哈希确定、字段顺序无关且随任一字段变化', async () => {
   const record = {
     id: 'a1', accountId: 'owner', action: 'host.update', targetType: 'host', targetId: 'h1',
@@ -133,6 +156,8 @@ test('recordAudit 生成单调哈希链，verify 校验通过并维护链头', a
   assert.equal(verification.endSeq, 3);
   assert.deepEqual(verification.head, { seq: 3, hash: list[2].hash, keyId: list[2].key_id });
   assert.deepEqual(verification.tampered, []);
+  // 未绑定 AUDIT_CHAIN 时不出现 anchor 字段，保持既有结果结构兼容。
+  assert.equal('anchor' in verification, false);
 
   const head = f.sqlite.prepare('SELECT seq, hash, key_id FROM audit_chain_heads WHERE account_id = ?').get('owner') as any;
   assert.equal(head.seq, 3);
@@ -674,6 +699,209 @@ test('recordAuditBatch 链写入失败保持 fail-safe：不抛出且不写入�
   const verification = await verifyAuditChain(f.env, 'owner');
   assert.equal(verification.valid, true);
   assert.equal(verification.checked, 0);
+});
+
+test('verifyAuditChain 绑定 AUDIT_CHAIN 时交叉校验 DO 存储锚点与 D1 链头', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  resetAuditChainFallbackForTests();
+  for (let index = 0; index < 3; index++) {
+    await recordAudit(f.env, 'owner', 'host.update', 'host', `h-${index}`, 'web');
+  }
+  const list = rows(f.sqlite);
+  const anchorHead = list[2]!;
+  const { env, requests } = withAnchorStub(f.env, (request) => {
+    const url = new URL(request.url);
+    assert.equal(request.method, 'GET');
+    assert.equal(url.pathname, '/head');
+    assert.equal(url.searchParams.get('accountId'), 'owner');
+    return anchorHeadJson('owner', 'storage', 3, anchorHead.hash, anchorHead.key_id);
+  });
+  const verification = await verifyAuditChain(env, 'owner');
+  assert.equal(verification.valid, true);
+  assert.equal(verification.needsAttention, false);
+  assert.equal(verification.reason, null);
+  assert.deepEqual(verification.anchor, {
+    bound: true, source: 'storage', seq: 3, hash: anchorHead.hash, matches: true,
+  });
+  assert.equal(requests.length, 1);
+});
+
+test('verifyAuditChain 检测 D1 链头回滚/截断与哈希改写（anchor_mismatch）', async (context) => {
+  {
+    const f = fixture(); context.after(() => f.sqlite.close());
+    resetAuditChainFallbackForTests();
+    for (let index = 0; index < 3; index++) {
+      await recordAudit(f.env, 'owner', 'host.update', 'host', `h-${index}`, 'web');
+    }
+    const list = rows(f.sqlite);
+    const anchorHead = list[2]!;
+    // D1 侧回滚/截断：删除 seq 2/3 并把 D1 链头改回 seq=1（链自身仍自洽，仅锚点能发现）。
+    f.sqlite.prepare('DELETE FROM audit_log WHERE seq IN (2, 3)').run();
+    f.sqlite.prepare('UPDATE audit_chain_heads SET seq = 1, hash = ? WHERE account_id = ?').run(list[0]!.hash, 'owner');
+    const { env } = withAnchorStub(f.env, () => anchorHeadJson('owner', 'storage', 3, anchorHead.hash, anchorHead.key_id));
+    const verification = await verifyAuditChain(env, 'owner');
+    assert.equal(verification.valid, false);
+    assert.equal(verification.reason, 'tampered:1');
+    assert.deepEqual(verification.anchor, {
+      bound: true, source: 'storage', seq: 3, hash: anchorHead.hash, matches: false,
+    });
+    assert.ok(verification.tampered.some(
+      (item) => item.id === 'anchor' && item.seq === 3 && item.reason === 'anchor_mismatch',
+    ));
+  }
+  {
+    const f = fixture(); context.after(() => f.sqlite.close());
+    resetAuditChainFallbackForTests();
+    await recordAudit(f.env, 'owner', 'host.update', 'host', 'h-0', 'web');
+    const list = rows(f.sqlite);
+    const anchorHead = list[0]!;
+    // D1 链头 seq 相同但 hash 被改写。
+    f.sqlite.prepare('UPDATE audit_chain_heads SET hash = ? WHERE account_id = ?').run('forged-head', 'owner');
+    const { env } = withAnchorStub(f.env, () => anchorHeadJson('owner', 'storage', 1, anchorHead.hash, anchorHead.key_id));
+    const verification = await verifyAuditChain(env, 'owner');
+    assert.equal(verification.valid, false);
+    assert.deepEqual(verification.anchor, {
+      bound: true, source: 'storage', seq: 1, hash: anchorHead.hash, matches: false,
+    });
+    assert.ok(verification.tampered.some(
+      (item) => item.id === 'anchor' && item.seq === 1 && item.reason === 'anchor_mismatch',
+    ));
+  }
+});
+
+test('verifyAuditChain 检测绕过 DO 追加导致 D1 链头领先锚点（anchor_ahead）', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  resetAuditChainFallbackForTests();
+  for (let index = 0; index < 3; index++) {
+    await recordAudit(f.env, 'owner', 'host.update', 'host', `h-${index}`, 'web');
+  }
+  const list = rows(f.sqlite);
+  const anchorHead = list[1]!;
+  const { env } = withAnchorStub(f.env, () => anchorHeadJson('owner', 'storage', 2, anchorHead.hash, anchorHead.key_id));
+  const verification = await verifyAuditChain(env, 'owner');
+  assert.equal(verification.valid, false);
+  assert.equal(verification.needsAttention, true);
+  assert.equal(verification.reason, 'tampered:1');
+  assert.deepEqual(verification.anchor, {
+    bound: true, source: 'storage', seq: 2, hash: anchorHead.hash, matches: false,
+  });
+  assert.ok(verification.tampered.some(
+    (item) => item.id === 'anchor' && item.seq === 3 && item.reason === 'anchor_ahead',
+  ));
+});
+
+test('verifyAuditChain 在 DO 存储为空回退 D1 或 genesis 时不误报篡改', async (context) => {
+  {
+    const f = fixture(); context.after(() => f.sqlite.close());
+    const { env } = withAnchorStub(f.env, () => anchorHeadJson('owner', 'genesis', 0, GENESIS_HASH));
+    const verification = await verifyAuditChain(env, 'owner');
+    assert.equal(verification.valid, true);
+    assert.deepEqual(verification.anchor, {
+      bound: true, source: 'genesis', seq: 0, hash: GENESIS_HASH, matches: true,
+    });
+  }
+  {
+    const f = fixture(); context.after(() => f.sqlite.close());
+    resetAuditChainFallbackForTests();
+    for (let index = 0; index < 2; index++) {
+      await recordAudit(f.env, 'owner', 'host.update', 'host', `h-${index}`, 'web');
+    }
+    const last = rows(f.sqlite).at(-1)!;
+    const { env } = withAnchorStub(f.env, () => anchorHeadJson('owner', 'd1', 2, last.hash, last.key_id));
+    const verification = await verifyAuditChain(env, 'owner');
+    assert.equal(verification.valid, true);
+    assert.deepEqual(verification.anchor, {
+      bound: true, source: 'd1', seq: 2, hash: last.hash, matches: true,
+    });
+  }
+});
+
+test('verifyAuditChain 在 DO 锚点不可达/非 2xx/响应异常/超时时标记 unavailable 且不影响原 valid 结论', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  resetAuditChainFallbackForTests();
+  await recordAudit(f.env, 'owner', 'host.update', 'host', 'h-0', 'web');
+  const unavailableCases: Array<(request: Request) => Promise<Response> | Response> = [
+    () => { throw new Error('DO unavailable'); },
+    () => new Response('upstream failed', { status: 500 }),
+    () => new Response('not json', { status: 200 }),
+    () => Response.json({ accountId: 'owner', seq: 1, hash: 'h', source: 'bogus' }),
+    () => Response.json({ accountId: 'other', seq: 1, hash: 'h', source: 'storage' }),
+    () => new Promise<Response>(() => {}),
+  ];
+  for (const respond of unavailableCases) {
+    const { env } = withAnchorStub(f.env, respond);
+    const verification = await verifyAuditChain(env, 'owner');
+    assert.equal(verification.valid, true);
+    assert.equal(verification.needsAttention, false);
+    assert.equal(verification.reason, null);
+    assert.deepEqual(verification.tampered, []);
+    assert.deepEqual(verification.anchor, {
+      bound: true, source: 'unavailable', seq: null, hash: null, matches: true,
+    });
+  }
+});
+
+test('AuditChainDO GET /head 返回存储锚点、回退 D1 或 genesis，并拒绝非法请求', async (context) => {
+  const f = fixture(); context.after(() => f.sqlite.close());
+  const makeState = () => {
+    const store = new Map<string, unknown>();
+    return {
+      storage: {
+        async get(key: string) { return store.get(key); },
+        async put(key: string, value: unknown) { store.set(key, value); },
+      },
+      store,
+    };
+  };
+  const object = new AuditChainDO(makeState() as unknown as DurableObjectState, f.env);
+  const headRequest = (accountId: string, init?: RequestInit) => new Request(
+    `https://audit-chain.internal/head?accountId=${encodeURIComponent(accountId)}`, init,
+  );
+
+  // 空存储 + 无 D1 链头 → genesis。
+  const genesis = await object.fetch(headRequest('owner'));
+  assert.equal(genesis.status, 200);
+  assert.deepEqual(await genesis.json(), {
+    accountId: 'owner', seq: 0, hash: GENESIS_HASH, keyId: null, source: 'genesis',
+  });
+
+  // 追加一条后存储命中 → storage。
+  const appended = await object.fetch(new Request('https://audit-chain.internal/append', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: 'head-1', accountId: 'owner', action: 'host.update', targetType: 'host', targetId: 'h1',
+      createdAt: 1000, source: 'web',
+    }),
+  }));
+  assert.equal(appended.status, 200);
+  const fields = await appended.json() as any;
+  const stored = await object.fetch(headRequest('owner'));
+  assert.equal(stored.status, 200);
+  assert.deepEqual(await stored.json(), {
+    accountId: 'owner', seq: 1, hash: fields.hash, keyId: fields.keyId, source: 'storage',
+  });
+
+  // 存储中的链头属于其它账户时不复用，回退 D1（无行则 genesis）。
+  const other = await object.fetch(headRequest('other'));
+  assert.deepEqual(await other.json(), {
+    accountId: 'other', seq: 0, hash: GENESIS_HASH, keyId: null, source: 'genesis',
+  });
+
+  // 新 DO 实例存储为空：回退读取 D1 audit_chain_heads → d1。
+  const recovered = new AuditChainDO(makeState() as unknown as DurableObjectState, f.env);
+  const fromD1 = await recovered.fetch(headRequest('owner'));
+  assert.equal(fromD1.status, 200);
+  assert.deepEqual(await fromD1.json(), {
+    accountId: 'owner', seq: 1, hash: fields.hash, keyId: fields.keyId, source: 'd1',
+  });
+
+  // 非法请求：缺少/空 accountId 400，非 GET 405，未知路径 404。
+  assert.equal((await object.fetch(new Request('https://audit-chain.internal/head'))).status, 400);
+  assert.equal((await object.fetch(headRequest(''))).status, 400);
+  assert.equal((await object.fetch(headRequest('owner', { method: 'POST' }))).status, 405);
+  assert.equal((await object.fetch(headRequest('owner', { method: 'DELETE' }))).status, 405);
+  assert.equal((await object.fetch(new Request('https://audit-chain.internal/head/extra'))).status, 404);
 });
 
 test('GET /api/audit/verify 需要 manage 令牌，返回链校验结果', async (context) => {

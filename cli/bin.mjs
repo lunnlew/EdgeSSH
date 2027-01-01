@@ -21,7 +21,8 @@ import { buildScheduledRequest, parseScheduledArgs, scheduledRunFailed } from '.
 import { buildHistoryRequest, parseHistoryArgs } from './lib/history.mjs';
 import { parseRecordArgs } from './lib/record.mjs';
 import {
-  executeReadonlyQuery, parseForwardRulesArgs, parseHealthArgs, parseKeychainArgs, parseRecordingsArgs, parseSnippetsArgs,
+  executeReadonlyQuery, formatAuditVerify, parseForwardRulesArgs, parseHealthArgs, parseKeychainArgs, parseRecordingsArgs,
+  parseSnippetsArgs,
 } from './lib/queries.mjs';
 import { CliTiming, timingEnabled } from './lib/timing.mjs';
 import { clearDnsCache } from './lib/transport.mjs';
@@ -35,7 +36,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh status                             Show authenticated workspace
   edgessh logout                             Forget local CLI configuration
   edgessh hosts                              List hosts (JSON, no credentials)
-  edgessh audit verify                       Verify the account audit log hash chain
+  edgessh audit verify [--json]              Verify the account audit log hash chain
   edgessh export <file>                      Encrypted backup of hosts, credentials and keychain
   edgessh import <file> [--dry-run] [--on-conflict create|skip|overwrite|rename]
                                              Restore hosts/keychain from encrypted backup
@@ -543,7 +544,7 @@ try {
           process.stdout.write(`${JSON.stringify({ origin, ...identity })}\n`);
         } else if (command === 'audit') {
           const result = await client.request('/api/audit/verify');
-          process.stdout.write(`${JSON.stringify(result)}\n`);
+          process.stdout.write(json ? `${JSON.stringify(result)}\n` : formatAuditVerify(result));
           if (!result.valid || result.needsAttention === true) {
             const details = [];
             if (typeof result.reason === 'string' && result.reason) details.push(result.reason);
