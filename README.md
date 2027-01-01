@@ -622,7 +622,7 @@ Random Encryption Key
 
 ### [查看完整部署指南 →](https://lunnlew.github.io/EdgeSSH/deploy/actions)
 
-认证配置、API Token 权限、自定义域名、Preview Worker、升级与迁移,都在文档站里有详细说明。
+认证配置、API Token 权限、自定义域名、Preview Worker、升级与迁移,都在文档站里有详细说明。REST/WebSocket/Remote MCP 接口见[API 参考](https://lunnlew.github.io/EdgeSSH/api/)与 `docs/api/openapi.yaml`（OpenAPI 3.1，`npm run docs:openapi` 生成、`npm run docs:openapi:check` 校验）。
 
 </div>
 
@@ -654,7 +654,7 @@ Random Encryption Key
 | 会话录制与回放 | ✅ 可选、按会话开启（网页勾选「录制会话」或 CLI `connect`/`exec --record`，仅终端/exec）；只录输出不录输入/凭据，输出尽力脱敏后按约 8 KiB 分片用 AES-256-GCM 增量加密，优先存 R2（`RECORDINGS`）并回退 D1；单会话默认 1 MiB、账户默认 16 MiB、保留默认 7 天，列表/读取时惰性清理；`/api/recordings`、`/api/recording/<id>` 按账户/CLI 主机范围授权；网页 `/recordings` 复用 xterm 按时间戳回放（播放/暂停/倍速） |
 | 主机新标签页打开 | ✅ 主机行链接使用 `/connect/<ID>` 在新标签页进独立会话；只含主机 ID，连接开始后地址栏替换为 `/workspace`，主机不存在时只提示 |
 | Recursive Delete | ✅ 网页文件管理器确认后递归删除，单次最多 10,000 项 / 64 层，不跟随符号链接 |
-| Process Monitor | ✅ |
+| Process Monitor | ✅ 支持进程快照与结束进程，并可查看/跟随选定进程日志（`journalctl _PID` 或 `/var/log/` 下受限 `tail -F`，默认 200 行/上限 2000 行，流式分块、暂停/继续/停止、写 `process.logs` 审计） |
 | OS Detection | ✅ |
 | 在线状态 | ✅ 列表与地球圆点同步显示 TCP 端口探测状态；无凭据、无 SSH 握手；ProxyJump 仅第一跳入口，Mesh 经 VPC 绑定 |
 | 离线提醒 | ✅ 可选浏览器本地通知：复用首页现有按需探测，连续两次离线才提醒、恢复时也提醒；偏好仅存 `localStorage`；无 Cron、DO alarm、Web Push 或额外 D1 写入（独立的服务端 Web Push 告警见下） |

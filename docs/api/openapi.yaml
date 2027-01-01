@@ -1,0 +1,5028 @@
+# 由 scripts/gen-openapi.mjs 生成，请勿手工编辑；运行 npm run docs:openapi 重新生成。
+openapi: "3.1.0"
+info:
+  title: "EdgeSSH API"
+  version: "1.0.0"
+  description: "EdgeSSH（Cloudflare Workers 上的 WebSSH 工作台）REST/WebSocket 接口参考。\n认证：GitHub 模式浏览器会话 Cookie（cookieAuth）或 CLI 令牌 Bearer（bearerAuth）；Cloudflare Access 模式由 Access 网关校验外部身份。\n错误结构：JSON `{ \"error\": string, \"code\"?: string }`，HTTP 状态码 400/401/403/404/405/409/413/415/429/500。\n限流：S10 固定窗口，按 IP/账号维度；超限返回 429 + Retry-After（错误码 rate_limited），规则名见各操作 x-rate-limit。\nstep-up：启用 MFA 时，带 x-step-up 的操作需要 5 分钟单次 X-Step-Up-Token（绑定调用方会话并单次使用）。\nCLI 令牌动作：read/connect/exec/sftp/credentials/manage；manage 仅限全部主机并覆盖全部动作。\n远程 MCP 与进程日志跟随协议说明见文档站 API 参考页。"
+servers:
+  - url: "https://edgessh.example.com"
+    description: "部署入口（APP_ORIGIN、自定义域名或 workers.dev）"
+tags:
+  - name: "System"
+    description: "健康检查、当前账号与鉴权方式约定"
+  - name: "Auth"
+    description: "GitHub OAuth / CLI PKCE 登录与退出"
+  - name: "Hosts"
+    description: "加密主机库、凭据读取与批量操作"
+  - name: "Sessions"
+    description: "SSH/SFTP/进程 WebSocket 与会话票据"
+  - name: "Snippets"
+    description: "片段与 Runbook"
+  - name: "Keychain"
+    description: "SSH 密钥链（私钥导出需 step-up 与审计）"
+  - name: "Recordings"
+    description: "会话录制列表、回放与 asciicast 导出"
+  - name: "Backups"
+    description: "云端加密备份与一键恢复（C5/C1）"
+  - name: "Audit"
+    description: "审计日志、哈希链校验与 R2 归档"
+  - name: "Forward Rules"
+    description: "端口转发规则与导入"
+  - name: "Host Health"
+    description: "主机健康历史"
+  - name: "Forwarding"
+    description: "HTTP/WebSocket 端口转发会话与代理入口"
+  - name: "Scheduled Jobs"
+    description: "定时批量任务"
+  - name: "Batch"
+    description: "批量执行与历史记录"
+  - name: "Security"
+    description: "TOTP/Passkey/恢复码、step-up 与 Web Push 订阅"
+  - name: "CLI Tokens"
+    description: "CLI 令牌管理（仅浏览器会话）"
+  - name: "Folder Exports"
+    description: "大目录后台导出（B2）"
+  - name: "Ops"
+    description: "只读运维状态汇总"
+  - name: "Mesh"
+    description: "Cloudflare Mesh 节点管理"
+  - name: "Process Logs"
+    description: "进程监控 WebSocket 中的受限日志跟随（C10）"
+  - name: "MCP"
+    description: "Remote MCP Streamable HTTP 与 RFC 9728 发现"
+paths:
+  "/__cron":
+    get:
+      operationId: "get___cron"
+      tags:
+        - "System"
+      summary: "Cron 触发器入口（仅 POST + x-cron-secret）"
+      description: "仅接受 POST、cron 参数与 x-cron-secret；未配置 CRON_SECRET 时始终拒绝，不属于常规 API 路由。"
+      security: []
+      responses:
+        "200":
+          description: "已执行"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "405":
+          "$ref": "#/components/responses/MethodNotAllowed"
+      x-cli-token-action: "public"
+      x-actor: "public"
+  "/_forward/{session}/{path}":
+    get:
+      operationId: "get__forward_session_path"
+      tags:
+        - "Forwarding"
+      summary: "Trusted 转发代理入口（HTTP/WebSocket）"
+      description: "同源代理到会话内转发的上游站点；支持 HTTP、SSE 与 WebSocket，受会话权限与 CSP 边界约束。"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "path"
+          description: "session 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "path"
+          in: "path"
+          description: "path 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "101":
+          description: "WebSocket 升级"
+        "200":
+          description: "上游响应"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/.well-known/oauth-protected-resource":
+    get:
+      operationId: "get__well_known_oauth_protected_resource"
+      tags:
+        - "MCP"
+      summary: "RFC 9728 受保护资源元数据"
+      security: []
+      responses:
+        "200":
+          description: "资源元数据"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  resource:
+                    type: "string"
+                  authorization_servers:
+                    type: "array"
+                    items:
+                      type: "string"
+                  scopes_supported:
+                    type: "array"
+                    items:
+                      type: "string"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "public"
+      x-actor: "public"
+  "/.well-known/oauth-protected-resource/mcp":
+    get:
+      operationId: "get__well_known_oauth_protected_resource_mcp"
+      tags:
+        - "MCP"
+      summary: "路径限定 RFC 9728 资源元数据"
+      security: []
+      responses:
+        "200":
+          description: "资源元数据"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "public"
+      x-actor: "public"
+  "/api/audit":
+    get:
+      operationId: "get_api_audit"
+      tags:
+        - "Audit"
+      summary: "查询审计日志"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "action"
+          in: "query"
+          description: "动作过滤（可重复或逗号分隔）"
+          required: false
+          schema:
+            type: "string"
+        - name: "from"
+          in: "query"
+          description: "起始时间（ISO 8601 或 Unix 秒）"
+          required: false
+          schema:
+            type: "string"
+        - name: "to"
+          in: "query"
+          description: "结束时间（ISO 8601 或 Unix 秒）"
+          required: false
+          schema:
+            type: "string"
+        - name: "limit"
+          in: "query"
+          description: "分页大小（1-200）"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+            maximum: 200
+        - name: "offset"
+          in: "query"
+          description: "偏移量"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 0
+      responses:
+        "200":
+          description: "审计分页"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  entries:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/AuditEntry"
+                  total:
+                    type: "integer"
+                  offset:
+                    type: "integer"
+                  pageSize:
+                    type: "integer"
+                  hasMore:
+                    type: "boolean"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/audit/archives":
+    get:
+      operationId: "get_api_audit_archives"
+      tags:
+        - "Audit"
+      summary: "列出 R2 审计归档清单"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "归档列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  enabled:
+                    type: "boolean"
+                  archives:
+                    type: "array"
+                    items:
+                      type: "object"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/audit/archives/{id}/download":
+    get:
+      operationId: "get_api_audit_archives_id_download"
+      tags:
+        - "Audit"
+      summary: "解密下载审计归档 JSONL"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "NDJSON 文件"
+          content:
+            "application/x-ndjson":
+              schema:
+                type: "string"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "audit.archive.download"
+      x-actor: "browser-session | cli-token"
+  "/api/audit/export":
+    get:
+      operationId: "get_api_audit_export"
+      tags:
+        - "Audit"
+      summary: "导出审计日志（json/csv）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "format"
+          in: "query"
+          description: "json 或 csv"
+          required: false
+          schema:
+            type: "string"
+            enum:
+              - "json"
+              - "csv"
+      responses:
+        "200":
+          description: "导出文件"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+            "text/csv":
+              schema:
+                type: "string"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/audit/verify":
+    get:
+      operationId: "get_api_audit_verify"
+      tags:
+        - "Audit"
+      summary: "校验审计哈希链（含归档衔接）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "校验结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/auth/login/options":
+    post:
+      operationId: "post_api_auth_login_options"
+      tags:
+        - "Auth"
+      summary: "GitHub 登录二次验证选项"
+      security: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "Passkey 验证选项"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "public"
+      x-rate-limit: "auth"
+      x-actor: "public"
+  "/api/auth/login/verify":
+    post:
+      operationId: "post_api_auth_login_verify"
+      tags:
+        - "Auth"
+      summary: "GitHub 登录二次验证"
+      security: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "登录完成并设置会话 Cookie"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "public"
+      x-rate-limit: "auth"
+      x-actor: "public"
+  "/api/auth/logout":
+    post:
+      operationId: "post_api_auth_logout"
+      tags:
+        - "Auth"
+      summary: "退出登录并作废全部 CLI 令牌"
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "已退出"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  redirect:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "browser-session-only"
+      x-audit-actions:
+        - "auth.logout"
+      x-actor: "browser-session"
+  "/api/auth/me":
+    get:
+      operationId: "get_api_auth_me"
+      tags:
+        - "System"
+      summary: "当前账号信息"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "当前账号与会话来源"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  account:
+                    type: "object"
+                  provider:
+                    type: "string"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "any"
+      x-actor: "browser-session | cli-token"
+  "/api/auth/session":
+    delete:
+      operationId: "delete_api_auth_session"
+      tags:
+        - "Auth"
+      summary: "仅退出当前浏览器会话（吊销当前 jti）"
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "当前会话已吊销"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+                  redirect:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "browser-session-only"
+      x-audit-actions:
+        - "auth.session_revoke"
+      x-actor: "browser-session"
+  "/api/backups":
+    get:
+      operationId: "get_api_backups"
+      tags:
+        - "Backups"
+      summary: "备份配置摘要与快照列表"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "备份列表"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_backups"
+      tags:
+        - "Backups"
+      summary: "手动触发云端快照"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建快照"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/BackupResult"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "backup.create"
+      x-actor: "browser-session | cli-token"
+  "/api/backups/{id}/download":
+    post:
+      operationId: "post_api_backups_id_download"
+      tags:
+        - "Backups"
+      summary: "解密下载快照"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "快照 JSON 文件"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-step-up: true
+      x-audit-actions:
+        - "backup.download"
+      x-actor: "browser-session | cli-token"
+  "/api/backups/{id}/preview-restore":
+    get:
+      operationId: "get_api_backups_id_preview_restore"
+      tags:
+        - "Backups"
+      summary: "预览恢复计划（只读）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "恢复预览"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/BackupRestoreResult"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "backupRestore"
+      x-actor: "browser-session | cli-token"
+  "/api/backups/{id}/restore":
+    post:
+      operationId: "post_api_backups_id_restore"
+      tags:
+        - "Backups"
+      summary: "一键恢复快照（破坏性，需 confirm）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/BackupRestoreRequest"
+      responses:
+        "200":
+          description: "恢复或 dryRun 摘要"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/BackupRestoreResult"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "backupRestore"
+      x-step-up: true
+      x-audit-actions:
+        - "backup.restore"
+      x-actor: "browser-session | cli-token"
+  "/api/batch/exec":
+    post:
+      operationId: "post_api_batch_exec"
+      tags:
+        - "Batch"
+      summary: "批量执行命令或 Runbook"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/BatchExecRequest"
+      responses:
+        "200":
+          description: "批量执行结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/BatchExecResult"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "exec"
+      x-rate-limit: "batchExec"
+      x-audit-actions:
+        - "batch.exec"
+        - "batch.exec.host_ok"
+        - "batch.exec.host_failed"
+        - "dangerous_command"
+      x-actor: "browser-session | cli-token"
+  "/api/batch/history":
+    get:
+      operationId: "get_api_batch_history"
+      tags:
+        - "Batch"
+      summary: "批量执行历史"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "limit"
+          in: "query"
+          description: "分页大小"
+          required: false
+          schema:
+            type: "integer"
+        - name: "offset"
+          in: "query"
+          description: "偏移量"
+          required: false
+          schema:
+            type: "integer"
+      responses:
+        "200":
+          description: "历史分页"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/batch/history/{id}":
+    get:
+      operationId: "get_api_batch_history_id"
+      tags:
+        - "Batch"
+      summary: "批量执行详情"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "批次详情"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/batch/history/export":
+    get:
+      operationId: "get_api_batch_history_export"
+      tags:
+        - "Batch"
+      summary: "导出批量历史 CSV"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "format"
+          in: "query"
+          description: "仅 csv"
+          required: false
+          schema:
+            type: "string"
+            enum:
+              - "csv"
+      responses:
+        "200":
+          description: "CSV 文件"
+          content:
+            "text/csv":
+              schema:
+                type: "string"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/cli-token":
+    post:
+      operationId: "post_api_cli_token"
+      tags:
+        - "Auth"
+      summary: "CLI 授权码 + PKCE 兑换令牌"
+      security: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/CliTokenExchangeRequest"
+      responses:
+        "200":
+          description: "一次性返回完整 CLI 令牌"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  token:
+                    type: "string"
+                  id:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "public"
+      x-rate-limit: "cliAuth"
+      x-actor: "public"
+  "/api/cli-tokens":
+    get:
+      operationId: "get_api_cli_tokens"
+      tags:
+        - "CLI Tokens"
+      summary: "列出 CLI 令牌"
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: "令牌列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  tokens:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/CliToken"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "browser-session-only"
+      x-actor: "browser-session"
+    post:
+      operationId: "post_api_cli_tokens"
+      tags:
+        - "CLI Tokens"
+      summary: "创建 CLI 令牌（完整令牌仅返回一次）"
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/CliTokenCreateRequest"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  token:
+                    type: "string"
+                  id:
+                    type: "string"
+                  name:
+                    type: "string"
+                  actions:
+                    type: "array"
+                    items:
+                      type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "browser-session-only"
+      x-audit-actions:
+        - "cli_token.create"
+      x-actor: "browser-session"
+  "/api/cli-tokens/{id}":
+    delete:
+      operationId: "delete_api_cli_tokens_id"
+      tags:
+        - "CLI Tokens"
+      summary: "撤销 CLI 令牌"
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已撤销"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "browser-session-only"
+      x-audit-actions:
+        - "cli_token.revoke"
+      x-actor: "browser-session"
+  "/api/connect":
+    post:
+      operationId: "post_api_connect"
+      tags:
+        - "Sessions"
+      summary: "服务端解析主机凭据并签发票据（S11）"
+      description: "CLI 令牌按 mode 要求对应动作（terminal/forward 需 connect、exec 需 exec、sftp 需 sftp；manage 覆盖全部），并受令牌主机范围限制；启用 MFA 时要求 step-up。服务端解析主机/跳板凭据并签发绑定目标的一次性票据，响应只含公开主机元数据，不返回密码/私钥。"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/ConnectRequest"
+      responses:
+        "200":
+          description: "票据与公开主机元数据"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SessionTicket"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "any"
+      x-rate-limit: "session"
+      x-step-up: "with-credentials"
+      x-audit-actions:
+        - "session.create"
+        - "host.credentials.read"
+        - "host.jump_credentials.read"
+      x-actor: "browser-session | cli-token"
+  "/api/folder-exports":
+    get:
+      operationId: "get_api_folder_exports"
+      tags:
+        - "Folder Exports"
+      summary: "列出后台导出任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "任务列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  exports:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/FolderExportTask"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_folder_exports"
+      tags:
+        - "Folder Exports"
+      summary: "创建大目录后台导出任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/FolderExportRequest"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "202":
+          description: "已创建任务"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  export:
+                    "$ref": "#/components/schemas/FolderExportTask"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "sftp"
+      x-step-up: "with-mfa"
+      x-audit-actions:
+        - "folder_export.create"
+      x-actor: "browser-session | cli-token"
+  "/api/folder-exports/{id}":
+    get:
+      operationId: "get_api_folder_exports_id"
+      tags:
+        - "Folder Exports"
+      summary: "查询导出任务状态"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "任务状态"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  export:
+                    "$ref": "#/components/schemas/FolderExportTask"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/folder-exports/{id}/cancel":
+    post:
+      operationId: "post_api_folder_exports_id_cancel"
+      tags:
+        - "Folder Exports"
+      summary: "取消导出任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已取消"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "sftp"
+      x-audit-actions:
+        - "folder_export.cancel"
+      x-actor: "browser-session | cli-token"
+  "/api/folder-exports/{id}/download":
+    get:
+      operationId: "get_api_folder_exports_id_download"
+      tags:
+        - "Folder Exports"
+      summary: "下载导出 ZIP（支持 Range）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "ZIP 字节流"
+        "206":
+          description: "Partial Content"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "sftp"
+      x-step-up: "with-mfa"
+      x-audit-actions:
+        - "folder_export.download"
+      x-actor: "browser-session | cli-token"
+  "/api/folder-exports/{id}/retry":
+    post:
+      operationId: "post_api_folder_exports_id_retry"
+      tags:
+        - "Folder Exports"
+      summary: "重试导出任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "202":
+          description: "已重试"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "sftp"
+      x-step-up: "with-mfa"
+      x-audit-actions:
+        - "folder_export.retry"
+      x-actor: "browser-session | cli-token"
+  "/api/forward-rules":
+    get:
+      operationId: "get_api_forward_rules"
+      tags:
+        - "Forward Rules"
+      summary: "列出转发规则"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "规则列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  rules:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/ForwardRule"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_forward_rules"
+      tags:
+        - "Forward Rules"
+      summary: "创建转发规则"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/ForwardRule"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  rule:
+                    "$ref": "#/components/schemas/ForwardRule"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/forward-rules/{id}":
+    delete:
+      operationId: "delete_api_forward_rules_id"
+      tags:
+        - "Forward Rules"
+      summary: "删除转发规则"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_forward_rules_id"
+      tags:
+        - "Forward Rules"
+      summary: "更新转发规则"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/ForwardRule"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  rule:
+                    "$ref": "#/components/schemas/ForwardRule"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/forward-rules/import":
+    post:
+      operationId: "post_api_forward_rules_import"
+      tags:
+        - "Forward Rules"
+      summary: "批量导入转发规则"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "导入结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "导入结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/forwarding":
+    delete:
+      operationId: "delete_api_forwarding"
+      tags:
+        - "Forwarding"
+      summary: "停止端口转发"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "会话 ID（64 位十六进制）"
+          required: false
+          schema:
+            type: "string"
+            pattern: "^[a-f0-9]{64}$"
+      responses:
+        "200":
+          description: "已停止"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_forwarding"
+      tags:
+        - "Forwarding"
+      summary: "查询转发状态/预览能力"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "可选的会话 ID（64 位十六进制）"
+          required: false
+          schema:
+            type: "string"
+            pattern: "^[a-f0-9]{64}$"
+      responses:
+        "200":
+          description: "转发状态"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  previewAvailable:
+                    type: "boolean"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_forwarding"
+      tags:
+        - "Forwarding"
+      summary: "启动 HTTP/WebSocket 端口转发"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "会话 ID（64 位十六进制）"
+          required: false
+          schema:
+            type: "string"
+            pattern: "^[a-f0-9]{64}$"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/ForwardingStartRequest"
+      responses:
+        "200":
+          description: "已启动"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  port:
+                    type: "integer"
+                  mode:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/health":
+    get:
+      operationId: "get_api_health"
+      tags:
+        - "System"
+      summary: "健康检查"
+      security: []
+      responses:
+        "200":
+          description: "服务健康状态"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  status:
+                    type: "string"
+                    const: "ok"
+                  runtime:
+                    type: "string"
+                  ssh:
+                    type: "boolean"
+                  authProvider:
+                    type: "string"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "public"
+      x-actor: "public"
+  "/api/host-health/{hostId}":
+    get:
+      operationId: "get_api_host_health_hostId"
+      tags:
+        - "Host Health"
+      summary: "查询主机健康历史"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "hostId"
+          in: "path"
+          description: "hostId 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "range"
+          in: "query"
+          description: "24h、7d、30d 或 90d"
+          required: false
+          schema:
+            type: "string"
+            enum:
+              - "24h"
+              - "7d"
+              - "30d"
+              - "90d"
+      responses:
+        "200":
+          description: "健康历史"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/HostHealthHistory"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts":
+    get:
+      operationId: "get_api_hosts"
+      tags:
+        - "Hosts"
+      summary: "列出当前账户主机"
+      description: "支持 ETag / If-None-Match 条件请求；命中返回 304。"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "主机列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  hosts:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/Host"
+        "304":
+          description: "未修改（ETag 命中）"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_hosts"
+      tags:
+        - "Hosts"
+      summary: "创建主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/HostPayload"
+      responses:
+        "200":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "hostWrite"
+      x-step-up: "update-connection-trust"
+      x-audit-actions:
+        - "host.create"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}":
+    delete:
+      operationId: "delete_api_hosts_id"
+      tags:
+        - "Hosts"
+      summary: "删除主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-step-up: true
+      x-audit-actions:
+        - "host.delete"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_hosts_id"
+      tags:
+        - "Hosts"
+      summary: "获取单个主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "主机详情"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_hosts_id"
+      tags:
+        - "Hosts"
+      summary: "更新主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/HostPayload"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "hostWrite"
+      x-step-up: "update-connection-trust"
+      x-audit-actions:
+        - "host.update"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}/credentials":
+    post:
+      operationId: "post_api_hosts_id_credentials"
+      tags:
+        - "Hosts"
+      summary: "读取主机凭据（明文，需 step-up）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "主机凭据"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/HostCredentials"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "credentials"
+      x-rate-limit: "hostCredentialRead"
+      x-step-up: true
+      x-audit-actions:
+        - "host.credentials.read"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}/host-key":
+    post:
+      operationId: "post_api_hosts_id_host_key"
+      tags:
+        - "Hosts"
+      summary: "更新主机指纹/主机 CA 公钥"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-step-up: true
+      x-audit-actions:
+        - "host.update"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}/jump-credentials":
+    post:
+      operationId: "post_api_hosts_id_jump_credentials"
+      tags:
+        - "Hosts"
+      summary: "读取跳板机凭据（可选 hop）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "hop"
+          in: "query"
+          description: "跳板机跳数（0 起始）"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 0
+            maximum: 4
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "跳板机凭据"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/HostCredentials"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "credentials"
+      x-rate-limit: "hostCredentialRead"
+      x-step-up: true
+      x-audit-actions:
+        - "host.jump_credentials.read"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}/location":
+    post:
+      operationId: "post_api_hosts_id_location"
+      tags:
+        - "Hosts"
+      summary: "刷新主机地理位置"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已刷新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}/status":
+    get:
+      operationId: "get_api_hosts_id_status"
+      tags:
+        - "Hosts"
+      summary: "单主机 TCP 状态探测"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "探测结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/HostStatus"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/{id}/system":
+    post:
+      operationId: "post_api_hosts_id_system"
+      tags:
+        - "Hosts"
+      summary: "保存探测到的系统信息"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已保存"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  host:
+                    "$ref": "#/components/schemas/Host"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/bulk":
+    delete:
+      operationId: "delete_api_hosts_bulk"
+      tags:
+        - "Hosts"
+      summary: "批量删除主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "批量删除结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "hostWrite"
+      x-step-up: true
+      x-actor: "browser-session | cli-token"
+    patch:
+      operationId: "patch_api_hosts_bulk"
+      tags:
+        - "Hosts"
+      summary: "批量更新主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "批量更新结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "hostWrite"
+      x-audit-actions:
+        - "host.bulk_update"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/export":
+    get:
+      operationId: "get_api_hosts_export"
+      tags:
+        - "Hosts"
+      summary: "导出主机备份数据"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "加密备份格式数据"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/import":
+    post:
+      operationId: "post_api_hosts_import"
+      tags:
+        - "Hosts"
+      summary: "导入主机"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "导入结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "hostWrite"
+      x-audit-actions:
+        - "host.import"
+      x-actor: "browser-session | cli-token"
+  "/api/hosts/status":
+    post:
+      operationId: "post_api_hosts_status"
+      tags:
+        - "Hosts"
+      summary: "批量 TCP 状态探测"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              properties:
+                ids:
+                  type: "array"
+                  maxItems: 50
+                  items:
+                    type: "string"
+                    format: "uuid"
+              required:
+                - "ids"
+      responses:
+        "200":
+          description: "探测结果"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  results:
+                    type: "object"
+                    additionalProperties:
+                      "$ref": "#/components/schemas/HostStatus"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "read"
+      x-rate-limit: "hostStatusBatch"
+      x-actor: "browser-session | cli-token"
+  "/api/keychain":
+    get:
+      operationId: "get_api_keychain"
+      tags:
+        - "Keychain"
+      summary: "列出密钥链元数据"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "密钥列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  keys:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/KeychainKey"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_keychain"
+      tags:
+        - "Keychain"
+      summary: "创建密钥链条目"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/KeychainInput"
+      responses:
+        "200":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  key:
+                    "$ref": "#/components/schemas/KeychainKey"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "keychain.create"
+      x-actor: "browser-session | cli-token"
+  "/api/keychain/{id}":
+    delete:
+      operationId: "delete_api_keychain_id"
+      tags:
+        - "Keychain"
+      summary: "删除密钥链条目"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-step-up: true
+      x-audit-actions:
+        - "keychain.delete"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_keychain_id"
+      tags:
+        - "Keychain"
+      summary: "更新密钥链条目"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/KeychainInput"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "keychain.update"
+      x-actor: "browser-session | cli-token"
+  "/api/keychain/{id}/private-key":
+    post:
+      operationId: "post_api_keychain_id_private_key"
+      tags:
+        - "Keychain"
+      summary: "导出私钥（敏感，需 step-up）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "私钥与可选口令/证书"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  privateKey:
+                    type: "string"
+                  passphrase:
+                    type: "string"
+                  certificate:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-step-up: true
+      x-audit-actions:
+        - "keychain.private_key.export"
+      x-actor: "browser-session | cli-token"
+  "/api/keychain/diagnostics":
+    get:
+      operationId: "get_api_keychain_diagnostics"
+      tags:
+        - "Keychain"
+      summary: "密钥链体检"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "体检结果"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-step-up: true
+      x-audit-actions:
+        - "keychain.diagnostics"
+      x-actor: "browser-session | cli-token"
+  "/api/keychain/generate":
+    post:
+      operationId: "post_api_keychain_generate"
+      tags:
+        - "Keychain"
+      summary: "本地生成密钥对（不落库）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              properties: {}
+      responses:
+        "200":
+          description: "新私钥与公钥信息"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  privateKey:
+                    type: "string"
+                  publicKey:
+                    type: "string"
+                  fingerprint:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/mesh/config":
+    get:
+      operationId: "get_api_mesh_config"
+      tags:
+        - "Mesh"
+      summary: "查询 Mesh 是否启用"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "Mesh 配置摘要"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  enabled:
+                    type: "boolean"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/mesh/nodes":
+    post:
+      operationId: "post_api_mesh_nodes"
+      tags:
+        - "Mesh"
+      summary: "创建 Mesh 节点"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              properties:
+                name:
+                  type: "string"
+              required:
+                - "name"
+      responses:
+        "200":
+          description: "节点信息"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/mesh/nodes/{id}":
+    delete:
+      operationId: "delete_api_mesh_nodes_id"
+      tags:
+        - "Mesh"
+      summary: "删除 Mesh 节点"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_mesh_nodes_id"
+      tags:
+        - "Mesh"
+      summary: "查询 Mesh 节点状态"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "节点状态"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/ops/status":
+    get:
+      operationId: "get_api_ops_status"
+      tags:
+        - "Ops"
+      summary: "只读运维状态汇总"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "运维状态汇总"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/OpsStatus"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/processes":
+    get:
+      operationId: "get_api_processes"
+      tags:
+        - "Sessions"
+      summary: "附着进程监控 WebSocket 通道"
+      description: "WebSocket 升级（101）。附着后通过消息收发 process_snapshot / process_kill / process_logs（日志跟随，C10）。"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "会话 ID"
+          required: false
+          schema:
+            type: "string"
+        - name: "token"
+          in: "query"
+          description: "附着令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "101":
+          description: "Switching Protocols（WebSocket）"
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "wsUpgrade"
+      x-actor: "browser-session | cli-token"
+  "/api/recording/{id}":
+    get:
+      operationId: "get_api_recording_id"
+      tags:
+        - "Recordings"
+      summary: "读取录制元数据与事件"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "录制详情"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/RecordingDetail"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/recording/{id}/export":
+    get:
+      operationId: "get_api_recording_id_export"
+      tags:
+        - "Recordings"
+      summary: "导出 asciicast v2（.cast）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "asciicast v2 文本流"
+          content:
+            "application/x-asciicast":
+              schema:
+                type: "string"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-step-up: true
+      x-audit-actions:
+        - "recording.export"
+      x-actor: "browser-session | cli-token"
+  "/api/recordings":
+    get:
+      operationId: "get_api_recordings"
+      tags:
+        - "Recordings"
+      summary: "列出会话录制"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "录制列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  recordings:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/Recording"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/runbooks":
+    get:
+      operationId: "get_api_runbooks"
+      tags:
+        - "Snippets"
+      summary: "列出 Runbook"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "Runbook 列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  runbooks:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/Snippet"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_runbooks"
+      tags:
+        - "Snippets"
+      summary: "创建 Runbook"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SnippetInput"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  snippet:
+                    "$ref": "#/components/schemas/Snippet"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/runbooks/{id}":
+    delete:
+      operationId: "delete_api_runbooks_id"
+      tags:
+        - "Snippets"
+      summary: "删除 Runbook"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_runbooks_id"
+      tags:
+        - "Snippets"
+      summary: "获取 Runbook"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "Runbook 详情"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  runbook:
+                    "$ref": "#/components/schemas/Snippet"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_runbooks_id"
+      tags:
+        - "Snippets"
+      summary: "更新 Runbook"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SnippetInput"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  snippet:
+                    "$ref": "#/components/schemas/Snippet"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/scheduled/jobs":
+    get:
+      operationId: "get_api_scheduled_jobs"
+      tags:
+        - "Scheduled Jobs"
+      summary: "列出定时任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "limit"
+          in: "query"
+          description: "分页大小"
+          required: false
+          schema:
+            type: "integer"
+        - name: "offset"
+          in: "query"
+          description: "偏移量"
+          required: false
+          schema:
+            type: "integer"
+      responses:
+        "200":
+          description: "任务分页"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  jobs:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/ScheduledJob"
+                  total:
+                    type: "integer"
+                  limit:
+                    type: "integer"
+                  offset:
+                    type: "integer"
+                  hasMore:
+                    type: "boolean"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_scheduled_jobs"
+      tags:
+        - "Scheduled Jobs"
+      summary: "创建定时任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/ScheduledJobInput"
+      responses:
+        "200":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ScheduledJob"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "scheduled_job.create"
+      x-actor: "browser-session | cli-token"
+  "/api/scheduled/jobs/{id}":
+    delete:
+      operationId: "delete_api_scheduled_jobs_id"
+      tags:
+        - "Scheduled Jobs"
+      summary: "删除定时任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "scheduled_job.delete"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_scheduled_jobs_id"
+      tags:
+        - "Scheduled Jobs"
+      summary: "获取定时任务详情"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "任务详情"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ScheduledJob"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_scheduled_jobs_id"
+      tags:
+        - "Scheduled Jobs"
+      summary: "更新定时任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/ScheduledJobInput"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ScheduledJob"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "scheduled_job.update"
+      x-actor: "browser-session | cli-token"
+  "/api/scheduled/jobs/{id}/run":
+    post:
+      operationId: "post_api_scheduled_jobs_id_run"
+      tags:
+        - "Scheduled Jobs"
+      summary: "立即执行定时任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已触发"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/scheduled/jobs/{id}/toggle":
+    post:
+      operationId: "post_api_scheduled_jobs_id_toggle"
+      tags:
+        - "Scheduled Jobs"
+      summary: "启用/停用定时任务"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已切换"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/ScheduledJob"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/security/otp":
+    get:
+      operationId: "get_api_security_otp"
+      tags:
+        - "Security"
+      summary: "查询二次验证状态"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "full"
+          in: "query"
+          description: "1 返回完整安全概览"
+          required: false
+          schema:
+            type: "string"
+            enum:
+              - "1"
+      responses:
+        "200":
+          description: "安全状态"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/security/otp/disable":
+    post:
+      operationId: "post_api_security_otp_disable"
+      tags:
+        - "Security"
+      summary: "停用 TOTP"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已停用"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "securityVerify"
+      x-audit-actions:
+        - "security.otp.disable"
+      x-actor: "browser-session | cli-token"
+  "/api/security/otp/enable":
+    post:
+      operationId: "post_api_security_otp_enable"
+      tags:
+        - "Security"
+      summary: "启用 TOTP"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已启用"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "securityVerify"
+      x-step-up: "enroll"
+      x-audit-actions:
+        - "security.otp.enable"
+      x-actor: "browser-session | cli-token"
+  "/api/security/otp/setup":
+    post:
+      operationId: "post_api_security_otp_setup"
+      tags:
+        - "Security"
+      summary: "生成 TOTP 绑定密钥"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              properties: {}
+      responses:
+        "200":
+          description: "TOTP 绑定信息"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/security/passkeys":
+    get:
+      operationId: "get_api_security_passkeys"
+      tags:
+        - "Security"
+      summary: "列出 Passkey"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "Passkey 列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  passkeys:
+                    type: "array"
+                    items:
+                      type: "object"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_security_passkeys"
+      tags:
+        - "Security"
+      summary: "注册 Passkey"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已注册"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "securityVerify"
+      x-step-up: true
+      x-audit-actions:
+        - "security.passkey.add"
+      x-actor: "browser-session | cli-token"
+  "/api/security/passkeys/{id}":
+    delete:
+      operationId: "delete_api_security_passkeys_id"
+      tags:
+        - "Security"
+      summary: "删除 Passkey"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-audit-actions:
+        - "security.passkey.remove"
+      x-actor: "browser-session | cli-token"
+  "/api/security/passkeys/options":
+    post:
+      operationId: "post_api_security_passkeys_options"
+      tags:
+        - "Security"
+      summary: "生成 Passkey 注册选项"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "WebAuthn 注册选项"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/security/push":
+    get:
+      operationId: "get_api_security_push"
+      tags:
+        - "Security"
+      summary: "Web Push 配置与订阅摘要"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "Web Push 状态"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  enabled:
+                    type: "boolean"
+                  maxSubscriptions:
+                    type: "integer"
+                  subscriptions:
+                    type: "array"
+                    items:
+                      type: "object"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/security/push/subscriptions":
+    post:
+      operationId: "post_api_security_push_subscriptions"
+      tags:
+        - "Security"
+      summary: "登记 Web Push 订阅"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/PushSubscriptionRequest"
+      responses:
+        "200":
+          description: "已登记"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscription:
+                    type: "object"
+                  created:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "pushSubscribe"
+      x-audit-actions:
+        - "push.subscribe"
+      x-actor: "browser-session | cli-token"
+  "/api/security/push/subscriptions/{id}":
+    delete:
+      operationId: "delete_api_security_push_subscriptions_id"
+      tags:
+        - "Security"
+      summary: "删除 Web Push 订阅"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "pushSubscribe"
+      x-audit-actions:
+        - "push.unsubscribe"
+      x-actor: "browser-session | cli-token"
+  "/api/security/recovery-codes":
+    get:
+      operationId: "get_api_security_recovery_codes"
+      tags:
+        - "Security"
+      summary: "查询恢复码状态"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "剩余恢复码数量"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/security/recovery-codes/generate":
+    post:
+      operationId: "post_api_security_recovery_codes_generate"
+      tags:
+        - "Security"
+      summary: "重新生成恢复码"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "一次性恢复码列表"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "securityVerify"
+      x-audit-actions:
+        - "security.recovery.generate"
+      x-actor: "browser-session | cli-token"
+  "/api/security/step-up":
+    post:
+      operationId: "post_api_security_step_up"
+      tags:
+        - "Security"
+      summary: "兑换单次 step-up 令牌"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "X-Step-Up-Token"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  token:
+                    type: "string"
+                  expiresAt:
+                    type: "integer"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "any"
+      x-rate-limit: "securityVerify"
+      x-actor: "browser-session | cli-token"
+  "/api/security/step-up/passkey/options":
+    post:
+      operationId: "post_api_security_step_up_passkey_options"
+      tags:
+        - "Security"
+      summary: "生成 step-up Passkey 验证选项"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "WebAuthn 验证选项"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "any"
+      x-rate-limit: "securityVerify"
+      x-actor: "browser-session | cli-token"
+  "/api/session":
+    post:
+      operationId: "post_api_session"
+      tags:
+        - "Sessions"
+      summary: "签发一次性会话票据（传统凭据路径）"
+      description: "CLI 令牌需要与请求模式匹配的 connect/exec/sftp（forward 使用 connect）；签发 60 秒一次性签名票据。请求携带主机凭据时，启用 MFA 需先通过 step-up，并写 host.credentials.read 与 session.create 审计。"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SessionRequest"
+      responses:
+        "200":
+          description: "票据与附着信息"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/SessionTicket"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "any"
+      x-rate-limit: "session"
+      x-step-up: "with-credentials"
+      x-audit-actions:
+        - "session.create"
+        - "host.credentials.read"
+      x-actor: "browser-session | cli-token"
+  "/api/sftp":
+    get:
+      operationId: "get_api_sftp"
+      tags:
+        - "Sessions"
+      summary: "附着 SFTP WebSocket 辅助通道"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "会话 ID"
+          required: false
+          schema:
+            type: "string"
+        - name: "token"
+          in: "query"
+          description: "附着令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "101":
+          description: "Switching Protocols（WebSocket）"
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "sftp"
+      x-rate-limit: "wsUpgrade"
+      x-actor: "browser-session | cli-token"
+  "/api/sftp-download":
+    get:
+      operationId: "get_api_sftp_download"
+      tags:
+        - "Sessions"
+      summary: "SFTP 浏览器原生下载流"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "会话 ID"
+          required: false
+          schema:
+            type: "string"
+        - name: "token"
+          in: "query"
+          description: "附着令牌"
+          required: false
+          schema:
+            type: "string"
+        - name: "path"
+          in: "query"
+          description: "远端路径"
+          required: false
+          schema:
+            type: "string"
+        - name: "requestId"
+          in: "query"
+          description: "下载请求 ID"
+          required: false
+          schema:
+            type: "string"
+        - name: "kind"
+          in: "query"
+          description: "file 或 folder"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "文件字节流（支持 Range）"
+        "206":
+          description: "Partial Content"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "sftp"
+      x-rate-limit: "wsUpgrade"
+      x-actor: "browser-session | cli-token"
+  "/api/snippets":
+    get:
+      operationId: "get_api_snippets"
+      tags:
+        - "Snippets"
+      summary: "列出片段"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "片段列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  snippets:
+                    type: "array"
+                    items:
+                      "$ref": "#/components/schemas/Snippet"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_snippets"
+      tags:
+        - "Snippets"
+      summary: "创建片段"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SnippetInput"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  snippet:
+                    "$ref": "#/components/schemas/Snippet"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/snippets/{id}":
+    delete:
+      operationId: "delete_api_snippets_id"
+      tags:
+        - "Snippets"
+      summary: "删除片段"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_snippets_id"
+      tags:
+        - "Snippets"
+      summary: "更新片段"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/SnippetInput"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  snippet:
+                    "$ref": "#/components/schemas/Snippet"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "manage"
+      x-actor: "browser-session | cli-token"
+  "/api/ssh":
+    get:
+      operationId: "get_api_ssh"
+      tags:
+        - "Sessions"
+      summary: "建立 SSH WebSocket 会话"
+      description: "WebSocket 升级（101）。需要 ticket + session 查询参数；票据 60 秒一次性、绑定 IP/主机/模式。CLI 令牌需要 connect/exec/sftp（含 manage）。"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "session"
+          in: "query"
+          description: "Durable Object 会话 ID"
+          required: false
+          schema:
+            type: "string"
+        - name: "ticket"
+          in: "query"
+          description: "一次性签名会话票据"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "101":
+          description: "Switching Protocols（WebSocket）"
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "connect"
+      x-rate-limit: "wsUpgrade"
+      x-actor: "browser-session | cli-token"
+  "/auth/callback":
+    get:
+      operationId: "get_auth_callback"
+      tags:
+        - "Auth"
+      summary: "GitHub OAuth 回调"
+      security: []
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "302":
+          description: "设置会话 Cookie 并跳转"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "public"
+      x-rate-limit: "auth"
+      x-actor: "public"
+  "/auth/login":
+    get:
+      operationId: "get_auth_login"
+      tags:
+        - "Auth"
+      summary: "GitHub OAuth 登录入口"
+      security: []
+      responses:
+        "200":
+          description: "Cloudflare 模式重定向首页"
+        "302":
+          description: "重定向到 GitHub"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "public"
+      x-rate-limit: "auth"
+      x-actor: "public"
+  "/cli-auth":
+    get:
+      operationId: "get_cli_auth"
+      tags:
+        - "Auth"
+      summary: "CLI 授权确认页"
+      security: []
+      responses:
+        "200":
+          description: "HTML 授权页"
+          content:
+            "text/html":
+              schema:
+                type: "string"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "public"
+      x-rate-limit: "cliAuth"
+      x-actor: "public"
+  "/mcp":
+    post:
+      operationId: "post_mcp"
+      tags:
+        - "MCP"
+      summary: "Remote MCP Streamable HTTP（JSON-RPC 2.0）"
+      description: "按 Accept 协商 application/json 或 text/event-stream；Bearer CLI 令牌（按工具要求 read/exec 等动作与主机范围）；无状态，不维护 Mcp-Session-Id。"
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/McpRequest"
+      responses:
+        "200":
+          description: "JSON-RPC 响应或单条 SSE 事件"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "202":
+          description: "通知已接收"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "413":
+          "$ref": "#/components/responses/PayloadTooLarge"
+        "415":
+          "$ref": "#/components/responses/UnsupportedMediaType"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "read"
+      x-rate-limit: "mcp"
+      x-audit-actions:
+        - "mcp.tool.call"
+      x-actor: "cli-token"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "edgessh_cli_<43 base64url>"
+      description: "CLI 令牌（GitHub 模式）。动作集合：read/connect/exec/sftp/credentials/manage；manage 仅限全部主机并覆盖全部动作。令牌可配主机范围；每账号最多 50 个有效令牌。WebSocket 路由同时支持一次性会话票据。"
+    cookieAuth:
+      type: "apiKey"
+      in: "cookie"
+      name: "edgessh_session"
+      description: "GitHub 模式浏览器会话 Cookie（部署固定名称，HttpOnly/Secure/SameSite=Lax，30 天绝对有效期 + 默认 24 小时空闲超时；滑动刷新通过 Set-Cookie 写回）。Cloudflare Access 模式由 Access 网关校验外部身份。"
+  schemas:
+    JsonObject:
+      type: "object"
+      additionalProperties: true
+    ApiError:
+      oneOf:
+        - type: "object"
+          properties:
+            error:
+              type: "string"
+          required:
+            - "error"
+        - type: "object"
+          properties:
+            error:
+              type: "string"
+            code:
+              type: "string"
+            message:
+              type: "string"
+          required:
+            - "error"
+    Host:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        group:
+          type: "string"
+        host:
+          type: "string"
+        port:
+          type: "integer"
+        username:
+          type: "string"
+        authMethod:
+          type: "string"
+        updatedAt:
+          type: "integer"
+    HostPayload:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        group:
+          type: "string"
+        host:
+          type: "string"
+        port:
+          type: "integer"
+          minimum: 1
+          maximum: 65535
+        username:
+          type: "string"
+        authMethod:
+          type: "string"
+          enum:
+            - "password"
+            - "privateKey"
+        password:
+          type: "string"
+        privateKey:
+          type: "string"
+        keychainId:
+          type: "string"
+          format: "uuid"
+        fingerprint:
+          type: "string"
+    HostCredentials:
+      type: "object"
+      properties:
+        password:
+          type: "string"
+        privateKey:
+          type: "string"
+        certificate:
+          type: "string"
+        keychainId:
+          type: "string"
+        keyPassphrase:
+          type: "string"
+    HostStatus:
+      type: "object"
+      properties:
+        status:
+          type: "string"
+        latencyMs:
+          type: "number"
+        detail:
+          type: "string"
+    HostHealthHistory:
+      type: "object"
+      properties:
+        hostId:
+          type: "string"
+          format: "uuid"
+        range:
+          type: "string"
+        samples:
+          type: "integer"
+        uptimePercent:
+          type: "number"
+        daily:
+          type: "array"
+          items:
+            type: "object"
+        events:
+          type: "array"
+          items:
+            type: "object"
+    SessionRequest:
+      type: "object"
+      properties:
+        hostId:
+          type: "string"
+          format: "uuid"
+        host:
+          type: "string"
+        port:
+          type: "integer"
+        username:
+          type: "string"
+        authMethod:
+          type: "string"
+        password:
+          type: "string"
+        privateKey:
+          type: "string"
+        mode:
+          type: "string"
+          enum:
+            - "terminal"
+            - "exec"
+            - "sftp"
+            - "forward"
+        command:
+          type: "string"
+        cols:
+          type: "integer"
+        rows:
+          type: "integer"
+        term:
+          type: "string"
+        record:
+          type: "boolean"
+    ConnectRequest:
+      type: "object"
+      properties:
+        hostId:
+          type: "string"
+          format: "uuid"
+        mode:
+          type: "string"
+          enum:
+            - "terminal"
+            - "exec"
+            - "sftp"
+            - "forward"
+        command:
+          type: "string"
+        cols:
+          type: "integer"
+        rows:
+          type: "integer"
+        term:
+          type: "string"
+        record:
+          type: "boolean"
+    SessionTicket:
+      type: "object"
+      properties:
+        session:
+          type: "string"
+        ticket:
+          type: "string"
+        wsUrl:
+          type: "string"
+        expiresAt:
+          type: "integer"
+        hostMetadata:
+          "$ref": "#/components/schemas/Host"
+    SnippetInput:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        description:
+          type: "string"
+        command:
+          type: "string"
+        runbook:
+          type: "object"
+    Snippet:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        command:
+          type: "string"
+        updatedAt:
+          type: "integer"
+    KeychainKey:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        publicKey:
+          type: "string"
+        fingerprint:
+          type: "string"
+        certificate:
+          type: "string"
+        updatedAt:
+          type: "integer"
+    KeychainInput:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        privateKey:
+          type: "string"
+        passphrase:
+          type: "string"
+        certificate:
+          type: "string"
+        generate:
+          type: "boolean"
+    Recording:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        hostId:
+          type: "string"
+        mode:
+          type: "string"
+        status:
+          type: "string"
+        sizeBytes:
+          type: "integer"
+        startedAt:
+          type: "integer"
+        endedAt:
+          type: "integer"
+    RecordingDetail:
+      type: "object"
+      properties:
+        recording:
+          "$ref": "#/components/schemas/Recording"
+        events:
+          type: "array"
+          items:
+            type: "object"
+    BackupJob:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        trigger:
+          type: "string"
+        status:
+          type: "string"
+        sizeBytes:
+          type: "integer"
+        createdAt:
+          type: "integer"
+    BackupResult:
+      type: "object"
+      properties:
+        ok:
+          type: "boolean"
+        backup:
+          "$ref": "#/components/schemas/BackupJob"
+        deleted:
+          type: "integer"
+    BackupRestoreRequest:
+      type: "object"
+      properties:
+        confirm:
+          type: "boolean"
+          const: true
+        dryRun:
+          type: "boolean"
+      required:
+        - "confirm"
+    BackupRestoreResult:
+      type: "object"
+      properties:
+        ok:
+          type: "boolean"
+        dryRun:
+          type: "boolean"
+        snapshotId:
+          type: "string"
+        restoredAt:
+          type: "integer"
+        tables:
+          type: "object"
+        applied:
+          type: "array"
+          items:
+            type: "string"
+    AuditEntry:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        action:
+          type: "string"
+        targetType:
+          type: "string"
+        targetId:
+          type:
+            - "string"
+            - "null"
+        createdAt:
+          type: "integer"
+        source:
+          type:
+            - "string"
+            - "null"
+    ForwardRule:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        hostId:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+    ForwardingStartRequest:
+      type: "object"
+      properties:
+        port:
+          type: "integer"
+          minimum: 1
+          maximum: 65535
+        mode:
+          type: "string"
+          enum:
+            - "trusted"
+            - "isolated"
+        trusted:
+          type: "boolean"
+      required:
+        - "port"
+    ScheduledJobInput:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        schedule:
+          type: "object"
+        hostIds:
+          type: "array"
+          items:
+            type: "string"
+            format: "uuid"
+        command:
+          type: "string"
+        runbookId:
+          type: "string"
+    ScheduledJob:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        enabled:
+          type: "boolean"
+        lastStatus:
+          type:
+            - "string"
+            - "null"
+        nextRunAt:
+          type:
+            - "integer"
+            - "null"
+    BatchExecRequest:
+      type: "object"
+      properties:
+        source:
+          type: "object"
+        hostIds:
+          type: "array"
+          items:
+            type: "string"
+            format: "uuid"
+        params:
+          type: "object"
+        concurrency:
+          type: "integer"
+          minimum: 1
+          maximum: 8
+        timeoutMs:
+          type: "integer"
+        taskTimeoutMs:
+          type: "integer"
+        maxOutputBytes:
+          type: "integer"
+    BatchExecResult:
+      type: "object"
+      properties:
+        jobId:
+          type: "string"
+        results:
+          type: "array"
+          items:
+            type: "object"
+    CliTokenCreateRequest:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+          minLength: 1
+          maxLength: 80
+        actions:
+          type: "array"
+          items:
+            type: "string"
+            enum:
+              - "read"
+              - "connect"
+              - "exec"
+              - "sftp"
+              - "credentials"
+              - "manage"
+        hostIds:
+          type:
+            - "array"
+            - "null"
+          items:
+            type: "string"
+            format: "uuid"
+        expiresInDays:
+          type: "integer"
+          minimum: 1
+          maximum: 365
+      required:
+        - "name"
+        - "actions"
+        - "expiresInDays"
+    CliTokenExchangeRequest:
+      type: "object"
+      properties:
+        code:
+          type: "string"
+        verifier:
+          type: "string"
+        name:
+          type: "string"
+      required:
+        - "code"
+        - "verifier"
+    CliToken:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        actions:
+          type: "array"
+          items:
+            type: "string"
+        hostIds:
+          type:
+            - "array"
+            - "null"
+        expiresAt:
+          type: "integer"
+        createdAt:
+          type: "integer"
+        lastUsedAt:
+          type:
+            - "integer"
+            - "null"
+    PushSubscriptionRequest:
+      type: "object"
+      properties:
+        endpoint:
+          type: "string"
+          format: "uri"
+        keys:
+          type: "object"
+          properties:
+            p256dh:
+              type: "string"
+            auth:
+              type: "string"
+      required:
+        - "endpoint"
+        - "keys"
+    FolderExportRequest:
+      type: "object"
+      properties:
+        hostId:
+          type: "string"
+          format: "uuid"
+        path:
+          type: "string"
+        maxBytes:
+          type: "integer"
+        maxFiles:
+          type: "integer"
+      required:
+        - "hostId"
+        - "path"
+    FolderExportTask:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+        hostId:
+          type: "string"
+        path:
+          type: "string"
+        status:
+          type: "string"
+        sizeBytes:
+          type: "integer"
+        fileCount:
+          type: "integer"
+    OpsStatus:
+      type: "object"
+      properties:
+        generatedAt:
+          type: "integer"
+        hosts:
+          type: "object"
+        health:
+          type: "object"
+        backups:
+          type: "object"
+        jobs:
+          type: "object"
+    McpRequest:
+      type: "object"
+      properties:
+        jsonrpc:
+          type: "string"
+          const: "2.0"
+        id:
+          type:
+            - "string"
+            - "integer"
+        method:
+          type: "string"
+        params:
+          type: "object"
+      required:
+        - "jsonrpc"
+        - "method"
+    ProcessLogsMessage:
+      oneOf:
+        - type: "object"
+          properties:
+            type:
+              type: "string"
+              const: "process_logs"
+            requestId:
+              type: "string"
+            pid:
+              type: "integer"
+            lines:
+              type: "integer"
+              minimum: 1
+              maximum: 2000
+            follow:
+              type: "boolean"
+            source:
+              type: "string"
+              enum:
+                - "auto"
+                - "journal"
+                - "file"
+            path:
+              type: "string"
+          required:
+            - "type"
+            - "requestId"
+            - "pid"
+        - type: "object"
+          properties:
+            type:
+              type: "string"
+              const: "process_logs_stop"
+            requestId:
+              type: "string"
+          required:
+            - "type"
+            - "requestId"
+  parameters:
+    StepUpToken:
+      name: "X-Step-Up-Token"
+      in: "header"
+      required: false
+      description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+      schema:
+        type: "string"
+  responses:
+    BadRequest:
+      description: "请求无效（错误结构见 ApiError）"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    Unauthorized:
+      description: "未登录或会话/令牌无效"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    Forbidden:
+      description: "权限不足、跨站请求或令牌动作不允许"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    NotFound:
+      description: "资源不存在或不属于当前账户"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    MethodNotAllowed:
+      description: "不支持此请求方法"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    Conflict:
+      description: "状态冲突（例如仍被引用或未启用）"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    PayloadTooLarge:
+      description: "请求体超过大小限制"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    UnsupportedMediaType:
+      description: "不支持的 Content-Type"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    RateLimited:
+      description: "触发 S10 限流（错误码 rate_limited）"
+      headers:
+        Retry-After:
+          description: "重试等待秒数"
+          schema:
+            type: "integer"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"
+    InternalError:
+      description: "服务端错误"
+      content:
+        "application/json":
+          schema:
+            "$ref": "#/components/schemas/ApiError"

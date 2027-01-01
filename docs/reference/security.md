@@ -62,6 +62,16 @@ Cloudflare Access 模式继续使用 `cloudflared` 与 Access 令牌，不创建
 - **一次性语义**：`SSHSessionDO` 在 `/connect` 本地验签后，于 storage 事务中检查/写入 `tid` 已用标记（带票据过期时间）并绑定 `account-id`；同一票据第二次消费一律拒绝（即使并发也由 DO 单线程事务串行化）。任一格式错误/无效票据也会一次性烧掉该 DO 的票据槽位（与旧存储票据被消费语义一致）；槽位与已用标记由现有 `ticket-expiry`/`idle-cleanup`/`revoke-check` alarm 清理，过期的 `tid` 标记在 alarm 中被裁剪，不无限增长。旧 DO `/ticket` 内部路径与 `session-ticket` 密文存储已移除。
 - **去除的往返与安全等价性**：签票由一次跨机房 Worker→DO `/ticket` 往返变为本地 HMAC 签名（仍保留 `env.SSH_SESSIONS.get(id, { locationHint })` 首次放置提示）；`/api/ssh` 在 GitHub 模式携带有效签名票据时可直接验签得到账户，跳过重复的完整账号/CLI 令牌 D1 认证查询（Cloudflare Access 模式仍走完整 Access JWT 校验）。为避免削弱 S9/S4：票据绑定 `mode`/`binding`/`hostId` 且签发入口已完成令牌动作、主机范围与 step-up/审计；DO 在首个 `connect` 帧建立连接前仍按票据的 `cliTokenId` 点查令牌撤销/过期/`authRevision`、按 `jti` 合并点查 `revoked_sessions` 与 `authRevision`（旧版无 `jti` Cookie 也比对 `rev`），CLI 令牌撤销/过期、单设备吊销与全量退出后的新连接仍立即被拒（D1 故障 fail-closed），已建立连接仍由 30 秒 alarm 检查关闭。票据本身受 60 秒短 TTL、IP 绑定与一次性消费保护；浏览器 Cookie 流与 CLI `/api/connect` 流均使用同一签名票据机制。
 
+### 进程日志跟随（C10）
+
+进程面板的日志读取/跟随复用 `/api/processes` 附着 WebSocket，不新增 HTTP 路由或独立认证路径：
+
+- **权限**：附着入口与其他辅助通道一样校验浏览器会话或 `manage` CLI 令牌（`assertCliTokenAction(cliToken, 'manage')`），并受会话 `jti` 吊销与 CLI 令牌撤销/过期/`authRevision` 检查约束；附着入口沿用 S10 `ws-upgrade` IP + 账号 60 次/分钟限流。运行期间每条日志流最多 4 条并发，受 10 分钟、1 MiB 总输出与 64 KiB/s 速率上限约束。
+- **命令与路径限制**：不把任意用户输入拼接到 shell；`pid` 为校验后的安全整数，journal 固定使用 `journalctl -n <lines> --no-pager -o short-iso _PID=<pid> [-f]`，不接受任意 unit 名。`source=file` 的 `path` 仅允许 `/var/log/` 下的普通字符路径（拒绝 `..`/`.`/空段、控制字符、引号与 shell 元字符），远端命令再用 `readlink -f` 确认解析结果仍位于 `/var/log/` 且为普通文件，防止符号链接逃逸；`tail`/`journalctl`/`readlink` 缺失或权限不足返回受控错误码（`tool_missing`/`permission_denied`/`path_not_allowed`/`not_found`），不把原始 stderr 回传给前端审计。
+- **最小暴露**：不读取进程环境变量、命令行秘密或凭据；日志内容只经 WebSocket 分块转发（UTF-8 安全切分），不写入 D1/R2、不写结构化日志或审计内容。停止、达到上限或监控 WebSocket 断开时关闭对应 SSH exec 通道终止远端命令。
+- **审计**：每次成功打开日志流写入 `process.logs`（`targetType=process_logs`，`targetId` 仅含 `host:<hostId 或 ->;pid:<pid>;<target>` 摘要并截断到 128 字符）；审计写入失败不影响日志流本身。
+- **前端**：日志抽屉仅展示服务端推送的分块，暂停期间在前端缓冲、继续时合并，前端另有 256K 字符缓冲上限与错误码中英文映射；演示模式不建立 SSH 会话，不包含实时日志。
+
 ## 数据加密
 
 每条主机记录绑定固定管理员 ID。旧库沿用唯一原所有者，新库使用 `admin`；切换登录来源不重写资料或密文。Worker 使用 AES-256-GCM 加密完整主机资料，包括地址、密码或私钥、服务器指纹和位置。

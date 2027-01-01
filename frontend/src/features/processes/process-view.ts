@@ -29,6 +29,21 @@ export interface ProcessManagerElements {
   killDialogResult: HTMLElement;
   killConfirmButton: HTMLButtonElement;
   killRejectButton: HTMLButtonElement;
+  logsDialog: HTMLDialogElement;
+  logsPid: HTMLElement;
+  logsCommand: HTMLElement;
+  logsSource: HTMLSelectElement;
+  logsPath: HTMLInputElement;
+  logsLines: HTMLInputElement;
+  logsFollow: HTMLInputElement;
+  logsStartButton: HTMLButtonElement;
+  logsPauseButton: HTMLButtonElement;
+  logsClearButton: HTMLButtonElement;
+  logsStopButton: HTMLButtonElement;
+  logsCloseButton: HTMLButtonElement;
+  logsStatus: HTMLElement;
+  logsError: HTMLElement;
+  logsOutput: HTMLElement;
   toastRegion: HTMLElement;
 }
 
@@ -168,6 +183,17 @@ export class ProcessView {
       });
       const killCell = document.createElement('td');
       killCell.className = 'process-kill-cell';
+      const logsButton = document.createElement('button');
+      logsButton.className = 'process-logs-button';
+      logsButton.type = 'button';
+      logsButton.dataset.processLogsPid = String(process.pid);
+      logsButton.dataset.i18nZh = '查看日志';
+      logsButton.dataset.i18nEn = 'View logs';
+      logsButton.textContent = language === 'zh-CN' ? '查看日志' : 'View logs';
+      logsButton.title = process.command || '--';
+      logsButton.setAttribute('aria-label', language === 'zh-CN'
+        ? `查看进程 ${process.pid} 的日志`
+        : `View logs for process ${process.pid}`);
       const killButton = document.createElement('button');
       killButton.className = 'process-kill-button';
       killButton.type = 'button';
@@ -183,7 +209,7 @@ export class ProcessView {
       killButton.setAttribute('aria-label', language === 'zh-CN'
         ? `结束进程 ${process.pid}`
         : `Terminate process ${process.pid}`);
-      killCell.append(killButton);
+      killCell.append(logsButton, killButton);
       row.append(killCell);
       fragment.append(row);
     }

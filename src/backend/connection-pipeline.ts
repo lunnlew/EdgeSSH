@@ -218,8 +218,21 @@ export class ConnectionPipeline {
     const certificateAccountId = hostId ? await this.storedAccountId(host) : undefined;
     const onHostCertificate = this.hostCertificateObserver(host, certificateAccountId, hostId);
     const previousAttachment = ws.deserializeAttachment() as MainAttachment | null;
-    const auditAccountId = await this.storedAccountId(host);
+    const auditAccountId = certificateAccountId ?? await this.storedAccountId(host);
     const sftpAudit = this.sftpAuditSink(host, auditAccountId, previousAttachment);
+    const auditSource = previousAttachment?.role === 'main' && previousAttachment.cliTokenId
+      ? 'cli'
+      : host.env.AUTH_PROVIDER === 'github' ? 'web' : 'access';
+    const auditProcessLogs = auditAccountId
+      ? (info: { pid: number; source: 'journal' | 'file'; target: string }) => {
+        const summary = `host:${hostId ?? '-'};pid:${info.pid};${info.target}`.slice(0, 128);
+        const task = recordAudit(host.env, auditAccountId, 'process.logs', 'process_logs', summary, auditSource)
+          .then(() => undefined)
+          .catch(() => undefined);
+        const state = host.state as { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
+        if (state && typeof state.waitUntil === 'function') state.waitUntil(task);
+      }
+      : undefined;
     const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined, {
       ...(hostId ? { hostId } : {}),
       ...(recording ? { recording } : {}),
@@ -227,6 +240,7 @@ export class ConnectionPipeline {
       ...(onHostCertificate ? { onHostCertificate } : {}),
       ...(sftpAudit ? { audit: sftpAudit } : {}),
       ...(pending.timings ? { timings: pending.timings } : {}),
+      ...(auditProcessLogs ? { auditProcessLogs } : {}),
     });
     const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
     if (sftpAttachUrl) ssh.setSFTPAttachUrl(sftpAttachUrl);

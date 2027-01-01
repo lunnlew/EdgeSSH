@@ -2,6 +2,7 @@ import type { NetworkSample, ProcessClientMessage } from '../../../../src/shared
 import { isProcessSnapshot } from './model';
 import { ProcessKillDialog } from './kill-dialog';
 import { ProcessConnection } from './process-connection';
+import { ProcessLogsPanel } from './process-logs-panel';
 import { ProcessView, type ProcessManagerElements, type ProcessSortKey } from './process-view';
 
 interface ProcessManagerOptions {
@@ -27,6 +28,7 @@ export class ProcessManager {
   private readonly onNetworkSample: ((samples: NetworkSample[] | null, timestamp: number) => void) | undefined;
   private readonly connection: ProcessConnection;
   private readonly killDialog: ProcessKillDialog;
+  private readonly logsPanel: ProcessLogsPanel;
   private readonly view: ProcessView;
 
   constructor(options: ProcessManagerOptions) {
@@ -63,11 +65,41 @@ export class ProcessManager {
       getLanguage: this.getLanguage,
       isPending: (pid) => this.killDialog.isPending(pid),
     });
+    this.logsPanel = new ProcessLogsPanel({
+      elements: {
+        dialog: this.elements.logsDialog,
+        pid: this.elements.logsPid,
+        command: this.elements.logsCommand,
+        source: this.elements.logsSource,
+        path: this.elements.logsPath,
+        lines: this.elements.logsLines,
+        follow: this.elements.logsFollow,
+        startButton: this.elements.logsStartButton,
+        pauseButton: this.elements.logsPauseButton,
+        clearButton: this.elements.logsClearButton,
+        stopButton: this.elements.logsStopButton,
+        closeButton: this.elements.logsCloseButton,
+        status: this.elements.logsStatus,
+        error: this.elements.logsError,
+        output: this.elements.logsOutput,
+      },
+      getLanguage: this.getLanguage,
+      canSend: () => this.connection.isOpen(),
+      send: (message) => this.send(message),
+      toast: (zh, en, kind) => this.bilingualToast(zh, en, kind),
+    });
     this.elements.panel.addEventListener('click', (event) => {
       const target = event.target as HTMLElement;
       const sortButton = target.closest<HTMLButtonElement>('[data-process-sort]');
       if (sortButton) {
         this.view.changeSort(sortButton.dataset.processSort as ProcessSortKey);
+        return;
+      }
+      const logsButton = target.closest<HTMLButtonElement>('[data-process-logs-pid]');
+      if (logsButton) {
+        const pid = Number.parseInt(logsButton.dataset.processLogsPid ?? '', 10);
+        if (!Number.isSafeInteger(pid) || pid <= 0) return;
+        this.logsPanel.open(pid, logsButton.title || '--');
         return;
       }
       const killButton = target.closest<HTMLButtonElement>('[data-process-kill-pid]');
@@ -112,11 +144,13 @@ export class ProcessManager {
   reset(): void {
     this.connection.reset();
     this.killDialog.reset();
+    this.logsPanel.reset();
     this.view.setSnapshot(null);
   }
 
   setLanguage(): void {
     this.view.setLanguage();
+    this.logsPanel.setLanguage();
   }
 
   private handleMessage(serialized: string): void {
@@ -139,6 +173,8 @@ export class ProcessManager {
       this.showError(value.message, value.message);
     } else if (value.type === 'process_kill_result') {
       this.killDialog.handleResult(value);
+    } else if (this.logsPanel.handleMessage(value)) {
+      return;
     }
   }
 
@@ -218,6 +254,21 @@ export function collectProcessManagerElements(): ProcessManagerElements {
     killDialogResult: getElement('process-kill-result'),
     killConfirmButton: getElement<HTMLButtonElement>('confirm-process-kill'),
     killRejectButton: getElement<HTMLButtonElement>('reject-process-kill'),
+    logsDialog: getElement<HTMLDialogElement>('process-logs-dialog'),
+    logsPid: getElement('process-logs-pid'),
+    logsCommand: getElement('process-logs-command'),
+    logsSource: getElement<HTMLSelectElement>('process-logs-source'),
+    logsPath: getElement<HTMLInputElement>('process-logs-path'),
+    logsLines: getElement<HTMLInputElement>('process-logs-lines'),
+    logsFollow: getElement<HTMLInputElement>('process-logs-follow'),
+    logsStartButton: getElement<HTMLButtonElement>('process-logs-start'),
+    logsPauseButton: getElement<HTMLButtonElement>('process-logs-pause'),
+    logsClearButton: getElement<HTMLButtonElement>('process-logs-clear'),
+    logsStopButton: getElement<HTMLButtonElement>('process-logs-stop'),
+    logsCloseButton: getElement<HTMLButtonElement>('process-logs-close'),
+    logsStatus: getElement('process-logs-status'),
+    logsError: getElement('process-logs-error'),
+    logsOutput: getElement('process-logs-output'),
     toastRegion: getElement('toast-region'),
   };
 }

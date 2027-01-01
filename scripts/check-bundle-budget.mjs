@@ -32,14 +32,19 @@ const BUDGETS = {
   // manager/actions chunk（+约 0.2 KiB），实测总 JS 略超 2056 KiB；按先例上调 8 KiB 至 2064 KiB。
   // C4 主机标签编辑与 CSV 导入导出补齐：编辑器标签输入/解析与导入向导新列展示、host-csv 解析校验/序列化
   // 均为懒加载模块，实测总 JS 2061.07 KiB（无新增首屏/入口代码），仍在 2064 KiB 预算内。
-  totalJs: 2064,
+  // C10 进程日志跟随：日志抽屉与状态机（process-logs-panel.ts / logs-model.ts）随进程管理器
+  // 懒加载 chunk 按需加载（无新增首屏/入口代码），在 C4 基础上实测总 JS 2074.64 KiB（约 +6.8 KiB），
+  // 按先例上调 totalJs 12 KiB 至 2076 KiB。
+  totalJs: 2076,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
   // C3 定时任务页新增约 2.5 KiB 总 CSS，预算上调 3 KiB。
   // B3 存储水位新增约 0.26 KiB 总 CSS（实测 161.26 KiB），预算按先例上调 2 KiB 至 163 KiB。
   // B2 大目录后台导出新增导出队列行与操作按钮样式约 0.21 KiB（实测合计 161.50 KiB），仍在 163 KiB 预算内。
-  totalCss: 163,
+  // C10 进程日志抽屉样式（workspace.css）新增约 2.86 KiB（实测合计 164.36 KiB、runtime CSS 40.35 KiB），
+  // 按先例上调 totalCss 3 KiB 至 166 KiB、defaultCssChunk 1 KiB 至 41 KiB。
+  totalCss: 166,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
   // C3 定时任务路由/壳层接线再增加约 0.7 KiB。
   entryJs: 54.5,
@@ -51,7 +56,7 @@ const BUDGETS = {
   // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
   // B2 大目录后台导出控制器加入文件管理器 chunk（实测 111.94 KiB），预算上调至 116 KiB。
   defaultJsChunk: 116,
-  defaultCssChunk: 40,
+  defaultCssChunk: 41,
   // 按 chunk 基础名匹配（Vite 文件名形如 name-HASH.js），每个规则约束匹配项中最大的 chunk。
   // Q3 首页列表新增批量模式开关、选中态与导出入口（约 +2.4 KiB；批量面板与导出 API 按需加载不在此 chunk），
   // 首页 chunk 预算 53 → 57 KiB。
