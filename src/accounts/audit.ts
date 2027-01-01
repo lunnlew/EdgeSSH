@@ -87,7 +87,8 @@ export function requestAuditSource(env: Pick<Env, 'AUTH_PROVIDER'>, cliToken?: {
     const name = typeof cliToken.name === 'string' ? cliToken.name.trim() : '';
     return normalizeAuditSource(name ? `cli:${name}` : 'cli') ?? 'cli';
   }
-  return authProvider(env) === 'github' ? 'web' : 'access';
+  const provider = authProvider(env);
+  return provider === 'github' || provider === 'oidc' ? 'web' : 'access';
 }
 
 /**

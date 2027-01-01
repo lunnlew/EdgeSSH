@@ -10,7 +10,7 @@
 
 不打算使用自定义域名时，可将 `CUSTOM_DOMAIN` 留空，Action 会使用 `workers.dev` 地址；不要把 `*.workers.dev` 填进该变量。Token 权限见[创建 API Token](/deploy/api-token)。账户 ID、D1 ID 和加密密钥通常不需要填写。
 
-## 2. 二选一填写配置
+## 2. 三选一填写配置
 
 ### 方案 A：Cloudflare Access
 
@@ -39,7 +39,23 @@ Action 自动创建/复用 Access 应用、明确邮箱 Allow 策略与 OTP，�
 | `GH_ADMIN` | Variable | 唯一允许登录的个人 GitHub 用户名 |
 | `GH_ADMIN_ID` | Variable | 通常不填；仅显式更换管理员时填写数字用户 ID |
 
-第一次使用建议直接按 [GitHub OAuth 五步教程](/deploy/github-oauth)操作，其中逐项说明了个人 OAuth App 页面、Fork 的 Variables/Secrets 页签、预期结果与出错阶段。回调地址为 `https://你的入口/auth/callback`。GitHub 模式不填管理员邮箱，也不填任何 Access 参数。
+第一次使用建议直接按 [GitHub OAuth 五步教程](/deploy/github-oauth)操作，其中逐项说明了个人 OAuth App 页面、Fork 的 Variables/Secrets 页签、预期结果与出错阶段。回调地址为 `https://你的入口/auth/callback`。GitHub 模式不填管理员邮箱，也不填任何 Access 或 OIDC 参数。
+
+### 方案 C：通用 OIDC
+
+**不需要开通 Cloudflare Zero Trust、不需要 Access/IdP 权限，也不依赖 GitHub。** EdgeSSH 作为标准 OpenID Connect 授权码 + PKCE 客户端，在你的 OIDC 身份提供商完成登录，并固定校验唯一管理员的 `sub` 与 `issuer`。
+
+| 名称 | 保存位置 | 值 |
+| --- | --- | --- |
+| `AUTH_PROVIDER` | Variable | `oidc` |
+| `CLOUDFLARE_API_TOKEN` | Secret | Workers/D1 部署 Token |
+| `CUSTOM_DOMAIN` | Variable | 推荐填写实际主机名，如 `ssh.example.com`；使用 `workers.dev` 时留空 |
+| `OIDC_ISSUER` | Variable | OIDC Issuer 的 HTTPS URL，不带 query、fragment、凭据或空白 |
+| `OIDC_CLIENT_ID` | Variable | OIDC 客户端 ID |
+| `OIDC_CLIENT_SECRET` | Secret | 同一客户端的 Client Secret |
+| `OIDC_ADMIN_SUB` | Variable | 唯一管理员的固定 OIDC `sub`（不是用户名或邮箱） |
+
+准备步骤与回调地址 `https://你的入口/auth/callback`、固定 `sub` 的含义、CLI 登录与 MFA、切换与回退详见[通用 OIDC 登录](/deploy/oidc)。OIDC 模式不填管理员邮箱，也不填任何 Access 或 GitHub 参数。
 
 ::: warning 不要混淆 Variable 与 Secret
 API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式遗留的变量不参与认证；工作流只验证当前模式必需的值。
@@ -49,7 +65,7 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 
 ## 3. 运行 Deploy
 
-进入 **Actions → Deploy → 运行工作流（Run workflow）**，选择 `main`。Cloudflare 模式可在邮箱框输入管理员邮箱；GitHub 模式留空。
+进入 **Actions → Deploy → 运行工作流（Run workflow）**，选择 `main`。Cloudflare 模式可在邮箱框输入管理员邮箱；GitHub 与 OIDC 模式留空。
 
 工作流依次执行：
 
@@ -59,8 +75,8 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 4. 沿用旧库唯一资料所有者 ID，新库使用固定管理员 ID。
 5. 首次生成加密密钥，后续保留原值；显式配置 `ENCRYPTION_KEYS` 时同步多密钥列表（不删除旧 `ENCRYPTION_KEY`）；显式配置会话/step-up 独立签名密钥 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 时同步到 Worker（未配置时回退旧派生），`SESSION_IDLE_TIMEOUT_MINUTES` 作为普通变量写入；执行数据库迁移。
 6. 通过标准输入同步所需 Secret 并部署，检查当前模式必需的 Secret 是否存在。
-7. GitHub 模式实际检查 `/auth/login` 能签发 Cookie 并返回正确的 GitHub 302，以及未登录的 `/api/auth/me` 返回 401；失败则停止，不把上传成功当作登录可用。
-8. 在运行摘要给出访问地址；GitHub 模式另给出 OAuth 回调地址，随后必须完成一次真实授权。
+7. GitHub 模式实际检查 `/auth/login` 能签发 Cookie 并返回正确的 GitHub 302，以及未登录的 `/api/auth/me` 返回 401；失败则停止，不把上传成功当作登录可用。OIDC 模式校验必需的 `OIDC_*` 配置、固定 `sub`/`issuer` 与 D1 工作区状态（不调用 GitHub 或 Zero Trust API），真实 OIDC 登录仍需浏览器完成一次授权。
+8. 在运行摘要给出访问地址；GitHub 模式另给出 OAuth 回调地址，OIDC 模式给出 OIDC 回调地址，随后必须完成一次真实授权。
 
 填写 `CUSTOM_DOMAIN` 后，以 `https://你的自定义域名` 作为唯一正式入口并关闭备用 `workers.dev` 入口。只有留空时，才默认访问 `https://edgessh.<你的 Workers 子域>.workers.dev`。
 
@@ -70,6 +86,7 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 
 - Cloudflare 模式：入口先跳 Access，只允许指定邮箱登录。
 - GitHub 模式：首页点击「登录」前往 GitHub；只有 `GH_ADMIN` 对应账号可以进入。
+- OIDC 模式：首页点击「登录」前往配置的 OIDC 身份提供商；只有固定 `OIDC_ADMIN_SUB` 对应身份可以进入，其他身份返回 403。
 - 登录后检查主机列表，使用真实已授权目标验收 SSH、SFTP 与进程面板。
 - CLI 功能（`exec`、`git-ssh`、`forward`、`edgessh-sftp`、CLI 令牌）与网页端口转发按[部署后验收](/deploy/verification)检查。
 
@@ -91,4 +108,4 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 
 旧版点击 GitHub 登录直接返回“服务暂时不可用”时，先同步含 2026-10-07 Base64 解码修复的最新 main 再运行 Deploy；不要只是重跑旧提交，也不要换密钥或扩大 Access 权限。见[已有用户修复](/deploy/github-oauth#已有用户修复)。
 
-若旧域名还在 Access 网关后面，切换 GitHub 前先解除该域名的旧保护，避免双重登录；脚本不会擅自删除安全策略。完整步骤见[切换登录方式](/deploy/switch-login)。
+若旧域名还在 Access 网关后面，切换 GitHub 或 OIDC 前先解除该域名的旧保护，避免双重登录；脚本不会擅自删除安全策略。OIDC 与 GitHub 互切时按[通用 OIDC 登录](/deploy/oidc)准备目标模式参数并重新部署即可。完整步骤见[切换登录方式](/deploy/switch-login)。

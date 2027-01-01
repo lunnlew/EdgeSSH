@@ -7,6 +7,12 @@ export const providerCopy = {
     install: ['安装 Node.js 22.12+，然后安装 CLI（无需 cloudflared）。', 'Install Node.js 22.12+, then install the CLI (no cloudflared needed).'] as [string, string],
     login: ['在本机终端执行，由你在浏览器完成 GitHub 授权并创建默认 CLI 令牌（可用 --name 命名）。也可在网页「安全与审计 → CLI 令牌」创建按主机、操作和有效期限制的令牌，再通过 --token 或 EDGESSH_TOKEN 使用；撤销、到期或退出登录后需更新令牌或重新登录。', 'Run locally and complete GitHub sign-in in your browser, which creates a default CLI token (optionally named with --name). You can also create tokens limited by host, action and expiry under Security & audit → CLI tokens and use them via --token or EDGESSH_TOKEN; refresh or sign in again after revocation, expiry or logout.'] as [string, string],
   },
+  oidc: {
+    requirements: ['Node.js 22.12+ · OIDC 浏览器登录（无需 cloudflared）', 'Node.js 22.12+ · OIDC browser sign-in (no cloudflared needed)'] as [string, string],
+    notice: ['当前站点使用 OIDC 登录：CLI 在本机打开浏览器完成授权（仅回调回环地址），也支持 --token / EDGESSH_TOKEN 使用「安全与审计 → CLI 令牌」中创建的指定范围令牌。', 'This site uses OIDC sign-in: the CLI opens your browser for loopback-only authorization and also supports --token / EDGESSH_TOKEN with scoped tokens created under Security & audit → CLI tokens.'] as [string, string],
+    install: ['安装 Node.js 22.12+，然后安装 CLI（无需 cloudflared）。', 'Install Node.js 22.12+, then install the CLI (no cloudflared needed).'] as [string, string],
+    login: ['在本机终端执行，由你在浏览器完成 OIDC 授权并创建默认 CLI 令牌（可用 --name 命名）。也可在网页「安全与审计 → CLI 令牌」创建按主机、操作和有效期限制的令牌，再通过 --token 或 EDGESSH_TOKEN 使用；撤销、到期或退出登录后需更新令牌或重新登录。', 'Run locally and complete OIDC sign-in in your browser, which creates a default CLI token (optionally named with --name). You can also create tokens limited by host, action and expiry under Security & audit → CLI tokens and use them via --token or EDGESSH_TOKEN; refresh or sign in again after revocation, expiry or logout.'] as [string, string],
+  },
   access: {
     requirements: ['Node.js 22.12+ · cloudflared · Cloudflare Access', 'Node.js 22.12+ · cloudflared · Cloudflare Access'] as [string, string],
     notice: ['', ''] as [string, string],

@@ -72,12 +72,13 @@ export class AgentCliPage {
   }
 
   setProvider(provider: string): void {
-    const copy = provider === 'github' ? providerCopy.github : providerCopy.access;
+    const webLogin = provider === 'github' || provider === 'oidc';
+    const copy = provider === 'oidc' ? providerCopy.oidc : provider === 'github' ? providerCopy.github : providerCopy.access;
     this.setBilingual('[data-provider-requirements]', copy.requirements);
     this.setBilingual('[data-provider-warning]', copy.notice);
-    this.root.querySelector<HTMLElement>('[data-provider-warning]')!.hidden = provider !== 'github';
+    this.root.querySelector<HTMLElement>('[data-provider-warning]')!.hidden = !webLogin;
     this.setBilingual('[data-provider-install-text]', copy.install);
-    this.root.querySelector<HTMLElement>('[data-cloudflared-link]')!.hidden = provider === 'github';
+    this.root.querySelector<HTMLElement>('[data-cloudflared-link]')!.hidden = webLogin;
     this.setBilingual('[data-provider-login-text]', copy.login);
   }
 

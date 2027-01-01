@@ -8,11 +8,11 @@
 
 | 资产 | 存储位置 | 保护措施 | CIA 影响 |
 | --- | --- | --- | --- |
-| **管理员凭据**（Access 邮箱、GitHub 管理员身份） | D1 `workspace_state`（明文写入，受管理员 ID 固定），GitHub OAuth 流程 | - Access：JWT RS256 + Team Domain/Issuer/Audience/Aexp 校验，管理员邮箱固定写入；- GitHub：PKCE S256，随机 state，管理员数字 ID 校验，`jti` Cookie（绝对 30 天 + 默认 24 小时空闲超时，HttpOnly Secure SameSite=Lax，活跃使用节流滑动刷新，JWT header 带 `kid`） | **机密性** 高；**完整性** 中；**可用性** 高 |
+| **管理员凭据**（Access 邮箱、GitHub 管理员身份、OIDC `sub` 与 `issuer`） | D1 `workspace_state`（明文写入，受管理员 ID 固定），GitHub OAuth 与 OIDC 流程 | - Access：JWT RS256 + Team Domain/Issuer/Audience/Aexp 校验，管理员邮箱固定写入；- GitHub：PKCE S256，随机 state，管理员数字 ID 校验；- OIDC：Authorization Code + PKCE S256、随机 state/nonce、`client_secret_post`、id_token 经 JWKS 校验签名/`iss`/`aud`/`exp`/`iat`，固定校验 `workspace_state.oidc_admin_sub` 与 `oidc_issuer`；`jti` Cookie（绝对 30 天 + 默认 24 小时空闲超时，HttpOnly Secure SameSite=Lax，活跃使用节流滑动刷新，JWT header 带 `kid`） | **机密性** 高；**完整性** 中；**可用性** 高 |
 | **主机凭据**（密码、私钥、口令、跳板链） | D1 `hosts`/`keychain`，AES-256-GCM，`v2.<kid>.<iv>.<cipher+tag>` 密文，AAD `edgessh:v2:<kid>:<accountId>:<hostId>` | - 每条记录绑定固定管理员 ID；- 旧库沿用唯一原所有者；- 新写入使用随机 96-bit IV；- 支持多密钥 ENCRYPTION_KEYS，第一项为写密钥，其余仅解密；- 兼容解密历史 `v1.<iv>.<cipher+tag>` 密文 | **机密性** 高；**完整性** 高；**可用性** 中 |
 | **终端输入输出**（SSH/SFTP 会话字节） | Durable Object 内存，仅在活跃会话期间存在 | - 写入 D1 前会先从内存清零凭据；- 不落盘、不写入审计；- 会话关闭即释放 | **机密性** 高；**完整性** 高；**可用性** 中 |
-| **会话 Cookie**（GitHub 模式） | 浏览器 HttpOnly Secure SameSite=Lax Cookie，载荷含唯一 `jti` 与最近活动 `iat` | - 服务端仅保存被吊销的 `jti`、账号、到期与吊销时间于 D1 `revoked_sessions`；- 点查合并进 `workspace_state` 查询，无缓存，下次请求立即生效；- 优先级签名密钥 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 签发并带 `kid`，按 `kid` 验签，旧无 `kid` 令牌回退 `ENCRYPTION_KEY` 派生；- 绝对 30 天 + 默认 24 小时空闲超时，活跃请求按 10 分钟节流重签并 `Set-Cookie`，不延长绝对到期 | **机密性** 高；**完整性** 高；**可用性** 高 |
-| **CLI 令牌**（GitHub 模式） | D1 `cli_tokens`：仅存 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID、`authRevision`、`createdAt`、`expiresAt`、`last_used_at` | - 每请求入口做一次 D1 校验，不在 WebSocket 每帧查库；- 验证成功时仅在 `last_used_at` 为空或超过 60 秒节流窗口条件 UPDATE；- 撤销直接删除 D1 行立即生效；- 签发的会话票据仅绑定令牌行 id（`x-cli-token-id`，不含明文/摘要），DO 在连接建立与 30 秒 alarm 周期点查令牌行、过期时间与 `authRevision`，撤销/过期/退出登录后约 30–60 秒内以 `4401` 关闭已建立会话（D1 故障 fail-closed） | **机密性** 高；**完整性** 高；**可用性** 高 |
+| **会话 Cookie**（GitHub/OIDC 模式） | 浏览器 HttpOnly Secure SameSite=Lax Cookie，载荷含唯一 `jti` 与最近活动 `iat` | - 服务端仅保存被吊销的 `jti`、账号、到期与吊销时间于 D1 `revoked_sessions`；- 点查合并进 `workspace_state` 查询，无缓存，下次请求立即生效；- 优先级签名密钥 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 签发并带 `kid`，按 `kid` 验签，旧无 `kid` 令牌回退 `ENCRYPTION_KEY` 派生；- 绝对 30 天 + 默认 24 小时空闲超时，活跃请求按 10 分钟节流重签并 `Set-Cookie`，不延长绝对到期 | **机密性** 高；**完整性** 高；**可用性** 高 |
+| **CLI 令牌**（GitHub/OIDC 模式） | D1 `cli_tokens`：仅存 SHA-256 base64url 摘要、令牌 ID、账号、名称、操作列表、可选主机 ID、`authRevision`、`createdAt`、`expiresAt`、`last_used_at` | - 每请求入口做一次 D1 校验，不在 WebSocket 每帧查库；- 验证成功时仅在 `last_used_at` 为空或超过 60 秒节流窗口条件 UPDATE；- 撤销直接删除 D1 行立即生效；- 签发的会话票据仅绑定令牌行 id（`x-cli-token-id`，不含明文/摘要），DO 在连接建立与 30 秒 alarm 周期点查令牌行、过期时间与 `authRevision`，撤销/过期/退出登录后约 30–60 秒内以 `4401` 关闭已建立会话（D1 故障 fail-closed） | **机密性** 高；**完整性** 高；**可用性** 高 |
 | **告警渠道凭据**（C7 Webhook URL / 令牌，以及模板与事件路由） | D1 `alert_channels`：`url_encrypted`/`token_encrypted` 为 AES-256-GCM `v2.<kid>.<iv>.<cipher+tag>` 密文（AAD 绑定账户与 `alert-channel:<id>:url` 或 `alert-channel:<id>:token`）；`chat_id` 为非凭据的 Telegram 目标会话标识（明文，用于编辑回显）；`events`/`template`/`extra` 为明文配置 | - URL/令牌加密存储并支持 `ENCRYPTION_KEYS` 按 `kid` 轮换；接口只返回掩码 `maskedUrl`/`urlHost`/`hasToken`，不回传完整 URL/令牌，日志/审计/错误响应不出现敏感值；- 仅 `https://`、类型白名单、Telegram 需 `chat_id`、每账户最多 10 个且字段长度受控；- 读需 `read`、写/测试/路由需 `manage`，启用 MFA 时写操作与测试需单次 step-up；S10 限流 `alert-channel-write`/`alert-channel-test`（账号+IP）；- 审计走既有哈希链（仅渠道 ID 与来源）；- D7 起告警渠道随 R2 快照整体加密备份（`alertChannels` 段，URL/令牌在加密载荷内为明文、与 keychain 私钥同等保护），恢复按 `alert-channel:<id>:url\|token` 用当前写密钥重新加密；Web Push 订阅不纳入快照 | **机密性** 高；**完整性** 高；**可用性** 中 |
 | **事件 Webhook 订阅凭据**（D2 外发 URL 与 HMAC 签名密钥） | D1 `event_subscriptions`：`url_encrypted`/`secret_encrypted` 为 AES-256-GCM `v2.<kid>.<iv>.<cipher+tag>` 密文（AAD 绑定账户与 `event-subscription:<id>:url` 或 `event-subscription:<id>:secret`，与 `alert-channel:<id>:url\|token` 并列）；`events`/`enabled`/`last_status` 为明文配置与受控状态；出箱表 `event_outbox`（迁移 0034）只保存审计记录本身字段（`event_id`/`action`/`target_type`/`target_id`/`source`/`details`/`created_at`/`attempts`/`next_attempt_at`/`status`/`last_error`/`delivered_at`），不含 URL、签名密钥或请求体 | - URL/密钥加密存储并支持 `ENCRYPTION_KEYS` 按 `kid` 轮换；接口只返回掩码 `maskedUrl`（各路径段遮蔽）与 `hasSecret`，不回传完整 URL/密钥；签名密钥 32 字节随机 base64url 仅在创建与 `rotate-secret` 响应返回一次明文；日志/审计/错误响应不含 URL/密钥/响应体；- 仅 `https://`、无 userinfo、拒绝 localhost/.local/.internal 与私网/保留 IP 字面量（`isPrivateAddress`，校验时不做 DNS 解析）；每账户最多 10 个订阅、事件 ≤64、URL ≤2048；- 审计写入成功后仅在存在启用订阅时入箱（`INSERT ... SELECT ... WHERE EXISTS`），入箱失败只记受控日志，不影响审计链与主操作；- 投递由 `*/5` Cron 的 `runEventOutbox()` 排空（最多 20 条/轮、3 次尝试、1/5 分钟退避、5 秒超时），签名 `sha256=HMAC-SHA256(secret, "<timestamp>.<rawBody>")`；- 读需 `read`、写/轮换/测试需 `manage`，启用 MFA 时写操作与测试需单次 step-up；S10 限流 `event-subscription-write`/`event-subscription-test`（账号+IP）；审计动作 `event_subscription.*` 走既有哈希链 | **机密性** 高；**完整性** 高；**可用性** 中 |
 | **主机元数据**（地址、指纹、跳板链） | D1 `account_metadata_index`：每账户一行，AES-256-GCM（`v2.<kid>.<iv>.<cipher+tag>`），AAD `edgessh:v2:<kid>:<accountId>:metadata-index:v1`；迁移 `0016`，回填后 `hosts`/`keychain` 旧明文元数据列置 NULL（保留列结构便于回滚） | - 列表/搜索/过滤/引用扫描只解密这一份索引，不逐条解密凭据载荷；- 索引含公开元数据白名单与 host→keychain 引用，不含密码/私钥/口令/跳板机凭据；- 访问需管理员身份校验；- Worker 入口单读 D1，不缓存 | **机密性** 高；**完整性** 高；**可用性** 高 |
@@ -29,10 +29,10 @@
 ```
 客户端浏览器
   │
-  ├── Cloudflare Access / GitHub OAuth（二选一，由 Worker 验证身份）
+  ├── Cloudflare Access / GitHub OAuth / 通用 OIDC（三选一，由 Worker 验证身份）
   ▼
 Cloudflare Worker（Node.js + Cloudflare SDK）
-  ├─ jose JWT RS256 校验 / GitHub PKCE S256 校验
+  ├─ jose JWT RS256 校验 / GitHub PKCE S256 校验 / OIDC 授权码 + PKCE + id_token JWKS 校验
   ├─ API：按固定管理员 ID 读写 D1（workspace_state/hosts/keychain）
   ├─ D1：读写 AES-256-GCM 密文
   └─ 一次性会话票据 → Durable Object
@@ -51,10 +51,10 @@ Durable Object（隔离每 SSH 会话）
 **信任边界说明**：
 
 - **浏览器**：可被视为受信任的客户端，但仍可能受 XSS 影响；所有敏感操作均经 Worker 身份校验，浏览器 Cookie/令牌由 Worker 校验后使用。
-- **Cloudflare Worker**：代码与 Secret（`ENCRYPTION_KEY`、`SESSION_SIGNING_*`、`ACCESS_*`、`GH_*`）在同一账户下受信任；任何能读取 Worker Secret 者均可解密所有存储密文或伪造会话/step-up 令牌。
+- **Cloudflare Worker**：代码与 Secret（`ENCRYPTION_KEY`、`SESSION_SIGNING_*`、`ACCESS_*`、`GH_*`、`OIDC_*`）在同一账户下受信任；任何能读取 Worker Secret 者均可解密所有存储密文或伪造会话/step-up 令牌。
 - **Durable Object**：每个 SSH 会话隔离，但单管理员模型意味着所有会话共享同一管理员权限。
 - **D1 数据库**：存储加密密文与元数据；D1 管理面有写入权限的任何人（包括运维）可读写表数据。
-- **Cloudflare Access / GitHub OAuth**：外部身份提供商；EdgeSSH 不信任 Access Cookie 或 GitHub access token，仅验证 JWT 签名、issuer/audience/exp 与管理员固定值。
+- **Cloudflare Access / GitHub OAuth / OIDC Provider**：外部身份提供商；EdgeSSH 不信任 Access Cookie、GitHub access token 或 OIDC access token，仅验证 JWT 签名、issuer/audience/exp 与管理员固定值（OIDC 使用发现文档、远程 JWKS 与固定 `issuer`+`sub`，`client_secret` 仅用于服务端 token 交换）。
 - **本地 CLI**：信任本机环境（`SSH_AUTH_SOCK`、`ENCRYPTION_KEY`、用户口令），私钥始终留在本地；`--agent` 使用本机 SSH agent 公钥，私钥不离开本机。
 - **本地 CLI daemon（S18）**：同一用户的常驻进程，只在内存持有到 Worker 边缘的传输层连接池（keep-alive/TLS 会话/DNS 缓存），不落盘凭据或令牌；通过本机 IPC（Unix 0700 目录 + 0600 socket / Windows 命名管道）与 0600 随机 token 鉴权，WS 中继只监听 `127.0.0.1` 并要求同一 token；上游认证头仅随请求在内存中透传，不写日志。
 - **SSH 远端主机**：被连接的目标服务器；其 `AllowTcpForwarding`、`PermitOpen` 与文件系统权限决定转发与文件操作范围，不受 EdgeSSH Worker 直接控制。
@@ -63,7 +63,7 @@ Durable Object（隔离每 SSH 会话）
 
 | 攻击向量 | 已实施控制 | 代码/测试证据 |
 | --- | --- | --- |
-| **身份冒充 / 未授权访问** | Cloudflare Access JWT RS256 校验（签名、issuer、audience、exp、admin email）；GitHub OAuth PKCE S256 + random state + 管理员数字 ID 校验；`jti` Cookie 合并进 `revoked_sessions`/`workspace_state` 查询 | `src/accounts/auth.ts`、 `src/accounts/github-auth.ts`、`src/accounts/access-token.ts`；`tests/auth.test.ts`、`tests/oauth.test.ts` |
+| **身份冒充 / 未授权访问** | Cloudflare Access JWT RS256 校验（签名、issuer、audience、exp、admin email）；GitHub OAuth PKCE S256 + random state + 管理员数字 ID 校验；OIDC 授权码 + PKCE S256 + 随机 state/nonce + JWKS 校验 id_token（签名、`iss`、`aud`、`exp`、`iat`、必需 `sub`）并固定校验 `oidc_admin_sub`/`oidc_issuer`，发现文档与端点强制 HTTPS；`jti` Cookie 合并进 `revoked_sessions`/`workspace_state` 查询 | `src/accounts/auth.ts`、`src/accounts/github-auth.ts`、`src/accounts/oidc-auth.ts`、`src/accounts/web-session.ts`、`src/accounts/access-token.ts`；`tests/auth.test.ts`、`tests/oauth.test.ts`、`tests/oidc.test.ts` |
 | **会话劫持 / 重放** | `jti` Cookie 为唯一标识；`DELETE /api/auth/session` 单设备吊销；`revoked_sessions` 点查合并；旧版无 `jti` Cookie 受 `authRevision` 约束，需重新登录；会话绝对 30 天且默认 24 小时空闲超时，活跃请求节流滑动刷新并保持原绝对到期；优先独立签名密钥 + `kid` 按版本验签，旧无 `kid` 令牌回退 `ENCRYPTION_KEY` 派生，移除旧 `kid` 即失效；会话票据（S17）为 60 秒签名票据，绑定账户/DO 会话/IP 哈希/绑定范围，DO storage 记 `tid` 一次性使用并拒绝重放/格式错误票据，IP 不一致/未知 `kid`/错误用途域拒绝；`/api/ssh` 本地验签跳过重复认证时 DO 仍立即校验 `jti`/`cliTokenId`/`authRevision` 吊销与过期 | `src/accounts/sessions.ts`、`src/accounts/github-auth.ts`、`src/accounts/crypto.ts`、`src/backend/session-ticket-signing.ts`、`src/backend/durable-object.ts`；`tests/session-revocation.test.ts`、`tests/session-signing.test.ts`、`tests/cli-session.test.ts`、`tests/session-ticket-stateless.test.ts` |
 | **令牌滥用 / 摘要泄露** | CLI 令牌仅在 D1 中存 SHA-256 摘要；每次请求入口做一次 D1 校验，60秒节流窗口条件更新 `last_used_at`；撤销即行删除；网页创建/撤销写入审计（仅令牌 ID，不含明文/摘要）；已建立会话绑定令牌行 id，通过 30 秒 DO alarm 检查撤销/过期/`authRevision` 并以 `4401` 终止 | `src/accounts/cli-tokens.ts`、`src/accounts/cli-session.ts`、`src/backend/session-ticket.ts`、`src/backend/session-revocation.ts`、`src/backend/durable-object.ts`；`tests/cli-tokens.test.ts`、`tests/cli-session.test.ts`、`tests/cli-token-session-revocation.test.ts` |
 | **凭据泄露** | 主机凭据 AES-256-GCM 加密；Worker 只在认证后从内存清零；`v2 kid` 版本化防止错误密钥使用；私钥口令与私钥一起加密 | `src/accounts/crypto.ts`、`src/accounts/key-generation.ts`；`tests/encryption.test.ts`、`tests/encryption-versioning.test.ts` |
@@ -120,6 +120,7 @@ Durable Object（隔离每 SSH 会话）
 | 告警渠道 URL/令牌不可通过接口读回（只回传掩码与 `hasToken`），遗失后只能覆写或删除重建；渠道为出站任意 `https://` 目标，具备 `manage` + step-up 权限的账户管理员可将其指向任意公网 HTTPS 端点（与既有 `CRON_WEBHOOK_URL` 同级能力，仅限 `https://`、无 URL 内嵌凭据、有长度/数量/限流与受控日志） | C7 | 已接受；掩码不泄露路径/查询参数，编辑留空保持原值；出站请求不计入用户可控内网目标（Cloudflare Workers 网络边界），且测试发送独立限流 20 次/分钟 |
 | 事件 Webhook 订阅 URL 与签名密钥不可通过接口读回（只回传掩码与 `hasSecret`）；订阅为出站任意公网 `https://` 目标，出站请求由 Worker 在 `*/5` Cron 内发起，URL 由账户管理员配置（具备 `manage` + step-up 权限者可将其指向任意公网 HTTPS 端点）；HMAC 签名密钥仅在服务端以 v2 信封加密存储，明文只在创建/轮换响应返回一次；审计事件（含 `details` 摘要）会外发给管理员配置的第三方端点，接收端需按敏感数据保护并校验签名时间窗/去重 | D2 | 已接受；校验强制 `https://`、无 userinfo、拒绝 localhost/.local/.internal 与私网/保留 IP 字面量（校验时不做 DNS 解析；实际出站经 Cloudflare Workers 网络边界，不拨号用户内网）；出箱不存 URL/密钥/请求体，失败重试有界（3 次、1/5 分钟退避、5 秒超时、每轮 20 条、每账户 pending ≤500 丢弃最旧并记日志）；测试发送独立限流 20 次/分钟；`details` 本身仅含受控摘要（≤2048 字符），不保存凭据/命令/Cookie/令牌/IP |
 | Cron 巡检是部署级汇总（仅计数与不可逆 hostHash），路由到某账户 UI 渠道时可看到该部署级聚合计数而非仅本账户数据 | C7 | 已接受；载荷不含主机名/IP/账号/凭据，且只有账户管理员能配置渠道；需要账号隔离的离线/恢复告警使用按账户分组的 `host_offline`/`host_recovered` 与定时批量事件 |
+| OIDC 模式信任边界：身份真实性依赖外部 OIDC Provider 的客户端配置、HTTPS 端点与 id_token 签名；发现文档/JWKS 缓存在 isolate 内约 1 小时，IdP 故障或端点在隔离期间变更会影响登录；`client_secret` 保存在 Worker Secret 与 Actions Secret 中 | D1 | Worker 强制发现文档 `issuer` 与配置完全一致、授权/token/JWKS 端点均为 HTTPS、仅接受非对称签名算法，校验随机 `state`/`nonce`、PKCE、`iss`/`aud`/`exp`/`iat`/`sub`，并固定校验管理员 `sub`+`issuer`；token endpoint 错误只返回通用 502/401，不泄露 secret/授权码/上游错误体；`client_secret` 不写入 D1、Cookie、日志或浏览器。管理员需保护 IdP 客户端与 `OIDC_CLIENT_SECRET`、使用专属 OIDC 客户端并把回调地址限制到正式入口。发现文档/JWKS 获取失败按 fail-closed 拒绝登录（不跳过签名校验），IdP 不可用期间无法登录属可接受可用性风险 |
 | CSP inline style / HSTS 无 `includeSubDomains`（D3 已收紧） | D3 | **已解决**：HTML CSP 的 `style-src` 去掉 `'unsafe-inline'`，唯一内联 `style="..."`（主机 OS 图标颜色）改为受控 `data-os` + CSSOM `style.background`；HSTS 增加 `includeSubDomains`。新的注意点：`includeSubDomains` 要求自定义域名下所有子域均支持 HTTPS（未启用 HTTPS 的子域将无法通过 HTTP 访问），部署前需核对其余子域；主站仅使用 `workers.dev` 时 HSTS 不跨注册域生效 |
 
 ## 6. 运维安全 runbook
@@ -153,12 +154,12 @@ Durable Object（隔离每 SSH 会话）
 
 ### 6.4 会话吊销与 step-up 配置
 
-- **GitHub 模式**：
+- **GitHub / OIDC 模式**：
   - 单设备吊销：`DELETE /api/auth/session`（浏览器「安全与审计 → 当前会话 → 退出此设备」）仅吊销当前浏览器会话，D1 `revoked_sessions` 仅保存 `jti`、账号、到期与吊销时间；下一次 Worker 请求立即生效。
   - 全量吊销：`/api/auth/logout` 提升 `authRevision`，作废该账号**全部**浏览器会话与 CLI 令牌（由 `auth.logout` 审计覆盖）。
   - CLI 令牌撤销/过期：`DELETE /api/cli-tokens/:id` 直接删除 D1 行，或通过网页「安全与审计 → CLI 令牌」撤销；新请求与新连接立即被拒绝（S17 `/api/ssh` 携带票据跳过 Worker 重复认证时，DO 在首个 `connect` 帧建立前按票据 `cliTokenId` 立即校验撤销/过期/`authRevision`，同样立即拒绝），已建立的 SSH/SFTP/进程/转发/exec 会话在下一轮 30 秒 DO 检查（约 30–60 秒内）以 `4401` + `session_revoked` 断开。令牌自然过期或 `/api/auth/logout` 提升 `authRevision` 同样终止活动会话；D1 故障时安全优先断开活跃连接。
 - **Cloudflare Access 模式**：不支持单独退出此设备；退出登录 `/api/auth/logout` 仍提升 `authRevision` 作废全部浏览器会话与 CLI 令牌。
-- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及服务端解析连接（`POST /api/connect`，含主机/跳板机凭据解密与票据签发）、读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，优先由独立会话签名密钥 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 经 HKDF 按 `step-up-token` 用途派生、未配置时回退 `ENCRYPTION_KEY`，issuer `edgessh`，audience `edgessh:step-up:<accountId>`，header 带 `kid`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。**TOTP 注册/重设要求 step-up**：账号已启用任一 MFA 因子（例如仅 Passkey）时，`POST /api/security/otp/enable` 必须先通过有效 step-up，防止被盗会话加装攻击者自己的 TOTP 并绕过原有因子；完全没有 MFA 的账号保留首次注册免 step-up 以支持自举，已有 TOTP 仍返回 409 要求先关闭；`disableOtp` 继续校验当前 TOTP 验证码，关闭后若仍有 Passkey 则重新启用仍需 step-up。批量执行与定时任务创建/编辑中的危险命令同样按 MFA 状态门禁：只要启用 TOTP 或 Passkey 任一因子就必须通过 `requireStepUp`，仅完全未启用 MFA 时才允许 `confirmDangerous: true` 路径，关闭仅使用 TOTP 判断跳过 step-up 的缺口。
+- **TOTP/Passkey 步骤**：启用 TOTP 或注册 Passkey 后，涉及服务端解析连接（`POST /api/connect`，含主机/跳板机凭据解密与票据签发）、读取主机凭据、导出私钥、删除主机/密钥、修改连接目标/凭据/信任配置时要求 `X-Step-Up-Token`（5 分钟 HMAC JWT，优先由独立会话签名密钥 `SESSION_SIGNING_KEYS`/`SESSION_SIGNING_KEY` 经 HKDF 按 `step-up-token` 用途派生、未配置时回退 `ENCRYPTION_KEY`，issuer `edgessh`，audience `edgessh:step-up:<accountId>`，header 带 `kid`）；可通过 TOTP、Passkey 或一次性恢复码完成验证，网页只存页面内存、CLI 只存当前进程内存。注册 Passkey 后 GitHub/OIDC 网页登录需额外完成 Passkey/TOTP/恢复码二次验证；无 Passkey 时回退普通登录。**TOTP 注册/重设要求 step-up**：账号已启用任一 MFA 因子（例如仅 Passkey）时，`POST /api/security/otp/enable` 必须先通过有效 step-up，防止被盗会话加装攻击者自己的 TOTP 并绕过原有因子；完全没有 MFA 的账号保留首次注册免 step-up 以支持自举，已有 TOTP 仍返回 409 要求先关闭；`disableOtp` 继续校验当前 TOTP 验证码，关闭后若仍有 Passkey 则重新启用仍需 step-up。批量执行与定时任务创建/编辑中的危险命令同样按 MFA 状态门禁：只要启用 TOTP 或 Passkey 任一因子就必须通过 `requireStepUp`，仅完全未启用 MFA 时才允许 `confirmDangerous: true` 路径，关闭仅使用 TOTP 判断跳过 step-up 的缺口。
 
 ### 6.5 审计导出与保留
 
@@ -184,19 +185,19 @@ Durable Object（隔离每 SSH 会话）
 
 ### 6.7 部署检查清单（逐项可勾选）
 
-- [ ] `AUTH_PROVIDER` 已在 GitHub Actions Variables 中设置（`cloudflare` 或 `github`）。
+- [ ] `AUTH_PROVIDER` 已在 GitHub Actions Variables 中设置（`cloudflare`、`github` 或 `oidc`）。
 - [ ] `CLOUDFLARE_API_TOKEN` 已在 GitHub Secrets 中配置，具备 D1 编辑权限。
 - [ ] `CUSTOM_DOMAIN`（如有）已在 Variables 中配置，推荐 `ssh.example.com`；使用 `workers.dev` 时留空。
-- [ ] `ADMIN_EMAIL` 已在 Variables 中配置（Cloudflare 模式必填），GitHub 模式可留空或配置 `GH_ADMIN`/`GH_ADMIN_ID`。
+- [ ] `ADMIN_EMAIL` 已在 Variables 中配置（Cloudflare 模式必填），GitHub 模式可留空或配置 `GH_ADMIN`/`GH_ADMIN_ID`，OIDC 模式可留空或配置 `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`OIDC_ADMIN_SUB` 与 Secret `OIDC_CLIENT_SECRET`。
 - [ ] `ENCRYPTION_KEY`（32 字节 Base64）已在 Secrets 中配置；首次部署会自动生成并写入。
 - [ ] 可选：`SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 与 `SESSION_IDLE_TIMEOUT_MINUTES` 已按需配置（未配置时沿用旧派生与默认 24 小时空闲超时）。
 - [ ] `AUDIT_LIMIT`（可选）已配置为 50–1000 的整数，默认 200。
 - [ ] `MESH_API_TOKEN`（仅启用 Mesh 时）已在 Secrets 中配置，权限 `Cloudflare One Connector: WARP Edit & Zero Trust Read`。
-- [ ] Zero Trust Access / GitHub OAuth App 已创建并配置回调（`/auth/callback`）指向正式入口。
+- [ ] Zero Trust Access 应用 / GitHub OAuth App / OIDC 客户端已创建，并把回调（`/auth/callback`）指向正式入口。
 - [ ] D1 数据库已迁移（`npx wrangler d1 migrations apply`，见 `DEPLOYMENT.md`）。
 - [ ] Workers `OBSERVABILITY_ENABLED`（如需排障）已按需开启，部署后关闭。
 - [ ] 预览 Worker（如需 isolated 端口转发）已通过 Actions「部署预览 Worker」部署，且主站与预览跨 site（自定义域名或独立 workers.dev）。
-- [ ] Cloudflare Access IdP 已添加管理员邮箱对应的 Team Domain，或 GitHub OAuth App 已设置正确的 Client ID/Secret。
+- [ ] Cloudflare Access IdP 已添加管理员邮箱对应的 Team Domain，或 GitHub OAuth App 已设置正确的 Client ID/Secret，或 OIDC 客户端已设置正确 Client ID/Secret、HTTPS Issuer 与固定管理员 `sub`。
 - [ ] 已通过 `npm run typecheck && npm run lint && npm run test:docs` 通过。
 - [ ] PR 已提交，CI 全绿后再进行后续操作。
 
@@ -210,7 +211,7 @@ Durable Object（隔离每 SSH 会话）
 | **检测到 CLI 令牌被滥用** | 1. `DELETE /api/cli-tokens/:id` 删除指定令牌（已建立的活动会话会在约 30–60 秒内由 DO 周期检查自动断开）<br>2. 若全量吊销，执行 `/api/auth/logout` 提升 `authRevision` | 管理员 |
 | **ENCRYPTION_KEY 可能泄露** | 1. 立即轮换 `ENCRYPTION_KEYS`（保留旧写密钥兼容历史密文）<br>2. 运行 `npm run rotate:encryption` 重加密所有密文<br>3. 若旧密钥已被滥用，需人工确认哪些主机密文可能被解密，并重新录入受信任的主机 | 运维 |
 | **会话/step-up 签名密钥可能泄露** | 1. 生成新密钥并更新 `SESSION_SIGNING_KEYS=newkid:NEW,oldkid:OLD` 部署过渡<br>2. 执行 `/api/auth/logout` 作废旧会话与 CLI 令牌，或等待旧会话空闲/绝对到期<br>3. 移除旧密钥重新部署，并检查审计日志中的异常登录/敏感操作 | 管理员 / 运维 |
-| **GitHub OAuth Client Secret / Access 应用被泄露** | 1. 在 GitHub 控制台生成新的 Client Secret / 重新创建 Access 应用<br>2. 更新 GitHub Actions Secret `GH_CLIENT_SECRET` / Cloudflare Workers Secret `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`<br>3. 如有需要，轮换 `ENCRYPTION_KEY` 以防密文被旧 Secret 解密 | 运维 |
+| **GitHub OAuth / OIDC Client Secret 或 Access 应用被泄露** | 1. 在 GitHub/OIDC 控制台生成新的 Client Secret / 重新创建 Access 应用<br>2. 更新 GitHub Actions Secret `GH_CLIENT_SECRET` 或 `OIDC_CLIENT_SECRET` / Cloudflare Workers Secret `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`<br>3. 如有需要，轮换 `ENCRYPTION_KEY` 以防密文被旧 Secret 解密，并执行 `/api/auth/logout`/提升 `authRevision` 作废旧会话 | 运维 |
 
 ### 7.2 轮换
 
@@ -218,7 +219,7 @@ Durable Object（隔离每 SSH 会话）
 | --- | --- | --- |
 | `ENCRYPTION_KEYS` 轮换 | 根据风险评估，建议每 90 天或密钥变动时 | `npm run rotate:encryption -- --dry-run` 校验后正式运行 |
 | `SESSION_SIGNING_KEYS` 轮换 | 根据风险评估，建议每 90 天或检测到泄露时 | 新密钥在前、旧密钥保留原 `kid` 在后 → 部署过渡 → 旧会话到期/全量退出后移除旧密钥 |
-| GitHub OAuth Client Secret | 每年一次或检测到泄露时 | 更新 GitHub Actions Secret |
+| GitHub OAuth / OIDC Client Secret | 每年一次或检测到泄露时 | 更新 GitHub Actions Secret（`GH_CLIENT_SECRET` 或 `OIDC_CLIENT_SECRET`） |
 | Cloudflare Access 应用 | 每年一次或检测到泄露时 | 重新创建应用，更新 Team Domain / Audience |
 
 ### 7.3 审计核查步骤
@@ -238,5 +239,6 @@ Durable Object（隔离每 SSH 会话）
 - [密钥生命周期与轮换](/deploy/runtime-secrets#多密钥与轮换) — ENCRYPTION_KEY 管理。
 - [Cloudflare Access 文档](https://developers.cloudflare.com/access/) — 外部身份提供商配置。
 - [GitHub OAuth 指南](/deploy/github-oauth) — OAuth App 创建与配置。
+- [通用 OIDC 登录](/deploy/oidc) — OIDC Provider 准备、固定 `sub` 与回退说明。
 - [GitHub Security Advisories 报告流程](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability) — 漏洞私密报告入口。
 - [npm audit 文档](https://docs.npmjs.com/cli/audit) — 依赖安全审计工具。

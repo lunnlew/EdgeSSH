@@ -159,7 +159,7 @@ Token 只选择实际部署账户。默认需要 Account Settings Read 来自动
 
 ## Remote MCP 与发现元数据（C3）
 
-GitHub 模式部署完成后即可使用 Remote MCP，不需要新增任何 Secret、Actions Variable 或 Cloudflare 资源；MCP 仅在该模式下可用（Cloudflare Access 模式不创建 CLI 令牌，`/mcp` 返回 401）。
+GitHub 模式部署完成后即可使用 Remote MCP，不需要新增任何 Secret、Actions Variable 或 Cloudflare 资源；MCP 在 GitHub 与 OIDC 模式下可用（Cloudflare Access 模式不创建 CLI 令牌，`/mcp` 返回 401）。
 
 - **配置依据**：MCP 沿用网页「安全与审计 → CLI 令牌」创建的不透明 Bearer 令牌，以及现有 `APP_ORIGIN`（部署脚本按正式入口自动写入，例如 `https://ssh.example.com`）。发现元数据 `GET /.well-known/oauth-protected-resource` 与 `GET /.well-known/oauth-protected-resource/mcp` 的 `resource` 为 `<origin>/mcp`，origin 优先取 `APP_ORIGIN`、未配置时回退请求 URL 的 origin，不信任请求的 `Host`/`Origin` 头。常规部署无需手工设置；若入口域名改变，请修改 `CUSTOM_DOMAIN` 后重新运行 **Deploy**，不要手工覆盖 `APP_ORIGIN`。
 - **传输与协议版本**：`POST /mcp` 按 `Accept` 协商 JSON 或单事件 `text/event-stream`（返回 `event: message` + `data: {...}` 后立即结束，不保持长连接），支持 `MCP-Protocol-Version`（`2025-06-18`/`2025-03-26`/`2024-11-05`），`GET`/`DELETE` 返回 405 + `Allow: POST`；请求体上限 8 MiB，沿用 IP 120 次/分钟 + 账号 60 次/分钟的 MCP 限流与 `mcp.tool.call` 审计。

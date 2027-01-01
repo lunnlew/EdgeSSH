@@ -1,6 +1,6 @@
 # Worker 运行时 Secret
 
-普通用户只需在 Actions 保存 Cloudflare API Token，以及 GitHub 模式所需的 OAuth Client Secret。运行时其余机密由 Action 自动管理，**不用复制回 GitHub，也不用在 Worker 控制台重复填写**。
+普通用户只需在 Actions 保存 Cloudflare API Token，以及所选原生登录模式所需的 Client Secret（GitHub 的 `GH_CLIENT_SECRET` 或 OIDC 的 `OIDC_CLIENT_SECRET`）。运行时其余机密由 Action 自动管理，**不用复制回 GitHub，也不用在 Worker 控制台重复填写**。
 
 | Secret | 适用模式 | 来源 |
 | --- | --- | --- |
@@ -11,13 +11,14 @@
 | `ACCESS_TEAM_DOMAIN` | Cloudflare | 自动读取 Zero Trust 组织 |
 | `ACCESS_AUD` | Cloudflare | 自动读取对应 Access 应用 |
 | `GH_CLIENT_SECRET` | GitHub | 从 GitHub Actions 同名 Secret 同步 |
+| `OIDC_CLIENT_SECRET` | OIDC | 从 GitHub Actions 同名 Secret 同步；不调用 GitHub/Zero Trust API |
 | `MESH_API_TOKEN` | 可选（仅 Mesh 节点自动入网） | 从 GitHub Actions 同名 Secret 同步；与主部署 `CLOUDFLARE_API_TOKEN` 分开，权限仅限 Cloudflare One Connector: WARP Edit + Zero Trust Read |
 
 Secret 只通过标准输入交给 Wrangler，不写入文件、命令行参数或构建 artifact。部署后核对当前模式必需的 Secret 名称，而不是要求两种模式的 Secret 同时存在。
 
 ## 加密密钥不能随着登录方式切换
 
-`ENCRYPTION_KEY` / `ENCRYPTION_KEYS` 用于 AES-256-GCM 加密主机资料。切换 Cloudflare/GitHub 时不替换它，也不改 D1 或资料归属，因此不需要重新导入主机。
+`ENCRYPTION_KEY` / `ENCRYPTION_KEYS` 用于 AES-256-GCM 加密主机资料。切换 Cloudflare/GitHub/OIDC 时不替换它，也不改 D1 或资料归属，因此不需要重新导入主机。
 
 - Worker 已有 `ENCRYPTION_KEY` 时始终保留，即使 Actions 中遗留一个旧值也不会覆盖；`ENCRYPTION_KEYS` 在 Actions 显式配置时同步写入，不删除也不覆盖 `ENCRYPTION_KEY`。
 - D1 已有密文但 Worker 既没有 `ENCRYPTION_KEY` 也没有 `ENCRYPTION_KEYS` 时，部署停止，要求恢复原密钥。

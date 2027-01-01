@@ -6,13 +6,17 @@
 
 | 名称 | GitHub 类型 | 用途 |
 | --- | --- | --- |
-| `AUTH_PROVIDER` | Variable | `cloudflare` 或 `github`，默认 `cloudflare` |
-| `CLOUDFLARE_API_TOKEN` | Secret | 两种模式都需要的云资源部署凭据 |
-| `CUSTOM_DOMAIN` | Variable，兼容 Secret | 两种模式都推荐填写，如 `ssh.example.com`；使用 `workers.dev` 时留空 |
+| `AUTH_PROVIDER` | Variable | `cloudflare`、`github` 或 `oidc`，默认 `cloudflare` |
+| `CLOUDFLARE_API_TOKEN` | Secret | 三种模式都需要的云资源部署凭据 |
+| `CUSTOM_DOMAIN` | Variable，兼容 Secret | 三种模式都推荐填写，如 `ssh.example.com`；使用 `workers.dev` 时留空 |
 | `ADMIN_EMAIL` | Variable，兼容 Secret | Cloudflare 模式管理员邮箱；Run workflow 输入优先；部署时固定写入 D1 并用于更新受管 Access 策略，未设置时从现有明确邮箱策略解析（无法唯一确定则停止部署） |
 | `GH_CLIENT_ID` | Variable | 仅 GitHub 模式，OAuth App 的 Client ID |
 | `GH_CLIENT_SECRET` | Secret | 仅 GitHub 模式，同一 OAuth App 的 Client Secret |
 | `GH_ADMIN` | Variable | 仅 GitHub 模式，唯一管理员的个人 GitHub 用户名 |
+| `OIDC_ISSUER` | Variable | 仅 OIDC 模式，Issuer 的 HTTPS URL；不能带 query、fragment、凭据或空白 |
+| `OIDC_CLIENT_ID` | Variable | 仅 OIDC 模式，OIDC 客户端 ID（≤256 字符，不能含控制字符） |
+| `OIDC_CLIENT_SECRET` | Secret | 仅 OIDC 模式，同一客户端的 Client Secret |
+| `OIDC_ADMIN_SUB` | Variable | 仅 OIDC 模式，唯一管理员的固定 OIDC `sub`（≤512 字符，不能含控制字符；不是用户名或邮箱） |
 
 ## 可选部署配置
 
@@ -48,13 +52,14 @@
 - 共同 Secret：`ENCRYPTION_KEY`（首次生成并保留）；可选多密钥 `ENCRYPTION_KEYS`（仅 Actions 显式设置时同步）；可选会话/step-up 独立签名密钥 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY`（仅 Actions 显式设置时同步，未配置时回退从 `ENCRYPTION_KEY` 派生）。
 - Cloudflare 模式 Secret：`ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`。
 - GitHub 模式 Secret：从 Actions 同步 `GH_CLIENT_SECRET`。
+- OIDC 模式 Secret：从 Actions 同步 `OIDC_CLIENT_SECRET`（部署脚本不调用 GitHub API 或 Zero Trust API）。
 - 可选 Secret：配置 `MESH_API_TOKEN` 时同步到主 Worker，用于 Mesh 节点自动入网。
-- 普通变量：`AUTH_PROVIDER`、`APP_ORIGIN`、解析得到的 `CLOUDFLARE_ACCOUNT_ID`、可选的 `AUDIT_LIMIT`、可选的 `AUDIT_SESSION_CREATE`、可选的 `SESSION_IDLE_TIMEOUT_MINUTES`（默认 `1440`）；GitHub 模式还有 `GH_CLIENT_ID`、解析得到的 `GH_ADMIN_ID`。部署过独立预览 Worker 后，主 Worker 还会保留 `PREVIEW_ORIGIN`（常规发布不会自动删除）。Remote MCP 的 RFC 9728 发现元数据与 401 `resource_metadata` 复用 `APP_ORIGIN`（未配置时回退请求 origin），无需额外配置。
+- 普通变量：`AUTH_PROVIDER`、`APP_ORIGIN`、解析得到的 `CLOUDFLARE_ACCOUNT_ID`、可选的 `AUDIT_LIMIT`、可选的 `AUDIT_SESSION_CREATE`、可选的 `SESSION_IDLE_TIMEOUT_MINUTES`（默认 `1440`）；GitHub 模式还有 `GH_CLIENT_ID`、解析得到的 `GH_ADMIN_ID`；OIDC 模式还有 `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_ADMIN_SUB`（部署时固定写入 D1 `workspace_state.oidc_admin_sub`/`oidc_issuer`）。部署过独立预览 Worker 后，主 Worker 还会保留 `PREVIEW_ORIGIN`（常规发布不会自动删除）。Remote MCP 的 RFC 9728 发现元数据与 401 `resource_metadata` 复用 `APP_ORIGIN`（未配置时回退请求 origin），无需额外配置；Remote MCP 支持 GitHub 与 OIDC 模式。
 - 独立预览 Worker：只绑定 `SSH_SESSIONS` Durable Object 并设置 `PREVIEW_ORIGIN`，不绑定 D1、`ASSETS`、`MESH` 或主站接口；每次运行 `部署预览 Worker` 会更新主站配置与预览 Worker。
 
 这些自动配置无需再去 Worker 控制台维护一遍。运行时 Secret 不写源码、普通变量或临时配置。旧模式的 Secret 可能保留，但运行时不读取另一种模式的认证凭据。
 
-资料归属保存在 D1 `workspace_state`，不再通过 `ADMIN_ACCOUNT_ID` 变量配置；它是资料所有者，不是认证开关，只在外部身份验证成功后使用。切换登录方式不改变它。
+资料归属保存在 D1 `workspace_state`，不再通过 `ADMIN_ACCOUNT_ID` 变量配置；它是资料所有者，不是认证开关，只在外部身份验证成功后使用。切换登录方式不改变它。迁移 `0033` 重建该表以允许 `auth_provider='oidc'` 并新增 `oidc_admin_sub`/`oidc_issuer`，既有行与其它表不受影响；OIDC 模式固定校验管理员 `sub` 与 `issuer`，详见[通用 OIDC 登录](/deploy/oidc)。
 
 ## 绑定与本地开发
 

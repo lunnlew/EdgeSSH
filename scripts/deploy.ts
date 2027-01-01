@@ -65,7 +65,7 @@ async function main(): Promise<void> {
   const workspace = await readWorkspaceState(api, settings, database);
   const deployedProvider = workspace.authProvider
     ?? await readWorkerVariable(api, settings, 'AUTH_PROVIDER');
-  if (deployedProvider !== undefined && deployedProvider !== 'cloudflare' && deployedProvider !== 'github') {
+  if (deployedProvider !== undefined && deployedProvider !== 'cloudflare' && deployedProvider !== 'github' && deployedProvider !== 'oidc') {
     throw new Error('已部署的认证方式无效，停止自动覆盖。');
   }
   const deployedGitHubId = workspace.githubAdminId
@@ -132,6 +132,7 @@ async function main(): Promise<void> {
     await appendFile(process.env.GITHUB_STEP_SUMMARY,
       `## EdgeSSH 部署完成\n\n入口：https://${hostname}\n\n${settings.deployPreview ? `预览：https://${previewHostname}\n\n` : ''}登录方式：${settings.authProvider}\n\n`
       + (settings.authProvider === 'github' ? `GitHub OAuth 回调地址：https://${hostname}/auth/callback\n\n` : '')
+      + (settings.authProvider === 'oidc' ? `OIDC 回调地址：https://${hostname}/auth/callback\n\n` : '')
       + 'D1 已迁移，运行时 Secret 已保存在 Cloudflare。后续部署保留原加密密钥与管理员资料。\n');
   }
 }

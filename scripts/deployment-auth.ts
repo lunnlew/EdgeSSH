@@ -11,7 +11,9 @@ interface AuthenticationOptions {
 }
 
 export function requiredAuthSecrets(provider: DeploymentSettings['authProvider']): string[] {
-  return provider === 'github' ? ['GH_CLIENT_SECRET'] : ['ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
+  if (provider === 'github') return ['GH_CLIENT_SECRET'];
+  if (provider === 'oidc') return ['OIDC_CLIENT_SECRET'];
+  return ['ACCESS_TEAM_DOMAIN', 'ACCESS_AUD'];
 }
 
 export async function prepareAuthentication(
@@ -52,15 +54,16 @@ export async function prepareAuthentication(
       accessAdminEmail: access.adminEmail,
     };
   }
-  // GitHub 新部署完全不调用 Zero Trust API。旧域名若仍在 Access 后面，明确停止，
+  // GitHub / OIDC 新部署完全不调用 Zero Trust API。旧域名若仍在 Access 后面，明确停止，
   // 不擅自删除用户的安全配置，也不把“双重登录”误报为部署成功。
+  const providerLabel = settings.authProvider === 'oidc' ? 'OIDC' : 'GitHub';
   try {
     const response = await fetcher(`https://${hostname}/api/auth/me`, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
     const location = response.headers.get('Location');
     const target = location ? new URL(location, `https://${hostname}`) : null;
     if (target && (target.hostname.endsWith('.cloudflareaccess.com')
       || target.pathname.startsWith('/cdn-cgi/access/'))) {
-      throw new Error('当前域名仍由 Cloudflare Access 保护。请先在 Access 解除该域名的保护，再切换 GitHub；不会删除主机资料或加密密钥。');
+      throw new Error(`当前域名仍由 Cloudflare Access 保护。请先在 Access 解除该域名的保护，再切换 ${providerLabel}；不会删除主机资料或加密密钥。`);
     }
   } catch (error) {
     if (error instanceof Error && error.message.includes('仍由 Cloudflare Access 保护')) throw error;
@@ -68,6 +71,13 @@ export async function prepareAuthentication(
       || [...(options.existingSecrets ?? [])].some((name) => name.startsWith('ACCESS_'))) {
       throw new Error('无法确认入口是否已解除 Cloudflare Access 保护，请检查域名后重试；不会自动删除现有策略。');
     }
+  }
+  if (settings.authProvider === 'oidc') {
+    // OIDC 不调用 GitHub API、不创建 Access 应用；仅传递新的 Client Secret 或确认沿用已有 Secret。
+    const secret = settings.secrets.OIDC_CLIENT_SECRET;
+    if (secret) return { secrets: { OIDC_CLIENT_SECRET: secret } };
+    if (options.existingSecrets?.has('OIDC_CLIENT_SECRET')) return { secrets: {} };
+    throw new Error('首次配置 OIDC 登录需要 OIDC_CLIENT_SECRET Secret。');
   }
   const fixed = settings.githubAdminId ?? options.fixedGithubAdminId;
   if (fixed) {

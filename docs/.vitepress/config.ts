@@ -83,6 +83,7 @@ export default defineConfig({
           { text: 'Cloudflare API Token', link: '/deploy/api-token' },
           { text: 'Zero Trust Access', link: '/deploy/zero-trust' },
           { text: 'GitHub OAuth', link: '/deploy/github-oauth' },
+          { text: '通用 OIDC 登录', link: '/deploy/oidc' },
           { text: '切换登录方式', link: '/deploy/switch-login' },
           { text: 'Worker 运行时 Secret', link: '/deploy/runtime-secrets' },
           { text: '部署后验收', link: '/deploy/verification' },

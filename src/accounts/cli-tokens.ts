@@ -327,14 +327,17 @@ interface CliTokenAccount {
 export async function cliTokensRoute(
   request: Request, env: Env, account: CliTokenAccount, pathname: string,
 ): Promise<Response> {
-  if (authProvider(env) !== 'github') throw new APIError('当前未启用 GitHub 登录。', 404);
+  const provider = authProvider(env);
+  if (provider !== 'github' && provider !== 'oidc') throw new APIError('当前未启用 GitHub 登录。', 404);
   if (account.cliToken) throw new APIError('CLI 令牌不能管理 CLI 令牌。', 403);
   const auditSource = requestAuditSource(env, account.cliToken);
   const match = /^\/api\/cli-tokens(?:\/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}))?$/.exec(pathname);
   if (!match) throw new APIError('接口不存在。', 404);
   const id = match[1];
   const workspace = await workspaceState(env);
-  if (workspace.authProvider !== 'github') throw new APIError('当前未启用 GitHub 登录。', 503);
+  if (workspace.authProvider !== 'github' && workspace.authProvider !== 'oidc') {
+    throw new APIError(`当前未启用 ${provider === 'oidc' ? 'OIDC' : 'GitHub'} 登录。`, 503);
+  }
   if (!id && request.method === 'GET') {
     return json({ tokens: await listCliTokens(env, workspace.accountId, workspace.authRevision) });
   }

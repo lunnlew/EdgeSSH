@@ -78,7 +78,8 @@ function sessionCookieValue(request: Request): string | undefined {
  * Cookie 已在请求鉴权阶段验签，这里只做 sid 提取与格式校验。
  */
 export function requestStepUpSid(request: Request, env: Pick<Env, 'AUTH_PROVIDER'>): string | null {
-  if (authProvider(env) !== 'github') return null;
+  const provider = authProvider(env);
+  if (provider !== 'github' && provider !== 'oidc') return null;
   const token = sessionCookieValue(request);
   if (!token) return null;
   try {

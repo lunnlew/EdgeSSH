@@ -35,6 +35,10 @@ export interface AppShellActions {
   notify(message: string): void;
 }
 
+function authProviderLabel(provider: string): string {
+  return provider === 'github' ? 'GitHub' : provider === 'oidc' ? 'OIDC' : 'Access';
+}
+
 // 批量控制台、定时任务与运维状态中心仅按需动态 import，不加入首页空闲预加载列表，以控制首屏代码体积。
 const MANAGEMENT_PAGES: AppShellPageName[] = ['files', 'snippets', 'keychain', 'forwarding', 'recordings', 'agentCli', 'batch', 'scheduled', 'ops'];
 const PREFETCH_PAGES = MANAGEMENT_PAGES.filter((name) => name !== 'batch' && name !== 'scheduled' && name !== 'ops');
@@ -137,7 +141,10 @@ export class AppShell {
         void import('./rail-icons').then(({ mountRailIcons }) => { mountRailIcons(home.root); });
       }
       if (this.signedOut) home.handleSignedOut();
-      else if (this.account) home.setAccount(this.account.account, this.account.provider);
+      else if (this.account) {
+        home.setAccount(this.account.account, this.account.provider);
+        this.syncAuthProviderLabel(home.root, this.account.provider);
+      }
       if (this.hosts) home.setHosts(this.hosts);
       if (this.pendingNotice !== undefined) {
         const message = this.pendingNotice;
@@ -179,8 +186,17 @@ export class AppShell {
   setAccount(account: { username: string }, provider: string): void {
     this.signedOut = false;
     this.account = { account, provider };
-    this.loaded.home?.setAccount(account, provider);
+    const home = this.loaded.home;
+    if (home) {
+      home.setAccount(account, provider);
+      this.syncAuthProviderLabel(home.root, provider);
+    }
     this.loaded.agentCli?.setProvider(provider);
+  }
+
+  private syncAuthProviderLabel(root: ParentNode, provider: string): void {
+    const label = root.querySelector('#auth-provider-label');
+    if (label) label.textContent = authProviderLabel(provider);
   }
 
   async enterHome(options: { refresh?: boolean } = {}): Promise<void> {
