@@ -118,8 +118,26 @@ function parseAttributes(tag) {
 
 const VOID_ELEMENTS = /^(input|meta|link|img|br|hr|source|area|base|col|embed|param|track|wbr)$/i;
 
+/** 逐段剥离 HTML 注释（循环直到不存在 "<!--"，避免正则替换遗漏拼接后的新注释）。 */
+function stripHtmlComments(text) {
+  let result = text;
+  let cursor = 0;
+  for (;;) {
+    const start = result.indexOf('<!--', cursor);
+    if (start === -1) break;
+    const end = result.indexOf('-->', start + 4);
+    if (end === -1) {
+      result = result.slice(0, start);
+      break;
+    }
+    result = result.slice(0, start) + result.slice(end + 3);
+    cursor = start;
+  }
+  return result;
+}
+
 function auditHtmlTemplate(node) {
-  const text = templateText(node).replace(/<!--[\s\S]*?-->/g, '');
+  const text = stripHtmlComments(templateText(node));
   const hits = [];
   const tagRe = /<\/?([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
   const stack = [];

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import { test } from 'node:test';
 import {
   dailyPointsToChartSource, formatHealthDuration, formatHealthLatency, formatHealthRate,
   formatHealthTime, healthChartGeometry, healthEventTypeLabel, healthRangeLabel,
   renderHealthChartSvg, summarizeHealthSummary,
 } from '../frontend/src/features/hosts/health-chart.ts';
+
+setLanguage('zh-CN');
 
 test('健康图表几何：在线率柱与平均/P95 延迟折线坐标', () => {
   const geometry = healthChartGeometry([

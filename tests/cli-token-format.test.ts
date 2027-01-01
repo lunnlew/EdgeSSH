@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import test from 'node:test';
-import { formatTokenLastUsed, formatTokenTime } from '../frontend/src/features/security/token-format.ts';
-import { auditActionLabel, auditTargetTypeLabel } from '../frontend/src/features/security/audit-format.ts';
+
+// audit-format 的标签表在模块加载时按当前语言生成，必须先切换语言再动态导入。
+setLanguage('zh-CN');
+const { formatTokenLastUsed, formatTokenTime } = await import('../frontend/src/features/security/token-format.ts');
+const { auditActionLabel, auditTargetTypeLabel } = await import('../frontend/src/features/security/audit-format.ts');
 
 test('CLI 令牌最后使用时间格式化为本地时间，未知值显示从未使用', () => {
   assert.equal(formatTokenTime(null), '—');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import { test } from 'node:test';
 import { fileListColumns, fileListHeaders } from '../frontend/src/features/files/list-model.ts';
 import type { SFTPEntry } from '../frontend/src/features/files/model.ts';
@@ -15,6 +16,8 @@ function entry(overrides: Partial<SFTPEntry>): SFTPEntry {
     permissions: '-rw-r--r--', owner: 'alice', group: 'users', ...overrides,
   };
 }
+
+setLanguage('zh-CN');
 
 test('file list columns keep one shared order for both renderers', () => {
   assert.deepEqual(fileListColumns(entry({}), format), [

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { formatHostTags, parseHostTagsInput } from '../frontend/src/features/hosts/tags.ts';
+
+setLanguage('zh-CN');
 
 test('主机标签输入解析：创建/更新/清除与校验与 Worker 规则一致', () => {
   // 新建：逗号分隔、裁剪、去重。

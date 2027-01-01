@@ -1,6 +1,9 @@
 import test from 'node:test';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import assert from 'node:assert/strict';
 import { MAX_SSH_CONFIG_BYTES, MAX_SSH_CONFIG_HOSTS, parseSshConfig } from '../frontend/src/features/hosts/ssh-config.ts';
+
+setLanguage('zh-CN');
 
 test('解析 Host 别名、HostName、User、Port，并按首个值合并配置块', () => {
   const parsed = parseSshConfig(`

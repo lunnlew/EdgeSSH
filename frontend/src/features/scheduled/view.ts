@@ -95,10 +95,10 @@ export function scheduledPageTemplate(): string {
 }
 
 function statusBadge(job: ScheduledJobView): string {
-  if (!job.lastRunAt) return bilingual('<span class="sched-badge" data-kind="pending">未运行</span>', "<span class=\"sched-badge\" data-kind=\"pending\">${bilingual('未运行', 'Not run')}</span>");
-  if (job.lastStatus === 'ok') return bilingual('<span class="sched-badge" data-kind="ok">上次成功</span>', "<span class=\"sched-badge\" data-kind=\"ok\">${bilingual('上次成功', 'Last OK')}</span>");
-  if (job.lastStatus === 'refused') return bilingual('<span class="sched-badge" data-kind="refused">已拒绝</span>', "<span class=\"sched-badge\" data-kind=\"refused\">${bilingual('已拒绝', 'Refused')}</span>");
-  return bilingual('<span class="sched-badge" data-kind="failed">上次失败</span>', "<span class=\"sched-badge\" data-kind=\"failed\">${bilingual('上次失败', 'Last failed')}</span>");
+  if (!job.lastRunAt) return bilingual('<span class="sched-badge" data-kind="pending">未运行</span>', '<span class="sched-badge" data-kind="pending">Not run</span>');
+  if (job.lastStatus === 'ok') return bilingual('<span class="sched-badge" data-kind="ok">上次成功</span>', '<span class="sched-badge" data-kind="ok">Last OK</span>');
+  if (job.lastStatus === 'refused') return bilingual('<span class="sched-badge" data-kind="refused">已拒绝</span>', '<span class="sched-badge" data-kind="refused">Refused</span>');
+  return bilingual('<span class="sched-badge" data-kind="failed">上次失败</span>', '<span class="sched-badge" data-kind="failed">Last failed</span>');
 }
 
 function jobStatusLabelText(job: ScheduledJobView): string {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import { test } from 'node:test';
 import {
   buildDownloadProgressView, DownloadQueueState, finalDownloadStatus,
@@ -17,6 +18,8 @@ function addTask(queue: DownloadQueueState, id: string, overrides: Partial<{
     expectedSize: overrides.expectedSize === undefined ? 100 : overrides.expectedSize,
   });
 }
+
+setLanguage('zh-CN');
 
 test('下载队列限制浏览器端并发派发数量并保持 FIFO 顺序', () => {
   const queue = new DownloadQueueState();

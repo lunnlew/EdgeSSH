@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import test from 'node:test';
 import {
   batchAlerts, batchCsv, batchHistorySourceLabel, batchJobStatus, batchJobStatusLabel,
@@ -44,6 +45,8 @@ const baseForm: BatchFormOptions = {
   taskTimeoutSeconds: 30,
   maxOutputKiB: 64,
 };
+
+setLanguage('zh-CN');
 
 test('内联与 Runbook 参数提取兼容 YAML 列表、映射、JSON 与未声明占位符', () => {
   assert.deepEqual(extractInlineParams('echo {{target}} && df -h {{mount}} {{target}} {{host.name}}'), ['target', 'mount', 'host.name']);
