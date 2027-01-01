@@ -128,6 +128,41 @@ export function resetAuditSamplingForTests(): void {
 export type AuditRecordEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'AUDIT_CHAIN' | 'ENCRYPTION_KEY' | 'ENCRYPTION_KEYS'>>;
 
 /**
+ * 事件 Webhook 出箱（D2）：审计写入成功后尽力把记录插入 `event_outbox`。
+ * 单条 SQL `INSERT ... SELECT ... WHERE EXISTS (启用订阅)` 避免无订阅时多余往返；
+ * 批量走一次 `DB.batch`（不可用时逐条）。入箱只保存审计记录本身字段（不含凭据/URL/secret），
+ * 任何失败（表缺失、D1 不可用等）只记受控日志，绝不影响审计链与主操作。
+ */
+async function enqueueEventOutbox(env: Pick<Env, 'DB'>, records: readonly AuditChainRecordInput[]): Promise<void> {
+  if (records.length === 0) return;
+  try {
+    const statements = records.map((record) => env.DB.prepare(
+      `INSERT OR IGNORE INTO event_outbox(id, account_id, event_id, action, target_type, target_id, source, details, created_at, attempts, next_attempt_at, status)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending'
+       WHERE EXISTS (SELECT 1 FROM event_subscriptions WHERE account_id = ? AND enabled = 1)`,
+    ).bind(
+      crypto.randomUUID(), record.accountId, record.id, record.action, record.targetType, record.targetId,
+      record.source, record.details ?? null, record.createdAt, record.createdAt, record.accountId,
+    ));
+    // 单条审计不使用 DB.batch（保持写入路径仅 prepare+run）；批量入箱才合并为一次 batch。
+    if (statements.length > 1 && typeof env.DB.batch === 'function') await env.DB.batch(statements);
+    else for (const statement of statements) await statement.run();
+  } catch (error) {
+    // 旧库尚未应用迁移 0034（表不存在）时静默跳过，不产生噪声日志。
+    if (error instanceof Error && /no such table/i.test(error.message)) return;
+    logObservabilityEvent({
+      event: 'event_outbox.enqueue_failed',
+      level: 'warn',
+      stage: 'event_outbox',
+      errorKind: 'storage',
+      errorCode: 'enqueue_failed',
+      operation: 'enqueue',
+      retryable: true,
+    });
+  }
+}
+
+/**
  * 仅记录敏感操作的类型、资源 ID 与来源类别；不记录凭据、命令内容、IP 或请求体。
  * 审计写入失败不应破坏已经完成的主操作，仅输出不含秘密的服务端日志。
  *
@@ -167,6 +202,7 @@ export async function recordAudit(
         body: JSON.stringify(record),
       }));
       if (!response.ok) throw new Error('Audit chain append failed');
+      await enqueueEventOutbox(env, [record]);
       return;
     }
     await runFallbackAuditChainAppend(accountId, async () => {
@@ -174,6 +210,7 @@ export async function recordAudit(
       await insertChainedAudit(env, record, fields);
       commitFallbackAuditChainHead(accountId, fields);
     });
+    await enqueueEventOutbox(env, [record]);
   } catch {
     logObservabilityEvent({
       event: 'audit.write_failed',
@@ -237,6 +274,7 @@ export async function recordAuditBatch(
           body: JSON.stringify({ accountId, records: chunk }),
         }));
         if (!response.ok) throw new Error('Audit chain batch append failed');
+        await enqueueEventOutbox(env, chunk);
         continue;
       }
       await runFallbackAuditChainAppend(accountId, async () => {
@@ -244,6 +282,7 @@ export async function recordAuditBatch(
         await insertChainedAuditBatch(env, chunk, result.fields);
         commitFallbackAuditChainHead(accountId, result.fields[result.fields.length - 1]!);
       });
+      await enqueueEventOutbox(env, chunk);
     }
   } catch {
     logObservabilityEvent({

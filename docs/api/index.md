@@ -284,6 +284,22 @@ Cloudflare Mesh 节点管理
 | GET | `/api/alert-routes` | 查询告警事件路由 | 浏览器会话 / CLI Bearer | read | — | — |
 | PUT | `/api/alert-routes` | 重写告警事件路由 | 浏览器会话 / CLI Bearer | manage | alertChannelWrite | — |
 
+### Event Subscriptions
+
+账户级审计事件 Webhook 订阅、HMAC 签名与出箱投递（D2）
+
+| 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
+| --- | --- | --- | --- | --- | --- | --- |
+| GET | `/api/event-subscriptions` | 列出事件订阅（URL 仅返回掩码，不返回签名密钥） | 浏览器会话 / CLI Bearer | read | — | — |
+| POST | `/api/event-subscriptions` | 创建事件订阅（签名密钥仅此响应返回一次） | 浏览器会话 / CLI Bearer | manage | eventSubscriptionWrite | 需要 |
+| DELETE | `/api/event-subscriptions/{id}` | 删除事件订阅 | 浏览器会话 / CLI Bearer | manage | eventSubscriptionWrite | 需要 |
+| GET | `/api/event-subscriptions/{id}` | 查询事件订阅（不返回签名密钥） | 浏览器会话 / CLI Bearer | read | — | — |
+| PATCH | `/api/event-subscriptions/{id}` | 部分更新事件订阅（URL 留空保持原值，密钥不变） | 浏览器会话 / CLI Bearer | manage | eventSubscriptionWrite | 需要 |
+| PUT | `/api/event-subscriptions/{id}` | 更新事件订阅（URL 留空保持原值，密钥不变） | 浏览器会话 / CLI Bearer | manage | eventSubscriptionWrite | 需要 |
+| GET | `/api/event-subscriptions/{id}/deliveries` | 查询该订阅相关的最近出箱/投递状态（最多 50 条） | 浏览器会话 / CLI Bearer | read | — | — |
+| POST | `/api/event-subscriptions/{id}/rotate-secret` | 轮换事件订阅签名密钥（新密钥仅此响应返回一次） | 浏览器会话 / CLI Bearer | manage | eventSubscriptionWrite | 需要 |
+| POST | `/api/event-subscriptions/{id}/test` | 发送签名测试事件（不返回 URL/密钥/响应体） | 浏览器会话 / CLI Bearer | manage | eventSubscriptionTest | 需要 |
+
 ### MCP
 
 Remote MCP Streamable HTTP 与 RFC 9728 发现

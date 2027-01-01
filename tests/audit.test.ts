@@ -386,8 +386,14 @@ test('recordAudit 每次写入仍只有一条 INSERT（含可配置窗口），�
   for (let index = 0; index < 80; index++) {
     await recordAudit(wrappedEnv, 'owner', 'host.update', 'host', `h-${index}`, 'web');
   }
-  assert.equal(executed.length, 80);
-  assert.equal(executed.every((sql) => /^\s*INSERT INTO audit_log\b/i.test(sql)), true);
+  // 每条审计：1 条 audit_log INSERT + 1 条条件出箱 INSERT ... SELECT ... WHERE EXISTS（无订阅时不写行）。
+  const auditInserts = executed.filter((sql) => /audit_log/i.test(sql));
+  assert.equal(auditInserts.length, 80);
+  assert.equal(auditInserts.every((sql) => /^\s*INSERT INTO audit_log\b/i.test(sql)), true);
+  const outboxInserts = executed.filter((sql) => /event_outbox/i.test(sql));
+  assert.equal(outboxInserts.length, 80);
+  assert.equal(outboxInserts.every((sql) => /^\s*INSERT OR IGNORE INTO event_outbox\b/i.test(sql)
+    && /WHERE EXISTS \(SELECT 1 FROM event_subscriptions WHERE account_id = \? AND enabled = 1\)/.test(sql)), true);
   assert.equal(executed.some((sql) => /\bDELETE\b/i.test(sql)), false);
 });
 

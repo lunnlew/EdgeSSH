@@ -50,6 +50,8 @@ tags:
     description: "进程监控 WebSocket 中的受限日志跟随（C10）"
   - name: "Alert Channels"
     description: "账户级告警渠道配置与事件路由（C7）"
+  - name: "Event Subscriptions"
+    description: "账户级审计事件 Webhook 订阅、HMAC 签名与出箱投递（D2）"
   - name: "MCP"
     description: "Remote MCP Streamable HTTP 与 RFC 9728 发现"
 paths:
@@ -1449,6 +1451,428 @@ paths:
         - "session.create"
         - "host.credentials.read"
         - "host.jump_credentials.read"
+      x-actor: "browser-session | cli-token"
+  "/api/event-subscriptions":
+    get:
+      operationId: "get_api_event_subscriptions"
+      tags:
+        - "Event Subscriptions"
+      summary: "列出事件订阅（URL 仅返回掩码，不返回签名密钥）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: "事件订阅列表"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscriptions:
+                    type: "array"
+                    items:
+                      type: "object"
+                  actions:
+                    type: "array"
+                    items:
+                      type: "string"
+                  limit:
+                    type: "integer"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    post:
+      operationId: "post_api_event_subscriptions"
+      tags:
+        - "Event Subscriptions"
+      summary: "创建事件订阅（签名密钥仅此响应返回一次）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "OK"
+          content:
+            "application/json":
+              schema:
+                "$ref": "#/components/schemas/JsonObject"
+        "201":
+          description: "已创建"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscription:
+                    type: "object"
+                  secret:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "409":
+          "$ref": "#/components/responses/Conflict"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "eventSubscriptionWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "event_subscription.create"
+      x-actor: "browser-session | cli-token"
+  "/api/event-subscriptions/{id}":
+    delete:
+      operationId: "delete_api_event_subscriptions_id"
+      tags:
+        - "Event Subscriptions"
+      summary: "删除事件订阅"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "已删除"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  ok:
+                    type: "boolean"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "eventSubscriptionWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "event_subscription.delete"
+      x-actor: "browser-session | cli-token"
+    get:
+      operationId: "get_api_event_subscriptions_id"
+      tags:
+        - "Event Subscriptions"
+      summary: "查询事件订阅（不返回签名密钥）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "事件订阅"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscription:
+                    type: "object"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+    patch:
+      operationId: "patch_api_event_subscriptions_id"
+      tags:
+        - "Event Subscriptions"
+      summary: "部分更新事件订阅（URL 留空保持原值，密钥不变）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscription:
+                    type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "eventSubscriptionWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "event_subscription.update"
+      x-actor: "browser-session | cli-token"
+    put:
+      operationId: "put_api_event_subscriptions_id"
+      tags:
+        - "Event Subscriptions"
+      summary: "更新事件订阅（URL 留空保持原值，密钥不变）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      requestBody:
+        required: true
+        description: "请求体"
+        content:
+          "application/json":
+            schema:
+              "$ref": "#/components/schemas/JsonObject"
+      responses:
+        "200":
+          description: "已更新"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscription:
+                    type: "object"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "eventSubscriptionWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "event_subscription.update"
+      x-actor: "browser-session | cli-token"
+  "/api/event-subscriptions/{id}/deliveries":
+    get:
+      operationId: "get_api_event_subscriptions_id_deliveries"
+      tags:
+        - "Event Subscriptions"
+      summary: "查询该订阅相关的最近出箱/投递状态（最多 50 条）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "投递状态"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  deliveries:
+                    type: "array"
+                    items:
+                      type: "object"
+                  limit:
+                    type: "integer"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+      x-cli-token-action: "read"
+      x-actor: "browser-session | cli-token"
+  "/api/event-subscriptions/{id}/rotate-secret":
+    post:
+      operationId: "post_api_event_subscriptions_id_rotate_secret"
+      tags:
+        - "Event Subscriptions"
+      summary: "轮换事件订阅签名密钥（新密钥仅此响应返回一次）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "新密钥"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  subscription:
+                    type: "object"
+                  secret:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "eventSubscriptionWrite"
+      x-step-up: true
+      x-audit-actions:
+        - "event_subscription.secret_rotate"
+      x-actor: "browser-session | cli-token"
+  "/api/event-subscriptions/{id}/test":
+    post:
+      operationId: "post_api_event_subscriptions_id_test"
+      tags:
+        - "Event Subscriptions"
+      summary: "发送签名测试事件（不返回 URL/密钥/响应体）"
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: "id"
+          in: "path"
+          description: "id 路径参数"
+          required: true
+          schema:
+            type: "string"
+        - name: "X-Step-Up-Token"
+          in: "header"
+          description: "启用 MFA 时必需的 5 分钟单次二次验证令牌"
+          required: false
+          schema:
+            type: "string"
+      responses:
+        "200":
+          description: "测试结果"
+          content:
+            "application/json":
+              schema:
+                type: "object"
+                properties:
+                  sent:
+                    type: "boolean"
+                  status:
+                    type: "integer"
+                  type:
+                    type: "string"
+        "400":
+          "$ref": "#/components/responses/BadRequest"
+        "401":
+          "$ref": "#/components/responses/Unauthorized"
+        "403":
+          "$ref": "#/components/responses/Forbidden"
+        "404":
+          "$ref": "#/components/responses/NotFound"
+        "429":
+          "$ref": "#/components/responses/RateLimited"
+      x-cli-token-action: "manage"
+      x-rate-limit: "eventSubscriptionTest"
+      x-step-up: true
+      x-audit-actions:
+        - "event_subscription.test"
       x-actor: "browser-session | cli-token"
   "/api/folder-exports":
     get:
