@@ -24,6 +24,10 @@
 - 用户取消立即停止接收字节，等服务端取消确认后清理；清理会中止写入（`writable.abort()`）并尽力删除临时文件（`handle.remove()`）。服务端错误、取消确认与请求中止同样清理；连接完全关闭或会话结束则中止全部活动流。
 - 下载引擎状态保存在页面内存中，刷新或关闭页面后句柄与进度丢失，需要重新发起下载。
 
+## CLI 递归目录传输（D8）
+
+CLI `get --recursive`/`put --recursive` 不新增协议或服务端端点，逐文件复用上述同一套单文件续传与重试逻辑：下载按本地已接收字节偏移续传并校验远端 size/mtime，上传按远端半文件已落盘偏移续传；整个目录树复用一条 `TransferSession`/SFTP 通道，通道中断时只重试当前文件、不重做已完成文件，单文件仍受 2 GiB 上限与服务端下载队列/时限约束。服务端 `sftp_list` 的 `isTruncated` 截断结果在 CLI 中视为错误而非静默部分传输。
+
 ## 实现位置
 
 - 后端：`src/backend/attachment-routes.ts`（Range/offset 解析与 206/416/409）、`src/backend/sftp-download.ts`、`src/backend/sftp-download-read.ts`（偏移进度与完成校验）、`src/backend/sftp-errors.ts`（`SFTPRangeNotSatisfiableError`）、`src/backend/sftp-handler.ts`、`src/backend/sftp-controller.ts`、`src/backend/session.ts`、`src/worker.ts`

@@ -12,7 +12,7 @@ export const CLI_COMMANDS = [
 export const CLI_OPTIONS = [
   '--url', '--json', '--json-stream', '--timings', '--record', '--stdin', '--stdin-file', '--env', '--timeout',
   '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
-  '--force', '--preserve-mtime', '--no-preserve-mtime', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
+  '--force', '--recursive', '--preserve-mtime', '--no-preserve-mtime', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
   '--local', '--socks', '--hosts', '--param', '--command', '--file', '--concurrency',
   '--task-timeout', '--confirm-dangerous', '--limit', '--range', '--enable', '--disable', '--output', '--help',
@@ -144,6 +144,7 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--jump-fingerprint[Verify a known jump host fingerprint]:fingerprint:' \\
     '--accept-new[Trust and pin first-seen host keys]' \\
     '--force[Allow overwriting files or backup output]' \\
+    '(-r --recursive)'{-r,--recursive}'[get/put: recursively transfer a directory tree]' \\
     '--preserve-mtime[get/put: preserve source mtime on the destination (default)]' \\
     '--no-preserve-mtime[get/put: do not set mtime on the destination]' \\
     '--dry-run[import: validate backup without writing]' \\
@@ -265,8 +266,8 @@ function fishScript() {
     forward: 'Loopback TCP/SOCKS5 forwarding or saved profiles',
     connect: 'Interactive terminal',
     ls: 'List remote directory',
-    get: 'Download file',
-    put: 'Upload file',
+    get: 'Download file or directory tree (--recursive)',
+    put: 'Upload file or directory tree (--recursive)',
     mkdir: 'Create directory',
     rm: 'Remove file',
     rmdir: 'Remove empty directory',
@@ -293,6 +294,7 @@ function fishScript() {
     '--jump-fingerprint': 'Verify jump host fingerprint',
     '--accept-new': 'Trust first-seen host keys',
     '--force': 'Allow overwriting files or backup output',
+    '--recursive': 'get/put: recursively transfer a directory tree',
     '--preserve-mtime': 'get/put: preserve source mtime (default)',
     '--no-preserve-mtime': 'get/put: do not preserve mtime',
     '--dry-run': 'import: validate without writing',
@@ -323,7 +325,7 @@ function fishScript() {
   };
   for (const option of CLI_OPTIONS) {
     const long = option.slice(2);
-    const flags = option === '--help' ? '-s h -l help' : `-l ${long}`;
+    const flags = option === '--help' ? '-s h -l help' : option === '--recursive' ? '-s r -l recursive' : `-l ${long}`;
     const needsArg = ['url', 'stdin-file', 'env', 'timeout', 'max-output', 'max-stdin', 'fingerprint', 'jump-fingerprint',
       'retries', 'token', 'name', 'passphrase-file', 'on-conflict', 'agent-socket', 'agent-key', 'host', 'bind', 'local', 'socks',
       'hosts', 'param', 'command', 'file', 'concurrency', 'task-timeout', 'limit', 'output']

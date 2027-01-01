@@ -4,7 +4,7 @@
 
 ## 安装与登录
 
-当前发布版本为 **0.28.0**，服务端与 CLI 应成对升级；本版新增 `chown <host> <path> <uid> [gid]` 属主/属组修改与 `get/put` 默认尽力保留源 mtime（`--no-preserve-mtime` 关闭），`chown` 仅接受数字 ID 且需要 `sftp` 令牌动作与远端 root/`CAP_CHOWN`。主要版本边界：**0.28.0+** 提供 `runbook --file`（直接运行本地 YAML/JSON Runbook 文件，无需先在网页保存）、`scheduled list|show|toggle|run`（管理定时批量任务）与 `history list|show`（查询批量执行历史），让纯 CLI 会话也能完成「本地 Runbook → 定时任务 → 批量历史」全流程；**0.27.0+** 提供 `edgessh-sftp`，供 OpenSSH `sftp -S edgessh-sftp` 与 9+ SFTP 模式 `scp -S` 复用现有 `sftp` 会话和 `/api/sftp` 附件，透传原始 SFTP 子系统（仅 `-s` + `sftp` 子系统，拒绝 `-i`/`scp -O`/exec，600 秒硬时限，256 KiB 流控窗口，不重试/不续传）；**0.26.0+** 提供 `forward` 本地回环 TCP/SOCKS5 转发（单条 forward 模式 SSH 会话复用 `direct-tcpip`，最多 24 个并发通道，默认及最长 600 秒，SOCKS5 仅无认证 CONNECT，不支持 UDP 或远程 `-R`）；**0.25.0+** 改用命名、可限定主机与操作、独立 1–365 天有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`），旧版签名 JWT 不再接受，需重新登录或创建令牌；**0.24.0+** 提供 `git-ssh` 适配器，经有界流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND`/`core.sshCommand` 智能传输（推荐 `GIT_SSH_VARIANT=simple` 或 `git config ssh.variant simple`）；**0.23.0+** 单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB，单次下载服务端硬时限 24 小时，同一 SFTP 会话同一时间只允许一个下载/在线文本读取任务）；**0.22.0** 的 `exec` 改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，同时支持可配置输入/输出硬上限、`--env` 与多行命令，与旧服务端协议不兼容，请一起部署。此前能力：自 0.18.0 起提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export`/`import` 备份恢复；`get ... -` 标准输出自 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护自 0.20.0 起提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600，`put` 新文件沿用服务端默认 umask）；退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出自 0.21.0 起提供。
+当前发布版本为 **0.28.0**，服务端与 CLI 应成对升级；本版新增 `chown <host> <path> <uid> [gid]` 属主/属组修改、`get/put` 默认尽力保留源 mtime（`--no-preserve-mtime` 关闭）以及 `get/put --recursive`/`-r` 递归目录传输（单次最多 5000 个文件与 5000 个目录，跳过符号链接与特殊文件，逐文件复用续传/重试/权限/mtime），`chown` 仅接受数字 ID 且需要 `sftp` 令牌动作与远端 root/`CAP_CHOWN`。主要版本边界：**0.28.0+** 提供 `runbook --file`（直接运行本地 YAML/JSON Runbook 文件，无需先在网页保存）、`scheduled list|show|toggle|run`（管理定时批量任务）与 `history list|show`（查询批量执行历史），让纯 CLI 会话也能完成「本地 Runbook → 定时任务 → 批量历史」全流程；**0.27.0+** 提供 `edgessh-sftp`，供 OpenSSH `sftp -S edgessh-sftp` 与 9+ SFTP 模式 `scp -S` 复用现有 `sftp` 会话和 `/api/sftp` 附件，透传原始 SFTP 子系统（仅 `-s` + `sftp` 子系统，拒绝 `-i`/`scp -O`/exec，600 秒硬时限，256 KiB 流控窗口，不重试/不续传）；**0.26.0+** 提供 `forward` 本地回环 TCP/SOCKS5 转发（单条 forward 模式 SSH 会话复用 `direct-tcpip`，最多 24 个并发通道，默认及最长 600 秒，SOCKS5 仅无认证 CONNECT，不支持 UDP 或远程 `-R`）；**0.25.0+** 改用命名、可限定主机与操作、独立 1–365 天有效期、可在网页撤销的不透明 CLI 令牌（配套服务端迁移 `0009_cli_tokens.sql`），旧版签名 JWT 不再接受，需重新登录或创建令牌；**0.24.0+** 提供 `git-ssh` 适配器，经有界流式 `exec` 为 Git 提供 `GIT_SSH_COMMAND`/`core.sshCommand` 智能传输（推荐 `GIT_SSH_VARIANT=simple` 或 `git config ssh.variant simple`）；**0.23.0+** 单文件下载上限提升到 2 GiB（目录 ZIP 下载服务端仍单独限 64 MiB，单次下载服务端硬时限 24 小时，同一 SFTP 会话同一时间只允许一个下载/在线文本读取任务）；**0.22.0** 的 `exec` 改为带 stdout/stderr 标签的原始二进制帧并加入客户端确认流控，同时支持可配置输入/输出硬上限、`--env` 与多行命令，与旧服务端协议不兼容，请一起部署。此前能力：自 0.18.0 起提供 `exec` 标准输入、大文件上传、传输续传、SFTP 控制消息、CLI SSH Agent 认证与本地加密 `export`/`import` 备份恢复；`get ... -` 标准输出自 0.19.0 起提供；单文件权限对齐与远端符号链接覆盖保护自 0.20.0 起提供（旧服务端不回传权限时，`get` 新建本地文件保持 0600，`put` 新文件沿用服务端默认 umask）；退出码分类与 `{"error":"...","kind":"..."}` 结构化错误输出自 0.21.0 起提供。
 
 ```sh
 npm install --global @karoy/edgessh
@@ -75,7 +75,9 @@ edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
 edgessh get "日本服务器" /var/log/nginx/error.log - | tail -n 100
+edgessh get "日本服务器" /srv/app ./app-backup --recursive
 edgessh put "日本服务器" ./config.json /opt/app/config.json --force
+edgessh put "日本服务器" ./site /var/www/site --recursive --force
 edgessh mkdir "日本服务器" /opt/app/new-directory
 edgessh mv "日本服务器" /tmp/old.txt /tmp/new.txt
 edgessh rm "日本服务器" /tmp/new.txt
@@ -255,7 +257,7 @@ edgessh connect HOST_ID --agent --agent-socket /run/user/1000/ssh-agent.sock
 
 ## 文件传输
 
-`get/put` 默认只传输单个文件，支持中断重连续传与 `--retries` 重试；目录递归传输、权限修改、递归删除等请使用网页文件管理器或现有工具。`get <host> <remote> -` 把远端文件的原始字节直接写入本机标准输出，不创建本地目标/临时文件，可直接接到 `jq`、`grep`、`tar` 等本地工具；该模式 stdout 只承载文件内容，因此不接受 `--json` 和 `--force`（会明确报错），也不输出 JSON 结果。下载上限为 2 GiB；连接中断时按已输出偏移续传，重试提示和错误只写 stderr；若下游管道提前关闭则中止且不重试，stdout 可能已有部分字节，需要重新获取。
+`get/put` 默认只传输单个文件，支持中断重连续传与 `--retries` 重试；加 `--recursive`（短选项 `-r`）可递归传输目录树（见下节「递归目录传输」）。权限修改、递归删除等仍请使用网页文件管理器或现有工具。`get <host> <remote> -` 把远端文件的原始字节直接写入本机标准输出，不创建本地目标/临时文件，可直接接到 `jq`、`grep`、`tar` 等本地工具；该模式 stdout 只承载文件内容，因此不接受 `--json`、`--force` 和 `--recursive`（会明确报错），也不输出 JSON 结果。下载上限为 2 GiB；连接中断时按已输出偏移续传，重试提示和错误只写 stderr；若下游管道提前关闭则中止且不重试，stdout 可能已有部分字节，需要重新获取。
 
 与本地工具协作时，目录和流式内容不需要新增专用命令，直接组合 `exec --stdin` / `get ... -` 与现有工具即可：
 
@@ -266,13 +268,30 @@ jq . config.json | edgessh exec HOST_ID --stdin -- 'tee /tmp/config.json >/dev/n
 edgessh get HOST_ID /etc/app/config.json - | jq .
 ```
 
-`get/put` 的文件元数据语义（与 scp/rsync 默认行为对齐，且不实现递归或同步）：
+`get/put` 的文件元数据语义（单文件默认；递归目录逐文件复用同一套语义，与 scp/rsync 默认行为对齐，且不实现同步或删除）：
 
-- 只复制普通文件。目录、设备、FIFO、socket 等非普通文件会明确报错，不会静默跳过、递归或改成空文件。
-- 新建目标文件使用源文件的普通权限位（`0777`，不携带 setuid/setgid/sticky）并按接收端 umask 裁剪：`put` 使用远端 SSH 账号/服务器的 umask，`get` 使用本机 umask。`--force` 覆盖已有普通文件时保留目标原有权限位（含目标已有的特殊位）。不复制属主、组、ACL 或 xattr。
-- 不保留 mtime；目标文件落位时间为当前时间（与未启用 `-p`/`-t` 的 `scp`/`rsync` 默认一致）。远端 size/mtime 仅用于下载续传冲突检测；需要保留时间时应自行用本地 `touch` 或远端 `exec ... -- 'touch ...'` 等现有工具处理。
+- 只复制普通文件。未加 `--recursive` 时，目录、设备、FIFO、socket 等非普通文件会明确报错，不会静默跳过、递归或改成空文件。加 `--recursive` 时，符号链接与特殊文件会被跳过并计入汇总（不跟随符号链接）。
+- 新建目标文件使用源文件的普通权限位（`0777`，不携带 setuid/setgid/sticky）并按接收端 umask 裁剪：`put` 使用远端 SSH 账号/服务器的 umask，`get` 使用本机 umask。`--force` 覆盖已有普通文件时保留目标原有权限位（含目标已有的特殊位）。不复制属主、组、ACL 或 xattr。`get --recursive` 新建的本地子目录使用远端目录权限位（`0777` 位）按本机 umask 裁剪，根目录权限尽力从远端父目录列表读取（读不到时按 umask 默认创建）。
+- 默认尽力保留源 mtime（`--no-preserve-mtime` 关闭）：上传发送 `sourceMtime` 由服务端 `SETSTAT` 设置远端时间，下载落位后用本地 `utimes` 设置源 mtime；设置失败不影响传输成功。远端 size/mtime 仍用于下载续传冲突检测。
 - `get` 读取远端符号链接时跟随到目标普通文件；`get --force` 遇到本地目标符号链接会像 `rsync` 一样把链接本身替换为普通文件，不写入原链接指向的路径（`scp`/`cp` 默认会跟随目标链接，这是有意差异）；非 `--force` 仍按已存在拒绝。本地目标目录或非普通文件在下载前明确拒绝。
 - `put` 的本地源为指向普通文件的符号链接时跟随内容；本地目录、设备等非普通文件在上传前明确拒绝。`put --force` 遇到远端目标是符号链接、目录或特殊文件时拒绝覆盖并保留原目标（不同于会替换链接的 `rsync`），非 `--force` 仍按目标已存在拒绝。远端源/目标权限检查失败、权限设置失败均明确报错，不静默降级。
+
+### 递归目录传输（`get --recursive` / `put --recursive`）
+
+```sh
+edgessh get HOST_ID /srv/app ./app-backup --recursive [--force] [--preserve-mtime|--no-preserve-mtime] [--retries N]
+edgessh put HOST_ID ./site /var/www/site --recursive [--force] [--preserve-mtime|--no-preserve-mtime] [--retries N]
+```
+
+- `--recursive`（`-r`）只对 `get`/`put` 有效，与 `get ... -`（stdout 下载）互斥；未加 `--recursive` 时遇到目录的报错信息保持不变。
+- **下载**：先对远端目录发 `sftp_list` 确认是目录，再递归列出目录树；本地目录不存在时创建。本地目标文件已存在且未加 `--force` 时**报错中止**（不会静默跳过），`--force` 覆盖；单个文件仍复用 `downloadResumable` 的 `.part` 临时文件 + 原子落位、权限位、`--preserve-mtime`（默认保留，`--no-preserve-mtime` 关闭）与 `--retries` 断点续传语义。
+- **上传**：本地目录用 `lstat` 递归扫描（不跟随符号链接）；远端目录用 `sftp_mkdirp` 自动逐级创建（旧服务端不支持 `mkdirp` 时退回逐级 `sftp_mkdir` 并忽略已存在错误）；每个文件复用 `uploadResumable` 的续传、权限位、mtime 与 `--force` 语义。无 `--force` 时远端已存在文件由服务端拒绝并中止。
+- **跳过规则**：符号链接与设备/FIFO/socket 等特殊文件跳过并计入汇总 `skipped`，不跟随符号链接；空目录会保留/创建。
+- **上限**：单次递归传输最多 **5000 个文件**与 **5000 个目录**，超出时明确报错中止（不静默截断）；单个文件仍受 2 GiB 上传/下载上限约束，超限会在传输前报错并指明相对路径；单个远端目录受服务端 `sftp_list` 列表上限（2000 条目）约束，列表被截断（`isTruncated`）时同样视为错误。
+- **安全校验**：条目名必须是不含 `/`、`\`、NUL、控制字符且不是 `.`/`..` 的单段名称；远端条目与本地路径均用 `path.posix`/`path.resolve` 规范化并校验不会逃逸目标目录（拒绝 `..`、绝对路径与分隔符注入），本地已存在的目录组件必须是真实目录（拒绝符号链接/普通文件），防止恶意 SFTP 服务端路径穿越。
+- **输出与退出码**：进度（`edgessh: transferred n/m <relative>`）与重试提示只写 stderr，`--json` 时省略进度；stdout 始终输出一个汇总 JSON：`{"files","directories","skipped","bytes"}`。任一文件失败即中止并返回非零退出码，stdout 仍输出汇总并附加 `"errors":[{"path","message"}]`（相对路径，不含凭据）。SFTP/目录列表错误沿用 `get/put` 现有分类（`[transfer]` 退出码 5），HTTP/认证错误仍为 `[remote]` 4 / `[auth]` 3，参数/上限错误为 `[usage]` 2。
+- **连接与重试**：整个递归传输复用一条 `TransferSession`/SFTP 通道（daemon 启用时同样复用连接池）；通道中断时按 `--retries` 仅重试当前文件并续传，已完成的文件不重做；`--timeout` 仍作为整体生命周期，`--timings` 阶段沿用既有连接计时。
+- **不做的事**：不实现增量同步、校验和、`--delete`、硬链接或 ACL/xattr 镜像；不复制目录属主/组；不修改远端已存在文件的权限语义。
 
 ## Git 智能传输（git-ssh）
 

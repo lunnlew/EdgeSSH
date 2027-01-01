@@ -5,8 +5,9 @@ import { randomUUID } from 'node:crypto';
  * CLI 单文件下载/上传与断线续传会话。
  * 下载使用 WebSocket 分块协议并校验 size/mtime，上传按服务端确认偏移续传。
  */
-const DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
-const UPLOAD_LIMIT = 2 * 1024 * 1024 * 1024;
+export const MAX_TRANSFER_FILE_SIZE = 2 * 1024 * 1024 * 1024;
+const DOWNLOAD_LIMIT = MAX_TRANSFER_FILE_SIZE;
+const UPLOAD_LIMIT = MAX_TRANSFER_FILE_SIZE;
 const TRANSFER_CHUNK_SIZE = 64 * 1024;
 const DEFAULT_TRANSFER_RETRIES = 3;
 const MAX_TRANSFER_RETRIES = 10;
@@ -42,7 +43,7 @@ function closeTransferHandle(handle) {
  * 只有传输/连接类错误才重试，重试前关闭旧通道并由 openChannel 重新建连。
  * 服务端明确拒绝（权限、冲突、大小超限）不重试。
  */
-class TransferSession {
+export class TransferSession {
   constructor(openChannel, options = {}) {
     this.openChannel = openChannel;
     this.options = options;
@@ -125,7 +126,7 @@ async function downloadOverChannel(channel, file, remote, state) {
   return { size: state.loaded };
 }
 
-async function inspectLocalPath(path) {
+export async function inspectLocalPath(path) {
   try {
     return await lstat(path);
   } catch (error) {
@@ -207,7 +208,7 @@ export async function download(channel, remote, local, force, preserveMtime = tr
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
 
-async function downloadFileWithSession(session, remote, local, force, onRetry, preserveMtime = true) {
+export async function downloadFileWithSession(session, remote, local, force, onRetry, preserveMtime = true) {
   await assertLocalDownloadDestination(local, force);
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
@@ -352,7 +353,7 @@ export async function upload(channel, local, remote, force, preserveMtime = true
   } finally { await file.close(); }
 }
 
-async function uploadFileWithSession(session, localPath, remotePath, force, onRetry, preserveMtime = true) {
+export async function uploadFileWithSession(session, localPath, remotePath, force, onRetry, preserveMtime = true) {
   const file = await open(localPath, 'r');
   try {
     const stats = await file.stat();
