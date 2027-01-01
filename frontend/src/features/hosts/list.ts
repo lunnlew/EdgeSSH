@@ -1,4 +1,5 @@
 import { removeHost, refreshHostLocation } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { HostPreferences } from '../../shared/host-preferences';
 import type { HostEditor } from './editor';
@@ -72,7 +73,7 @@ export class HostListView {
       const button = document.createElement('button'); button.type = 'button';
       button.className = this.group === group ? 'active' : '';
       button.setAttribute('aria-pressed', String(this.group === group));
-      button.textContent = `${group || '全部主机'}  ${group ? hosts.filter((host) => host.group === group).length : hosts.length}`;
+      button.textContent = `${group || bilingual('全部主机', "All hosts")}  ${group ? hosts.filter((host) => host.group === group).length : hosts.length}`;
       button.addEventListener('click', () => { this.group = group; this.renderFilters(); this.renderList(); });
       root.append(button);
     }
@@ -92,8 +93,8 @@ export class HostListView {
     const mode = document.createElement('div');
     mode.className = 'host-tag-mode';
     mode.setAttribute('role', 'group');
-    mode.setAttribute('aria-label', '标签匹配模式');
-    for (const [value, label, title] of [['or', '任一', '匹配任一选中标签'], ['and', '全部', '匹配全部选中标签']] as const) {
+    mode.setAttribute('aria-label', bilingual('标签匹配模式', "Tag match mode"));
+    for (const [value, label, title] of [['or', bilingual('任一', "Any"), bilingual('匹配任一选中标签', "Match any selected tag")], ['and', bilingual('全部', "All"), bilingual('匹配全部选中标签', "Match all selected tags")]] as const) {
       const button = document.createElement('button'); button.type = 'button';
       button.className = this.tagMode === value ? 'active' : '';
       button.setAttribute('aria-pressed', String(this.tagMode === value));
@@ -150,13 +151,17 @@ export class HostListView {
       const total = this.deps.hosts().length;
       const empty = document.createElement('div'); empty.className = 'home-empty';
       empty.innerHTML = `${icon('server')}<strong></strong><p></p>`;
-      empty.querySelector('strong')!.textContent = total ? '没有匹配的主机' : '从你的第一台服务器开始';
-      empty.querySelector('p')!.textContent = total ? '试试其他名称、分组、标签或 IP 地址。' : '添加主机后，它会出现在列表与地球上。';
+      empty.querySelector('strong')!.textContent = total
+        ? bilingual('没有匹配的主机', "No matching hosts")
+        : bilingual('从你的第一台服务器开始', "Start with your first server");
+      empty.querySelector('p')!.textContent = total
+        ? bilingual('试试其他名称、分组、标签或 IP 地址。', "Try another name, group, tag or IP address.")
+        : bilingual('添加主机后，它会出现在列表与地球上。', "Once you add a host, it appears in the list and on the globe.");
       list.append(empty); return;
     }
     const favoriteHosts = filtered.filter((host) => this.deps.preferences.isFavorite(host.id));
     const sections: { label: string; hosts: CloudHost[] }[] = [];
-    if (favoriteHosts.length) sections.push({ label: `★ 收藏 · ${favoriteHosts.length}`, hosts: favoriteHosts });
+    if (favoriteHosts.length) sections.push({ label: bilingual(`★ 收藏 · ${favoriteHosts.length}`, `★ Favorites · ${favoriteHosts.length}`), hosts: favoriteHosts });
     for (const group of new Set(filtered.map((host) => host.group))) {
       const groupHosts = filtered.filter((host) => host.group === group && !this.deps.preferences.isFavorite(host.id));
       if (groupHosts.length) sections.push({ label: `${group} · ${groupHosts.length}`, hosts: groupHosts });
@@ -193,7 +198,7 @@ export class HostListView {
       select.className = 'host-select';
       select.dataset.hostSelect = host.id;
       select.checked = this.selected.has(host.id);
-      select.setAttribute('aria-label', `选择 ${host.name}`);
+      select.setAttribute('aria-label', bilingual(`选择 ${host.name}`, `Select ${host.name}`));
       row.classList.toggle('selected', select.checked);
       select.addEventListener('change', () => {
         if (select.checked) this.selected.add(host.id);
@@ -207,7 +212,7 @@ export class HostListView {
     symbol.innerHTML = systemIcon(host.system, icon('server'));
     const systemLabel = host.system
       ? [host.system.name, host.system.version, host.system.architecture].filter(Boolean).join(' · ')
-      : '连接主机后自动探测操作系统';
+      : bilingual('连接主机后自动探测操作系统', "Detect the OS automatically after connecting");
     symbol.title = systemLabel;
     symbol.setAttribute('role', 'img');
     symbol.setAttribute('aria-label', systemLabel);
@@ -217,8 +222,8 @@ export class HostListView {
     favorite.dataset.favoriteHost = host.id;
     const favorited = this.deps.preferences.isFavorite(host.id);
     favorite.setAttribute('aria-pressed', String(favorited));
-    favorite.setAttribute('aria-label', `${favorited ? '取消收藏' : '收藏'} ${host.name}`);
-    favorite.title = `${favorited ? '取消收藏' : '收藏'}（仅保存在此浏览器）`;
+    favorite.setAttribute('aria-label', bilingual(`${favorited ? '取消收藏' : '收藏'} ${host.name}`, `${favorited ? 'Remove favorite' : 'Favorite'} ${host.name}`));
+    favorite.title = bilingual(`${favorited ? '取消收藏' : '收藏'}（仅保存在此浏览器）`, `${favorited ? 'Remove favorite' : 'Favorite'} (saved in this browser only)`);
     favorite.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons.star}</svg>`;
     favorite.addEventListener('click', () => {
       this.deps.preferences.toggleFavorite(host.id);
@@ -231,15 +236,15 @@ export class HostListView {
     const newTab = document.createElement('a'); newTab.className = 'host-new-tab';
     newTab.href = new URL(routePath('connect', { hostId: host.id }), window.location.origin).toString();
     newTab.target = '_blank'; newTab.rel = 'noopener';
-    newTab.title = '在新标签页打开（独立 SSH 会话）';
-    newTab.setAttribute('aria-label', `在新标签页打开 ${host.name}`);
+    newTab.title = bilingual('在新标签页打开（独立 SSH 会话）', "Open in a new tab (separate SSH session)");
+    newTab.setAttribute('aria-label', bilingual(`在新标签页打开 ${host.name}`, `Open ${host.name} in a new tab`));
     newTab.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons.external}</svg>`;
     nameLine.append(favorite, name, status, newTab);
     const hops = jumpChainHops(host.jump);
     if (hops.length) {
       const badge = document.createElement('span'); badge.className = 'host-jump-badge';
-      badge.textContent = `经 ${hops.length} 跳`;
-      badge.title = `跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`;
+      badge.textContent = bilingual(`经 ${hops.length} 跳`, `via ${hops.length} hop(s)`);
+      badge.title = bilingual(`跳板机链：${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`, `Jump chain: ${hops.map((hop) => `${hop.username}@${hop.host}:${hop.port}`).join(' → ')} → ${host.username}@${host.host}:${host.port}`);
       nameLine.append(badge);
     }
     const certBadge = host.certificate ? certificateExpiryBadge(inspectCertificate(host.certificate)) : undefined;
@@ -271,28 +276,28 @@ export class HostListView {
       location.append(countryFlag(host.location.countryCode), locationText);
     } else {
       location.classList.add('unknown');
-      locationText.textContent = '位置未知';
+      locationText.textContent = bilingual('位置未知', "Unknown location");
       location.append(locationText);
     }
     const relocate = document.createElement('button'); relocate.type = 'button'; relocate.className = 'host-location-refresh';
-    relocate.innerHTML = icon('refresh'); relocate.title = '重新获取公网 IP 与位置';
-    relocate.setAttribute('aria-label', `重新获取 ${host.name} 的公网 IP 与位置`);
+    relocate.innerHTML = icon('refresh'); relocate.title = bilingual('重新获取公网 IP 与位置', "Refresh public IP and location");
+    relocate.setAttribute('aria-label', bilingual(`重新获取 ${host.name} 的公网 IP 与位置`, `Refresh public IP and location for ${host.name}`));
     relocate.addEventListener('click', () => void this.refreshLocation(host, relocate));
     location.append(relocate);
-    const connect = document.createElement('button'); connect.className = 'home-button connect-host'; connect.textContent = '连接'; connect.type = 'button';
+    const connect = document.createElement('button'); connect.className = 'home-button connect-host'; connect.textContent = bilingual('连接', "Connect"); connect.type = 'button';
     connect.addEventListener('click', () => this.deps.connect(host));
-    const edit = document.createElement('button'); edit.className = 'host-row-action'; edit.textContent = '编辑'; edit.type = 'button'; edit.setAttribute('aria-label', `编辑 ${host.name}`);
+    const edit = document.createElement('button'); edit.className = 'host-row-action'; edit.textContent = bilingual('编辑', "Edit"); edit.type = 'button'; edit.setAttribute('aria-label', bilingual(`编辑 ${host.name}`, `Edit ${host.name}`));
     edit.addEventListener('click', () => this.deps.editor.open(host));
-    const remove = document.createElement('button'); remove.className = 'host-row-action delete'; remove.textContent = '×'; remove.type = 'button'; remove.setAttribute('aria-label', `删除 ${host.name}`);
+    const remove = document.createElement('button'); remove.className = 'host-row-action delete'; remove.textContent = '×'; remove.type = 'button'; remove.setAttribute('aria-label', bilingual(`删除 ${host.name}`, `Delete ${host.name}`));
     remove.addEventListener('click', async () => {
-      if (!confirm(`删除主机「${host.name}」及保存的凭据？此操作不会删除服务器。`)) return;
+      if (!confirm(bilingual(`删除主机「${host.name}」及保存的凭据？此操作不会删除服务器。`, `Delete host "${host.name}" and its saved credentials? This does not delete the server.`))) return;
       remove.disabled = true;
       try {
         await removeHost(host.id);
         this.deps.preferences.prune(this.deps.hosts().filter((item) => item.id !== host.id).map((item) => item.id));
         await this.deps.refresh();
       }
-      catch (error) { this.deps.notice(error instanceof Error ? error.message : '删除失败。'); remove.disabled = false; }
+      catch (error) { this.deps.notice(error instanceof Error ? error.message : bilingual('删除失败。', "Delete failed.")); remove.disabled = false; }
     });
     row.append(symbol, copy, location, connect, edit, remove);
     return row;
@@ -319,21 +324,21 @@ export class HostListView {
     const text = element.querySelector<HTMLElement>('.host-status-text');
     if (text) text.textContent = label;
     element.title = hostStatusDescription(entry);
-    element.setAttribute('aria-label', `在线状态：${label}${entry?.detail ? `，${entry.detail}` : ''}`);
+    element.setAttribute('aria-label', bilingual(`在线状态：${label}${entry?.detail ? `，${entry.detail}` : ''}`, `Status: ${label}${entry?.detail ? `, ${entry.detail}` : ''}`));
   }
 
   private async refreshLocation(host: CloudHost, button: HTMLButtonElement): Promise<void> {
     button.disabled = true;
-    this.deps.notice(`正在重新获取 ${host.name} 的公网 IP 与位置…`);
+    this.deps.notice(bilingual(`正在重新获取 ${host.name} 的公网 IP 与位置…`, `Refreshing public IP and location for ${host.name}…`));
     try {
       const updated = await refreshHostLocation(host.id);
       this.deps.setHosts(this.deps.hosts().map((item) => item.id === updated.id ? updated : item));
       if (updated.location) {
         const place = updated.location.city || updated.location.region || updated.location.country;
-        this.deps.notice(`已定位 ${host.name}：${place}${updated.location.ip ? ` · ${updated.location.ip}` : ''}`);
-      } else this.deps.notice(`仍无法获取 ${host.name} 的公网 IP 与位置，请检查主机地址或稍后重试。`);
+        this.deps.notice(bilingual(`已定位 ${host.name}：${place}${updated.location.ip ? ` · ${updated.location.ip}` : ''}`, `Located ${host.name}: ${place}${updated.location.ip ? ` · ${updated.location.ip}` : ''}`));
+      } else this.deps.notice(bilingual(`仍无法获取 ${host.name} 的公网 IP 与位置，请检查主机地址或稍后重试。`, `Still unable to resolve the public IP and location for ${host.name}. Check the host address or try again later.`));
     } catch (error) {
-      this.deps.notice(error instanceof Error ? error.message : '重新定位失败，请稍后重试。');
+      this.deps.notice(error instanceof Error ? error.message : bilingual('重新定位失败，请稍后重试。', "Failed to refresh the location. Please try again later."));
       button.disabled = false;
     }
   }
@@ -381,6 +386,6 @@ export class HostListView {
     if (!button) return;
     button.setAttribute('aria-pressed', String(this.selectionMode));
     button.classList.toggle('active', this.selectionMode);
-    button.textContent = this.selectionMode ? '退出批量' : '批量操作';
+    button.textContent = this.selectionMode ? bilingual('退出批量', "Exit bulk mode") : bilingual('批量操作', "Bulk actions");
   }
 }

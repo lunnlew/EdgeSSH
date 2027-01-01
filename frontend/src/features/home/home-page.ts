@@ -1,4 +1,5 @@
 import { api } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import { applyLanguageAttributes } from '../../app/language';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { HostStatusController } from '../hosts/status';
@@ -56,6 +57,12 @@ export class HomePage {
     this.root.id = 'dashboard';
     this.root.innerHTML = dashboardTemplate();
     document.body.prepend(this.root);
+    applyLanguageAttributes();
+    window.addEventListener('edgessh:language-change', () => {
+      if (this.root.hidden) return;
+      this.list.render();
+      this.globe?.refreshColors();
+    });
 
     this.alerts = new HostAlertsController({
       root: this.root,
@@ -118,7 +125,7 @@ export class HomePage {
       try {
         const { redirect } = await api<{ redirect: string }>('/api/auth/logout', 'POST');
         location.assign(redirect);
-      } catch (error) { this.notice(error instanceof Error ? error.message : '退出失败，请重试。'); }
+      } catch (error) { this.notice(error instanceof Error ? error.message : bilingual('退出失败，请重试。', "Sign-out failed. Please try again.")); }
     });
     this.root.querySelectorAll<HTMLButtonElement>('[data-add]').forEach((button) => button.addEventListener('click', () => this.editor.open()));
     this.get('#host-search').addEventListener('input', () => this.list.renderList());
@@ -145,8 +152,8 @@ export class HomePage {
       this.rotation = this.rotation === 'paused' ? 'resumed'
         : this.rotation === 'resumed' ? 'forced' : 'paused';
       rotationButton.setAttribute('aria-pressed', String(this.paused));
-      rotationButton.textContent = this.paused ? '继续旋转'
-        : this.rotation === 'resumed' ? '强制旋转' : '暂停旋转';
+      rotationButton.textContent = this.paused ? bilingual('继续旋转', "Resume rotation")
+        : this.rotation === 'resumed' ? bilingual('强制旋转', "Force rotation") : bilingual('暂停旋转', "Pause rotation");
       this.updateGlobeRotation();
     });
     document.addEventListener('keydown', (event) => {
@@ -178,7 +185,7 @@ export class HomePage {
     this.get('.account-avatar').textContent = account.username.slice(0, 1).toUpperCase();
     this.get('#auth-provider-label').textContent = provider === 'github' ? 'GitHub' : 'Access';
     const action = this.get<HTMLAnchorElement>('#account-action');
-    action.textContent = '退出'; action.title = '退出登录'; action.href = '/api/auth/logout';
+    action.textContent = bilingual('退出', "Sign out"); action.title = bilingual('退出登录', "Sign out"); action.href = '/api/auth/logout';
   }
 
   async enterHome(options: { refresh?: boolean } = {}): Promise<void> {
@@ -202,7 +209,7 @@ export class HomePage {
         );
         this.globe.setHosts(this.hosts);
         this.updateGlobeRotation();
-      } catch { this.get('#host-globe').textContent = '地图暂不可用，请从主机列表连接。'; }
+      } catch { this.get('#host-globe').textContent = bilingual('地图暂不可用，请从主机列表连接。', "The map is unavailable; connect from the host list."); }
     })();
     return this.globeLoading;
   }
@@ -222,8 +229,8 @@ export class HomePage {
     this.alerts.prune(hostIds);
     this.list.render();
     this.globe?.setHosts(hosts);
-    this.get('#region-count').textContent = `${new Set(hosts.map((host) => host.location?.countryCode).filter(Boolean)).size} 个国家 / 地区`;
-    this.get('#host-total').textContent = `${hosts.length} 台主机 · ${hosts.filter((host) => !host.location).length} 台位置未知`;
+    this.get('#region-count').textContent = bilingual(`${new Set(hosts.map((host) => host.location?.countryCode).filter(Boolean)).size} 个国家 / 地区`, `${new Set(hosts.map((host) => host.location?.countryCode).filter(Boolean)).size} countries / regions`);
+    this.get('#host-total').textContent = bilingual(`${hosts.length} 台主机 · ${hosts.filter((host) => !host.location).length} 台位置未知`, `${hosts.length} hosts · ${hosts.filter((host) => !host.location).length} with unknown location`);
   }
 
   async refresh(forceStatus = false): Promise<void> {
@@ -236,7 +243,7 @@ export class HomePage {
       this.get('#home-notice').hidden = true;
       if (forceStatus) void this.statusController.refresh(true);
     }
-    catch (error) { this.notice(error instanceof Error ? error.message : '主机加载失败，请重试。'); }
+    catch (error) { this.notice(error instanceof Error ? error.message : bilingual('主机加载失败，请重试。', "Failed to load hosts. Please try again.")); }
     finally { button.disabled = false; }
   }
 
@@ -290,11 +297,11 @@ export class HomePage {
     if (this.importWizard?.isOpen && !this.importWizard.isBusy) this.importWizard.close();
     this.authenticated = false;
     this.authProvider = 'github';
-    this.get('#account-label').textContent = '未登录';
+    this.get('#account-label').textContent = bilingual('未登录', "Not signed in");
     const action = this.get<HTMLAnchorElement>('#account-action');
-    action.href = '/auth/login'; action.textContent = '登录'; action.title = '管理员登录';
+    action.href = '/auth/login'; action.textContent = bilingual('登录', "Sign in"); action.title = bilingual('管理员登录', "Administrator sign-in");
     this.setHosts([]);
-    this.get('#host-list').textContent = '请点击右上角「登录」验证管理员身份。';
+    this.get('#host-list').textContent = bilingual('请点击右上角「登录」验证管理员身份。', "Click \"Sign in\" in the top right to verify your administrator identity.");
     this.root.querySelectorAll<HTMLButtonElement>('[data-add], #quick-connect, #bottom-quick, #rail-snippets, #rail-keychain, #rail-batch, #rail-scheduled, #rail-ops, #open-import-hosts, #toggle-host-bulk, #export-hosts-csv, #export-hosts-ssh').forEach((button) => { button.disabled = true; });
   }
 
@@ -321,7 +328,7 @@ export class HomePage {
       try {
         backup = await loading;
       } catch {
-        this.notice('备份对话框加载失败，请刷新页面重试。');
+        this.notice(bilingual('备份对话框加载失败，请刷新页面重试。', "Failed to load the backup dialog. Refresh the page and try again."));
         return;
       } finally {
         if (this.backupLoading === loading) this.backupLoading = null;
@@ -351,10 +358,10 @@ export class HomePage {
       const { downloadHostsExport } = await import('../hosts/bulk/panel');
       await downloadHostsExport(format);
       this.notice(format === 'csv'
-        ? '已导出主机清单 CSV（仅元数据，不含任何凭据）。'
-        : '已导出 SSH config（仅连接元数据，不含凭据与 IdentityFile）。');
+        ? bilingual('已导出主机清单 CSV（仅元数据，不含任何凭据）。', "Host inventory CSV exported (metadata only, no credentials).")
+        : bilingual('已导出 SSH config（仅连接元数据，不含凭据与 IdentityFile）。', "SSH config exported (connection metadata only, no credentials or IdentityFile)."));
     } catch (error) {
-      this.notice(error instanceof Error ? error.message : '导出主机清单失败，请重试。');
+      this.notice(error instanceof Error ? error.message : bilingual('导出主机清单失败，请重试。', "Failed to export the host inventory. Please try again."));
     } finally {
       button.disabled = false;
     }
@@ -371,7 +378,7 @@ export class HomePage {
       try {
         wizard = await this.importWizardLoading;
       } catch {
-        this.notice('导入向导加载失败，请刷新页面重试。');
+        this.notice(bilingual('导入向导加载失败，请刷新页面重试。', "Failed to load the import wizard. Refresh the page and try again."));
         return;
       } finally {
         this.importWizardLoading = null;
@@ -406,7 +413,7 @@ export class HomePage {
       try {
         dialog = await loading;
       } catch {
-        this.notice('known_hosts 对话框加载失败，请刷新页面重试。');
+        this.notice(bilingual('known_hosts 对话框加载失败，请刷新页面重试。', "Failed to load the known_hosts dialog. Refresh the page and try again."));
         return;
       } finally {
         if (this.knownHostsLoading === loading) this.knownHostsLoading = null;
@@ -441,7 +448,7 @@ export class HomePage {
         if (!this.authenticated || dialog.open || this.editor.isOpen || this.backup?.isOpen) return;
         dialog.openDialog();
       } catch {
-        this.notice('安全中心加载失败，请刷新页面重试。');
+        this.notice(bilingual('安全中心加载失败，请刷新页面重试。', "Failed to load Security & audit. Refresh the page and try again."));
       } finally {
         if (this.securityLoading === loading) this.securityLoading = null;
       }

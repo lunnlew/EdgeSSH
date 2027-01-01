@@ -192,80 +192,71 @@ export function tokenPlaceholder(channel, language = 'zh-CN') {
 
 /** 静态模板：使用 data-zh/data-en 与 data-ph-zh/data-ph-en，切换语言时统一更新。 */
 export function alertChannelsTemplate() {
-  const i18n = (zh, en) => `data-zh="${zh}" data-en="${en}"`;
-  const ph = (zh, en) => `data-ph-zh="${zh}" data-ph-en="${en}"`;
   return `
     <div class="ops-section-heading">
       <div>
-        <h2 id="alert-channels-heading" ${i18n('告警渠道', 'Alert channels')}>告警渠道</h2>
-        <p class="alert-channels-hint" ${i18n(
-          '按账户配置 Webhook / 飞书 / Slack / Discord / Telegram 渠道并按事件类型路由；未命中启用 UI 渠道时回退现有环境变量配置。',
-          'Configure per-account webhook, Feishu, Slack, Discord, or Telegram channels and route them by event type; falls back to existing environment settings when no enabled UI channel matches.',
-        )}>按账户配置 Webhook / 飞书 / Slack / Discord / Telegram 渠道并按事件类型路由；未命中启用 UI 渠道时回退现有环境变量配置。</p>
+        <h2 id="alert-channels-heading" data-zh="告警渠道" data-en="Alert channels">告警渠道</h2>
+        <p class="alert-channels-hint" data-zh="按账户配置 Webhook / 飞书 / Slack / Discord / Telegram 渠道并按事件类型路由；未命中启用 UI 渠道时回退现有环境变量配置。" data-en="Configure per-account webhook, Feishu, Slack, Discord, or Telegram channels and route them by event type; falls back to existing environment settings when no enabled UI channel matches.">按账户配置 Webhook / 飞书 / Slack / Discord / Telegram 渠道并按事件类型路由；未命中启用 UI 渠道时回退现有环境变量配置。</p>
       </div>
       <div class="alert-channels-actions">
-        <button type="button" class="home-button" id="alert-channels-refresh" ${i18n('刷新 ↻', 'Refresh ↻')}>刷新 ↻</button>
-        <button type="button" class="home-button alert-channels-primary" id="alert-channels-new" ${i18n('新建渠道 +', 'New channel +')}>新建渠道 +</button>
+        <button type="button" class="home-button" id="alert-channels-refresh" data-zh="刷新 ↻" data-en="Refresh ↻">刷新 ↻</button>
+        <button type="button" class="home-button alert-channels-primary" id="alert-channels-new" data-zh="新建渠道 +" data-en="New channel +">新建渠道 +</button>
       </div>
     </div>
     <p class="ops-status" id="alert-channels-status" role="status"></p>
     <form class="alert-channel-form" id="alert-channel-form" hidden novalidate>
-      <h3 id="alert-channel-form-title" ${i18n('新建告警渠道', 'New alert channel')}>新建告警渠道</h3>
+      <h3 id="alert-channel-form-title" data-zh="新建告警渠道" data-en="New alert channel">新建告警渠道</h3>
       <div class="alert-channel-grid">
         <label class="alert-channel-field">
-          <span ${i18n('渠道名称', 'Channel name')}>渠道名称</span>
-          <input type="text" id="alert-channel-name" maxlength="80" autocomplete="off" ${ph('例如：运维告警群', 'e.g. Ops alerts')}>
+          <span data-zh="渠道名称" data-en="Channel name">渠道名称</span>
+          <input type="text" id="alert-channel-name" maxlength="80" autocomplete="off" data-ph-zh="例如：运维告警群" data-ph-en="e.g. Ops alerts">
         </label>
         <label class="alert-channel-field">
-          <span ${i18n('渠道类型', 'Channel type')}>渠道类型</span>
+          <span data-zh="渠道类型" data-en="Channel type">渠道类型</span>
           <select id="alert-channel-type"></select>
         </label>
         <label class="alert-channel-field alert-channel-field-wide">
-          <span ${i18n('Webhook 地址（仅 https://）', 'Webhook URL (https:// only)')}>Webhook 地址（仅 https://）</span>
+          <span data-zh="Webhook 地址（仅 https://）" data-en="Webhook URL (https:// only)">Webhook 地址（仅 https://）</span>
           <input type="url" id="alert-channel-url" maxlength="2048" autocomplete="off" placeholder="https://hooks.example.com/...">
         </label>
         <label class="alert-channel-field">
-          <span ${i18n('令牌（可选，仅 generic 以 Bearer 发送）', 'Token (optional, Bearer for generic)')}>令牌（可选，仅 generic 以 Bearer 发送）</span>
-          <input type="password" id="alert-channel-token" maxlength="512" autocomplete="new-password" ${ph('令牌', 'Token')}>
+          <span data-zh="令牌（可选，仅 generic 以 Bearer 发送）" data-en="Token (optional, Bearer for generic)">令牌（可选，仅 generic 以 Bearer 发送）</span>
+          <input type="password" id="alert-channel-token" maxlength="512" autocomplete="new-password" data-ph-zh="令牌" data-ph-en="Token">
         </label>
         <label class="alert-channel-field" id="alert-channel-chat-field" hidden>
-          <span ${i18n('Telegram chat_id', 'Telegram chat_id')}>Telegram chat_id</span>
-          <input type="text" id="alert-channel-chat-id" maxlength="128" autocomplete="off" placeholder="-1001234567890 或 @channel">
+          <span data-zh="Telegram chat_id" data-en="Telegram chat_id">Telegram chat_id</span>
+          <input type="text" id="alert-channel-chat-id" maxlength="128" autocomplete="off" placeholder="-1001234567890 或 @channel" data-ph-zh="-1001234567890 或 @channel" data-ph-en="-1001234567890 or @channel">
         </label>
         <label class="alert-channel-field alert-channel-field-wide">
-          <span ${i18n('消息模板（可选，支持 {{title}}/{{body}}/{{time}}/{{counts}}）', 'Message template (optional, supports {{title}}/{{body}}/{{time}}/{{counts}})')}>消息模板（可选，支持 {{title}}/{{body}}/{{time}}/{{counts}}）</span>
-          <textarea id="alert-channel-template" rows="2" maxlength="2000" ${ph('{{title}}\n{{body}}', '{{title}}\n{{body}}')}></textarea>
+          <span data-zh="消息模板（可选，支持 {{title}}/{{body}}/{{time}}/{{counts}}）" data-en="Message template (optional, supports {{title}}/{{body}}/{{time}}/{{counts}})">消息模板（可选，支持 {{title}}/{{body}}/{{time}}/{{counts}}）</span>
+          <textarea id="alert-channel-template" rows="2" maxlength="2000" data-ph-zh="{{title}}\n{{body}}" data-ph-en="{{title}}\n{{body}}"></textarea>
         </label>
       </div>
       <div class="alert-channel-events">
-        <span ${i18n('路由事件', 'Routed events')}>路由事件</span>
+        <span data-zh="路由事件" data-en="Routed events">路由事件</span>
         <div id="alert-channel-form-events" class="alert-channel-event-options"></div>
       </div>
       <label class="alert-channel-enabled">
         <input type="checkbox" id="alert-channel-enabled" checked>
-        <span ${i18n('启用此渠道', 'Enable this channel')}>启用此渠道</span>
+        <span data-zh="启用此渠道" data-en="Enable this channel">启用此渠道</span>
       </label>
       <p class="alert-channel-form-error" id="alert-channel-form-error" role="alert"></p>
       <div class="alert-channel-form-actions">
-        <button type="submit" class="home-button" id="alert-channel-save" ${i18n('保存', 'Save')}>保存</button>
-        <button type="button" class="home-button" id="alert-channel-cancel" ${i18n('取消', 'Cancel')}>取消</button>
+        <button type="submit" class="home-button" id="alert-channel-save" data-zh="保存" data-en="Save">保存</button>
+        <button type="button" class="home-button" id="alert-channel-cancel" data-zh="取消" data-en="Cancel">取消</button>
       </div>
     </form>
     <div class="alert-channel-list" id="alert-channel-list"></div>
     <div class="alert-channels-routes">
       <div class="ops-subheading alert-routes-heading">
-        <h3 ${i18n('事件路由', 'Event routing')}>事件路由</h3>
-        <button type="button" class="home-button" id="alert-routes-save" ${i18n('保存路由', 'Save routing')}>保存路由</button>
+        <h3 data-zh="事件路由" data-en="Event routing">事件路由</h3>
+        <button type="button" class="home-button" id="alert-routes-save" data-zh="保存路由" data-en="Save routing">保存路由</button>
       </div>
-      <p class="ops-flagged" ${i18n(
-        '勾选每个事件需要发送的渠道；已禁用的渠道保留路由但不会发送。',
-        'Select the channels for each event; disabled channels keep their routes but are not sent to.',
-      )}>勾选每个事件需要发送的渠道；已禁用的渠道保留路由但不会发送。</p>
+      <p class="ops-flagged" data-zh="勾选每个事件需要发送的渠道；已禁用的渠道保留路由但不会发送。" data-en="Select the channels for each event; disabled channels keep their routes but are not sent to.">勾选每个事件需要发送的渠道；已禁用的渠道保留路由但不会发送。</p>
       <div id="alert-routes-list" class="alert-routes-grid"></div>
       <p class="alert-routes-status" id="alert-routes-status" role="status"></p>
     </div>`;
 }
-
 function panelLanguage() {
   return document.documentElement.lang === 'en' ? 'en' : 'zh-CN';
 }
@@ -373,7 +364,8 @@ export function createAlertChannelsPanel(root, api) {
       head.append(title);
       const badge = document.createElement('span');
       badge.className = `ops-cron-status ${channel.enabled ? 'is-ok' : 'is-idle'}`;
-      localizeElement(badge, channel.enabled ? '已启用' : '已禁用', channel.enabled ? 'Enabled' : 'Disabled');
+      const badgePair = channel.enabled ? ['已启用', 'Enabled'] : ['已禁用', 'Disabled'];
+      localizeElement(badge, badgePair[0], badgePair[1]);
       head.append(badge);
 
       const events = document.createElement('p');
@@ -479,7 +471,8 @@ export function createAlertChannelsPanel(root, api) {
     editingId = channel?.id ?? null;
     editingChannel = channel;
     formState = channel ? formFromChannel(channel) : emptyAlertChannelForm();
-    localizeElement(formTitle, channel ? '编辑告警渠道' : '新建告警渠道', channel ? 'Edit alert channel' : 'New alert channel');
+    const formTitlePair = channel ? ['编辑告警渠道', 'Edit alert channel'] : ['新建告警渠道', 'New alert channel'];
+    localizeElement(formTitle, formTitlePair[0], formTitlePair[1]);
     nameInput.value = formState.name;
     typeSelect.value = formState.type;
     urlInput.value = '';
@@ -516,7 +509,7 @@ export function createAlertChannelsPanel(root, api) {
       setStatus('', '');
     } catch (error) {
       if (token !== loadToken) return;
-      const message = error instanceof Error && error.message ? error.message : '告警渠道加载失败，请稍后重试。';
+      const message = error instanceof Error && error.message ? error.message : L('告警渠道加载失败，请稍后重试。', 'Failed to load alert channels. Please try again.');
       localizeElement(statusEl, message, 'Failed to load alert channels. Please try again.');
     }
   };
@@ -547,7 +540,8 @@ export function createAlertChannelsPanel(root, api) {
       else await api.create(payload);
       closeForm();
       await load();
-      setStatus(editing ? '告警渠道已更新。' : '告警渠道已创建。', editing ? 'Alert channel updated.' : 'Alert channel created.');
+      const savedPair = editing ? ['告警渠道已更新。', 'Alert channel updated.'] : ['告警渠道已创建。', 'Alert channel created.'];
+      setStatus(savedPair[0], savedPair[1]);
     } catch (saveError) {
       formError.textContent = errorText(saveError, '保存告警渠道失败。', 'Failed to save alert channel.');
     } finally {

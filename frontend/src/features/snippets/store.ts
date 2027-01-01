@@ -1,4 +1,5 @@
 import { api } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import type { Snippet, SnippetInput } from '../../../../src/accounts/snippet-data';
 
 export class SnippetStore extends EventTarget {
@@ -34,7 +35,7 @@ export class SnippetStore extends EventTarget {
         if (generation !== this.generation) return;
         this.items = snippets; this.loaded = true;
       } catch (error) {
-        if (generation === this.generation) this.error = error instanceof Error ? error.message : '片段加载失败，请重试。';
+        if (generation === this.generation) this.error = error instanceof Error ? error.message : bilingual('片段加载失败，请重试。', "Failed to load snippets. Please try again.");
       } finally {
         if (generation === this.generation) {
           this.loading = false; this.pending = undefined; this.notify();
@@ -96,7 +97,7 @@ export class RunbookStore extends EventTarget {
         if (generation !== this.generation) return;
         this.items = runbooks; this.loaded = true;
       } catch (error) {
-        if (generation === this.generation) this.error = error instanceof Error ? error.message : 'Runbook 加载失败，请重试。';
+        if (generation === this.generation) this.error = error instanceof Error ? error.message : bilingual('Runbook 加载失败，请重试。', "Failed to load Runbooks. Please try again.");
       } finally {
         if (generation === this.generation) {
           this.loading = false; this.pending = undefined; this.notify();

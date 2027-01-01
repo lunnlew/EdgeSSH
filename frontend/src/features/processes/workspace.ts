@@ -1,4 +1,5 @@
 import type { NetworkSample } from '../../../../src/shared/protocol';
+import { bilingual } from '../../shared/i18n.ts';
 import type { ProcessManager } from './manager';
 
 export interface ProcessWorkspaceOptions {
@@ -72,7 +73,7 @@ export class LazyProcessManager implements ProcessWorkspace {
       return manager;
     }).catch((error: unknown) => {
       this.loading = null;
-      this.options.onError('进程监控组件加载失败，请刷新页面重试。');
+      this.options.onError(bilingual('进程监控组件加载失败，请刷新页面重试。', "Failed to load the process monitor. Refresh the page and try again."));
       throw error;
     });
     return this.loading;

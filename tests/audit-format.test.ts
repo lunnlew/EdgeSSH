@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import test from 'node:test';
 import {
   AUDIT_ACTIONS, AUDIT_ACTION_LABELS, auditActionLabel, auditSourceLabel,
 } from '../frontend/src/features/security/audit-format.ts';
 import { auditTimeRangeBounds, buildAuditQueryString } from '../frontend/src/shared/audit-query.ts';
 import { AUDIT_ACTIONS as BACKEND_AUDIT_ACTIONS } from '../src/shared/audit-actions.ts';
+
+setLanguage('zh-CN');
 
 test('前端审计动作清单与后端共享清单一致且每个动作都有标签', () => {
   assert.deepEqual([...AUDIT_ACTIONS], [...BACKEND_AUDIT_ACTIONS]);

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +52,8 @@ function nodeDecrypt(text: string, password: string): any {
   ]).toString('utf8');
   return JSON.parse(plaintext);
 }
+
+setLanguage('zh-CN');
 
 test('口令按 UTF-8 字节数校验并拒绝 NUL', () => {
   assert.equal(validateBackupPassphrase(passphrase), passphrase);

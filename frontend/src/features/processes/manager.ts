@@ -1,4 +1,5 @@
 import type { NetworkSample, ProcessClientMessage } from '../../../../src/shared/protocol';
+import { bilingual } from '../../shared/i18n.ts';
 import { isProcessSnapshot } from './model';
 import { ProcessKillDialog } from './kill-dialog';
 import { ProcessConnection } from './process-connection';
@@ -168,7 +169,7 @@ export class ProcessManager {
     if (!message || typeof message !== 'object' || Array.isArray(message)) return;
     const value = message as Record<string, unknown>;
     if (value.type === 'process_ready') {
-      this.setStatus('正在等待首个 top 快照…', 'Waiting for the first top snapshot…');
+      this.setStatus(bilingual('正在等待首个 top 快照…', "Waiting for the first top snapshot…"), 'Waiting for the first top snapshot…');
     } else if (value.type === 'process_error' && typeof value.message === 'string') {
       this.showError(value.message, value.message);
     } else if (value.type === 'process_kill_result') {
@@ -198,9 +199,9 @@ export class ProcessManager {
     void navigator.clipboard.writeText(value).then(
       () => {
         const truncated = value.length > 64 ? `${value.slice(0, 64)}…` : value;
-        const display = isPid ? `已复制 PID ${value}` : `已复制命令：${truncated}`;
+        const displayZh = isPid ? `已复制 PID ${value}` : `已复制命令：${truncated}`;
         const displayEn = isPid ? `Copied PID ${value}` : `Copied command: ${truncated}`;
-        this.bilingualToast(display, displayEn, 'info');
+        this.bilingualToast(displayZh, displayEn, 'info');
       },
       () => this.bilingualToast('无法访问剪贴板。', 'Could not access the clipboard.', 'error'),
     );

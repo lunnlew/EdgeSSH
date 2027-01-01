@@ -1,4 +1,5 @@
 import type { SFTPEntry } from './model';
+import { bilingual } from '../../shared/i18n.ts';
 
 export interface FileListColumnFormat {
   size(entry: SFTPEntry): string;
@@ -20,6 +21,6 @@ export function fileListColumns(entry: SFTPEntry, format: FileListColumnFormat):
 
 export function fileListHeaders(chinese: boolean): string[] {
   return chinese
-    ? ['名称', '大小', '类型', '修改时间', '权限', '用户', '组']
+    ? [bilingual('名称', "Name"), bilingual('大小', "Size"), bilingual('类型', "Type"), bilingual('修改时间', "Modified"), bilingual('权限', "Permissions"), bilingual('用户', "Owner"), bilingual('组', "Group")]
     : ['Name', 'Size', 'Type', 'Modified', 'Permissions', 'Owner', 'Group'];
 }

@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 import {
   saveHost, hostCredentials, type HostInput,
 } from '../../shared/cloud-api';
@@ -90,9 +91,9 @@ export class HostEditor {
       const file = input.files?.[0];
       input.setCustomValidity('');
       if (!file) return;
-      input.setCustomValidity('正在读取私钥文件。');
+      input.setCustomValidity(bilingual('正在读取私钥文件。', "Reading the private key file."));
       try {
-        if (file.size > 65536) throw new Error('私钥文件不能超过 64 KiB。');
+        if (file.size > 65536) throw new Error(bilingual('私钥文件不能超过 64 KiB。', "The private key file cannot exceed 64 KiB."));
         const text = await file.text();
         if (this.dialog.open && input.files?.[0] === file) {
           this.dom.field('privateKey').value = text;
@@ -100,9 +101,9 @@ export class HostEditor {
         }
       } catch (error) {
         if (input.files?.[0] !== file) return;
-        input.setCustomValidity('私钥文件读取失败，请重新选择。');
+        input.setCustomValidity(bilingual('私钥文件读取失败，请重新选择。', "Failed to read the private key file. Choose it again."));
         const node = this.dom.get('#host-form-error');
-        node.textContent = error instanceof Error ? error.message : '私钥读取失败。';
+        node.textContent = error instanceof Error ? error.message : bilingual('私钥读取失败。', "Failed to read the private key.");
         node.hidden = false;
       }
     });
@@ -129,14 +130,14 @@ export class HostEditor {
     this.dom.field('onboardingMode').value = host?.jump ? 'jump' : 'direct';
     this.mesh.updateModeOptions();
     (this.dom.field('privateKeyFile') as HTMLInputElement).setCustomValidity('');
-    this.dom.get('#host-dialog-title').textContent = host ? '编辑主机' : '添加主机';
+    this.dom.get('#host-dialog-title').textContent = host ? bilingual('编辑主机', "Edit host") : bilingual('添加主机', "Add host");
     for (const name of ['name', 'group', 'host', 'port', 'username', 'authMethod', 'fingerprint', 'hostCaKey', 'hostPublicKey', 'initialCommand', 'termType', 'encoding'] as const) {
       if (host) this.dom.field(name).value = String(host[name] ?? '');
     }
     this.dom.field('tags').value = formatHostTags(host?.tags);
     this.dom.field('sessionPlacement').value = host?.sessionPlacement ?? 'auto';
     const locationHostSelect = this.dom.field('locationHostId') as HTMLSelectElement;
-    locationHostSelect.replaceChildren(new Option('无（按目标、首跳与请求来源自动推导）', ''));
+    locationHostSelect.replaceChildren(new Option(bilingual('无（按目标、首跳与请求来源自动推导）', "None (derived automatically from the target, first hop and request origin)"), ''));
     for (const candidate of this.deps.hosts()) {
       if (host && candidate.id === host.id) continue;
       locationHostSelect.append(new Option(`${candidate.name}（${candidate.host}）`, candidate.id));
@@ -148,7 +149,9 @@ export class HostEditor {
     this.jump.loadHost(host);
     this.dom.field('certificate').value = host?.certificate ?? '';
     this.updateCertificateHints();
-    this.deps.root.querySelectorAll('[data-credential-hint]').forEach((node) => { node.textContent = host ? '留空保留已保存的凭据；切换认证方式时需填写新凭据。' : '凭据仅由 Worker 加密后存入 D1。'; });
+    this.deps.root.querySelectorAll('[data-credential-hint]').forEach((node) => { node.textContent = host
+      ? bilingual('留空保留已保存的凭据；切换认证方式时需填写新凭据。', "Leave blank to keep the saved credential; enter a new one when changing the authentication method.")
+      : bilingual('凭据仅由 Worker 加密后存入 D1。', "Credentials are encrypted by the Worker before being stored in D1."); });
     const groups = this.dom.get('#host-groups'); groups.replaceChildren();
     for (const group of new Set(this.deps.hosts().map((item) => item.group))) {
       const option = document.createElement('option'); option.value = group; groups.append(option);
@@ -204,7 +207,7 @@ export class HostEditor {
     const { dom } = this;
     if (this.busy || !dom.form.reportValidity()) return;
     if (dom.field('onboardingMode').value === 'mesh' && !this.mesh.ip) {
-      this.mesh.showStatus('请先创建 Mesh 节点并等待其上线。'); return;
+      this.mesh.showStatus(bilingual('请先创建 Mesh 节点并等待其上线。', "Create a Mesh node and wait for it to come online first.")); return;
     }
     const value = (name: string) => dom.field(name).value;
     const selection = value('authMethod');
@@ -219,7 +222,7 @@ export class HostEditor {
     const testButton = dom.get<HTMLButtonElement>('#test-cloud-host');
     const saveButton = dom.get<HTMLButtonElement>('#save-cloud-host');
     testButton.disabled = true; saveButton.disabled = true;
-    testButton.textContent = '测试中…';
+    testButton.textContent = bilingual('测试中…', "Testing…");
     dom.get('#host-form-error').hidden = true;
     try {
       // 编辑既有主机时凭据可以留空以沿用原凭据，这里取回已保存凭据做真实探测，
@@ -246,18 +249,20 @@ export class HostEditor {
         ...(method === 'publickey' && keyPassphrase ? { keyPassphrase } : {}),
         ...(jump ? { jump } : {}),
       });
-      const detail = result.ok && result.fingerprint ? `（服务器指纹 ${result.fingerprint}）` : '';
+      const detail = result.ok && result.fingerprint
+        ? bilingual(`（服务器指纹 ${result.fingerprint}）`, ` (server fingerprint ${result.fingerprint})`)
+        : '';
       if (result.ok && result.publicKey) dom.field('hostPublicKey').value = result.publicKey;
       dom.showResult(`${result.message}${detail}`, result.ok, {
         stages: result.stages,
         ...(result.suggestion ? { suggestion: result.suggestion } : {}),
       });
     } catch (error) {
-      dom.showResult(error instanceof Error ? error.message : '测试失败。', false);
+      dom.showResult(error instanceof Error ? error.message : bilingual('测试失败。', "Test failed."), false);
     } finally {
       this.busy = false;
       testButton.disabled = false; saveButton.disabled = false;
-      testButton.textContent = '测试连接';
+      testButton.textContent = bilingual('测试连接', "Test connection");
     }
   }
 
@@ -265,7 +270,7 @@ export class HostEditor {
     const { dom } = this;
     if (this.busy || !dom.form.reportValidity()) return;
     if (dom.field('onboardingMode').value === 'mesh' && !this.mesh.ip) {
-      this.mesh.showStatus('请先创建 Mesh 节点并等待其上线。'); return;
+      this.mesh.showStatus(bilingual('请先创建 Mesh 节点并等待其上线。', "Create a Mesh node and wait for it to come online first.")); return;
     }
     const tags = parseHostTagsInput(dom.field('tags').value);
     if (tags.error) {
@@ -273,7 +278,7 @@ export class HostEditor {
       return;
     }
     this.busy = true;
-    const button = dom.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = '加密保存中…';
+    const button = dom.get<HTMLButtonElement>('#save-cloud-host'); button.disabled = true; button.textContent = bilingual('加密保存中…', "Saving encrypted…");
     try {
       const value = (name: string) => dom.field(name).value;
       const jump = await this.jump.buildInput();
@@ -306,7 +311,7 @@ export class HostEditor {
       this.mesh.reset();
       this.dialog.close(); await this.deps.refresh();
     } catch (error) {
-      dom.showResult(error instanceof Error ? error.message : '保存失败。', false);
-    } finally { this.busy = false; button.disabled = false; button.textContent = '加密保存'; }
+      dom.showResult(error instanceof Error ? error.message : bilingual('保存失败。', "Save failed."), false);
+    } finally { this.busy = false; button.disabled = false; button.textContent = bilingual('加密保存', "Save encrypted"); }
   }
 }

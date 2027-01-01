@@ -212,6 +212,14 @@ Worker 在独立命名空间 `/mcp` 提供无状态 Remote MCP（Streamable HTTP
 ### 运维状态中心与告警渠道面板（C4 / C7）
 
 `frontend/src/features/ops/`（`page.ts`/`view.ts`/`page.css`）懒加载挂载 `/ops` 运维状态中心，展示健康总览、离线事件、证书临期、巡检/定时任务与存储水位，按需调用 `getOpsStatus()`（S20 连接延迟观测由 Worker 统一附加 `Server-Timing`）。C7 在该页模板末尾放置 `#ops-alert-channels` 容器，由 `frontend/src/features/ops/page.ts` 在 `show()` 时动态 `import(/* @vite-ignore */ '/alert-channels-panel.js?v=1')` 加载独立 ES 模块 `frontend/public/alert-channels-panel.js` 并注入 `frontend/src/features/alert-channels/api.ts` 的 API 回调（复用 `cloud-api` 的认证、step-up 与 demo 拦截）；面板纯函数（表单校验、`formFromChannel` 留空语义、路由映射、双语文案与模板）与 DOM 控制器同文件导出，Node 单测直接导入验证。面板提供列表（掩码 URL、类型、启停、路由事件、最近测试结果）、新建/编辑（敏感字段留空保持不变）、启停、删除、测试发送与事件路由保存，文案提供中英文并监听 `<html lang>` 变化即时刷新。面板不进入 Vite 打包产物（不增加 `totalJs`/`totalCss` 与 `/ops` 懒加载 chunk），`frontend/src/app/rail-icons.ts` 把首页侧栏 4 个 lucide 图标拆为独立懒加载 chunk（仅打包静态引用的 4 个图标），使总 JS 预算保持在冻结上限内；`frontend/src/shared/demo-hosts.ts` 的 `demoApiResult` 为 `?demo` 模式提供内存渠道与路由演示数据（生产构建死代码消除）。
+### 前端国际化（i18n）规范
+
+前端界面支持中文（`zh-CN`，默认）与英文（`en`）双语，语言偏好保存在浏览器 `localStorage` 的 `workers-webssh.language`，由 `main.ts` 的全局语言按钮切换并派发 `edgessh:language-change` 事件：
+
+- **动态文案**：在 `shared/i18n.ts` 使用 `bilingual(zh, en)`、`localized(zh, en)`、`translate([zh, en])` 或 `messageTranslation(...)` 返回当前语言的文本；成对的 `zh`/`en` 字段对象或 `[zh, en]` 元组由 `localize` / `translate` 读取。服务端返回的英文错误消息通过 `messageTranslation` / `SERVER_MESSAGE_TRANSLATIONS` 映射到中文。
+- **静态 HTML 模板**：模板保留中文作为默认回退，并为每个用户可见文本节点或属性（`placeholder`、`aria-label`、`title`、`content`、`alt`）提供成对的 `data-i18n-zh` / `data-i18n-en`（属性写作 `data-i18n-<attr>-zh` / `data-i18n-<attr>-en`），由 `app/language.ts` 的 `applyLanguageAttributes` 统一应用；懒加载页面挂载或语言切换后必须重新应用。
+- **禁止硬编码**：除翻译表（`shared/i18n.ts`）与仅用于本地 `?demo` 预览的 `shared/demo-hosts.ts` 外，前端源码不得出现未覆盖的用户可见中文硬编码。
+- **审计与测试**：`scripts/i18n-drift-audit.mjs` 使用 TypeScript AST 扫描 `frontend/src` 全部 `.ts` 文件以及 `frontend/public/alert-channels-panel.js`（C7 告警渠道独立面板，使用 `data-zh`/`data-en` 与 `data-ph-zh`/`data-ph-en` 成对属性及 `L(zh, en)` 助手），检查未被双语助手覆盖的中文字符串/模板、缺失成对属性的静态模板、单语三元表达式与裸字面量；`tests/i18n-drift.test.ts` 断言 0 个未覆盖违规并校验审计器本身的正反用例；`tests/browser/i18n.spec.ts` 覆盖英文界面与运行时语言切换。新增页面或文案时必须同步满足审计并通过上述测试。
 
 ### `src/health/`：主机健康历史（N-6）
 

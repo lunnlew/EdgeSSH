@@ -1,4 +1,5 @@
 import './security.css';
+import { bilingual } from './i18n';
 import { getPasskeyAssertion, isPasskeySupported, passkeyErrorMessage, type PasskeyRequestOptionsJSON } from './webauthn';
 
 interface LoginMfaOptions {
@@ -32,20 +33,20 @@ export async function showLoginMfa(): Promise<void> {
   element.setAttribute('aria-labelledby', 'login-mfa-title');
   element.innerHTML = `
     <form id="login-mfa-form" autocomplete="off">
-      <div class="dialog-heading"><div><p class="home-eyebrow">SIGN IN VERIFICATION</p><h2 id="login-mfa-title">登录二次验证</h2></div></div>
-      <p class="dialog-intro">此账号已启用 Passkey 登录保护。请使用 Passkey、身份验证器中的 6 位动态验证码，或一次性恢复码完成登录。</p>
+      <div class="dialog-heading"><div><p class="home-eyebrow">SIGN IN VERIFICATION</p><h2 id="login-mfa-title">${bilingual('登录二次验证', 'Sign-in verification')}</h2></div></div>
+      <p class="dialog-intro">${bilingual('此账号已启用 Passkey 登录保护。请使用 Passkey、身份验证器中的 6 位动态验证码，或一次性恢复码完成登录。', 'This account is protected by passkey sign-in. Use a passkey, the 6-digit code from your authenticator, or a one-time recovery code to finish signing in.')}</p>
       <div id="login-mfa-methods" hidden>
         <div class="host-form-grid">
-          <label class="wide" id="login-mfa-code-field">动态验证码<input id="login-mfa-code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="6 位数字"></label>
-          <label class="wide" id="login-mfa-recovery-field" hidden>恢复码<input id="login-mfa-recovery-code" maxlength="32" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX"></label>
+          <label class="wide" id="login-mfa-code-field">${bilingual('动态验证码', 'Authenticator code')}<input id="login-mfa-code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="${bilingual('6 位数字', '6 digits')}"></label>
+          <label class="wide" id="login-mfa-recovery-field" hidden>${bilingual('恢复码', 'Recovery code')}<input id="login-mfa-recovery-code" maxlength="32" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX"></label>
         </div>
       </div>
       <p id="login-mfa-message" class="backup-status" role="status" hidden></p>
       <div class="dialog-actions step-up-actions">
-        <a class="home-text-button" id="login-mfa-relogin" href="/auth/login">重新登录</a>
-        <button type="button" class="home-text-button" id="login-mfa-recovery-toggle" hidden>使用恢复码</button>
-        <button type="button" class="home-button" id="login-mfa-passkey" hidden>使用 Passkey</button>
-        <button type="submit" class="home-button primary" id="login-mfa-submit" hidden>验证</button>
+        <a class="home-text-button" id="login-mfa-relogin" href="/auth/login">${bilingual('重新登录', 'Sign in again')}</a>
+        <button type="button" class="home-text-button" id="login-mfa-recovery-toggle" hidden>${bilingual('使用恢复码', 'Use recovery code')}</button>
+        <button type="button" class="home-button" id="login-mfa-passkey" hidden>${bilingual('使用 Passkey', 'Use passkey')}</button>
+        <button type="submit" class="home-button primary" id="login-mfa-submit" hidden>${bilingual('验证', 'Verify')}</button>
       </div>
     </form>`;
   host.append(element);
@@ -83,7 +84,7 @@ export async function showLoginMfa(): Promise<void> {
     const recovery = next === 'recovery';
     codeField.hidden = recovery || !options.methods.totp;
     recoveryField.hidden = !recovery;
-    recoveryToggle.textContent = recovery ? '使用动态验证码' : '使用恢复码';
+    recoveryToggle.textContent = recovery ? bilingual('使用动态验证码', 'Use authenticator code') : bilingual('使用恢复码', 'Use recovery code');
     if (recovery) recoveryInput.focus();
     else if (!codeField.hidden) codeInput.focus();
   };
@@ -101,8 +102,8 @@ export async function showLoginMfa(): Promise<void> {
       const { response, data } = await postJson('/api/auth/login/verify', body);
       if (!response.ok) {
         setBusy(false);
-        setMessage(errorMessage(data, '验证失败，请重试。'), 'error');
-        if (response.status === 401 && typeof data.error === 'string' && data.error.includes('过期')) {
+        setMessage(errorMessage(data, bilingual('验证失败，请重试。', 'Verification failed. Please try again.')), 'error');
+        if (response.status === 401 && typeof data.error === 'string' && data.error.includes(bilingual('\u8fc7\u671f', "expired"))) {
           relogin.classList.add('is-emphasis');
         }
         return;
@@ -110,7 +111,7 @@ export async function showLoginMfa(): Promise<void> {
       finish(data);
     } catch {
       setBusy(false);
-      setMessage('无法连接服务器，请检查网络后重试。', 'error');
+      setMessage(bilingual('无法连接服务器，请检查网络后重试。', 'Could not reach the server. Check your network and try again.'), 'error');
     }
   };
 
@@ -131,13 +132,13 @@ export async function showLoginMfa(): Promise<void> {
       });
       if (!response.ok) {
         setBusy(false);
-        setMessage(errorMessage(data, 'Passkey 验证失败，请重试。'), 'error');
+        setMessage(errorMessage(data, bilingual('Passkey 验证失败，请重试。', 'Passkey verification failed. Please try again.')), 'error');
         return;
       }
       finish(data);
     } catch (error) {
       setBusy(false);
-      setMessage(passkeyErrorMessage(error, 'Passkey 验证失败，请重试。'), 'error');
+      setMessage(passkeyErrorMessage(error, bilingual('Passkey 验证失败，请重试。', 'Passkey verification failed. Please try again.')), 'error');
     }
   });
   form.addEventListener('submit', (event) => {
@@ -146,7 +147,7 @@ export async function showLoginMfa(): Promise<void> {
     if (mode === 'recovery') {
       const recoveryCode = recoveryInput.value.trim();
       if (!recoveryCode) {
-        setMessage('请输入一次性恢复码。', 'error');
+        setMessage(bilingual('请输入一次性恢复码。', 'Enter a one-time recovery code.'), 'error');
         recoveryInput.focus();
         return;
       }
@@ -155,7 +156,7 @@ export async function showLoginMfa(): Promise<void> {
     }
     const code = codeInput.value.trim();
     if (!/^\d{6}$/.test(code)) {
-      setMessage('请输入 6 位数字验证码。', 'error');
+      setMessage(bilingual('请输入 6 位数字验证码。', 'Enter the 6-digit verification code.'), 'error');
       codeInput.focus();
       return;
     }
@@ -168,8 +169,8 @@ export async function showLoginMfa(): Promise<void> {
     if (!response.ok) {
       setMessage(
         response.status === 401
-          ? '登录验证已过期，请点击「重新登录」重新开始。'
-          : errorMessage(data, '无法读取二次验证选项，请重试。'),
+          ? bilingual('登录验证已过期，请点击「重新登录」重新开始。', 'Sign-in verification expired. Click "Sign in again" to restart.')
+          : errorMessage(data, bilingual('无法读取二次验证选项，请重试。', 'Could not load verification options. Please try again.')),
         'error',
       );
       return;
@@ -187,12 +188,12 @@ export async function showLoginMfa(): Promise<void> {
     submit.hidden = !hasCodeMethods;
     recoveryToggle.hidden = !(totp && recovery);
     if (!passkey && !hasCodeMethods) {
-      setMessage('此账号没有可用的二次验证方式，请点击「重新登录」或联系管理员。', 'error');
+      setMessage(bilingual('此账号没有可用的二次验证方式，请点击「重新登录」或联系管理员。', 'No verification methods are available for this account. Click "Sign in again" or contact an administrator.'), 'error');
       return;
     }
     if (!totp && recovery) applyMode('recovery');
     else applyMode('totp');
   } catch {
-    setMessage('无法连接服务器，请检查网络后重试。', 'error');
+    setMessage(bilingual('无法连接服务器，请检查网络后重试。', 'Could not reach the server. Check your network and try again.'), 'error');
   }
 }

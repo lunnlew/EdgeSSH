@@ -1,4 +1,5 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
+import { bilingual } from '../../shared/i18n.ts';
 import type { Keychain } from '../keychain/page';
 import type { HostEditor, HostEditorDependencies } from './editor';
 
@@ -39,7 +40,7 @@ export class LazyHostEditor implements HostEditorHandle {
       },
       () => {
         this.pendingOpen = false;
-        this.onError('主机编辑器加载失败，请刷新页面重试。');
+        this.onError(bilingual('主机编辑器加载失败，请刷新页面重试。', "Failed to load the host editor. Refresh the page and try again."));
       },
     );
   }

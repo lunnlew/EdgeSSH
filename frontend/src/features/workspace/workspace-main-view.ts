@@ -8,16 +8,14 @@ export function workspaceMainTemplate(): string {
         <div class="terminal-toolbar">
           <div
             class="session-target"
-            aria-label="实时连接状态"
-            data-i18n-aria-label-zh="实时连接状态"
-            data-i18n-aria-label-en="Live connection status"
+            aria-label="实时连接状态" data-i18n-aria-label-zh="实时连接状态" data-i18n-aria-label-en="Live connection status"
           >
-            <span class="live-orb idle" id="live-orb" role="status" aria-live="polite" aria-atomic="true" title="离线">
-              <span id="live-orb-label" class="sr-only">离线</span>
+            <span class="live-orb idle" id="live-orb" role="status" aria-live="polite" aria-atomic="true" title="离线" data-i18n-title-zh="离线" data-i18n-title-en="Offline">
+              <span id="live-orb-label" class="sr-only"><span data-i18n-zh="离线" data-i18n-en="Offline">离线</span></span>
             </span>
             <div>
-              <strong id="session-title">无活动会话</strong>
-              <span id="session-subtitle">选择目标并连接</span>
+              <strong id="session-title"><span data-i18n-zh="无活动会话" data-i18n-en="No active session">无活动会话</span></strong>
+              <span id="session-subtitle"><span data-i18n-zh="选择目标并连接" data-i18n-en="Choose a target and connect">选择目标并连接</span></span>
             </div>
           </div>
           <div class="resource-metrics" aria-label="系统资源" data-i18n-aria-label-zh="系统资源" data-i18n-aria-label-en="System resources">
@@ -62,13 +60,13 @@ export function workspaceMainTemplate(): string {
             <div><span data-i18n-zh="主机密钥" data-i18n-en="HOST KEY">主机密钥</span><strong id="metric-host-key">--</strong></div>
           </div>
           <div class="terminal-actions">
-            <button id="terminal-highlight" class="toolbar-button" type="button" aria-pressed="true" aria-label="语义高亮" title="语义高亮" data-i18n-aria-label-zh="语义高亮" data-i18n-aria-label-en="Semantic highlighting" data-i18n-title-zh="语义高亮" data-i18n-title-en="Semantic highlighting">
+            <button id="terminal-highlight" class="toolbar-button" type="button" aria-pressed="true" aria-label="语义高亮" data-i18n-aria-label-zh="语义高亮" data-i18n-aria-label-en="Semantic highlighting" title="语义高亮" data-i18n-title-zh="语义高亮" data-i18n-title-en="Semantic highlighting">
               <svg class="toolbar-button-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="m13 18 7.5-7.5a2.1 2.1 0 0 0-3-3L10 15l-1 4zM15.5 9.5l3 3M3 20h4" />
               </svg>
               <span class="button-label" data-i18n-zh="高亮" data-i18n-en="Highlight">高亮</span>
             </button>
-            <button id="terminal-search-toggle" class="toolbar-button" type="button" aria-pressed="false" aria-label="搜索终端输出" aria-controls="terminal-search">
+            <button id="terminal-search-toggle" class="toolbar-button" type="button" aria-pressed="false" aria-label="搜索终端输出" data-i18n-aria-label-zh="搜索终端输出" data-i18n-aria-label-en="Search terminal output" aria-controls="terminal-search">
               <svg class="toolbar-button-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <circle cx="10" cy="10" r="6" />
                 <path d="m15 15 5 5" />
@@ -82,7 +80,7 @@ export function workspaceMainTemplate(): string {
                 <line x1="10" x2="10" y1="11" y2="17" />
                 <line x1="14" x2="14" y1="11" y2="17" />
               </svg>
-              <span class="button-label" data-i18n-zh="清屏" data-i18n-en="Clear">清屏</span>
+              <span class="button-label" data-i18n-zh="清空" data-i18n-en="Clear">清屏</span>
             </button>
             <button id="fullscreen-terminal" class="toolbar-button" type="button" aria-label="全屏" data-i18n-aria-label-zh="全屏" data-i18n-aria-label-en="Fullscreen">
               <svg class="toolbar-button-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -99,26 +97,24 @@ export function workspaceMainTemplate(): string {
           <div
             id="terminal"
             role="application"
-            aria-label="SSH 终端"
-            data-i18n-aria-label-zh="SSH 终端"
-            data-i18n-aria-label-en="SSH terminal"
+            aria-label="SSH 终端" data-i18n-aria-label-zh="SSH 终端" data-i18n-aria-label-en="SSH terminal"
           ></div>
           <div id="terminal-empty" class="terminal-empty">
             <div class="empty-glyph" aria-hidden="true">&gt;_</div>
             <h2 data-i18n-zh="终端已就绪" data-i18n-en="Your terminal is ready">终端已就绪</h2>
             <p
-              data-i18n-zh="从连接面板建立 SSH 连接，开始加密的边缘会话。"
-              data-i18n-en="Open an SSH connection from the panel to start an encrypted edge session."
+             
+              data-i18n-zh="从连接面板建立 SSH 连接，开始加密的边缘会话。" data-i18n-en="Open an SSH connection from the panel to start an encrypted edge session."
             >从连接面板建立 SSH 连接，开始加密的边缘会话。</p>
             <button id="empty-connect" class="small-button" type="button" data-i18n-zh="配置连接" data-i18n-en="Configure connection">配置连接</button>
           </div>
           <div id="terminal-search" class="terminal-search" role="search" aria-label="搜索终端输出" data-i18n-aria-label-zh="搜索终端输出" data-i18n-aria-label-en="Search terminal output" hidden>
             <input id="terminal-search-input" type="search" placeholder="查找终端输出…" aria-label="查找终端输出" data-i18n-placeholder-zh="查找终端输出…" data-i18n-placeholder-en="Find in terminal output…" data-i18n-aria-label-zh="查找终端输出" data-i18n-aria-label-en="Find in terminal output" autocomplete="off" spellcheck="false" enterkeyhint="search" />
             <span id="terminal-search-count" class="terminal-search-count" role="status" aria-live="polite"></span>
-            <button id="terminal-search-case" class="terminal-search-button" type="button" aria-pressed="false" aria-label="区分大小写" title="区分大小写" data-i18n-aria-label-zh="区分大小写" data-i18n-aria-label-en="Match case" data-i18n-title-zh="区分大小写" data-i18n-title-en="Match case">Aa</button>
-            <button id="terminal-search-prev" class="terminal-search-button" type="button" aria-label="上一个匹配" title="上一个匹配（Shift+Enter）" data-i18n-aria-label-zh="上一个匹配" data-i18n-aria-label-en="Previous match" data-i18n-title-zh="上一个匹配（Shift+Enter）" data-i18n-title-en="Previous match (Shift+Enter)">↑</button>
-            <button id="terminal-search-next" class="terminal-search-button" type="button" aria-label="下一个匹配" title="下一个匹配（Enter）" data-i18n-aria-label-zh="下一个匹配" data-i18n-aria-label-en="Next match" data-i18n-title-zh="下一个匹配（Enter）" data-i18n-title-en="Next match (Enter)">↓</button>
-            <button id="terminal-search-close" class="terminal-search-button" type="button" aria-label="关闭搜索" title="关闭搜索（Esc）" data-i18n-aria-label-zh="关闭搜索" data-i18n-aria-label-en="Close search" data-i18n-title-zh="关闭搜索（Esc）" data-i18n-title-en="Close search (Esc)">×</button>
+            <button id="terminal-search-case" class="terminal-search-button" type="button" aria-pressed="false" aria-label="区分大小写" data-i18n-aria-label-zh="区分大小写" data-i18n-aria-label-en="Match case" title="区分大小写" data-i18n-title-zh="区分大小写" data-i18n-title-en="Match case">Aa</button>
+            <button id="terminal-search-prev" class="terminal-search-button" type="button" aria-label="上一个匹配" data-i18n-aria-label-zh="上一个匹配" data-i18n-aria-label-en="Previous match" title="上一个匹配（Shift+Enter）" data-i18n-title-zh="上一个匹配（Shift+Enter）" data-i18n-title-en="Previous match (Shift+Enter)">↑</button>
+            <button id="terminal-search-next" class="terminal-search-button" type="button" aria-label="下一个匹配" data-i18n-aria-label-zh="下一个匹配" data-i18n-aria-label-en="Next match" title="下一个匹配（Enter）" data-i18n-title-zh="下一个匹配（Enter）" data-i18n-title-en="Next match (Enter)">↓</button>
+            <button id="terminal-search-close" class="terminal-search-button" type="button" aria-label="关闭搜索" data-i18n-aria-label-zh="关闭搜索" data-i18n-aria-label-en="Close search" title="关闭搜索（Esc）" data-i18n-title-zh="关闭搜索（Esc）" data-i18n-title-en="Close search (Esc)">×</button>
           </div>
         </div>
 
@@ -138,11 +134,11 @@ export function workspaceMainTemplate(): string {
               <button class="terminal-key terminal-key-control" type="button" data-terminal-key="ctrl-z" aria-label="Ctrl+Z 挂起" data-i18n-aria-label-zh="Ctrl+Z 挂起" data-i18n-aria-label-en="Ctrl+Z Suspend">Ctrl+Z</button>
               <button class="terminal-key terminal-key-control" type="button" data-terminal-key="ctrl-l" aria-label="Ctrl+L 清屏" data-i18n-aria-label-zh="Ctrl+L 清屏" data-i18n-aria-label-en="Ctrl+L Clear">Ctrl+L</button>
               <span class="terminal-key-divider" aria-hidden="true"></span>
-              <button id="terminal-font-decrease" class="terminal-key terminal-key-font" type="button" aria-label="减小终端字号" title="减小终端字号">A-</button>
-              <button id="terminal-font-increase" class="terminal-key terminal-key-font" type="button" aria-label="增大终端字号" title="增大终端字号">A+</button>
-              <button id="terminal-font-reset" class="terminal-key terminal-key-font terminal-key-font-size" type="button" aria-label="重置终端字号" title="重置终端字号">13</button>
+              <button id="terminal-font-decrease" class="terminal-key terminal-key-font" type="button" aria-label="减小终端字号" data-i18n-aria-label-zh="减小终端字号" data-i18n-aria-label-en="Decrease terminal font size" title="减小终端字号" data-i18n-title-zh="减小终端字号" data-i18n-title-en="Decrease terminal font size">A-</button>
+              <button id="terminal-font-increase" class="terminal-key terminal-key-font" type="button" aria-label="增大终端字号" data-i18n-aria-label-zh="增大终端字号" data-i18n-aria-label-en="Increase terminal font size" title="增大终端字号" data-i18n-title-zh="增大终端字号" data-i18n-title-en="Increase terminal font size">A+</button>
+              <button id="terminal-font-reset" class="terminal-key terminal-key-font terminal-key-font-size" type="button" aria-label="重置终端字号" data-i18n-aria-label-zh="重置终端字号" data-i18n-aria-label-en="Reset terminal font size" title="重置终端字号" data-i18n-title-zh="重置终端字号" data-i18n-title-en="Reset terminal font size">13</button>
             </div>
-            <button id="command-editor-toggle" class="command-editor-toggle" type="button" aria-controls="command-editor" aria-expanded="true" aria-label="收起命令编辑器" title="命令编辑器" data-i18n-title-zh="命令编辑器" data-i18n-title-en="Command editor">
+            <button id="command-editor-toggle" class="command-editor-toggle" type="button" aria-controls="command-editor" aria-expanded="true" aria-label="收起命令编辑器" data-i18n-aria-label-zh="收起命令编辑器" data-i18n-aria-label-en="Collapse command editor" title="命令编辑器" data-i18n-title-zh="命令编辑器" data-i18n-title-en="Command editor">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" /></svg>
               <span data-i18n-zh="命令" data-i18n-en="Command">命令</span>
             </button>
@@ -185,7 +181,7 @@ export function workspaceMainTemplate(): string {
 
       <div class="workspace-dock">
         <div class="event-bar">
-          <span id="event-message">Worker 运行时待命</span>
+          <span id="event-message"><span data-i18n-zh="Worker 运行时待命" data-i18n-en="Worker runtime standby">Worker 运行时待命</span></span>
           <div class="dock-tabs" role="tablist" aria-label="工作区面板" data-i18n-aria-label-zh="工作区面板" data-i18n-aria-label-en="Workspace panels">
             <button
               id="file-manager-tab"
@@ -197,8 +193,8 @@ export function workspaceMainTemplate(): string {
               aria-expanded="false"
               tabindex="0"
               aria-label="文件管理"
-              data-i18n-aria-label-zh="文件管理"
-              data-i18n-aria-label-en="Files"
+             
+              data-i18n-aria-label-zh="文件管理" data-i18n-aria-label-en="Files"
             >
               <svg class="dock-tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5h6l2-2h9a1.5 1.5 0 0 1 1.5 1.5v11a1.5 1.5 0 0 1-1.5 1.5h-17A1.5 1.5 0 0 1 2 18V9a1.5 1.5 0 0 1 1.5-1.5Z" /></svg>
               <span class="button-label" data-i18n-zh="文件管理" data-i18n-en="Files">文件管理</span>
@@ -212,9 +208,7 @@ export function workspaceMainTemplate(): string {
               aria-controls="process-manager-panel"
               aria-expanded="false"
               tabindex="-1"
-              aria-label="进程管理"
-              data-i18n-aria-label-zh="进程管理"
-              data-i18n-aria-label-en="Processes"
+              aria-label="进程管理" data-i18n-aria-label-zh="进程管理" data-i18n-aria-label-en="Processes"
             >
               <svg class="dock-tab-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 2.5 2.5L7 14M12.5 14H17" /></svg>
               <span class="button-label" data-i18n-zh="进程管理" data-i18n-en="Processes">进程管理</span>
@@ -228,9 +222,7 @@ export function workspaceMainTemplate(): string {
               aria-controls="event-log"
               aria-expanded="false"
               tabindex="-1"
-              aria-label="会话日志"
-              data-i18n-aria-label-zh="会话日志"
-              data-i18n-aria-label-en="Session log"
+              aria-label="会话日志" data-i18n-aria-label-zh="会话日志" data-i18n-aria-label-en="Session log"
             >
               <svg class="dock-tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2.5h9l4 4V21H6a2 2 0 0 1-2-2V4.5a2 2 0 0 1 2-2Z" /><path d="M15 2.5V7h4M8 11h7M8 15h7" /></svg>
               <span class="button-label" data-i18n-zh="会话日志" data-i18n-en="Session log">会话日志</span>

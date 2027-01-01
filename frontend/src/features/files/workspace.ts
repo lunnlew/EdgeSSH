@@ -1,4 +1,5 @@
 import type { FileListView } from './list-view';
+import { bilingual } from '../../shared/i18n.ts';
 import type { FileManager } from './manager';
 import type { FileSortKey } from './sort';
 import type { FileTree } from './tree';
@@ -163,7 +164,7 @@ export class LazyFileWorkspace implements FileWorkspace {
       return instance;
     })().catch((error: unknown) => {
       this.loading = null;
-      if (!this.disposed) this.options.onError('文件管理组件加载失败，请刷新页面重试。');
+      if (!this.disposed) this.options.onError(bilingual('文件管理组件加载失败，请刷新页面重试。', "Failed to load the file manager. Refresh the page and try again."));
       throw error;
     });
     return this.loading;

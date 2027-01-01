@@ -1,5 +1,6 @@
 import { Copy, ExternalLink, createElement } from 'lucide';
 import './page.css';
+import { bilingual } from '../../shared/i18n.ts';
 import { agentCliTemplate, providerCopy } from './view';
 
 export class AgentCliPage {
@@ -47,9 +48,9 @@ export class AgentCliPage {
         const english = document.documentElement.lang === 'en';
         try {
           await navigator.clipboard.writeText(commands[button.dataset.copy!]);
-          status.textContent = english ? 'Copied.' : '已复制。';
+          status.textContent = bilingual('已复制。', 'Copied.');
         } catch {
-          status.textContent = english ? 'Clipboard unavailable. Select and copy the text.' : '剪贴板不可用，请选中文本手动复制。';
+          status.textContent = bilingual('剪贴板不可用，请选中文本手动复制。', 'Clipboard unavailable. Select and copy the text.');
         }
       });
     }

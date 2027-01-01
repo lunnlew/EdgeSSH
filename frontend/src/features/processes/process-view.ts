@@ -1,3 +1,4 @@
+import { bilingual, localized } from '../../shared/i18n.ts';
 import type {
   ProcessEntry,
   ProcessSnapshotMessage,
@@ -145,7 +146,7 @@ export class ProcessView {
       this.elements.cpuLoad.textContent = '-- / -- / --';
       this.resetUsage(this.elements.memoryValue, this.elements.memoryAmount, this.elements.memoryProgress);
       this.resetUsage(this.elements.swapValue, this.elements.swapAmount, this.elements.swapProgress);
-      this.setStatus('连接 SSH 后即可查看实时进程', 'Connect to SSH to view live processes');
+      this.setStatus(bilingual('连接 SSH 后即可查看实时进程', "Connect via SSH to view live processes"), 'Connect to SSH to view live processes');
       return;
     }
 
@@ -174,8 +175,8 @@ export class ProcessView {
           cell.tabIndex = 0;
           cell.dataset.processCopyValue = value;
           cell.dataset.processCopyKind = index === 0 ? 'pid' : 'command';
-          cell.title = `${value} — 点击复制 / Click to copy`;
-          cell.setAttribute('aria-label', `${value} — 点击复制 / Click to copy`);
+          cell.title = bilingual(`${value} — 点击复制 / Click to copy`, `${value} — 点击复制 / Click to copy`);
+          cell.setAttribute('aria-label', bilingual(`${value} — 点击复制 / Click to copy`, `${value} — 点击复制 / Click to copy`));
         } else if (index === values.length - 1) {
           cell.title = value;
         }
@@ -187,9 +188,10 @@ export class ProcessView {
       logsButton.className = 'process-logs-button';
       logsButton.type = 'button';
       logsButton.dataset.processLogsPid = String(process.pid);
-      logsButton.dataset.i18nZh = '查看日志';
-      logsButton.dataset.i18nEn = 'View logs';
-      logsButton.textContent = language === 'zh-CN' ? '查看日志' : 'View logs';
+      const logsLabel = localized('查看日志', 'View logs');
+      logsButton.dataset.i18nZh = logsLabel.zh;
+      logsButton.dataset.i18nEn = logsLabel.en;
+      logsButton.textContent = language === 'zh-CN' ? logsLabel.zh : logsLabel.en;
       logsButton.title = process.command || '--';
       logsButton.setAttribute('aria-label', language === 'zh-CN'
         ? `查看进程 ${process.pid} 的日志`
@@ -204,7 +206,7 @@ export class ProcessView {
       killButton.dataset.i18nEn = killLabelEn;
       killButton.textContent = language === 'zh-CN' ? killLabelZh : killLabelEn;
       killButton.title = process.command || '--';
-      killButton.dataset.i18nAriaLabelZh = `结束进程 ${process.pid}`;
+      killButton.dataset.i18nAriaLabelZh = bilingual(`结束进程 ${process.pid}`, `Terminate process ${process.pid}`);
       killButton.dataset.i18nAriaLabelEn = `Terminate process ${process.pid}`;
       killButton.setAttribute('aria-label', language === 'zh-CN'
         ? `结束进程 ${process.pid}`
@@ -219,7 +221,7 @@ export class ProcessView {
     const updated = new Date(snapshot.timestamp).toLocaleTimeString([], { hour12: false });
     this.elements.updated.textContent = updated;
     this.setStatus(
-      `共 ${snapshot.processes.length} 个进程 · 更新于 ${updated}`,
+      bilingual(`共 ${snapshot.processes.length} 个进程 · 更新于 ${updated}`, `${snapshot.processes.length} processes · updated ${updated}`),
       `${snapshot.processes.length} processes · Updated ${updated}`,
     );
     this.setMetric(this.elements.cpuValue, this.elements.cpuProgress, snapshot.metrics.cpuPercent);

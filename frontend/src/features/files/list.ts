@@ -1,4 +1,5 @@
 import { fileKind, fileKindLabels, fileKindPaths } from './kind';
+import { bilingual } from '../../shared/i18n.ts';
 import { fileListHeaders } from './list-model';
 import type { FileSortKey } from './sort';
 import type { FileListItem, FileListSnapshot, FileListView } from './list-view';
@@ -99,7 +100,7 @@ export class VirtualFileList implements FileListView {
         : text),
     }));
     this.renderHeader();
-    this.viewport.setAttribute('aria-label', snapshot.chinese ? '文件列表' : 'File list');
+    this.viewport.setAttribute('aria-label', bilingual('文件列表', 'File list'));
     if (reset || sortChanged) {
       this.viewport.scrollTop = 0;
       this.resetTypeahead();

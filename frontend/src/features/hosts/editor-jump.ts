@@ -1,4 +1,5 @@
 import { hostJumpCredentials, type Credentials, type JumpHostInput } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import type { CloudHost, CloudHostJump } from '../../../../src/shared/host-contracts';
 import type { Keychain } from '../keychain/page';
 import { fillKeychainSelect } from '../keychain/select';
@@ -227,7 +228,9 @@ export class HostJumpEditor {
   private renderRoute(hopCount: number): void {
     const { dom } = this.host;
     const route = dom.get('#jump-chain-route');
-    const labels = ['Worker', ...Array.from({ length: hopCount }, (_, index) => index === 0 ? '#1 公网' : `#${index + 1} 内网`), '内网目标'];
+    const labels = ['Worker', ...Array.from({ length: hopCount }, (_, index) => index === 0
+      ? bilingual('#1 公网', "#1 public")
+      : bilingual(`#${index + 1} 内网`, `#${index + 1} internal`)), bilingual('内网目标', "Internal target")];
     route.replaceChildren();
     labels.forEach((label, index) => {
       const step = document.createElement('li');

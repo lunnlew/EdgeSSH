@@ -1,4 +1,5 @@
 import type { LocalizedText, SFTPEntry } from './model';
+import { bilingual } from '../../shared/i18n.ts';
 import { entryPath } from './model';
 
 export interface FolderExportDeps {
@@ -243,7 +244,7 @@ export class FolderExportController {
         : `Ready · ${formatBytes(task.sizeBytes)} · until ${new Date(task.expiresAt).toLocaleString()}`;
     }
     if (task.status === 'failed') {
-      return zh ? `失败：${task.error || '未知错误'}` : `Failed: ${task.error || 'Unknown error'}`;
+      return zh ? `失败：${task.error || bilingual('未知错误', "Unknown error")}` : `Failed: ${task.error || 'Unknown error'}`;
     }
     if (task.status === 'cancelled') return zh ? '已取消' : 'Cancelled';
     return zh ? '已过期' : 'Expired';

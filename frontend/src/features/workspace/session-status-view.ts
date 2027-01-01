@@ -1,4 +1,4 @@
-import { bilingual, localize, type LocalizedMessage } from '../../shared/i18n';
+import { bilingual, localize, type LocalizedMessage } from '../../shared/i18n.ts';
 import { resolveConnectionControl } from './ui-state';
 import type { ConnectionState } from './connection-types';
 import type { SessionDeps, SessionElements } from './session-types';

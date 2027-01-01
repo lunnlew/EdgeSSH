@@ -1,4 +1,5 @@
 import './security.css';
+import { bilingual } from './i18n';
 import { getPasskeyAssertion, isPasskeySupported, passkeyErrorMessage } from './webauthn';
 
 // 二次验证令牌只保存在当前页面内存中，5 分钟后失效；登出或 401 时清除。
@@ -41,9 +42,9 @@ async function postStepUp(body: Record<string, unknown>): Promise<Record<string,
   try { data = await response.json() as Record<string, unknown>; } catch { data = {}; }
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event('auth-required'));
-    throw new Error(typeof data.error === 'string' ? data.error : '二次验证失败，请重试。');
+    throw new Error(typeof data.error === 'string' ? data.error : bilingual('二次验证失败，请重试。', 'Verification failed. Please try again.'));
   }
-  if (typeof data.token !== 'string' || !data.token) throw new Error('二次验证响应无效，请重试。');
+  if (typeof data.token !== 'string' || !data.token) throw new Error(bilingual('二次验证响应无效，请重试。', 'Invalid verification response. Please try again.'));
   return data;
 }
 
@@ -55,18 +56,18 @@ function createDialog(): HTMLDialogElement {
   element.setAttribute('aria-labelledby', 'step-up-title');
   element.innerHTML = `
     <form id="step-up-form" autocomplete="off">
-      <div class="dialog-heading"><div><p class="home-eyebrow">STEP-UP VERIFICATION</p><h2 id="step-up-title">二次验证</h2></div></div>
-      <p class="dialog-intro">此操作需要二次验证。可输入身份验证器中的 6 位验证码、使用已注册的 Passkey，或输入一次性恢复码；通过后 5 分钟内的敏感操作无需重复输入。</p>
+      <div class="dialog-heading"><div><p class="home-eyebrow">STEP-UP VERIFICATION</p><h2 id="step-up-title">${bilingual('二次验证', 'Verification')}</h2></div></div>
+      <p class="dialog-intro">${bilingual('此操作需要二次验证。可输入身份验证器中的 6 位验证码、使用已注册的 Passkey，或输入一次性恢复码；通过后 5 分钟内的敏感操作无需重复输入。', 'This action requires verification. Enter the 6-digit code from your authenticator, use a registered passkey, or enter a one-time recovery code; once verified, sensitive actions within 5 minutes do not need it again.')}</p>
       <div class="host-form-grid">
-        <label class="wide" id="step-up-code-field">验证码<input id="step-up-code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="6 位数字"></label>
-        <label class="wide" id="step-up-recovery-field" hidden>恢复码<input id="step-up-recovery-code" maxlength="32" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX"></label>
+        <label class="wide" id="step-up-code-field">${bilingual('验证码', 'Verification code')}<input id="step-up-code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="${bilingual('6 位数字', '6 digits')}"></label>
+        <label class="wide" id="step-up-recovery-field" hidden>${bilingual('恢复码', 'Recovery code')}<input id="step-up-recovery-code" maxlength="32" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX"></label>
       </div>
       <p id="step-up-error" class="backup-status" role="status" hidden></p>
       <div class="dialog-actions step-up-actions">
-        <button type="button" class="home-text-button" id="step-up-recovery-toggle">使用恢复码</button>
-        <button type="button" class="home-button" id="step-up-passkey" hidden>使用 Passkey</button>
-        <button type="button" class="home-button" id="step-up-cancel">取消</button>
-        <button type="submit" class="home-button primary" id="step-up-submit">验证</button>
+        <button type="button" class="home-text-button" id="step-up-recovery-toggle">${bilingual('使用恢复码', 'Use recovery code')}</button>
+        <button type="button" class="home-button" id="step-up-passkey" hidden>${bilingual('使用 Passkey', 'Use passkey')}</button>
+        <button type="button" class="home-button" id="step-up-cancel">${bilingual('取消', 'Cancel')}</button>
+        <button type="submit" class="home-button primary" id="step-up-submit">${bilingual('验证', 'Verify')}</button>
       </div>
     </form>`;
   const host = document.getElementById('dashboard') ?? document.body;
@@ -102,7 +103,7 @@ function createDialog(): HTMLDialogElement {
     element.dataset.mode = recovery ? 'recovery' : 'totp';
     codeField.hidden = recovery;
     recoveryField.hidden = !recovery;
-    recoveryToggle.textContent = recovery ? '使用动态验证码' : '使用恢复码';
+    recoveryToggle.textContent = recovery ? bilingual('使用动态验证码', 'Use authenticator code') : bilingual('使用恢复码', 'Use recovery code');
     if (recovery) recoveryInput.focus();
     else input.focus();
   };
@@ -147,15 +148,15 @@ function createDialog(): HTMLDialogElement {
       let optionsData: Record<string, unknown> = {};
       try { optionsData = await optionsResponse.json() as Record<string, unknown>; } catch { optionsData = {}; }
       if (!optionsResponse.ok) {
-        throw new Error(typeof optionsData.error === 'string' ? optionsData.error : '无法获取 Passkey 验证选项。');
+        throw new Error(typeof optionsData.error === 'string' ? optionsData.error : bilingual('无法获取 Passkey 验证选项。', 'Could not fetch passkey verification options.'));
       }
-      if (typeof optionsData.challengeId !== 'string' || !optionsData.publicKey) throw new Error('Passkey 验证选项无效。');
+      if (typeof optionsData.challengeId !== 'string' || !optionsData.publicKey) throw new Error(bilingual('Passkey 验证选项无效。', 'Invalid passkey verification options.'));
       const credential = await getPasskeyAssertion(optionsData.publicKey as any);
       const data = await postStepUp({ challengeId: optionsData.challengeId, credential });
       acceptToken(data);
     } catch (failure) {
       setBusy(false);
-      setError(passkeyErrorMessage(failure, 'Passkey 验证失败，请重试。'));
+      setError(passkeyErrorMessage(failure, bilingual('Passkey 验证失败，请重试。', 'Passkey verification failed. Please try again.')));
     }
   });
   form.addEventListener('submit', async (event) => {
@@ -165,7 +166,7 @@ function createDialog(): HTMLDialogElement {
     if (isRecoveryMode()) {
       const recoveryCode = recoveryInput.value.trim();
       if (!recoveryCode) {
-        setError('请输入一次性恢复码。');
+        setError(bilingual('请输入一次性恢复码。', 'Enter a one-time recovery code.'));
         recoveryInput.focus();
         return;
       }
@@ -174,7 +175,7 @@ function createDialog(): HTMLDialogElement {
         acceptToken(await postStepUp({ recoveryCode }));
       } catch (failure) {
         setBusy(false);
-        setError(failure instanceof TypeError ? '无法连接服务器，请检查网络后重试。' : failure instanceof Error ? failure.message : '二次验证失败，请重试。');
+        setError(failure instanceof TypeError ? bilingual('无法连接服务器，请检查网络后重试。', 'Could not reach the server. Check your network and try again.') : failure instanceof Error ? failure.message : bilingual('二次验证失败，请重试。', 'Verification failed. Please try again.'));
         recoveryInput.focus();
         recoveryInput.select();
       }
@@ -182,7 +183,7 @@ function createDialog(): HTMLDialogElement {
     }
     const code = input.value.trim();
     if (!/^\d{6}$/.test(code)) {
-      setError('请输入 6 位数字验证码。');
+      setError(bilingual('请输入 6 位数字验证码。', 'Enter the 6-digit verification code.'));
       input.focus();
       return;
     }
@@ -191,7 +192,7 @@ function createDialog(): HTMLDialogElement {
       acceptToken(await postStepUp({ code }));
     } catch (failure) {
       setBusy(false);
-      setError(failure instanceof TypeError ? '无法连接服务器，请检查网络后重试。' : failure instanceof Error ? failure.message : '二次验证失败，请重试。');
+      setError(failure instanceof TypeError ? bilingual('无法连接服务器，请检查网络后重试。', 'Could not reach the server. Check your network and try again.') : failure instanceof Error ? failure.message : bilingual('二次验证失败，请重试。', 'Verification failed. Please try again.'));
       input.focus();
       input.select();
     }
@@ -226,7 +227,7 @@ export async function requestStepUpToken(): Promise<string | null> {
   element.dataset.mode = 'totp';
   codeField.hidden = false;
   recoveryField.hidden = true;
-  recoveryToggle.textContent = '使用恢复码';
+  recoveryToggle.textContent = bilingual('使用恢复码', 'Use recovery code');
   error.hidden = true;
   error.textContent = '';
   activePrompt = new Promise<string | null>((resolve) => { resolvePrompt = resolve; });

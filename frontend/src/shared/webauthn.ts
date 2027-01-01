@@ -1,5 +1,7 @@
 /** 浏览器端 WebAuthn / Passkey 辅助：base64url 与 ArrayBuffer 互转、调用 navigator.credentials。 */
 
+import { bilingual } from './i18n';
+
 export interface PasskeyDescriptorJSON {
   id: string;
   type: 'public-key';
@@ -86,9 +88,9 @@ export function toRequestOptions(input: PasskeyRequestOptionsJSON): PublicKeyCre
 }
 
 export async function createPasskeyCredential(options: PasskeyCreationOptionsJSON): Promise<SerializedPasskeyCredential> {
-  if (!isPasskeySupported()) throw new Error('当前浏览器或环境不支持 Passkey。');
+  if (!isPasskeySupported()) throw new Error(bilingual('当前浏览器或环境不支持 Passkey。', 'Passkeys are not supported in this browser or environment.'));
   const created = await navigator.credentials.create({ publicKey: toCreationOptions(options) });
-  if (!created || created.type !== 'public-key') throw new Error('未创建 Passkey。');
+  if (!created || created.type !== 'public-key') throw new Error(bilingual('未创建 Passkey。', 'No passkey was created.'));
   const credential = created as PublicKeyCredential;
   const response = credential.response as AuthenticatorAttestationResponse;
   const serialized: SerializedPasskeyCredential = {
@@ -106,9 +108,9 @@ export async function createPasskeyCredential(options: PasskeyCreationOptionsJSO
 }
 
 export async function getPasskeyAssertion(options: PasskeyRequestOptionsJSON): Promise<SerializedPasskeyCredential> {
-  if (!isPasskeySupported()) throw new Error('当前浏览器或环境不支持 Passkey。');
+  if (!isPasskeySupported()) throw new Error(bilingual('当前浏览器或环境不支持 Passkey。', 'Passkeys are not supported in this browser or environment.'));
   const fetched = await navigator.credentials.get({ publicKey: toRequestOptions(options) });
-  if (!fetched || fetched.type !== 'public-key') throw new Error('Passkey 验证已取消。');
+  if (!fetched || fetched.type !== 'public-key') throw new Error(bilingual('Passkey 验证已取消。', 'Passkey verification was cancelled.'));
   const credential = fetched as PublicKeyCredential;
   const response = credential.response as AuthenticatorAssertionResponse;
   return {
@@ -126,9 +128,9 @@ export async function getPasskeyAssertion(options: PasskeyRequestOptionsJSON): P
 
 export function passkeyErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof DOMException) {
-    if (error.name === 'NotAllowedError') return 'Passkey 操作已取消或超时，请重试。';
-    if (error.name === 'InvalidStateError') return '该 Passkey 已在此设备注册。';
-    if (error.name === 'SecurityError') return '当前页面来源不允许使用 Passkey。';
+    if (error.name === 'NotAllowedError') return bilingual('Passkey 操作已取消或超时，请重试。', 'The passkey operation was cancelled or timed out. Please try again.');
+    if (error.name === 'InvalidStateError') return bilingual('该 Passkey 已在此设备注册。', 'This passkey is already registered on this device.');
+    if (error.name === 'SecurityError') return bilingual('当前页面来源不允许使用 Passkey。', 'This page origin is not allowed to use passkeys.');
   }
   return error instanceof Error && error.message ? error.message : fallback;
 }

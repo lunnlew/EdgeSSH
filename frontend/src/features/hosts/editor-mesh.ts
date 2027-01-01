@@ -1,4 +1,5 @@
 import { createMeshNode, deleteMeshNode, getMeshNodeStatus, meshConfig } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import type { HostEditorDom } from './editor-dom';
 
@@ -90,18 +91,18 @@ export class HostMeshOnboarding {
 
   async copyCommand(): Promise<void> {
     const text = this.host.dom.get<HTMLTextAreaElement>('#mesh-command').value;
-    try { await navigator.clipboard.writeText(text); this.showStatus('命令已复制，请在目标服务器执行。'); }
-    catch { this.showStatus('复制失败，请手动选中命令复制。'); }
+    try { await navigator.clipboard.writeText(text); this.showStatus(bilingual('命令已复制，请在目标服务器执行。', "Command copied. Run it on the target server.")); }
+    catch { this.showStatus(bilingual('复制失败，请手动选中命令复制。', "Copy failed. Select the command and copy it manually.")); }
   }
 
   async create(): Promise<void> {
     const { dom } = this.host;
     if (this.host.isBusy() || !dom.form.reportValidity()) return;
     const name = dom.field('meshNodeName').value.trim();
-    if (!name) { this.showStatus('请先填写 Mesh 节点标识。'); return; }
+    if (!name) { this.showStatus(bilingual('请先填写 Mesh 节点标识。', "Enter a Mesh node identifier first.")); return; }
     this.host.setBusy(true);
     const button = dom.get<HTMLButtonElement>('#create-mesh-node');
-    button.disabled = true; button.textContent = '创建中…';
+    button.disabled = true; button.textContent = bilingual('创建中…', "Creating…");
     try {
       const { id, command } = await createMeshNode(name);
       this.nodeId = id; this.ipValue = null;
@@ -111,13 +112,13 @@ export class HostMeshOnboarding {
       dom.get('#copy-mesh-command').hidden = false;
       dom.get('#cleanup-mesh-node').hidden = false;
       button.hidden = true;
-      this.showStatus('节点已创建，等待在目标服务器执行安装命令…');
+      this.showStatus(bilingual('节点已创建，等待在目标服务器执行安装命令…', "Node created. Run the installation command on the target server…"));
       this.poll = setInterval(() => void this.pollNode(), 4000);
       void this.pollNode();
     } catch (error) {
-      this.showStatus(error instanceof Error ? error.message : '创建 Mesh 节点失败。');
+      this.showStatus(error instanceof Error ? error.message : bilingual('创建 Mesh 节点失败。', "Failed to create the Mesh node."));
     } finally {
-      this.host.setBusy(false); button.disabled = false; button.textContent = '创建 Mesh 节点并生成命令';
+      this.host.setBusy(false); button.disabled = false; button.textContent = bilingual('创建 Mesh 节点并生成命令', "Create Mesh node and generate command");
     }
   }
 
@@ -127,15 +128,15 @@ export class HostMeshOnboarding {
     this.nodeId = null; this.ipValue = null;
     if (!id) return;
     const button = this.host.dom.get<HTMLButtonElement>('#cleanup-mesh-node');
-    if (!silent) { button.disabled = true; button.textContent = '清理中…'; }
+    if (!silent) { button.disabled = true; button.textContent = bilingual('清理中…', "Cleaning up…"); }
     try {
       await deleteMeshNode(id);
       this.reset();
-      if (!silent) this.showStatus('Mesh 节点已清理。');
+      if (!silent) this.showStatus(bilingual('Mesh 节点已清理。', "Mesh node cleaned up."));
     } catch (error) {
-      if (!silent) this.showStatus(error instanceof Error ? error.message : '清理 Mesh 节点失败，请到 Cloudflare 面板手动删除。');
+      if (!silent) this.showStatus(error instanceof Error ? error.message : bilingual('清理 Mesh 节点失败，请到 Cloudflare 面板手动删除。', "Failed to clean up the Mesh node. Delete it manually in the Cloudflare dashboard."));
     } finally {
-      if (!silent) { button.disabled = false; button.textContent = '清理节点'; }
+      if (!silent) { button.disabled = false; button.textContent = bilingual('清理节点', "Clean up node"); }
     }
   }
 
@@ -151,7 +152,7 @@ export class HostMeshOnboarding {
       const { status, meshIp, originIp } = await getMeshNodeStatus(id);
       if (status === 'down' || status === 'inactive') {
         dom.get('#mesh-status').hidden = false;
-        dom.get('#mesh-status').textContent = '节点尚未连接，等待执行安装命令…';
+        dom.get('#mesh-status').textContent = bilingual('节点尚未连接，等待执行安装命令…', "The node has not connected yet; waiting for the installation command…");
         return;
       }
       if (meshIp) {
@@ -159,12 +160,12 @@ export class HostMeshOnboarding {
         this.originIpValue = originIp;
         this.stopPoll();
         dom.field('host').value = meshIp;
-        this.showStatus(`节点已上线，Mesh IP：${meshIp}${originIp ? `，出口 IP：${originIp}（用于位置解析）` : ''}。请填写 SSH 凭据并测试连接后保存。`, true);
+        this.showStatus(bilingual(`节点已上线，Mesh IP：${meshIp}${originIp ? `，出口 IP：${originIp}（用于位置解析）` : ''}。请填写 SSH 凭据并测试连接后保存。`, `Node is online. Mesh IP: ${meshIp}${originIp ? `, egress IP: ${originIp} (used for geolocation)` : ''}. Enter SSH credentials, test the connection and save.`), true);
       } else {
-        this.showStatus(`节点状态：${status}，正在获取 Mesh IP…`);
+        this.showStatus(bilingual(`节点状态：${status}，正在获取 Mesh IP…`, `Node status: ${status}; fetching Mesh IP…`));
       }
     } catch (error) {
-      this.showStatus(error instanceof Error ? error.message : '查询节点状态失败。');
+      this.showStatus(error instanceof Error ? error.message : bilingual('查询节点状态失败。', "Failed to query node status."));
     }
   }
 }

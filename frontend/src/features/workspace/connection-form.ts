@@ -1,5 +1,5 @@
 import { hostIdentityKey, hostIdentityLabel } from '../../shared/host-identity';
-import { bilingual, localize, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
+import { bilingual, localize, messageTranslation, type LocalizedMessage } from '../../shared/i18n.ts';
 import type { SavedProfile } from '../hosts/store';
 import type { HostSystemInfo } from '../../../../src/shared/host-contracts';
 import type { AuthMethod } from './connection-types';
@@ -95,7 +95,7 @@ export class ConnectionForm implements ConnectionHistoryHost {
         }
         const card = target.closest<HTMLElement>('[data-profile-id]');
         const profile = this.deps.hostStore.find((item) => item.id === card?.dataset.profileId);
-        if (profile) void this.applyProfile(profile).catch((error) => this.deps.toast(error instanceof Error ? error.message : '读取凭据失败。', 'error'));
+        if (profile) void this.applyProfile(profile).catch((error) => this.deps.toast(error instanceof Error ? error.message : bilingual('读取凭据失败。', "Failed to load credentials."), 'error'));
       });
     }
 
@@ -201,7 +201,7 @@ export class ConnectionForm implements ConnectionHistoryHost {
     const profile: SavedProfile = {
       id: existing?.id ?? crypto.randomUUID(),
       name: existing?.name ?? host,
-      group: existing?.group ?? '个人',
+      group: existing?.group ?? bilingual('个人', "Personal"),
       location: existing?.location ?? null,
       sessionPlacement: existing?.sessionPlacement ?? 'auto',
       system: existing?.system ?? null,

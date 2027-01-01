@@ -1,4 +1,5 @@
 import type { HostReachabilityState, HostStatusScope } from '../../../../src/shared/host-contracts';
+import { bilingual } from '../../shared/i18n.ts';
 
 // 离线提醒偏好只存当前浏览器；检测复用首页现有按需 TCP 探测，不新增 Cron、DO alarm 或 D1 写入。
 export const STATUS_ALERTS_STORAGE_KEY = 'workers-webssh.statusAlerts';
@@ -52,7 +53,7 @@ export class HostStatusAlertTracker {
   readonly threshold: number;
 
   constructor(threshold = STATUS_ALERT_THRESHOLD) {
-    if (!Number.isInteger(threshold) || threshold < 1) throw new Error('提醒阈值必须为正整数。');
+    if (!Number.isInteger(threshold) || threshold < 1) throw new Error(bilingual('提醒阈值必须为正整数。', "The alert threshold must be a positive integer."));
     this.threshold = threshold;
   }
 
@@ -108,11 +109,11 @@ export function statusAlertNotification(event: StatusAlertEvent): { title: strin
   const gateway = event.scope === 'gateway';
   const mesh = event.scope === 'mesh';
   const title = event.type === 'offline'
-    ? (gateway ? 'EdgeSSH · 入口离线' : mesh ? 'EdgeSSH · 节点离线' : 'EdgeSSH · 主机离线')
-    : (gateway ? 'EdgeSSH · 入口恢复' : mesh ? 'EdgeSSH · 节点恢复' : 'EdgeSSH · 主机恢复');
+    ? (gateway ? bilingual('EdgeSSH · 入口离线', "EdgeSSH · Entry offline") : mesh ? bilingual('EdgeSSH · 节点离线', "EdgeSSH · Node offline") : bilingual('EdgeSSH · 主机离线', "EdgeSSH · Host offline"))
+    : (gateway ? bilingual('EdgeSSH · 入口恢复', "EdgeSSH · Entry recovered") : mesh ? bilingual('EdgeSSH · 节点恢复', "EdgeSSH · Node recovered") : bilingual('EdgeSSH · 主机恢复', "EdgeSSH · Host recovered"));
   return {
     title,
-    body: `${event.hostName}${event.detail ? `：${event.detail}` : ''}`,
+    body: `${event.hostName}${event.detail ? bilingual(`：${event.detail}`, `: ${event.detail}`) : ''}`,
     tag: `edgessh-host-${event.hostId}`,
   };
 }

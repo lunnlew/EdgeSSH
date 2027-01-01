@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setLanguage } from '../frontend/src/shared/i18n.ts';
 import test from 'node:test';
 import {
   buildSchedulePayload, formatSuccessRate, scheduleToForm, scheduledRunStatusLabel, toDateTimeLocal,
@@ -14,6 +15,8 @@ const baseSchedule: ScheduleFormOptions = {
   customCron: '',
   runAt: '',
 };
+
+setLanguage('zh-CN');
 
 test('定时任务模型（Q4）：一次性调度载荷与表单回填', () => {
   const target = Date.now() + 3_600_000;

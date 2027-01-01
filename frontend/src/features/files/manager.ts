@@ -434,11 +434,10 @@ export class FileManager {
 
   private describeClose(event: CloseEvent): LocalizedText | undefined {
     if (event.code === 1000) return undefined;
-    const codeInfo = this.feedback.isChinese()
-      ? `代码 ${event.code}${event.reason ? `：${event.reason}` : ''}`
-      : `code ${event.code}${event.reason ? `: ${event.reason}` : ''}`;
+    const codeZh = `代码 ${event.code}${event.reason ? `：${event.reason}` : ''}`;
+    const codeEn = `code ${event.code}${event.reason ? `: ${event.reason}` : ''}`;
     const base = DISCONNECTED_CHANNEL;
-    return { zh: `${base.zh}（${codeInfo}）`, en: `${base.en} (${codeInfo})` };
+    return { zh: `${base.zh}（${codeZh}）`, en: `${base.en} (${codeEn})` };
   }
 
   private handleReconnectGiveUp(): void {

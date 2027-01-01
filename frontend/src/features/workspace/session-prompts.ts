@@ -1,7 +1,7 @@
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
 import { jumpAtHop, type JumpHostInput } from '../../shared/cloud-api';
 import { classifyHostKey, SSH_FINGERPRINT_RE, type HostKeyPrompt } from '../../shared/host-key';
-import { bilingual, localized, type LocalizedMessage } from '../../shared/i18n';
+import { bilingual, localized, type LocalizedMessage } from '../../shared/i18n.ts';
 import type { WorkspaceChrome } from './chrome';
 import type { ConnectionForm } from './connection-form';
 import type { SessionElements, SessionMessage } from './session-types';
@@ -109,8 +109,10 @@ export class SessionPromptController {
     const hopIndex = challenge.hopIndex ?? 1;
     const activeHop = jumpAtHop(this.host.activeJump(), hopIndex);
     const label = isJump
-      ? (activeHop ? `${activeHop.host}:${activeHop.port}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）` : '跳板机')
-      : (this.host.targetLabel() || ui.sessionTitle.textContent || this.host.targetKey() || 'SSH 目标');
+      ? (activeHop
+        ? bilingual(`${activeHop.host}:${activeHop.port}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`, `${activeHop.host}:${activeHop.port} (jump host${hopIndex > 1 ? ` #${hopIndex}` : ''})`)
+        : bilingual('跳板机', "Jump host"))
+      : (this.host.targetLabel() || ui.sessionTitle.textContent || this.host.targetKey() || bilingual('SSH 目标', "SSH target"));
     this.pendingAuthPrompt = { token, id: challenge.id, socket: activeSocket, generation: this.host.generation() };
     chrome.event(bilingual('服务器要求 SSH 交互验证，请在弹窗中填写。', 'The SSH server requested interactive verification; complete the prompt.'), 'auth');
     this.host.updateConnectionStatus(localized('等待完成 SSH 交互验证…', 'Waiting for SSH interactive verification…'));
@@ -179,7 +181,7 @@ export class SessionPromptController {
     this.awaitingHostKeyDecision = true;
     this.configureHostKeyDialog(this.pendingHostKey);
     ui.hostKeyTarget.textContent = isJump
-      ? `${activeHop?.host ?? '跳板机'}:${activeHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
+      ? bilingual(`${activeHop?.host ?? '跳板机'}:${activeHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`, `${activeHop?.host ?? 'Jump host'}:${activeHop?.port ?? 22} (jump host${hopIndex > 1 ? ` #${hopIndex}` : ''})`)
       : (ui.sessionTitle.textContent ?? this.host.targetKey());
     ui.hostKeyType.textContent = keyType;
     ui.hostKeyFingerprint.textContent = fingerprint;

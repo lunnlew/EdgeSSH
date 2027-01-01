@@ -20,6 +20,7 @@ export class Snippets {
     this.page.querySelector('.snippet-open-terminal')!.addEventListener('click', openTerminal);
     this.page.append(new SnippetList(this.store, editor).root);
     new SnippetPanel(container, this.store, editor, use, openLibrary);
+    window.addEventListener('edgessh:language-change', () => { if (!this.page.hidden) void this.store.load(true); });
   }
 
   show(): void {

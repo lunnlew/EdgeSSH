@@ -14,7 +14,7 @@ import './styles/dashboard.css';
 import './styles/style.css';
 import {
   bilingual, getLanguage, setLanguage, type Language,
-} from './shared/i18n';
+} from './shared/i18n.ts';
 
 const THEME_STORAGE_KEY = 'workers-webssh.theme';
 
@@ -36,6 +36,21 @@ let runtimeLoading: Promise<WorkspaceRuntime> | undefined;
 let keychain: Keychain | undefined;
 let keychainLoading: Promise<Keychain> | undefined;
 let filePage: FilePage | undefined;
+
+const languageObserver = new MutationObserver((mutations) => {
+  const language = getLanguage();
+  for (const mutation of mutations) {
+    for (const added of mutation.addedNodes) {
+      if (added.nodeType !== 1) continue;
+      const element = added as Element;
+      if (element.matches('[data-i18n-en],[data-i18n-placeholder-en],[data-i18n-aria-label-en],[data-i18n-title-en],[data-i18n-content-en]')
+        || element.querySelector('[data-i18n-en],[data-i18n-placeholder-en],[data-i18n-aria-label-en],[data-i18n-title-en],[data-i18n-content-en]')) {
+        applyLanguageAttributes(language, element);
+      }
+    }
+  }
+});
+languageObserver.observe(document.body, { childList: true, subtree: true });
 
 function notify(message: string): void {
   if (runtime) runtime.toast(message, 'error');
@@ -88,6 +103,7 @@ function loadKeychain(): void {
 function applyLanguage(language: Language, persist = false): void {
   setLanguage(language, persist);
   applyLanguageAttributes(language);
+  window.dispatchEvent(new Event('edgessh:language-change'));
   runtime?.onLanguageChange();
 }
 
@@ -197,7 +213,7 @@ async function initialize(): Promise<void> {
       },
       quickConnect: () => {
         void ensureRuntime().then((workspace) => workspace.quickConnect()).catch((error: unknown) => {
-          notify(error instanceof Error ? error.message : '工作台加载失败，请刷新页面重试。');
+          notify(error instanceof Error ? error.message : bilingual('工作台加载失败，请刷新页面重试。', 'Failed to load the workspace. Refresh the page and try again.'));
         });
       },
       confirmLeaveFiles: () => runtime?.confirmLeave() ?? true,
@@ -257,5 +273,5 @@ async function initialize(): Promise<void> {
 }
 
 void initialize().catch((error) => {
-  notify(error instanceof Error ? error.message : '初始化失败，请刷新页面重试。');
+  notify(error instanceof Error ? error.message : bilingual('初始化失败，请刷新页面重试。', 'Initialization failed. Refresh the page and try again.'));
 });

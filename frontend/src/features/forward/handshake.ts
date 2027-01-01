@@ -4,6 +4,7 @@
  * 控制帧解析与交互验证回写，避免在自检里再复制一份敏感分支。
  */
 import { jumpAtHop, toWireJump, type Credentials, type JumpHostInput } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import { promptAuth, readAuthPrompt, type AuthPromptChallenge } from '../../shared/auth-prompt';
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 
@@ -85,7 +86,7 @@ export function authPromptTargetLabel(challenge: AuthPromptChallenge, host: Clou
   const isJump = challenge.hop === 'jump';
   const jumpHop = isJump ? jumpAtHop(jump, hopIndex) : undefined;
   return isJump
-    ? `${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
+    ? bilingual(`${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`, `${jumpHop?.host ?? 'Jump host'}:${jumpHop?.port ?? 22} (jump host${hopIndex > 1 ? ` #${hopIndex}` : ''})`)
     : `${host.name} (${host.host})`;
 }
 

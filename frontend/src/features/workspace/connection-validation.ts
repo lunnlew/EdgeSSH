@@ -1,5 +1,5 @@
 import { SSH_FINGERPRINT_RE } from '../../shared/host-key';
-import { bilingual } from '../../shared/i18n';
+import { bilingual } from '../../shared/i18n.ts';
 import type { AuthMethod } from './connection-types';
 
 export const KEY_FILE_MAX_BYTES = 65_536;

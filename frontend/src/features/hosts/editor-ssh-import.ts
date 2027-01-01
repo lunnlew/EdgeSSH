@@ -1,4 +1,5 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
+import { bilingual } from '../../shared/i18n.ts';
 import type { HostEditorDom } from './editor-dom';
 import { MAX_SSH_CONFIG_BYTES, parseSshConfig, type SshConfigHost } from './ssh-config';
 
@@ -45,7 +46,7 @@ export class HostSshImport {
     if (!file) return;
     if (file.size > MAX_SSH_CONFIG_BYTES) {
       input.value = '';
-      this.showStatus(`配置文件超过 ${MAX_SSH_CONFIG_BYTES / 1024} KiB，未读取。`);
+      this.showStatus(bilingual(`配置文件超过 ${MAX_SSH_CONFIG_BYTES / 1024} KiB，未读取。`, `The configuration file exceeds ${MAX_SSH_CONFIG_BYTES / 1024} KiB and was not read.`));
       return;
     }
     try {
@@ -56,7 +57,7 @@ export class HostSshImport {
     } catch {
       if (input.files?.[0] !== file) return;
       input.value = '';
-      this.showStatus('读取配置文件失败，请改为粘贴配置文本。');
+      this.showStatus(bilingual('读取配置文件失败，请改为粘贴配置文本。', "Failed to read the configuration file. Paste the configuration text instead."));
     }
   }
 
@@ -77,11 +78,11 @@ export class HostSshImport {
       dom.get('#ssh-config-alias-field').hidden = true;
       dom.get('#ssh-config-summary').hidden = true;
       dom.get('#ssh-config-apply-row').hidden = true;
-      this.showStatus(parsed.warnings.length ? parsed.warnings.join(' ') : '未找到可导入的 Host 条目。');
+      this.showStatus(parsed.warnings.length ? parsed.warnings.join(' ') : bilingual('未找到可导入的 Host 条目。', "No importable Host entries found."));
       return;
     }
     this.updatePreview();
-    this.showStatus(`已解析 ${parsed.hosts.length} 个主机（仅本地预览，尚未保存）。`, true);
+    this.showStatus(bilingual(`已解析 ${parsed.hosts.length} 个主机（仅本地预览，尚未保存）。`, `Parsed ${parsed.hosts.length} host(s) (local preview only; not saved yet).`), true);
   }
 
   updatePreview(): void {
@@ -95,12 +96,12 @@ export class HostSshImport {
       dom.get('#ssh-config-apply-row').hidden = true;
       return;
     }
-    const lines = [`目标：${entry.username ? `${entry.username}@` : ''}${entry.host}:${entry.port}${entry.username ? '' : '（未指定用户）'}`];
+    const lines = [bilingual(`目标：${entry.username ? `${entry.username}@` : ''}${entry.host}:${entry.port}${entry.username ? '' : '（未指定用户）'}`, `Target: ${entry.username ? `${entry.username}@` : ''}${entry.host}:${entry.port}${entry.username ? '' : ' (no user specified)'}`)];
     if (entry.jumps.length) {
-      lines.push(`跳板机链：${entry.jumps.map((hop) => `${hop.username ? `${hop.username}@` : ''}${hop.host}:${hop.port}`).join(' → ')}`);
+      lines.push(bilingual(`跳板机链：${entry.jumps.map((hop) => `${hop.username ? `${hop.username}@` : ''}${hop.host}:${hop.port}`).join(' → ')}`, `Jump chain: ${entry.jumps.map((hop) => `${hop.username ? `${hop.username}@` : ''}${hop.host}:${hop.port}`).join(' → ')}`));
     }
-    if (entry.identityFile) lines.push(`IdentityFile：${entry.identityFile}（仅提示，需手动上传或填写私钥）`);
-    for (const note of [...this.warnings, ...entry.warnings]) lines.push(`提示：${note}`);
+    if (entry.identityFile) lines.push(bilingual(`IdentityFile：${entry.identityFile}（仅提示，需手动上传或填写私钥）`, `IdentityFile: ${entry.identityFile} (hint only; upload or paste the private key manually)`));
+    for (const note of [...this.warnings, ...entry.warnings]) lines.push(bilingual(`提示：${note}`, `Note: ${note}`));
     summary.textContent = lines.join('\n');
     summary.hidden = false;
     dom.get('#ssh-config-alias-field').hidden = false;
@@ -143,7 +144,7 @@ export class HostSshImport {
     this.host.updateCredentialFields();
     this.host.updateMeshFields();
     this.host.updateJumpFields();
-    this.host.showFormResult(`已填入 ${entry.alias} 的连接元数据；请补充认证凭据后测试或保存。`, true);
+    this.host.showFormResult(bilingual(`已填入 ${entry.alias} 的连接元数据；请补充认证凭据后测试或保存。`, `Filled connection metadata for ${entry.alias}; add credentials, then test or save.`), true);
     (dom.field(entry.identityFile ? 'privateKey' : 'password') as HTMLElement).focus();
   }
 

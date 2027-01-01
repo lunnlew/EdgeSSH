@@ -35,7 +35,10 @@ const BUDGETS = {
   // C10 进程日志跟随：日志抽屉与状态机（process-logs-panel.ts / logs-model.ts）随进程管理器
   // 懒加载 chunk 按需加载（无新增首屏/入口代码），在 C4 基础上实测总 JS 2074.64 KiB（约 +6.8 KiB），
   // 按先例上调 totalJs 12 KiB 至 2076 KiB。
-  totalJs: 2076,
+  // C11 前端 UI 国际化补齐：所有硬编码中文补齐英文译文（bilingual 静态对照与
+  // data-i18n 英文属性），不引入新依赖；与 main 的 C4/C9/C10 合并后实测总 JS 2192.47 KiB，
+  // 入口 57.53 KiB、首页 chunk 67.89 KiB、precache 258.30 KiB，按实测上调对应预算。
+  totalJs: 2200,
   // C-4 运维状态中心页新增约 4.7 KiB 总 CSS，预算同步上调 5 KiB。
   // C2 批量执行历史标签新增约 1.2 KiB 总 CSS，预算再上调 3 KiB。
   // C9 主机标签筛选与标签徽标新增约 0.7 KiB 入口 CSS（总 CSS 同步上调）。
@@ -47,15 +50,18 @@ const BUDGETS = {
   totalCss: 166,
   // C-4 运维状态中心路由与页面装配使入口 chunk 增加约 0.7 KiB（基线 51.94 KiB）。
   // C3 定时任务路由/壳层接线再增加约 0.7 KiB。
-  entryJs: 54.5,
+  // C11 国际化使入口壳层与共享助手增加约 3.5 KiB（实测 57.53 KiB），预算上调至 58 KiB。
+  entryJs: 58,
   entryCss: 65,
   // C9 入口 CSS +0.7 KiB 连带 precache 同步上调 4 KiB。
   // C3 入口 JS 上调 1.5 KiB 连带 precache 同步上调 2 KiB。
   // Q3 首页 chunk 增加约 2.3 KiB 连带 precache 同步上调 3 KiB（批量面板本身不预缓存）。
-  precacheTotal: 244,
+  // C11 国际化后入口与首页预缓存资源合计实测 258.30 KiB，同步上调至 260 KiB。
+  precacheTotal: 260,
   // M-3 远端搜索与符号链接控件使 manager chunk 增加约 4 KiB，保留与其余 chunk 一致的余量。
   // B2 大目录后台导出控制器加入文件管理器 chunk（实测 111.94 KiB），预算上调至 116 KiB。
-  defaultJsChunk: 116,
+  // C11 国际化后实测 116.07 KiB，按先例上调 4 KiB 至 120 KiB。
+  defaultJsChunk: 120,
   defaultCssChunk: 41,
   // 按 chunk 基础名匹配（Vite 文件名形如 name-HASH.js），每个规则约束匹配项中最大的 chunk。
   // Q3 首页列表新增批量模式开关、选中态与导出入口（约 +2.4 KiB；批量面板与导出 API 按需加载不在此 chunk），
@@ -64,7 +70,8 @@ const BUDGETS = {
     { label: 'xterm terminal chunk (xterm-*.js)', pattern: /^xterm-.*\.js$/, budgetKb: 372 },
     { label: 'code editor chunk (editor-*.js)', pattern: /^editor-.*\.js$/, budgetKb: 412 },
     { label: 'app runtime chunk (runtime-*.js)', pattern: /^runtime-.*\.js$/, budgetKb: 144 },
-    { label: 'home page chunk (home-page-*.js)', pattern: /^home-page-.*\.js$/, budgetKb: 57 },
+    // C11 国际化补齐首页模板与主机列表文案（实测 67.89 KiB），预算上调至 68 KiB。
+    { label: 'home page chunk (home-page-*.js)', pattern: /^home-page-.*\.js$/, budgetKb: 68 },
     { label: 'globe chunk (globe-*.js)', pattern: /^globe-.*\.js$/, budgetKb: 66 },
     { label: 'markdown chunk (marked.esm-*.js)', pattern: /^marked\.esm-.*\.js$/, budgetKb: 53 },
     { label: 'sanitizer chunk (purify.es-*.js)', pattern: /^purify\.es-.*\.js$/, budgetKb: 38 },

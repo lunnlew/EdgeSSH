@@ -10,6 +10,7 @@ import type { BatchConsolePage } from '../features/batch/page';
 import type { ScheduledJobsPage } from '../features/scheduled/page';
 import type { OpsStatusPage } from '../features/ops/page';
 import type { RouteName, RouteParams } from './routes';
+import { bilingual } from '../shared/i18n.ts';
 
 export interface AppShellPages {
   home: HomePage;
@@ -60,15 +61,15 @@ export class AppShell {
   ) {
     const topbar = document.querySelector('#app .topbar-actions')!;
     const back = document.createElement('button');
-    back.className = 'icon-button home-back'; back.textContent = '← 主机总览'; back.type = 'button';
+    back.className = 'icon-button home-back'; back.textContent = bilingual('← 主机总览', '← Hosts'); back.type = 'button';
     back.addEventListener('click', () => { void actions.navigate('home'); });
     topbar.prepend(back);
     const files = document.createElement('button');
-    files.className = 'icon-button home-back'; files.textContent = '文件管理'; files.type = 'button';
+    files.className = 'icon-button home-back'; files.textContent = bilingual('文件管理', 'Files'); files.type = 'button';
     files.addEventListener('click', () => { void actions.navigate('files'); });
     topbar.prepend(files);
     const forwarding = document.createElement('button');
-    forwarding.className = 'icon-button home-back'; forwarding.textContent = '端口转发'; forwarding.type = 'button';
+    forwarding.className = 'icon-button home-back'; forwarding.textContent = bilingual('端口转发', 'Forwarding'); forwarding.type = 'button';
     forwarding.addEventListener('click', () => { void actions.navigate('forward'); });
     topbar.append(forwarding);
   }
@@ -91,7 +92,9 @@ export class AppShell {
     }
     if (background) return pending as Promise<AppShellPages[K]>;
     return pending.catch((error: unknown) => {
-      this.actions.notify(error instanceof Error ? `页面加载失败：${error.message}` : '页面加载失败，请刷新页面重试。');
+      this.actions.notify(error instanceof Error
+        ? bilingual(`页面加载失败：${error.message}`, `Failed to load page: ${error.message}`)
+        : bilingual('页面加载失败，请刷新页面重试。', 'Failed to load the page. Refresh the page and try again.'));
       throw error;
     }) as Promise<AppShellPages[K]>;
   }

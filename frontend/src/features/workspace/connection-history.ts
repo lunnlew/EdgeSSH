@@ -1,5 +1,5 @@
 import { hostCredentials, resolveJumpHostInput, type Credentials, type JumpHostInput } from '../../shared/cloud-api';
-import { bilingual } from '../../shared/i18n';
+import { bilingual } from '../../shared/i18n.ts';
 import { fillKeychainSelect } from '../keychain/select';
 import type { SavedProfile } from '../hosts/store';
 import type { HostSystemInfo } from '../../../../src/shared/host-contracts';
