@@ -275,7 +275,7 @@ test('controller stops follow streams, closes channels and ignores late data', a
 });
 
 test('controller rejects invalid/concurrent requests and stops before open confirmation', async () => {
-  const { controller, messages, sent, channels, closed, audit } = createControllerHost();
+  const { controller, messages, channels, closed, audit } = createControllerHost();
   await controller.open({ requestId: 'bad', pid: 0 });
   assert.equal(messages.at(-1).type, 'process_logs_error');
   assert.equal(messages.at(-1).code, 'invalid_request');
@@ -317,7 +317,7 @@ test('controller rejects invalid/concurrent requests and stops before open confi
 });
 
 test('controller maps open failures, EOF follow close, rate truncation and duration limit', async () => {
-  const { controller, messages, channels, sent } = createControllerHost();
+  const { controller, messages, channels } = createControllerHost();
   await controller.open({ requestId: 'open-fail', pid: 42, source: 'journal' });
   const opening = channels.get(1);
   assert.equal(controller.handleOpenFailure(opening, 1), true);

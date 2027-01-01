@@ -90,7 +90,6 @@ function param(name, location, description, schema = { type: 'string' }, require
   return { name, in: location, description, required, schema };
 }
 
-const ID_PARAM = (name = 'id', description = '资源 UUID') => param(name, 'path', description, { type: 'string', format: 'uuid' });
 
 /**
  * 路由条目字段：
