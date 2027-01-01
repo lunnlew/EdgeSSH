@@ -199,7 +199,7 @@ async function seedOther(sqlite: DatabaseSync, key = KEY): Promise<void> {
 }
 
 function captureAccount(sqlite: DatabaseSync, accountId = OWNER) {
-  const tables = ['hosts', 'keychain', 'snippets', 'forward_rules', 'scheduled_jobs'] as const;
+  const tables = ['hosts', 'keychain', 'snippets', 'forward_rules', 'scheduled_jobs', 'alert_channels'] as const;
   const result: Record<string, unknown[]> = {};
   for (const table of tables) {
     result[table] = sqlite.prepare(`SELECT * FROM ${table} WHERE account_id = ? ORDER BY id`).all(accountId);
@@ -370,6 +370,7 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
   assert.deepEqual(dry.tables.snippets, { current: 1, snapshot: 2, toAdd: 1, toUpdate: 1, toDelete: 0 });
   assert.deepEqual(dry.tables.forwardRules, { current: 0, snapshot: 1, toAdd: 1, toUpdate: 0, toDelete: 0 });
   assert.deepEqual(dry.tables.scheduledJobs, { current: 0, snapshot: 1, toAdd: 1, toUpdate: 0, toDelete: 0 });
+  assert.deepEqual(dry.tables.alertChannels, { current: 0, snapshot: 0, toAdd: 0, toUpdate: 0, toDelete: 0 });
   assert.deepEqual(captureAccount(f.sqlite), beforeDryRun, 'dryRun 不应写库');
   assert.deepEqual(captureNonSnapshot(f.sqlite), nonSnapshotBefore, 'dryRun 不应写审计或快照外表');
 
@@ -389,7 +390,7 @@ test('一键恢复：还原快照覆盖表，保留审计链与快照外表，�
   assert.equal(restored.dryRun, false);
   assert.equal(restored.snapshotId, jobId);
   assert.deepEqual(restored.tables, dry.tables);
-  assert.deepEqual([...restored.applied].sort(), ['forwardRules', 'hosts', 'keychain', 'scheduledJobs', 'snippets']);
+  assert.deepEqual([...restored.applied].sort(), ['alertChannels', 'forwardRules', 'hosts', 'keychain', 'scheduledJobs', 'snippets']);
 
   // 数据还原为快照状态（经服务端重新收集逐字段比对）。
   const after = await collectSnapshotData(f.env, OWNER, NOW + 1_000);
@@ -479,6 +480,8 @@ test('旧格式快照（无自动化三段、主机无 id）：仅恢复主机�
   assert.equal(dry.tables.forwardRules.toDelete, 0);
   assert.equal(dry.tables.scheduledJobs.toAdd, 0);
   assert.equal(dry.tables.scheduledJobs.toDelete, 0);
+  assert.equal(dry.tables.alertChannels.toAdd, 0);
+  assert.equal(dry.tables.alertChannels.toDelete, 0);
   assert.deepEqual(dry.applied, []);
 
   const restored = await callRoute(f.env, OWNER, 'POST', `/api/backups/${legacyJobId}/restore`, { confirm: true });
@@ -494,6 +497,7 @@ test('旧格式快照（无自动化三段、主机无 id）：仅恢复主机�
   assert.deepEqual(afterTables.snippets, beforeAutomation.snippets);
   assert.deepEqual(afterTables.forward_rules, beforeAutomation.forward_rules);
   assert.deepEqual(afterTables.scheduled_jobs, beforeAutomation.scheduled_jobs);
+  assert.deepEqual(afterTables.alert_channels, beforeAutomation.alert_channels);
 });
 
 test('confirm 缺失 400、未知字段 400、不支持方法 405', async (context) => {

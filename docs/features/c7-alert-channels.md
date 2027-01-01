@@ -21,6 +21,16 @@
 - 每账户最多 10 个渠道，上限在写入 SQL 中原子校验（`INSERT ... WHERE (SELECT COUNT(*) ...) < 10`，超出返回 409）。名称、URL、令牌、chat_id、模板、扩展字段均在应用层校验：URL 仅允许 `https://`、不含用户名/密码与空白，令牌不含控制字符，Telegram 必须带合法 `chat_id`。
 - **敏感值不回显**：REST 响应与界面只返回 `maskedUrl`（如 `https://hooks.slack.com/services/****`）、`urlHost` 与 `hasToken`，不返回完整 URL 或令牌；掩码不回传可能含密钥的路径片段（Telegram bot token 路径整体遮蔽）。编辑时 URL / 令牌留空表示保持原值（后端未收到字段或收到空字符串即沿用旧密文）。这是有意的安全取舍：用户无法通过接口读出原 URL/令牌，只能覆写或重建渠道。
 
+## 快照与恢复（D7）
+
+云端 R2 快照（C5）的可选段 `alertChannels` 覆盖告警渠道与事件路由，避免 D1 丢失/损坏/误迁移后渠道配置与路由全部丢失：
+
+- **快照内容**：每条渠道保存 `id`（原渠道 UUID）、`name`、`type`、`url`、`token?`、`chatId?`、`template?`、`extra?`、`events`、`enabled`、`createdAt`、`updatedAt`；不保存 `last_test_at`/`last_result`。URL/令牌在快照载荷内为明文，但整个快照由 v2 信封（AES-256-GCM，AAD 绑定账户与 `backup:snapshot:v1`）加密，与 keychain 私钥同等保护；R2 对象/列表/审计/日志不出现明文。上限 `MAX_BACKUP_SNAPSHOT_ALERT_CHANNELS = 20`（渠道硬上限 10 留余量）。
+- **收集失败语义**：任一渠道 URL/令牌密文无法解密时整份快照失败（`backup_decrypt_failed`），源行字段不合法或超过上限同样整体失败（`backup_invalid_source`），不产出缺渠道的快照。
+- **恢复语义**：仅服务端一键恢复（`POST /api/backups/:id/restore`，含 `dryRun`/`preview-restore`）覆盖 `alert_channels`，按源 `id` 增/改/删（当前有而快照没有的渠道会删除，与 `hosts`/`keychain`/`snippets` 一致）；URL/令牌按 `alert-channel:<id>:url` / `alert-channel:<id>:token` 上下文用恢复时的当前写密钥重新加密写回（令牌为 null 写 NULL），保留 `created_at`/`updated_at`，`last_test_at`/`last_result` 置 NULL。恢复只影响当前账户；预检校验非法 type/url（含 http、userinfo）/events/extra/超上限等按 `backup_invalid_data` 拒绝整个快照。
+- **向后兼容**：缺少 `alertChannels` 段的旧快照恢复时保持当前告警渠道不动（摘要计数为 0）；显式空数组则清空当前账户渠道。客户端（CLI/网页）导入快照数据文件不重建告警渠道。
+- **不纳入快照**：Web Push 订阅（`push_subscriptions`）是设备绑定的浏览器推送密钥（endpoint/p256hd/auth），无法跨设备复用，不随快照备份；恢复后应在目标浏览器重新订阅。`VAPID_*` 服务端密钥由部署 Secret 管理。
+
 ## REST API
 
 路由注册在 `src/worker.ts`，实现位于 `src/notifications/alert-channels.ts`：
@@ -75,6 +85,6 @@
 ## 实现位置与测试
 
 - 迁移：`migrations/0032_alert_channels.sql`
-- 后端：`src/notifications/alert-channels.ts`、`src/health/host-health-webhook.ts`、`src/observability/cron.ts`、`src/schedule/scheduled-jobs-do.ts`、`src/rate-limit.ts`、`src/worker.ts`、`src/shared/audit-actions.ts`
+- 后端：`src/notifications/alert-channels.ts`、`src/health/host-health-webhook.ts`、`src/observability/cron.ts`、`src/schedule/scheduled-jobs-do.ts`、`src/rate-limit.ts`、`src/worker.ts`、`src/shared/audit-actions.ts`、`src/backups/snapshot.ts`（D7 快照 `alertChannels` 段与恢复）
 - 前端：`frontend/public/alert-channels-panel.js`（纯校验/路由/文案导出 + DOM 面板）、`frontend/src/features/alert-channels/api.ts`、`frontend/src/features/ops/{page,view,page.css}`、`frontend/src/app/rail-icons.ts`（首页侧栏图标独立懒加载 chunk，避免动态导入整个 lucide 包）、`frontend/src/shared/demo-hosts.ts`
-- 测试：`tests/alert-channels.test.ts`（CRUD/掩码/加密/轮换/校验/上限/跨账户/路由/发送/失败隔离/回退/权限/step-up/限流/审计）、`tests/alert-channels-ui.test.ts`（前端表单校验、编辑留空语义、路由模型、双语文案与模板）、`tests/scheduled-jobs.test.ts`（定时批量事件路由与回退）
+- 测试：`tests/alert-channels.test.ts`（CRUD/掩码/加密/轮换/校验/上限/跨账户/路由/发送/失败隔离/回退/权限/step-up/限流/审计）、`tests/alert-channels-ui.test.ts`（前端表单校验、编辑留空语义、路由模型、双语文案与模板）、`tests/scheduled-jobs.test.ts`（定时批量事件路由与回退）、`tests/backup-alert-channels.test.ts`（D7 快照收集/校验/一键恢复/旧快照兼容/密钥轮换）

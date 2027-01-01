@@ -8,6 +8,12 @@ import { SSHAuth } from '../ssh/auth.ts';
 import { computeNextRunAt, type ScheduleSpec } from '../schedule/schedule-time.ts';
 import type { ScheduledJobPayload } from '../schedule/scheduled-jobs-do.ts';
 import { scheduledJobPayloadContext } from '../schedule/scheduled-context.ts';
+import {
+  ALERT_CHANNEL_TYPES, alertChannelTokenContext, alertChannelUrlContext, parseAlertEvents,
+  validateChannelName, validateChannelToken, validateChannelUrl, validateChatId, validateExtra,
+  validateTemplate,
+  type AlertChannelType, type AlertEventType,
+} from '../notifications/alert-channels.ts';
 
 /**
  * 云端加密备份（C5）：主机库/密钥链的周期性服务端快照。
@@ -22,6 +28,9 @@ import { scheduledJobPayloadContext } from '../schedule/scheduled-context.ts';
  * 兼容的 `edgessh-backup-data` JSON（hosts + keychain 白名单字段）。
  * Q1 起内层数据额外携带自动化资产三段（snippets / forwardRules / scheduledJobs）：
  * 它们此前只存在于 D1，D1 丢失即无法重建；缺失三段的旧快照仍按原样恢复（视为空段）。
+ * D7 起再增加可选段 alertChannels（告警渠道与事件路由）：URL/令牌以明文进入整体加密的快照载荷
+ * （与 keychain 私钥同等保护），恢复时按 `alert-channel:<id>:url|token` 上下文重新加密写回 D1；
+ * 缺失该段的旧快照仍按原样恢复（当前渠道保持不动）。Web Push 订阅是设备绑定的浏览器推送密钥，不纳入快照。
  * 未启用（CRON_BACKUP_ENABLED 非真值）或未绑定 BACKUPS 桶时，本模块的所有入口都会拒绝执行，
  * 不写 D1、不发任何存储或网络请求。
  */
@@ -44,6 +53,8 @@ export const MAX_BACKUP_SNAPSHOT_SNIPPETS = 200;
 export const MAX_BACKUP_SNAPSHOT_FORWARD_RULES = 200;
 /** 定时任务上限：与网页定时任务页的 200 条上限一致；超出即整体失败，不产出缺任务的快照。 */
 export const MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS = 200;
+/** 告警渠道上限：每账户渠道硬上限 10（MAX_ALERT_CHANNELS），快照/恢复放宽到 20 留余量；超出即整体失败。 */
+export const MAX_BACKUP_SNAPSHOT_ALERT_CHANNELS = 20;
 /** 跳板机链深度上限，与恢复流程校验（4 跳）一致。 */
 export const MAX_BACKUP_SNAPSHOT_JUMP_HOPS = 4;
 /** 定时备份单轮最多处理的账户数（单管理员自托管通常为 1）。 */
@@ -172,6 +183,28 @@ export interface BackupSnapshotData {
   snippets?: BackupSnapshotSnippet[];
   forwardRules?: BackupSnapshotForwardRule[];
   scheduledJobs?: BackupSnapshotScheduledJob[];
+  /** D7 新增可选段：告警渠道与事件路由；缺失该段的旧快照恢复时保持当前渠道不动。 */
+  alertChannels?: BackupSnapshotAlertChannel[];
+}
+
+/**
+ * 告警渠道条目（D7）：字段白名单与 D1 `alert_channels` 表及 API 加密载荷一致。
+ * URL / 令牌在快照明文里为明文，但整体受快照 v2 信封加密保护（与 keychain 私钥同等保护）；
+ * 恢复时按 `alert-channel:<最终 id>:url|token` 上下文重新加密写回，不保存 last_test_at/last_result。
+ */
+export interface BackupSnapshotAlertChannel {
+  id: string;
+  name: string;
+  type: AlertChannelType;
+  url: string;
+  token?: string | null;
+  chatId?: string | null;
+  template?: string | null;
+  extra?: Record<string, unknown> | null;
+  events: AlertEventType[];
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface BackupSnapshotEnvelope {
@@ -225,6 +258,8 @@ export interface BackupRunResult {
   snippetCount?: number;
   forwardRuleCount?: number;
   scheduledJobCount?: number;
+  /** D7：告警渠道段条目数（仅成功快照返回）。 */
+  alertChannelCount?: number;
   deleted?: number;
   error?: string;
 }
@@ -464,9 +499,126 @@ async function toSnapshotScheduledJob(
   };
 }
 
+interface AlertChannelRow {
+  id: string;
+  name: string;
+  type: string;
+  url_encrypted: string;
+  token_encrypted: string | null;
+  chat_id: string | null;
+  template: string | null;
+  extra: string | null;
+  events: string;
+  enabled: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/**
+ * 告警渠道行 → 快照明文条目：URL/令牌解密后按既有校验函数复核并做字段白名单，
+ * 解密失败与数据不完整均整体失败（与 hosts/keychain/自动化资产同一约定，不产出缺渠道的快照）。
+ */
+async function toSnapshotAlertChannel(row: AlertChannelRow, env: Env, accountId: string): Promise<BackupSnapshotAlertChannel> {
+  const invalid = (): APIError => new APIError(
+    `告警渠道 ${row.id} 的数据不完整，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_invalid_source',
+  );
+  const decryptFailed = (): APIError => new APIError(
+    `告警渠道 ${row.id} 的密文无法解密，已停止本次备份（请修复该记录后重试）。`, 500, 'backup_decrypt_failed',
+  );
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let urlBytes: Uint8Array;
+  try {
+    urlBytes = await decryptBytes(row.url_encrypted, env, accountId, alertChannelUrlContext(row.id));
+  } catch {
+    throw decryptFailed();
+  }
+  let url: string;
+  try {
+    url = validateChannelUrl(decoder.decode(urlBytes));
+  } catch {
+    throw invalid();
+  }
+  let token: string | null = null;
+  if (row.token_encrypted !== null && row.token_encrypted !== undefined) {
+    let tokenBytes: Uint8Array;
+    try {
+      tokenBytes = await decryptBytes(row.token_encrypted, env, accountId, alertChannelTokenContext(row.id));
+    } catch {
+      throw decryptFailed();
+    }
+    try {
+      token = validateChannelToken(decoder.decode(tokenBytes));
+    } catch {
+      throw invalid();
+    }
+  }
+  let name: string;
+  try {
+    name = validateChannelName(row.name);
+  } catch {
+    throw invalid();
+  }
+  if (!(ALERT_CHANNEL_TYPES as readonly string[]).includes(row.type)) throw invalid();
+  let chatId: string | null = null;
+  if (row.chat_id) {
+    try {
+      chatId = validateChatId(row.chat_id);
+    } catch {
+      throw invalid();
+    }
+  }
+  let template: string | null = null;
+  if (row.template) {
+    try {
+      template = validateTemplate(row.template);
+    } catch {
+      throw invalid();
+    }
+  }
+  let extra: Record<string, unknown> | null = null;
+  if (row.extra !== null && row.extra !== undefined && row.extra !== '') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.extra);
+    } catch {
+      throw invalid();
+    }
+    try {
+      extra = validateExtra(parsed);
+    } catch {
+      throw invalid();
+    }
+  }
+  let events: AlertEventType[];
+  try {
+    events = parseAlertEvents(JSON.parse(row.events));
+  } catch {
+    throw invalid();
+  }
+  if (row.enabled !== 0 && row.enabled !== 1) throw invalid();
+  const createdAt = Number(row.created_at);
+  const updatedAt = Number(row.updated_at);
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0 || !Number.isSafeInteger(updatedAt) || updatedAt < 0) throw invalid();
+  return {
+    id: row.id,
+    name,
+    type: row.type as AlertChannelType,
+    url,
+    ...(token === null ? {} : { token }),
+    ...(chatId === null ? {} : { chatId }),
+    ...(template === null ? {} : { template }),
+    ...(extra === null ? {} : { extra }),
+    events,
+    enabled: row.enabled === 1,
+    createdAt,
+    updatedAt,
+  };
+}
+
 /**
  * 服务端收集快照数据：复用 hosts.ts / keychain.ts 的读取路径（按行解密 D1 载荷），
- * Q1 起同时读取片段/Runbook 库、转发规则与定时任务（同样逐行解密并做字段白名单）。
+ * Q1 起同时读取片段/Runbook 库、转发规则与定时任务（同样逐行解密并做字段白名单）；
+ * D7 起同时读取告警渠道与事件路由（URL/令牌解密后进入整体加密的快照载荷）。
  * 任一记录解密失败即整体失败（明确报错，不产出静默缺记录的快照）。
  */
 export async function collectSnapshotData(env: Env, accountId: string, now: number): Promise<BackupSnapshotData> {
@@ -487,6 +639,10 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
        concurrency, timeout_ms, task_timeout_ms, max_output_bytes, dangerous_confirmed
      FROM scheduled_jobs WHERE account_id = ? ORDER BY id LIMIT ?`,
   ).bind(accountId, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS + 1).all<ScheduledJobRow>()).results, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS, '定时任务');
+  const alertChannelRows = assertWithinLimit((await env.DB.prepare(
+    `SELECT id, name, type, url_encrypted, token_encrypted, chat_id, template, extra, events, enabled, created_at, updated_at
+     FROM alert_channels WHERE account_id = ? ORDER BY id LIMIT ?`,
+  ).bind(accountId, MAX_BACKUP_SNAPSHOT_ALERT_CHANNELS + 1).all<AlertChannelRow>()).results, MAX_BACKUP_SNAPSHOT_ALERT_CHANNELS, '告警渠道');
   const hosts: BackupSnapshotHost[] = [];
   for (const row of hostRows) {
     let payload: HostPayload;
@@ -531,6 +687,8 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
   const snippetNames = new Map(snippets.map((snippet) => [snippet.id, snippet.name]));
   const scheduledJobs: BackupSnapshotScheduledJob[] = [];
   for (const row of scheduledRows) scheduledJobs.push(await toSnapshotScheduledJob(row, env, accountId, snippetNames));
+  const alertChannels: BackupSnapshotAlertChannel[] = [];
+  for (const row of alertChannelRows) alertChannels.push(await toSnapshotAlertChannel(row, env, accountId));
   return {
     format: BACKUP_DATA_FORMAT,
     version: BACKUP_DATA_VERSION,
@@ -540,6 +698,7 @@ export async function collectSnapshotData(env: Env, accountId: string, now: numb
     snippets,
     forwardRules,
     scheduledJobs,
+    alertChannels,
   };
 }
 
@@ -613,11 +772,12 @@ export async function decryptSnapshotEnvelope(env: Env, accountId: string, body:
     || !Array.isArray(record.keychain) || record.keychain.length > MAX_BACKUP_SNAPSHOT_KEYCHAIN) {
     throw new APIError('备份快照数据结构无效。', 500, 'backup_invalid_data');
   }
-  // Q1 自动化资产三段为可选：旧快照没有这三段，缺失即视为空；存在时必须是数组且不超过上限。
+  // Q1 自动化资产三段与 D7 告警渠道段为可选：旧快照没有这些段，缺失即视为空；存在时必须是数组且不超过上限。
   const optionalSections: Array<[unknown, number]> = [
     [record.snippets, MAX_BACKUP_SNAPSHOT_SNIPPETS],
     [record.forwardRules, MAX_BACKUP_SNAPSHOT_FORWARD_RULES],
     [record.scheduledJobs, MAX_BACKUP_SNAPSHOT_SCHEDULED_JOBS],
+    [record.alertChannels, MAX_BACKUP_SNAPSHOT_ALERT_CHANNELS],
   ];
   for (const [section, limit] of optionalSections) {
     if (section !== undefined && (!Array.isArray(section) || section.length > limit)) {
@@ -787,6 +947,7 @@ export async function runBackupSnapshot(env: Env, accountId: string, options: Ba
     snippetCount: data.snippets?.length ?? 0,
     forwardRuleCount: data.forwardRules?.length ?? 0,
     scheduledJobCount: data.scheduledJobs?.length ?? 0,
+    alertChannelCount: data.alertChannels?.length ?? 0,
     deleted,
   };
 }
@@ -816,7 +977,7 @@ export async function readBackupSnapshot(env: Env, accountId: string, jobId: str
 // ---------------------------------------------------------------------------
 
 /** 恢复覆盖的表（与快照内容一致）；audit_log / 会话 / 令牌 / 安全设置等不在快照内的表绝不回滚或删除。 */
-export const RESTORE_TABLES = ['hosts', 'keychain', 'snippets', 'forwardRules', 'scheduledJobs'] as const;
+export const RESTORE_TABLES = ['hosts', 'keychain', 'snippets', 'forwardRules', 'scheduledJobs', 'alertChannels'] as const;
 export type RestoreTableName = typeof RESTORE_TABLES[number];
 
 export interface RestoreTableDelta {
@@ -852,15 +1013,15 @@ interface RestoreStatement {
 
 interface RestorePlan {
   preview: RestorePreview;
-  /** 快照实际覆盖的表（旧格式快照缺少自动化三段时只覆盖 hosts/keychain，其余表保持不动）。 */
+  /** 快照实际覆盖的表（旧格式快照缺少自动化三段/告警渠道段时对应表保持不动）。 */
   coveredTables: RestoreTableName[];
-  /** 按外键依赖顺序分组的语句：keychain → hosts → snippets → forward_rules → scheduled_jobs。 */
+  /** 按外键依赖顺序分组的语句：keychain → hosts → snippets → forward_rules → scheduled_jobs → alert_channels。 */
   groups: Array<{ table: RestoreDbTable; statements: RestoreStatement[] }>;
   /** 派生数据清理（主机证书观测 / 账户元数据索引），失败不影响恢复结果，读取路径会自愈。 */
   post: RestoreStatement[];
 }
 
-type RestoreDbTable = 'keychain' | 'hosts' | 'snippets' | 'forward_rules' | 'scheduled_jobs';
+type RestoreDbTable = 'keychain' | 'hosts' | 'snippets' | 'forward_rules' | 'scheduled_jobs' | 'alert_channels';
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
@@ -958,6 +1119,48 @@ export function validateRestoreData(data: BackupSnapshotData): void {
       throw restoreDataError();
     }
   }
+  // D7 告警渠道段：缺失视为空；存在时必须是数组且不超过上限，逐条按 API 同一校验函数复核（非法即整体拒绝）。
+  const channels = data.alertChannels ?? [];
+  if (!Array.isArray(channels) || channels.length > MAX_BACKUP_SNAPSHOT_ALERT_CHANNELS) throw restoreDataError();
+  const channelIds = new Set<string>();
+  for (const channel of channels) {
+    if (!channel || typeof channel !== 'object' || Array.isArray(channel)) throw restoreDataError();
+    if (!isNonEmptyString(channel.id) || !HOST_ID_PATTERN.test(channel.id)) throw restoreDataError();
+    const normalizedId = channel.id.toLowerCase();
+    if (channelIds.has(normalizedId)) throw restoreDataError();
+    channelIds.add(normalizedId);
+    if (!isNonEmptyString(channel.name)) throw restoreDataError();
+    try { validateChannelName(channel.name); } catch { throw restoreDataError(); }
+    if (typeof channel.type !== 'string' || !(ALERT_CHANNEL_TYPES as readonly string[]).includes(channel.type)) {
+      throw restoreDataError();
+    }
+    if (typeof channel.url !== 'string') throw restoreDataError();
+    try { validateChannelUrl(channel.url); } catch { throw restoreDataError(); }
+    if (channel.token !== undefined && channel.token !== null) {
+      if (typeof channel.token !== 'string') throw restoreDataError();
+      try { validateChannelToken(channel.token); } catch { throw restoreDataError(); }
+    }
+    if (channel.chatId !== undefined && channel.chatId !== null) {
+      if (typeof channel.chatId !== 'string') throw restoreDataError();
+      try { validateChatId(channel.chatId); } catch { throw restoreDataError(); }
+    }
+    if (channel.type === 'telegram' && (channel.chatId === undefined || channel.chatId === null)) throw restoreDataError();
+    if (channel.template !== undefined && channel.template !== null) {
+      if (typeof channel.template !== 'string') throw restoreDataError();
+      try { validateTemplate(channel.template); } catch { throw restoreDataError(); }
+    }
+    if (channel.extra !== undefined && channel.extra !== null) {
+      if (typeof channel.extra !== 'object' || Array.isArray(channel.extra)) throw restoreDataError();
+      try { validateExtra(channel.extra); } catch { throw restoreDataError(); }
+    }
+    if (!Array.isArray(channel.events)) throw restoreDataError();
+    try { parseAlertEvents(channel.events); } catch { throw restoreDataError(); }
+    if (typeof channel.enabled !== 'boolean') throw restoreDataError();
+    if (typeof channel.createdAt !== 'number' || !Number.isSafeInteger(channel.createdAt) || channel.createdAt < 0
+      || typeof channel.updatedAt !== 'number' || !Number.isSafeInteger(channel.updatedAt) || channel.updatedAt < 0) {
+      throw restoreDataError();
+    }
+  }
 }
 
 /** 重建主机加密载荷（快照字段白名单之外的可选字段以默认值回填；位置/系统信息由读取路径重新探测）。 */
@@ -1040,7 +1243,7 @@ async function deriveKeyPublicInfo(
 }
 
 /**
- * 构建恢复执行计划（不写库）：读取当前账户各行，按 id 对 hosts/keychain/snippets 做增改删，
+ * 构建恢复执行计划（不写库）：读取当前账户各行，按 id 对 hosts/keychain/snippets/alert_channels 做增改删，
  * 对无稳定 id 的 forward_rules / scheduled_jobs 做「全删 + 重建」；返回各表增量摘要与分组语句。
  * 只影响当前账户行；快照外表的行（audit_log、会话/令牌、安全设置等）一律不触碰。
  */
@@ -1051,19 +1254,23 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
   const snippetRows = (await env.DB.prepare('SELECT id FROM snippets WHERE account_id = ?').bind(accountId).all<{ id: string }>()).results;
   const ruleCount = Number((await env.DB.prepare('SELECT COUNT(*) AS total FROM forward_rules WHERE account_id = ?').bind(accountId).first<{ total: number }>())?.total ?? 0);
   const jobCount = Number((await env.DB.prepare('SELECT COUNT(*) AS total FROM scheduled_jobs WHERE account_id = ?').bind(accountId).first<{ total: number }>())?.total ?? 0);
+  const channelRows = (await env.DB.prepare('SELECT id FROM alert_channels WHERE account_id = ?').bind(accountId).all<{ id: string }>()).results;
 
   const currentHosts = new Set(hostRows.map((row) => row.id));
   const currentKeys = new Set(keyRows.map((row) => row.id));
   const currentSnippets = new Set(snippetRows.map((row) => row.id));
+  const currentChannels = new Set(channelRows.map((row) => row.id));
   const snapshotHosts = data.hosts;
   const snapshotKeys = data.keychain;
-  // 旧格式快照（Q1 之前）没有自动化三段：缺省表格保持现状、不删除；显式为空数组才按空表恢复。
+  // 旧格式快照（Q1 之前）没有自动化三段、D7 之前没有告警渠道段：缺省表格保持现状、不删除；显式为空数组才按空表恢复。
   const coveredSnippets = Array.isArray(data.snippets);
   const coveredRules = Array.isArray(data.forwardRules);
   const coveredJobs = Array.isArray(data.scheduledJobs);
+  const coveredChannels = Array.isArray(data.alertChannels);
   const snapshotSnippets = coveredSnippets ? data.snippets as BackupSnapshotSnippet[] : [];
   const snapshotRules = coveredRules ? data.forwardRules as BackupSnapshotForwardRule[] : [];
   const snapshotJobs = coveredJobs ? data.scheduledJobs as BackupSnapshotScheduledJob[] : [];
+  const snapshotChannels = coveredChannels ? data.alertChannels as BackupSnapshotAlertChannel[] : [];
 
   // ---- keychain（有稳定 id，按 id 增改删；先恢复以便主机引用可解析） ----
   const keychainStatements: RestoreStatement[] = [];
@@ -1233,6 +1440,53 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
     });
   }
 
+  // ---- alert_channels（D7：有稳定 id，按 id 增改删；旧快照无该段时保持现状；URL/令牌按新 id 上下文重新加密） ----
+  const channelStatements: RestoreStatement[] = [];
+  let channelAdd = 0;
+  let channelUpdate = 0;
+  let channelDelete = 0;
+  if (coveredChannels) {
+    const snapshotChannelIds = new Set(snapshotChannels.map((channel) => channel.id));
+    for (const channel of snapshotChannels) {
+      const urlEncrypted = await encryptBytes(
+        encoder.encode(channel.url), env, accountId, alertChannelUrlContext(channel.id),
+      );
+      const tokenEncrypted = channel.token === undefined || channel.token === null
+        ? null
+        : await encryptBytes(encoder.encode(channel.token), env, accountId, alertChannelTokenContext(channel.id));
+      const extraJson = channel.extra === undefined || channel.extra === null ? null : JSON.stringify(channel.extra);
+      const fields = [
+        channel.name, channel.type, urlEncrypted, tokenEncrypted, channel.chatId ?? null,
+        channel.template ?? null, extraJson, JSON.stringify(channel.events), channel.enabled ? 1 : 0,
+        channel.createdAt, channel.updatedAt,
+      ];
+      if (currentChannels.has(channel.id)) {
+        channelUpdate += 1;
+        channelStatements.push({
+          sql: `UPDATE alert_channels SET name = ?, type = ?, url_encrypted = ?, token_encrypted = ?, chat_id = ?,
+                 template = ?, extra = ?, events = ?, enabled = ?, created_at = ?, updated_at = ?,
+                 last_test_at = NULL, last_result = NULL
+               WHERE id = ? AND account_id = ?`,
+          params: [...fields, channel.id, accountId],
+        });
+      } else {
+        channelAdd += 1;
+        channelStatements.push({
+          sql: `INSERT INTO alert_channels(id, account_id, name, type, url_encrypted, token_encrypted, chat_id,
+                 template, extra, events, enabled, created_at, updated_at, last_test_at, last_result)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          params: [channel.id, accountId, ...fields],
+        });
+      }
+    }
+    for (const id of currentChannels) {
+      if (!snapshotChannelIds.has(id)) {
+        channelDelete += 1;
+        channelStatements.push({ sql: 'DELETE FROM alert_channels WHERE id = ? AND account_id = ?', params: [id, accountId] });
+      }
+    }
+  }
+
   const post: RestoreStatement[] = [];
   // 证书到期观测绑定恢复前的主机/证书内容：恢复后整体清空当前账户观测，由后续连接/巡检重新观测。
   post.push({ sql: 'DELETE FROM host_certificates WHERE account_id = ?', params: [accountId] });
@@ -1256,6 +1510,9 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
     scheduledJobs: coveredJobs
       ? { current: jobCount, snapshot: snapshotJobs.length, toAdd: snapshotJobs.length, toUpdate: 0, toDelete: jobCount }
       : { current: jobCount, snapshot: jobCount, toAdd: 0, toUpdate: 0, toDelete: 0 },
+    alertChannels: coveredChannels
+      ? { current: currentChannels.size, snapshot: snapshotChannels.length, toAdd: channelAdd, toUpdate: channelUpdate, toDelete: channelDelete }
+      : { current: currentChannels.size, snapshot: currentChannels.size, toAdd: 0, toUpdate: 0, toDelete: 0 },
   };
 
   const coveredTables: RestoreTableName[] = [
@@ -1264,6 +1521,7 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
     ...(coveredSnippets ? ['snippets' as const] : []),
     ...(coveredRules ? ['forwardRules' as const] : []),
     ...(coveredJobs ? ['scheduledJobs' as const] : []),
+    ...(coveredChannels ? ['alertChannels' as const] : []),
   ];
 
   return {
@@ -1275,6 +1533,7 @@ export async function buildRestorePlan(env: Env, accountId: string, data: Backup
       { table: 'snippets', statements: snippetStatements },
       { table: 'forward_rules', statements: ruleStatements },
       { table: 'scheduled_jobs', statements: jobStatements },
+      { table: 'alert_channels', statements: channelStatements },
     ],
     post,
   };
@@ -1318,7 +1577,7 @@ export async function restoreBackupSnapshot(
   return { ok: true, dryRun: false, snapshotId: jobId, restoredAt: now, tables: plan.preview, applied: plan.coveredTables };
 }
 
-/** 定时备份入口：对持有任一资产（主机/密钥链/片段/转发规则/定时任务）的每个账户执行一次快照（单管理员实例通常只有 1 个账户）。 */
+/** 定时备份入口：对持有任一资产（主机/密钥链/片段/转发规则/定时任务/告警渠道）的每个账户执行一次快照（单管理员实例通常只有 1 个账户）。 */
 export async function runBackupTask(env: Env, now: number): Promise<BackupSnapshotSummary> {
   const summary: BackupSnapshotSummary = { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 };
   if (!backupEnabled(env)) return summary;
@@ -1332,6 +1591,8 @@ export async function runBackupTask(env: Env, now: number): Promise<BackupSnapsh
      SELECT account_id FROM forward_rules
      UNION
      SELECT account_id FROM scheduled_jobs
+     UNION
+     SELECT account_id FROM alert_channels
      LIMIT ?`,
   ).bind(MAX_BACKUP_ACCOUNTS).all<{ account_id: string }>()).results;
   for (const { account_id } of accounts) {

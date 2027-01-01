@@ -152,7 +152,7 @@ export function parseAlertEvents(value: unknown): AlertEventType[] {
   return result;
 }
 
-function validateChannelName(value: unknown): string {
+export function validateChannelName(value: unknown): string {
   if (typeof value !== 'string') throw new APIError('请输入渠道名称。', 400);
   const name = value.trim();
   if (!name || name.length > ALERT_CHANNEL_NAME_MAX || hasControlChars(name)) {
@@ -168,7 +168,7 @@ function validateChannelType(value: unknown): AlertChannelType {
   return value as AlertChannelType;
 }
 
-function validateChannelUrl(value: unknown): string {
+export function validateChannelUrl(value: unknown): string {
   if (typeof value !== 'string') throw new APIError('请输入 Webhook 地址。', 400);
   const raw = value.trim();
   if (!raw || raw.length > ALERT_CHANNEL_URL_MAX || /[\s\u0000-\u001f\u007f]/.test(raw)) {
@@ -186,7 +186,7 @@ function validateChannelUrl(value: unknown): string {
   return raw;
 }
 
-function validateChannelToken(value: unknown): string {
+export function validateChannelToken(value: unknown): string {
   if (typeof value !== 'string') throw new APIError('令牌格式无效。', 400);
   const token = value.trim();
   if (!token || token.length > ALERT_CHANNEL_TOKEN_MAX || hasControlChars(token)) {
@@ -195,7 +195,7 @@ function validateChannelToken(value: unknown): string {
   return token;
 }
 
-function validateChatId(value: unknown): string {
+export function validateChatId(value: unknown): string {
   if (typeof value !== 'string') throw new APIError('Telegram chat_id 格式无效。', 400);
   const chatId = value.trim();
   if (!chatId || chatId.length > ALERT_CHANNEL_CHAT_ID_MAX || !/^(@[A-Za-z0-9_]{5,64}|-?\d{1,20})$/.test(chatId)) {
@@ -204,7 +204,7 @@ function validateChatId(value: unknown): string {
   return chatId;
 }
 
-function validateTemplate(value: unknown): string {
+export function validateTemplate(value: unknown): string {
   if (typeof value !== 'string') throw new APIError('消息模板格式无效。', 400);
   const template = value.trim();
   if (template.length > ALERT_CHANNEL_TEMPLATE_MAX || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(template)) {
@@ -213,7 +213,7 @@ function validateTemplate(value: unknown): string {
   return template;
 }
 
-function validateExtra(value: unknown): Record<string, unknown> {
+export function validateExtra(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw new APIError('扩展字段必须是 JSON 对象。', 400);
   let serialized: string;
   try {
@@ -320,11 +320,12 @@ function encryptionKeys(env: Partial<Env>): { ENCRYPTION_KEY?: string; ENCRYPTIO
   return { ENCRYPTION_KEY: env.ENCRYPTION_KEY, ENCRYPTION_KEYS: env.ENCRYPTION_KEYS };
 }
 
-function urlContext(id: string): string {
+/** 告警渠道 URL / 令牌密文的 AAD 上下文（快照收集/恢复复用同一标识，避免两处漂移）。 */
+export function alertChannelUrlContext(id: string): string {
   return `alert-channel:${id}:url`;
 }
 
-function tokenContext(id: string): string {
+export function alertChannelTokenContext(id: string): string {
   return `alert-channel:${id}:token`;
 }
 
@@ -337,9 +338,9 @@ async function decryptSecret(value: string, env: Partial<Env>, accountId: string
 }
 
 async function decryptChannel(row: ChannelRow, env: Partial<Env>): Promise<AlertChannelRecord> {
-  const url = await decryptSecret(row.url_encrypted, env, row.account_id, urlContext(row.id));
+  const url = await decryptSecret(row.url_encrypted, env, row.account_id, alertChannelUrlContext(row.id));
   const token = row.token_encrypted
-    ? await decryptSecret(row.token_encrypted, env, row.account_id, tokenContext(row.id))
+    ? await decryptSecret(row.token_encrypted, env, row.account_id, alertChannelTokenContext(row.id))
     : undefined;
   let extra: Record<string, unknown> | undefined;
   if (row.extra) {
@@ -696,10 +697,10 @@ export async function alertChannelsRoute(
     const fields = validateChannelFields(await readJSON(request, 64 * 1024));
     const channelId = crypto.randomUUID();
     const now = Date.now();
-    const urlEncrypted = await encryptSecret(fields.url, env, accountId, urlContext(channelId));
+    const urlEncrypted = await encryptSecret(fields.url, env, accountId, alertChannelUrlContext(channelId));
     const tokenEncrypted = fields.token === null
       ? null
-      : await encryptSecret(fields.token, env, accountId, tokenContext(channelId));
+      : await encryptSecret(fields.token, env, accountId, alertChannelTokenContext(channelId));
     const result = await env.DB.prepare(
       `INSERT INTO alert_channels(id, account_id, name, type, url_encrypted, token_encrypted, chat_id, template, extra, events, enabled, created_at, updated_at)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -745,10 +746,10 @@ export async function alertChannelsRoute(
       throw new APIError('告警渠道凭据无法解密，请重新创建。', 500);
     }
     const fields = validateChannelFields(await readJSON(request, 64 * 1024), existing);
-    const urlEncrypted = await encryptSecret(fields.url, env, accountId, urlContext(id));
+    const urlEncrypted = await encryptSecret(fields.url, env, accountId, alertChannelUrlContext(id));
     const tokenEncrypted = fields.token === null
       ? null
-      : await encryptSecret(fields.token, env, accountId, tokenContext(id));
+      : await encryptSecret(fields.token, env, accountId, alertChannelTokenContext(id));
     const now = Date.now();
     const result = await env.DB.prepare(
       `UPDATE alert_channels SET name = ?, type = ?, url_encrypted = ?, token_encrypted = ?, chat_id = ?,
