@@ -168,10 +168,6 @@ const OUTBOX_SELECT = `SELECT id, account_id, event_id, action, target_type, tar
 const OUTBOX_DELIVERY_SELECT = `SELECT id, event_id, action, status, attempts, last_error, created_at, delivered_at
   FROM event_outbox`;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function hasControlChars(value: string): boolean {
   return /[\u0000-\u001f\u007f]/.test(value);
 }

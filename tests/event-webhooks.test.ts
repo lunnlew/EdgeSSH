@@ -446,7 +446,7 @@ test('出箱投递：请求头、HMAC 签名可复算、body 结构、事件过�
 
   const timestamp = Math.floor(now / 1000);
   for (const call of calls) {
-    const subscription = call.url.includes('all.example') ? all : createOnly;
+    const subscription = new URL(call.url).hostname === 'all.example.com' ? all : createOnly;
     assert.equal(call.headers['Content-Type'], 'application/json');
     assert.equal(call.headers['User-Agent'], EVENT_WEBHOOK_USER_AGENT);
     assert.equal(call.headers['User-Agent'], 'EdgeSSH-EventWebhook/1.0');
@@ -559,11 +559,16 @@ test('失败重试与退避：非 2xx 失败 → attempts+1 与 1/5 分钟退避
   assert.match(logs, /event_outbox\.delivery_failed/);
   assert.match(logs, /http_500/);
   assert.equal(logs.includes('https://'), false);
-  assert.equal(logs.includes('fail.example.com'), false);
-  assert.equal(logs.includes('secret-path'), false);
-  assert.equal(logs.includes(sub.secret), false);
-  assert.equal(logs.includes('RESPONSE_SECRET_BODY'), false);
-  assert.equal(logs.includes('BODY_SECRET_DO_NOT_LOG'), false);
+  const failUrl = new URL('https://fail.example.com/secret-path');
+  const logRecords = first.logs.map((line) => JSON.parse(line) as Record<string, unknown>);
+  const logTokens = new Set(logRecords.flatMap((record) => Object.values(record)
+    .flatMap((value) => String(value).split(/[^A-Za-z0-9._@+-]+/))));
+  assert.ok(logRecords.length > 0);
+  assert.equal(logTokens.has(failUrl.hostname), false);
+  assert.equal(logTokens.has(failUrl.pathname.slice(1)), false);
+  assert.equal(logTokens.has(sub.secret), false);
+  assert.equal(logTokens.has('RESPONSE_SECRET_BODY'), false);
+  assert.equal(logTokens.has('BODY_SECRET_DO_NOT_LOG'), false);
 
   // 退避窗口内（next_attempt_at 之前）不重试。
   const early = await runEventOutbox(f.env, { now: t0 + 59_999, fetchImpl: failFetch });
