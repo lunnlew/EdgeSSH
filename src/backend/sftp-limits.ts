@@ -27,3 +27,15 @@ export const MAX_SEARCH_ENTRIES = 5_000;
 export const MAX_SEARCH_DURATION_MS = 15_000;
 export const MAX_SEARCH_QUERY_BYTES = 256;
 export const SEARCH_PROGRESS_INTERVAL_MS = 250;
+// C9 远端 ZIP 解压：压缩包/解压总量/单条目/条目数/目录深度与压缩比均有上限，
+// 防止 Worker 内存与 CPU 被 zip bomb 或超大目录耗尽。
+export const MAX_ZIP_EXTRACT_ARCHIVE_SIZE = 64 * 1024 * 1024;
+export const MAX_ZIP_EXTRACT_TOTAL_SIZE = 64 * 1024 * 1024;
+export const MAX_ZIP_EXTRACT_ENTRY_SIZE = 64 * 1024 * 1024;
+export const MAX_ZIP_EXTRACT_ENTRIES = 2000;
+export const MAX_ZIP_EXTRACT_DEPTH = 64;
+export const MAX_ZIP_EXTRACT_RATIO = 100;
+export const MAX_ZIP_EXTRACT_CENTRAL_BYTES = 2 * 1024 * 1024;
+export const MAX_ZIP_ENTRY_NAME_BYTES = 1024;
+// 保留 mtime 时 SETSTAT 使用；0 表示未知/不保留。
+export const MAX_REMOTE_MTIME_SECONDS = 0xffffffff;

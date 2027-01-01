@@ -69,6 +69,7 @@ const help = `EdgeSSH CLI — Node.js >=22.12 (cloudflared required for Cloudfla
   edgessh rm <host> <path>                    Remove file
   edgessh rmdir <host> <path>                 Remove empty directory
   edgessh mv <host> <old> <new>               Rename remote path
+  edgessh chown <host> <path> <uid> [gid]     Change remote owner/group (numeric ids; needs root/CAP_CHOWN)
   edgessh completions <bash|zsh|fish>         Print a shell completion script (eval or install it)
 
 Host: exact ID or unique name. Mesh and multi-hop ProxyJump hosts are supported.
@@ -90,6 +91,8 @@ Options:
   --jump-fingerprint <SHA256:…> Verify a known jump host fingerprint
   --accept-new             Explicitly trust and pin first-seen host keys
   --force                  Allow get/put to replace an existing file; export: overwrite backup file
+  --preserve-mtime         get/put: preserve source mtime on the destination (default)
+  --no-preserve-mtime      get/put: do not set mtime on the destination
   --dry-run                import: validate backup without creating hosts/keys
   --on-conflict <mode>     import: create (default, always new hosts) | skip | overwrite | rename
   --retries <n>            get/put: retry interrupted transfers up to n times (default 3, 0..10)
@@ -141,7 +144,8 @@ forward export pulls the encrypted cloud rules into a versioned interchange file
 creates the rules in the cloud (per-rule results on stdout, exit 4 when any rule fails). The interchange format is
 edgessh-forward-rules v1; import never touches local profile storage.
 get/put copy one regular file: new targets use source mode bits minus the receiver umask, overwrites keep existing target
-permissions, and timestamps are not preserved. Directories/special files and remote symlink overwrite targets are rejected.
+permissions, and timestamps are preserved by default (SETSTAT/utimes best-effort; disable with --no-preserve-mtime).
+Directories/special files and remote symlink overwrite targets are rejected.
 --passphrase-file and EDGESSH_BACKUP_PASSPHRASE supply the client-side encryption passphrase for
 export/import (never sent to the server). Backups contain decrypted host credentials and keychain
 private keys encrypted locally with scrypt + AES-256-GCM; keep the file and passphrase separate.
@@ -219,6 +223,7 @@ try {
       remote: { type: 'string', multiple: true },
       'passphrase-file': { type: 'string' }, host: { type: 'string' },
       'accept-new': { type: 'boolean' }, force: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+      'preserve-mtime': { type: 'boolean' }, 'no-preserve-mtime': { type: 'boolean' },
       'on-conflict': { type: 'string' },
       retries: { type: 'string' },
       hosts: { type: 'string', multiple: true }, param: { type: 'string', multiple: true },
@@ -241,7 +246,8 @@ try {
     const arity = {
       login: [0, 0], logout: [0, 0], status: [0, 0], hosts: [0, 0], audit: [1, 1], export: [1, 1], import: [1, 1], exec: [2, 2], 'git-ssh': [2, 2],
       runbook: [0, 1], scheduled: [0, 2], history: [0, 2], record: [2, 2],
-      connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3], completions: [1, 1],
+      connect: [1, 1], ls: [1, 2], get: [3, 3], put: [3, 3], mkdir: [2, 2], rm: [2, 2], rmdir: [2, 2], mv: [3, 3],
+      chown: [3, 4], completions: [1, 1],
     }[command] ?? (command === 'forward'
       ? (forwardSub === 'save' ? [3, 3] : forwardSub === 'list' ? [1, 1] : forwardSub === null ? [1, 1] : [2, 2])
       : null);
@@ -312,6 +318,26 @@ try {
     if (options.record && command !== 'connect' && command !== 'exec') throw usageError('--record is only valid with connect or exec');
     const fileTransfer = command === 'get' || command === 'put';
     if (options.retries !== undefined && !fileTransfer) throw usageError('--retries is only valid with get/put');
+    if ((options['preserve-mtime'] !== undefined || options['no-preserve-mtime'] !== undefined) && !fileTransfer) {
+      throw usageError('--preserve-mtime and --no-preserve-mtime are only valid with get/put');
+    }
+    if (options['preserve-mtime'] !== undefined && options['no-preserve-mtime'] !== undefined) {
+      throw usageError('Use either --preserve-mtime or --no-preserve-mtime, not both');
+    }
+    const preserveMtime = options['no-preserve-mtime'] !== true;
+    let chownUid;
+    let chownGid;
+    if (command === 'chown') {
+      const parseId = (value, label, required) => {
+        if (value === undefined && !required) return undefined;
+        if (typeof value !== 'string' || !/^\d{1,10}$/.test(value) || Number(value) > 0xffffffff) {
+          throw usageError(`${label} must be a non-negative integer <= 4294967295`);
+        }
+        return Number(value);
+      };
+      chownUid = parseId(args[2], 'uid', true);
+      chownGid = parseId(args[3], 'gid', false);
+    }
     const stdoutDownload = command === 'get' && args[2] === '-';
     if (stdoutDownload && options.json) throw usageError('--json cannot be used when get writes to stdout; omit --json or use a local file');
     if (stdoutDownload && options.force) throw usageError('--force is not valid when get writes to stdout');
@@ -586,6 +612,7 @@ try {
             };
             const transferOptions = {
               retries: options.retries,
+              preserveMtime,
               signal: controller.signal,
               onRetry: (attempt, retries, error) => {
                 if (!json) process.stderr.write(`edgessh: transfer interrupted (${error.message}); reconnecting ${attempt}/${retries}\n`);
@@ -616,10 +643,19 @@ try {
             }
             else {
               const channel = await sftp(client, main);
-              const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
-              channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
-              const result = await channel.until(`sftp_${action}_result`);
-              process.stdout.write(`${JSON.stringify(result)}\n`);
+              if (command === 'chown') {
+                channel.send({
+                  type: 'sftp_chown', requestId: 'cli', path: args[1], uid: chownUid,
+                  ...(chownGid === undefined ? {} : { gid: chownGid }),
+                });
+                const result = await channel.until('sftp_chown_result');
+                process.stdout.write(`${JSON.stringify(result)}\n`);
+              } else {
+                const action = { ls: 'list', mkdir: 'mkdir', rm: 'delete', rmdir: 'rmdir', mv: 'rename' }[command];
+                channel.send({ type: `sftp_${action}`, requestId: 'cli', ...(command === 'mv' ? { oldPath: args[1], newPath: args[2] } : { path: args[1] || '.' }) });
+                const result = await channel.until(`sftp_${action}_result`);
+                process.stdout.write(`${JSON.stringify(result)}\n`);
+              }
             }
           }
         }

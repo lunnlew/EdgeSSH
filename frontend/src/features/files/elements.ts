@@ -12,6 +12,8 @@ export interface FileManagerElements {
   export: HTMLButtonElement;
   edit: HTMLButtonElement;
   chmod: HTMLButtonElement;
+  chown: HTMLButtonElement;
+  extract: HTMLButtonElement;
   mkdir: HTMLButtonElement;
   search: HTMLButtonElement;
   readlink: HTMLButtonElement;
@@ -55,6 +57,8 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     export: requiredElement(root, 'file-export'),
     edit: requiredElement(root, 'file-edit'),
     chmod: requiredElement(root, 'file-chmod'),
+    chown: requiredElement(root, 'file-chown'),
+    extract: requiredElement(root, 'file-extract'),
     mkdir: requiredElement(root, 'file-mkdir'),
     search: requiredElement(root, 'file-search'),
     readlink: requiredElement(root, 'file-readlink'),

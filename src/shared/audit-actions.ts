@@ -42,6 +42,8 @@ export const AUDIT_ACTIONS = [
   'folder_export.download',
   'folder_export.cancel',
   'folder_export.retry',
+  'sftp.chown',
+  'sftp.extract',
   'audit.archive.download',
 ] as const;
 export type AuditAction = typeof AUDIT_ACTIONS[number];

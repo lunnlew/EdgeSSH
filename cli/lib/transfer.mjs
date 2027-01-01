@@ -1,4 +1,4 @@
-import { chmod, link, lstat, open, rename, rm, stat } from 'node:fs/promises';
+import { chmod, link, lstat, open, rename, rm, stat, utimes } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -148,8 +148,10 @@ async function assertLocalDownloadDestination(local, force) {
  * 落位前设置本地权限：覆盖已有普通文件时保留其权限（含特殊位）；
  * 新文件（或 force 替换符号链接）使用远端普通权限位按本机 umask 裁剪；
  * 旧服务端未返回权限时沿用临时文件的 0600 私密默认。
+ * preserveMtime 为 true 且远端返回有效 mtime 时尽力把落位后的本地文件时间设为源 mtime；
+ * 本地文件系统不支持或权限受限时静默忽略，不影响传输成功。
  */
-async function finalizeLocalDownload(temporary, local, force, state) {
+async function finalizeLocalDownload(temporary, local, force, state, preserveMtime = true) {
   const existing = await inspectLocalPath(local);
   let mode;
   if (existing) {
@@ -182,9 +184,15 @@ async function finalizeLocalDownload(temporary, local, force, state) {
     }
     await rm(temporary);
   }
+  if (preserveMtime && Number.isSafeInteger(state.mtime) && state.mtime >= 0 && state.mtime <= 0xffffffff) {
+    try {
+      const timestamp = new Date(state.mtime * 1000);
+      await utimes(local, timestamp, timestamp);
+    } catch { /* 尽力而为：远端 mtime 保留失败不阻断下载 */ }
+  }
 }
 
-export async function download(channel, remote, local, force) {
+export async function download(channel, remote, local, force, preserveMtime = true) {
   await assertLocalDownloadDestination(local, force);
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
@@ -194,12 +202,12 @@ export async function download(channel, remote, local, force) {
     const state = { loaded: 0, expected: undefined, mtime: undefined, permissions: undefined };
     const { size } = await downloadOverChannel(channel, file, remote, state);
     await file.close(); file = null;
-    await finalizeLocalDownload(temporary, local, force, state);
+    await finalizeLocalDownload(temporary, local, force, state, preserveMtime);
     return { path: local, size };
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
 
-async function downloadFileWithSession(session, remote, local, force, onRetry) {
+async function downloadFileWithSession(session, remote, local, force, onRetry, preserveMtime = true) {
   await assertLocalDownloadDestination(local, force);
   const temporary = `${local}.${randomUUID()}.part`;
   let file;
@@ -209,7 +217,7 @@ async function downloadFileWithSession(session, remote, local, force, onRetry) {
     file = await open(temporary, 'wx', 0o600);
     const { size } = await session.run(channel => downloadOverChannel(channel, file, remote, state), onRetry);
     await file.close(); file = null;
-    await finalizeLocalDownload(temporary, local, force, state);
+    await finalizeLocalDownload(temporary, local, force, state, preserveMtime);
     return { size };
   } finally { await file?.close(); await rm(temporary, { force: true }); }
 }
@@ -217,7 +225,9 @@ async function downloadFileWithSession(session, remote, local, force, onRetry) {
 export async function downloadResumable(openChannel, remote, local, force, options = {}) {
   const session = new TransferSession(openChannel, options);
   try {
-    const { size } = await downloadFileWithSession(session, remote, local, force, options.onRetry);
+    const { size } = await downloadFileWithSession(
+      session, remote, local, force, options.onRetry, options.preserveMtime !== false,
+    );
     return { path: local, size };
   } finally { session.close(); }
 }
@@ -277,11 +287,12 @@ export async function downloadToStdoutResumable(openChannel, remote, options = {
   }
 }
 
-async function uploadOverChannel(channel, file, localSize, remote, force, uploadId, resume, permissions) {
+async function uploadOverChannel(channel, file, localSize, remote, force, uploadId, resume, permissions, sourceMtime) {
   channel.send({
     type: 'sftp_upload_start', requestId: 'cli', path: remote, size: localSize, overwrite: force,
     uploadId, ...(resume ? { resume: true } : {}),
     ...(permissions === undefined ? {} : { permissions }),
+    ...(sourceMtime === undefined ? {} : { sourceMtime }),
   });
   const ready = await channel.until('sftp_upload_ready');
   const offset = Number.isSafeInteger(ready.offset) && ready.offset >= 0 ? ready.offset : 0;
@@ -319,18 +330,29 @@ function sourcePermissions(stats) {
   return Number.isSafeInteger(stats.mode) ? stats.mode & 0o777 : undefined;
 }
 
-export async function upload(channel, local, remote, force) {
+/** 源文件 mtime（Unix 秒）；默认保留，--no-preserve-mtime 或越界时省略。 */
+function sourceMtime(stats, preserveMtime) {
+  if (!preserveMtime) return undefined;
+  if (stats.mtimeMs === undefined || !Number.isFinite(stats.mtimeMs)) return undefined;
+  const seconds = Math.floor(stats.mtimeMs / 1000);
+  return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 0xffffffff ? seconds : undefined;
+}
+
+export async function upload(channel, local, remote, force, preserveMtime = true) {
   await assertLocalUploadFile(local);
   const file = await open(local, 'r');
   try {
     const stats = await file.stat();
     const { size } = stats;
     if (!Number.isSafeInteger(size) || size > UPLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
-    return await uploadOverChannel(channel, file, size, remote, force, randomUUID().replaceAll('-', ''), false, sourcePermissions(stats));
+    return await uploadOverChannel(
+      channel, file, size, remote, force, randomUUID().replaceAll('-', ''), false,
+      sourcePermissions(stats), sourceMtime(stats, preserveMtime),
+    );
   } finally { await file.close(); }
 }
 
-async function uploadFileWithSession(session, localPath, remotePath, force, onRetry) {
+async function uploadFileWithSession(session, localPath, remotePath, force, onRetry, preserveMtime = true) {
   const file = await open(localPath, 'r');
   try {
     const stats = await file.stat();
@@ -338,8 +360,9 @@ async function uploadFileWithSession(session, localPath, remotePath, force, onRe
     if (!Number.isSafeInteger(size) || size > UPLOAD_LIMIT) throw new Error('File exceeds 2 GiB');
     const uploadId = randomUUID().replaceAll('-', '');
     const permissions = sourcePermissions(stats);
+    const mtime = sourceMtime(stats, preserveMtime);
     return await session.run(
-      (channel, attempt) => uploadOverChannel(channel, file, size, remotePath, force, uploadId, attempt > 0, permissions),
+      (channel, attempt) => uploadOverChannel(channel, file, size, remotePath, force, uploadId, attempt > 0, permissions, mtime),
       onRetry,
     );
   } finally { await file.close(); }
@@ -349,6 +372,6 @@ export async function uploadResumable(openChannel, local, remote, force, options
   await assertLocalUploadFile(local);
   const session = new TransferSession(openChannel, options);
   try {
-    return await uploadFileWithSession(session, local, remote, force, options.onRetry);
+    return await uploadFileWithSession(session, local, remote, force, options.onRetry, options.preserveMtime !== false);
   } finally { session.close(); }
 }

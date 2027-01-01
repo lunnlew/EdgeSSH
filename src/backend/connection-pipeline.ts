@@ -22,6 +22,8 @@ import { logObservabilityEvent } from '../observability/log';
 import { recordHostCertificateObservation } from '../accounts/host-certificates';
 import type { HostCertificateObservation } from '../ssh/host-certificate';
 import { ConnectionTimingTracker } from '../shared/connection-timing';
+import { recordAudit, requestAuditSource } from '../accounts/audit';
+import type { SftpAuditEvent, SftpAuditSink } from './sftp-types';
 
 export interface PendingConnection {
   cancelled: boolean;
@@ -215,11 +217,15 @@ export class ConnectionPipeline {
       : undefined;
     const certificateAccountId = hostId ? await this.storedAccountId(host) : undefined;
     const onHostCertificate = this.hostCertificateObserver(host, certificateAccountId, hostId);
+    const previousAttachment = ws.deserializeAttachment() as MainAttachment | null;
+    const auditAccountId = await this.storedAccountId(host);
+    const sftpAudit = this.sftpAuditSink(host, auditAccountId, previousAttachment);
     const ssh = new SSHSession(ws, socket, targetConfig, jump ? { label: 'target' } : undefined, {
       ...(hostId ? { hostId } : {}),
       ...(recording ? { recording } : {}),
       ...(waitUntil ? { waitUntil } : {}),
       ...(onHostCertificate ? { onHostCertificate } : {}),
+      ...(sftpAudit ? { audit: sftpAudit } : {}),
       ...(pending.timings ? { timings: pending.timings } : {}),
     });
     const sftpAttachUrl = host.sftpAttachments.bindSession(ws, ssh);
@@ -229,7 +235,6 @@ export class ConnectionPipeline {
     host.sessions.set(ws, ssh);
     host.pendingConnections.delete(ws);
     pending.socket = undefined;
-    const previousAttachment = ws.deserializeAttachment() as MainAttachment | null;
     ws.serializeAttachment({
       role: 'main', phase: 'connected',
       ...(previousAttachment?.role === 'main' && previousAttachment.jti ? { jti: previousAttachment.jti } : {}),
@@ -370,6 +375,29 @@ export class ConnectionPipeline {
     } finally {
       options.signal?.removeEventListener('abort', abort);
     }
+  }
+
+  /**
+   * 敏感 SFTP 操作审计：配合 waitUntil 保证响应结束后仍完成写入；
+   * 缺少账号或 D1 绑定时静默跳过，写入失败不影响主操作（recordAudit 自身只记受控日志）。
+   */
+  private sftpAuditSink(
+    host: ConnectionPipelineHost,
+    accountId: string | undefined,
+    attachment: MainAttachment | null,
+  ): SftpAuditSink | undefined {
+    if (!accountId || !host.env?.DB) return undefined;
+    const source = requestAuditSource(
+      host.env,
+      attachment?.role === 'main' && attachment.cliTokenId ? {} : null,
+    );
+    const state = host.state as { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
+    return (event: SftpAuditEvent) => {
+      const task = recordAudit(host.env, accountId, event.action, event.targetType, event.targetId, source)
+        .catch(() => undefined);
+      if (state && typeof state.waitUntil === 'function') state.waitUntil(task);
+      else void task;
+    };
   }
 
   private async storedAccountId(host: ConnectionPipelineHost): Promise<string | undefined> {

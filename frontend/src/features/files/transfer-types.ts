@@ -21,6 +21,8 @@ export interface UploadState {
   path: string;
   /** 仅在编辑器保存时设置：用于 mtime 冲突校验。 */
   expectedMtime?: number | null;
+  /** 本地源文件 mtime（Unix 秒）：上传完成后由服务端尽力保留到远端。 */
+  sourceMtime?: number;
   editorContent?: string;
   /** 这次保存是否由自动保存触发（决定冲突后是「恢复自动保存」还是保留草稿）。 */
   autoSave?: boolean;

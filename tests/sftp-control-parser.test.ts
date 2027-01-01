@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseDownloadRequest, parseOptionalNonNegativeInteger, parsePermissionMode, parseSftpPath,
-  parseSftpRequestId, parseUploadStart,
+  parseChownRequest, parseDownloadRequest, parseExtractRequest, parseOptionalNonNegativeInteger,
+  parsePermissionMode, parseSftpPath, parseSftpRequestId, parseUploadStart,
 } from '../src/backend/sftp-control-parser.ts';
 
 test('SFTP request id accepts strings and non-negative integers, rejects malformed values', () => {
@@ -49,6 +49,22 @@ test('SFTP upload start parsing validates flags and resume options', () => {
   assert.throws(() => parseUploadStart({ size: 10, overwrite: true, resume: 'yes' }), /Invalid upload resume option/);
   assert.throws(() => parseUploadStart({ size: 10, overwrite: true, uploadId: 'short' }), /Invalid upload identifier/);
   assert.throws(() => parseUploadStart({ size: 10, overwrite: true, permissions: 0o1000 }), /Invalid upload permissions/);
+  assert.equal(parseUploadStart({ size: 10, overwrite: false, sourceMtime: 1_700_000_000 }).sourceMtime, 1_700_000_000);
+  assert.equal(parseUploadStart({ size: 10, overwrite: false }).sourceMtime, undefined);
+  assert.throws(() => parseUploadStart({ size: 10, overwrite: false, sourceMtime: -1 }), /Invalid source modification time/);
+  assert.throws(() => parseUploadStart({ size: 10, overwrite: false, sourceMtime: 1.5 }), /Invalid source modification time/);
+});
+
+test('SFTP chown and extract parsing validate numeric ids, paths and optional target folder', () => {
+  assert.deepEqual(parseChownRequest({ uid: 1000, gid: 100 }), { uid: 1000, gid: 100 });
+  assert.deepEqual(parseChownRequest({ uid: 0 }), { uid: 0 });
+  assert.throws(() => parseChownRequest({}), /Invalid uid or gid/);
+  assert.throws(() => parseChownRequest({ uid: -1 }), /Invalid uid/);
+  assert.throws(() => parseChownRequest({ gid: 0x1_0000_0000 }), /Invalid gid/);
+  assert.deepEqual(parseExtractRequest({ path: '/root/a.zip' }), { path: '/root/a.zip' });
+  assert.deepEqual(parseExtractRequest({ path: '/root/a.zip', targetDir: '/root/out' }), { path: '/root/a.zip', targetDir: '/root/out' });
+  assert.throws(() => parseExtractRequest({ path: 1 }), /Invalid remote path/);
+  assert.throws(() => parseExtractRequest({ path: '/a.zip', targetDir: 1 }), /Invalid remote path/);
 });
 
 test('SFTP chmod mode requires a number', () => {

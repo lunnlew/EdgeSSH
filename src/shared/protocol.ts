@@ -80,6 +80,8 @@ export interface SftpUploadStartMessage {
   size: number;
   overwrite: boolean;
   expectedMtime?: number | null;
+  /** 源文件 mtime（Unix 秒）；上传完成后尽力用 SETSTAT 设置远端时间，不参与冲突校验。 */
+  sourceMtime?: number;
   resume?: boolean;
   uploadId?: string;
   permissions?: number;
@@ -110,6 +112,8 @@ export type SftpClientMessage =
   | { type: 'sftp_delete' | 'sftp_rmdir' | 'sftp_rmtree' | 'sftp_mkdir' | 'sftp_mkdirp'; requestId: string; path: string }
   | { type: 'sftp_rename'; requestId: string; oldPath: string; newPath: string }
   | { type: 'sftp_chmod'; requestId: string; path: string; mode: number }
+  | { type: 'sftp_chown'; requestId: string; path: string; uid?: number; gid?: number }
+  | { type: 'sftp_extract'; requestId: string; path: string; targetDir?: string }
   | { type: 'sftp_readlink'; requestId: string; path: string }
   | { type: 'sftp_symlink'; requestId: string; linkPath: string; target: string }
   | { type: 'sftp_raw_init' }
@@ -177,6 +181,15 @@ export type SftpServerMessage =
   | { type: 'sftp_rmtree_result'; requestId: string; path: string; success: true; deleted: number }
   | { type: 'sftp_rename_result'; requestId: string; oldPath: string; newPath: string; success: true }
   | { type: 'sftp_chmod_result'; requestId: string; path: string; mode: number; success: true }
+  | { type: 'sftp_chown_result'; requestId: string; path: string; uid: number; gid: number; success: true }
+  | {
+    type: 'sftp_extract_progress'; requestId: string; processed: number; total: number;
+    bytes: number; totalBytes: number;
+  }
+  | {
+    type: 'sftp_extract_result'; requestId: string; path: string; targetDir: string;
+    entries: number; bytes: number; success: true;
+  }
   | { type: 'sftp_raw_ready'; creditBytes: number }
   | { type: 'sftp_raw_credit'; bytes: number }
   | { type: 'sftp_raw_eof' }
@@ -184,5 +197,7 @@ export type SftpServerMessage =
   | { type: 'sftp_raw_stderr'; data: string; bytes: number }
   | {
     type: 'sftp_error'; requestId?: string; operation: string; code?: number;
+    /** 受控错误码（如 chown_permission_denied / chown_unsupported / extract_path_traversal）。 */
+    errorCode?: string;
     reason?: string; conflict?: boolean; message: string;
   };

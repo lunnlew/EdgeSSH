@@ -31,6 +31,7 @@ import { classifySshError, sshFailureStage, type ErrorClassification } from '../
 import { connectionStageForError, connectionStageForEvent } from '../shared/connection-diagnostics';
 import { SessionRecorder, type RecordingContext } from '../accounts/recording';
 import type { HostCertificateObservation } from '../ssh/host-certificate';
+import type { SftpAuditSink } from './sftp-types';
 import {
   ConnectionTimingTracker, connectionTimingLogFields, type ConnectionTimings,
 } from '../shared/connection-timing';
@@ -112,6 +113,8 @@ export class SSHSession {
       recording?: RecordingContext;
       waitUntil?: (promise: Promise<unknown>) => void;
       onHostCertificate?: (observation: HostCertificateObservation) => void | Promise<void>;
+      /** 敏感 SFTP 操作审计回调（由 Durable Object 注入环境与账号）。 */
+      audit?: SftpAuditSink;
       /** 连接阶段计时跟踪器；未传入时仅为本会话创建本地计时。 */
       timings?: ConnectionTimingTracker;
     },
@@ -141,6 +144,7 @@ export class SSHSession {
       sendChannelData: (channel, chunk) => this.client.sendChannelData(channel, chunk),
       closeAuxiliaryChannel: (channel) => this.client.closeAuxiliaryChannel(channel),
       hostId: () => this.hostIdInput,
+      ...(options?.audit ? { audit: options.audit } : {}),
     });
     this.process = new ProcessController({
       isClosed: () => this.state === 'closed',

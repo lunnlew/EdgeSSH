@@ -4,6 +4,7 @@ import {
   existingUploadOffset, uploadPath,
 } from './sftp-upload-destination';
 import { MAX_UPLOAD_SIZE, TRANSFER_CHUNK_SIZE, UPLOAD_ID_PATTERN, UPLOAD_WINDOW_CHUNKS } from './sftp-limits';
+import { applyRemoteMtime, isValidRemoteMtime } from './sftp-mtime';
 import type { SendJSON } from './sftp-types';
 
 export interface UploadState {
@@ -23,6 +24,8 @@ export interface UploadState {
   handleClosed: boolean;
   overwrite: boolean;
   expectedMtime?: number | null;
+  /** 源文件 mtime（Unix 秒）；落位后尽力保留，不参与冲突校验。 */
+  sourceMtime?: number;
 }
 
 export interface UploadResumeOptions {
@@ -58,6 +61,7 @@ export class SftpUploadManager {
     overwrite: boolean,
     expectedMtime?: number | null,
     resumeOptions: UploadResumeOptions = {},
+    sourceMtime?: number,
   ): Promise<void> {
     const client = this.host.client();
     try {
@@ -65,6 +69,7 @@ export class SftpUploadManager {
       this.host.validatePath(path);
       if (this.active) throw new Error('Another upload is already in progress');
       if (!Number.isSafeInteger(size) || size < 0 || size > MAX_UPLOAD_SIZE) throw new Error('Invalid upload size or file exceeds the 2 GiB upload limit');
+      if (sourceMtime !== undefined && !isValidRemoteMtime(sourceMtime)) throw new Error('Invalid source modification time');
       const uploadId = resumeOptions.uploadId;
       if (uploadId !== undefined && !UPLOAD_ID_PATTERN.test(uploadId)) throw new Error('Invalid upload identifier');
       const requestedPermissions = resumeOptions.permissions;
@@ -116,6 +121,7 @@ export class SftpUploadManager {
         handleClosed: false,
         overwrite,
         expectedMtime,
+        ...(sourceMtime === undefined ? {} : { sourceMtime }),
       };
       this.host.sendJSON({
         type: 'sftp_upload_ready', requestId, path, size, offset,
@@ -192,10 +198,15 @@ export class SftpUploadManager {
         await assertDestinationAbsent(this.host, upload.destinationPath);
         await client.rename(upload.uploadPath, upload.destinationPath);
       }
+      // 覆盖写先校验目标 mtime（冲突检测）；落位后按源文件时间尽力保留远端 mtime（失败不阻断上传）。
+      if (upload.sourceMtime !== undefined) {
+        await applyRemoteMtime(client, upload.destinationPath, upload.sourceMtime);
+      }
       this.active = null;
       let mtime: number | undefined;
       try {
-        const attrs: SFTPAttrs = upload.expectedMtime === undefined ? { flags: 0 } : await client.stat(upload.destinationPath);
+        const attrs: SFTPAttrs = upload.expectedMtime === undefined && upload.sourceMtime === undefined
+          ? { flags: 0 } : await client.stat(upload.destinationPath);
         if (typeof attrs.mtime === 'number') mtime = attrs.mtime;
       } catch { /* An unknown version pauses editor autosave until the user confirms. */ }
       this.host.sendJSON({

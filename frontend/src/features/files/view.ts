@@ -31,6 +31,8 @@ export function fileManagerPanelTemplate(): string {
       <button id="file-edit" class="file-action file-action-wide" type="button" disabled data-i18n-zh="编辑" data-i18n-en="Edit">编辑</button>
       <button id="file-readlink" class="file-action file-action-wide" type="button" disabled data-i18n-zh="链接目标" data-i18n-en="Link target">链接目标</button>
       <button id="file-chmod" class="file-action file-action-wide" type="button" disabled data-i18n-zh="权限" data-i18n-en="Permissions">权限</button>
+      <button id="file-chown" class="file-action file-action-wide" type="button" disabled data-i18n-zh="修改属主" data-i18n-en="Owner">修改属主</button>
+      <button id="file-extract" class="file-action file-action-wide" type="button" disabled data-i18n-zh="解压" data-i18n-en="Extract">解压</button>
       <button id="file-mkdir" class="file-action file-action-wide" type="button" disabled data-i18n-zh="新建文件夹" data-i18n-en="New folder">新建文件夹</button>
       <button id="file-symlink" class="file-action file-action-wide" type="button" disabled data-i18n-zh="新建链接" data-i18n-en="New link">新建链接</button>
       <button id="file-rename" class="file-action file-action-wide" type="button" disabled data-i18n-zh="重命名" data-i18n-en="Rename">重命名</button>

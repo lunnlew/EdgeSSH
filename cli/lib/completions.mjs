@@ -4,14 +4,14 @@ export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'];
 
 export const CLI_COMMANDS = [
   'login', 'status', 'logout', 'hosts', 'audit', 'export', 'import', 'exec', 'git-ssh',
-  'runbook', 'scheduled', 'history', 'record', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv',
+  'runbook', 'scheduled', 'history', 'record', 'forward', 'connect', 'ls', 'get', 'put', 'mkdir', 'rm', 'rmdir', 'mv', 'chown',
   'completions', 'help',
 ];
 
 export const CLI_OPTIONS = [
   '--url', '--json', '--json-stream', '--timings', '--record', '--stdin', '--stdin-file', '--env', '--timeout',
   '--max-output', '--max-stdin', '--fingerprint', '--jump-fingerprint', '--accept-new',
-  '--force', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
+  '--force', '--preserve-mtime', '--no-preserve-mtime', '--dry-run', '--retries', '--token', '--name', '--passphrase-file',
   '--on-conflict', '--agent', '--agent-socket', '--agent-key', '--host', '--bind',
   '--local', '--socks', '--hosts', '--param', '--command', '--file', '--concurrency',
   '--task-timeout', '--confirm-dangerous', '--limit', '--enable', '--disable', '--output', '--help',
@@ -115,6 +115,8 @@ ${CLI_OPTIONS.map(option => `    '${option}'`).join('\n')}
     '--jump-fingerprint[Verify a known jump host fingerprint]:fingerprint:' \\
     '--accept-new[Trust and pin first-seen host keys]' \\
     '--force[Allow overwriting files or backup output]' \\
+    '--preserve-mtime[get/put: preserve source mtime on the destination (default)]' \\
+    '--no-preserve-mtime[get/put: do not set mtime on the destination]' \\
     '--dry-run[import: validate backup without writing]' \\
     '--retries[get/put: retry interrupted transfers]:count:' \\
     '--token[GitHub mode: use an existing CLI token]:token:' \\
@@ -214,6 +216,7 @@ function fishScript() {
     rm: 'Remove file',
     rmdir: 'Remove empty directory',
     mv: 'Rename remote path',
+    chown: 'Change remote owner/group (numeric uid/gid)',
     completions: 'Print shell completion script',
     help: 'Show help',
   };
@@ -235,6 +238,8 @@ function fishScript() {
     '--jump-fingerprint': 'Verify jump host fingerprint',
     '--accept-new': 'Trust first-seen host keys',
     '--force': 'Allow overwriting files or backup output',
+    '--preserve-mtime': 'get/put: preserve source mtime (default)',
+    '--no-preserve-mtime': 'get/put: do not preserve mtime',
     '--dry-run': 'import: validate without writing',
     '--retries': 'get/put: retry interrupted transfers',
     '--token': 'GitHub mode: existing CLI token (needs credentials for saved hosts)',

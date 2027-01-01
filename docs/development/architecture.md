@@ -14,7 +14,7 @@ EdgeSSH 的 Worker 入口只有两层：`src/worker.ts` 处理认证、主机资
   ├─ features/hosts/：主机集合、直达读取、列表、编辑视图模板、状态探测、提醒、命令面板、SSH 配置、连接测试与 backup/ 加密备份及对话框模板
   ├─ features/workspace/：会话状态机、连接表单、终端装配、页签、连接链接、工作台模板、运行时装配、元素索引、UI 状态与 WebSocket 重连
   ├─ features/terminal/：终端剪贴板、搜索、高亮规则与内容、工具条、字号偏好、连接重置
-  ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页与模板、目录树、共享列表、文件操作、传输控制器、大目录后台导出控制器与懒加载 API（folder-export-controller.ts / folder-export-api.ts）、在线编辑器、编辑器会话与按需装配器 workspace.ts
+  ├─ features/files/：SFTP 管理器、连接控制器、消息路由、控件控制器、元素收集、目录控制器、请求追踪、状态与进度反馈、文件模型与路径校验、文件页与模板、目录树、共享列表、文件操作（含 chown 与解压对话框/进度）、传输控制器、大目录后台导出控制器与懒加载 API（folder-export-controller.ts / folder-export-api.ts）、在线编辑器、编辑器会话与按需装配器 workspace.ts
   ├─ features/forward/：端口转发页面与模板（page.ts / view.ts）、云端规则面板（rules-controller.ts：加载、卡片渲染、新建/编辑/删除与选择持久化）、预览连接与短期会话恢复
   ├─ features/snippets/：代码片段页面、视图模板、编辑器、列表、终端浮窗与存储
   ├─ features/keychain/：密钥链管理页、视图模板与密钥下拉选择工具
@@ -93,7 +93,7 @@ SSHSession（src/backend/session.ts）
 
 ### `src/backend/sftp-controller.ts`：SFTP 附着通道
 
-负责 SFTP 附着 WebSocket 的接入与卸载、控制消息分派、SFTP 通道打开/关闭、待发送上传字节上限、以及 JSON/二进制响应。控制报文字段校验（请求 ID、路径、下载/上传启动参数、权限模式）拆在 `sftp-control-parser.ts`，变更请求串行排队与只读请求有界并发槽拆在 `sftp-task-scheduler.ts`；协议解析仍由 `src/ssh/sftp.ts` 完成。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷与关闭辅助通道。`SFTPHandler` 负责初始化、列目录与发送队列；远端删除、递归删除、建目录、重命名、权限修改与目录存在缓存拆在 `sftp-directory-ops.ts`。下载流与在线文本读取的状态机在 `sftp-download.ts`，目录 ZIP 扫描、读块窗口与 HTTP 流适配在 `sftp-download-read.ts`，上传临时文件/并发写入/原子落位在 `sftp-upload.ts`，临时路径生成、覆盖目标权限/mtime 校验、续传偏移与目标不存在检查拆在 `sftp-upload-destination.ts`，限额、传输回调类型与冲突/超时错误分别位于 `sftp-limits.ts`、`sftp-types.ts`、`sftp-errors.ts`。单文件下载上限 2 GiB、目录 ZIP 下载上限 64 MiB、单次下载硬时限 24 小时（`MAX_DOWNLOAD_DURATION_MS`）；`SftpDownloadManager` 在单个活跃任务上启动可清理的计时器，超时或取消会走取消回调释放句柄与读出流；同一 SFTP 会话同时只激活一个下载/文本读取任务，其余任务按 FIFO 进入有界等待队列（默认最多 3 个，队列满明确拒绝），通过 `sftp_download_queued`（含 1 起始排队位置与队列长度）、`sftp_download_active`、`sftp_download_start/progress/done/cancelled/error` 回报状态，取消排队任务立即移除并更新后续位置，取消活跃任务、失败或完成后自动推进下一个排队任务。
+负责 SFTP 附着 WebSocket 的接入与卸载、控制消息分派、SFTP 通道打开/关闭、待发送上传字节上限、以及 JSON/二进制响应。控制报文字段校验（请求 ID、路径、下载/上传启动参数、权限模式、uid/gid、解压目标）拆在 `sftp-control-parser.ts`，变更请求串行排队与只读请求有界并发槽拆在 `sftp-task-scheduler.ts`；协议解析仍由 `src/ssh/sftp.ts` 完成（v3 `SETSTAT` UID_GID/ACMODTIME 在 `SFTPClient.chown`/`setMtime` 提供便捷封装）。控制器通过 `SftpControllerHost` 获取通道 ID、注册通道、发送加密载荷、关闭辅助通道以及敏感操作审计回调。`SFTPHandler` 负责初始化、列目录与发送队列；远端删除、递归删除、建目录、重命名、权限修改、属主修改（`sftp_chown` 经 `SETSTAT` uid/gid，权限/不支持/不存在映射为受控错误码并写 `sftp.chown` 审计）与目录存在缓存拆在 `sftp-directory-ops.ts`；远端 ZIP 解压由 `zip-extract.ts`（中央目录/局部头解析、路径穿越与符号链接条目拒绝、条目/大小/压缩比上限、store/deflate 流式解压）与 `sftp-extract.ts`（临时文件写入、CRC32 校验、原子落位、失败清理、进度事件与 `sftp.extract` 审计）实现；mtime 尽力保留的 `SETSTAT` 封装与受控失败日志在 `sftp-mtime.ts` 并接入上传落位与解压。`ConnectionPipeline` 为浏览器主会话注入 `SftpAuditSink`（`recordAudit` + `waitUntil`）。下载流与在线文本读取的状态机在 `sftp-download.ts`，目录 ZIP 扫描、读块窗口与 HTTP 流适配在 `sftp-download-read.ts`，上传临时文件/并发写入/原子落位在 `sftp-upload.ts`，临时路径生成、覆盖目标权限/mtime 校验、续传偏移与目标不存在检查拆在 `sftp-upload-destination.ts`，限额、传输回调类型、审计事件与冲突/超时错误分别位于 `sftp-limits.ts`、`sftp-types.ts`、`sftp-errors.ts`。下载流与在线文本读取的状态机在 `sftp-download.ts`，目录 ZIP 扫描、读块窗口与 HTTP 流适配在 `sftp-download-read.ts`，上传临时文件/并发写入/原子落位在 `sftp-upload.ts`，临时路径生成、覆盖目标权限/mtime 校验、续传偏移与目标不存在检查拆在 `sftp-upload-destination.ts`，限额、传输回调类型与冲突/超时错误分别位于 `sftp-limits.ts`、`sftp-types.ts`、`sftp-errors.ts`。单文件下载上限 2 GiB、目录 ZIP 下载上限 64 MiB、单次下载硬时限 24 小时（`MAX_DOWNLOAD_DURATION_MS`）；`SftpDownloadManager` 在单个活跃任务上启动可清理的计时器，超时或取消会走取消回调释放句柄与读出流；同一 SFTP 会话同时只激活一个下载/文本读取任务，其余任务按 FIFO 进入有界等待队列（默认最多 3 个，队列满明确拒绝），通过 `sftp_download_queued`（含 1 起始排队位置与队列长度）、`sftp_download_active`、`sftp_download_start/progress/done/cancelled/error` 回报状态，取消排队任务立即移除并更新后续位置，取消活跃任务、失败或完成后自动推进下一个排队任务。
 
 ### `src/backend/process-controller.ts`：进程面板附着通道
 
@@ -256,7 +256,7 @@ S20 新增批量端点 `POST /api/hosts/status`（`src/accounts/hosts.ts` 的 `b
 | MAC | `hmac-sha2-512-etm@openssh.com`、`hmac-sha2-256-etm@openssh.com`、`hmac-sha2-256`、`hmac-sha2-512` | 拒绝 `hmac-sha1`；AEAD 方向不协商 MAC，CTR 优先 EtM |
 | 主机密钥 | Ed25519、ECDSA P-256/P-384/P-521、RSA SHA-2（`rsa-sha2-512` / `rsa-sha2-256`）；配置 CA 时优先 OpenSSH 主机证书 | 拒绝 `ssh-rsa` SHA-1；主机密钥算法必须与 KEX 协商结果兼容，rekey 期间主机密钥不得变化 |
 | 用户认证 | password、publickey（PEM/PKCS#8、OpenSSH 证书、加密私钥）、agent、keyboard-interactive/MFA | 认证成功后清除凭据引用；主机信任或认证缺陷不自动重试；交互提示轮次、时长与响应长度有上限 |
-| SFTP | v3 分块读写、目录列表、受控删除/建目录/重命名/权限修改、续传 | 路径校验、条目数/响应字节/上传总量/并发读/排队写入都有上限 |
+| SFTP | v3 分块读写、目录列表、受控删除/建目录/重命名/权限与属主修改、续传、mtime 尽力保留、远端 ZIP 解压 | 路径校验、条目数/响应字节/上传总量/并发读/排队写入都有上限；ZIP 解压另限 64 MiB 压缩包/总量/单条目、2000 条目、64 层与 100:1 压缩比 |
 
 治理规则：
 
