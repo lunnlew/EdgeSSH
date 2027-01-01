@@ -67,8 +67,41 @@ export class AuditChainDO implements DurableObject {
     return { seq: Number(row.seq), hash: row.hash, keyId: row.key_id ?? null };
   }
 
+  /** 只读链头（D4）：经串行队列读取，保证看到的是某个已提交状态；不写存储、不推进链头。 */
+  private async readHead(accountId: string): Promise<Response> {
+    try {
+      return await this.enqueue(async () => {
+        const stored = await this.state.storage.get<StoredHead>(HEAD_KEY);
+        if (stored && stored.accountId === accountId) {
+          return Response.json({
+            accountId, seq: stored.seq, hash: stored.hash, keyId: stored.keyId ?? null, source: 'storage',
+          });
+        }
+        const row = await this.env.DB.prepare(
+          'SELECT seq, hash, key_id FROM audit_chain_heads WHERE account_id = ?',
+        ).bind(accountId).first<{ seq: number; hash: string; key_id: string | null }>();
+        if (row) {
+          return Response.json({
+            accountId, seq: Number(row.seq), hash: row.hash, keyId: row.key_id ?? null, source: 'd1',
+          });
+        }
+        return Response.json({ accountId, seq: 0, hash: GENESIS_HASH, keyId: null, source: 'genesis' });
+      });
+    } catch {
+      return Response.json({ error: 'Audit chain head read failed' }, { status: 500 });
+    }
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/head') {
+      if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405 });
+      const accountId = url.searchParams.get('accountId');
+      if (typeof accountId !== 'string' || accountId.length === 0) {
+        return Response.json({ error: 'Invalid account id' }, { status: 400 });
+      }
+      return this.readHead(accountId);
+    }
     if (request.method !== 'POST' || (url.pathname !== '/append' && url.pathname !== '/append-batch')) {
       return Response.json({ error: 'Not found' }, { status: 404 });
     }

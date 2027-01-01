@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { CLI_COMMANDS, CLI_OPTIONS, COMPLETION_SHELLS, completionsScript } from '../lib/completions.mjs';
 import { connect } from '../lib/operations.mjs';
+import { formatAuditVerify } from '../lib/queries.mjs';
 
 const bin = fileURLToPath(new URL('../bin.mjs', import.meta.url));
 const cliToken = 'edgessh_cli_' + 'B'.repeat(43);
@@ -42,7 +43,10 @@ test('audit verify calls /api/audit/verify, exits 0 on valid chain and 4 with st
     if (request.url === '/api/audit/verify') {
       assert.equal(request.headers.authorization, `Bearer ${cliToken}`);
       return json(valid
-        ? { valid: true, checked: 2, chained: 2, legacy: 0, trimmed: false, startSeq: 1, endSeq: 2, tampered: [] }
+        ? {
+          valid: true, checked: 2, chained: 2, legacy: 0, trimmed: false, startSeq: 1, endSeq: 2, tampered: [],
+          anchor: { bound: true, source: 'storage', seq: 2, hash: 'h2', matches: true },
+        }
         : { valid: false, checked: 2, chained: 2, legacy: 0, trimmed: false, startSeq: 1, endSeq: 2, tampered: [{ id: 'a1', seq: 1, reason: 'hash_mismatch' }] });
     }
     response.writeHead(404);
@@ -60,15 +64,22 @@ test('audit verify calls /api/audit/verify, exits 0 on valid chain and 4 with st
   const login = await spawnCli(['--url', origin, 'login', '--token', cliToken], env);
   assert.equal(login.code, 0, login.stderr);
 
-  const ok = await spawnCli(['audit', 'verify'], env);
+  const ok = await spawnCli(['audit', 'verify', '--json'], env);
   assert.equal(ok.code, 0, ok.stderr);
   assert.equal(ok.stderr, '');
   const okBody = JSON.parse(ok.stdout);
   assert.equal(okBody.valid, true);
   assert.equal(okBody.checked, 2);
+  assert.deepEqual(okBody.anchor, { bound: true, source: 'storage', seq: 2, hash: 'h2', matches: true });
+
+  const human = await spawnCli(['audit', 'verify'], env);
+  assert.equal(human.code, 0, human.stderr);
+  assert.equal(human.stderr, '');
+  assert.match(human.stdout, /^Audit chain: valid/);
+  assert.match(human.stdout, /Anchor: DO storage seq=2 matches/);
 
   valid = false;
-  const tampered = await spawnCli(['audit', 'verify'], env);
+  const tampered = await spawnCli(['audit', 'verify', '--json'], env);
   assert.equal(tampered.code, 4);
   assert.match(tampered.stderr, /Audit chain verification failed/);
   const tamperedBody = JSON.parse(tampered.stdout);
@@ -76,8 +87,18 @@ test('audit verify calls /api/audit/verify, exits 0 on valid chain and 4 with st
   assert.equal(tamperedBody.tampered[0].reason, 'hash_mismatch');
   assert.deepEqual(
     requests.filter((item) => item.url === '/api/audit/verify').map((item) => item.method),
-    ['GET', 'GET'],
+    ['GET', 'GET', 'GET'],
   );
+});
+
+test('formatAuditVerify 输出锚定状态行（storage/d1/genesis/unavailable/未绑定）', () => {
+  const base = { valid: true, checked: 2, chained: 2, legacy: 0, trimmed: false, startSeq: 1, endSeq: 2, head: { seq: 2, hash: 'h2' }, tampered: [] };
+  assert.match(formatAuditVerify({ ...base, anchor: { bound: true, source: 'storage', seq: 2, hash: 'h2', matches: true } }), /Anchor: DO storage seq=2 matches/);
+  assert.match(formatAuditVerify({ ...base, anchor: { bound: true, source: 'storage', seq: 2, hash: 'h2', matches: false } }), /Anchor: DO storage seq=2 MISMATCH/);
+  assert.match(formatAuditVerify({ ...base, anchor: { bound: true, source: 'd1', seq: 2, hash: 'h2', matches: true } }), /Anchor: not anchored yet \(DO storage empty, D1 fallback seq=2\)/);
+  assert.match(formatAuditVerify({ ...base, anchor: { bound: true, source: 'genesis', seq: 0, hash: '0', matches: true } }), /Anchor: not anchored yet \(genesis\)/);
+  assert.match(formatAuditVerify({ ...base, anchor: { bound: true, source: 'unavailable', seq: null, hash: null, matches: true } }), /Anchor: unavailable \(DO unreachable\)/);
+  assert.match(formatAuditVerify(base), /Anchor: not bound/);
 });
 
 test('audit verify exits 4 and reports legacy row count when unchained legacy rows fail verification', async (t) => {
@@ -113,7 +134,7 @@ test('audit verify exits 4 and reports legacy row count when unchained legacy ro
   const login = await spawnCli(['--url', origin, 'login', '--token', cliToken], env);
   assert.equal(login.code, 0, login.stderr);
 
-  const legacy = await spawnCli(['audit', 'verify'], env);
+  const legacy = await spawnCli(['audit', 'verify', '--json'], env);
   assert.equal(legacy.code, 4);
   assert.match(legacy.stderr, /Audit chain verification failed/);
   assert.match(legacy.stderr, /legacy_rows:2/);

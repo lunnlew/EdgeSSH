@@ -384,6 +384,36 @@ export async function listForwardRules(client) {
   }));
 }
 
+function formatAuditAnchor(anchor) {
+  if (!anchor || typeof anchor !== 'object') return 'not bound';
+  const seq = typeof anchor.seq === 'number' ? anchor.seq : '-';
+  if (anchor.source === 'storage') return `DO storage seq=${seq} ${anchor.matches ? 'matches' : 'MISMATCH'}`;
+  if (anchor.source === 'd1') return `not anchored yet (DO storage empty, D1 fallback seq=${seq})`;
+  if (anchor.source === 'genesis') return 'not anchored yet (genesis)';
+  return 'unavailable (DO unreachable)';
+}
+
+export function formatAuditVerify(result) {
+  const lines = [
+    `Audit chain: ${result?.valid ? 'valid' : 'invalid'}`,
+    `Checked: ${result?.checked ?? 0} (chained=${result?.chained ?? 0}, legacy=${result?.legacy ?? 0}, trimmed=${result?.trimmed === true})`,
+  ];
+  if (typeof result?.startSeq === 'number' || typeof result?.endSeq === 'number') {
+    lines.push(`Seq: ${result?.startSeq ?? '-'}..${result?.endSeq ?? '-'}`);
+  }
+  const head = result?.head;
+  lines.push(head && typeof head === 'object'
+    ? `Head: seq=${head.seq ?? '-'} hash=${head.hash ?? '-'}`
+    : 'Head: none');
+  lines.push(`Anchor: ${formatAuditAnchor(result?.anchor)}`);
+  if (typeof result?.reason === 'string' && result.reason) lines.push(`Reason: ${result.reason}`);
+  const tampered = Array.isArray(result?.tampered) ? result.tampered : [];
+  for (const item of tampered) {
+    lines.push(`Tampered: id=${item?.id ?? '-'} seq=${item?.seq ?? '-'} reason=${item?.reason ?? '-'}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 export function formatSnippetList(snippets) {
   if (!snippets.length) return 'No snippets.\n';
   const lines = [`Snippets (${snippets.length}):`];
