@@ -292,6 +292,13 @@ Worker 在独立命名空间 `/mcp` 提供无状态 Remote MCP（Streamable HTTP
 
 每个 SSH 会话由 Durable Object 隔离。浏览器使用一次性票据建立主 WebSocket，辅助通道使用附着令牌，并校验同源请求。交互终端连续 30 分钟无输入、无输出且无 resize 时自动断开，心跳 `ping` 不算活动；`exec`/SFTP/CLI `forward`/`edgessh-sftp` 与跳板机内部转发会话不受此限制，各自按操作时限结束。
 
+## 安全响应头与内联样式（D3）
+
+- **统一安全响应头**：主 Worker 的 `secureResponse` 为所有响应设置 `Strict-Transport-Security: max-age=31536000; includeSubDomains`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: same-origin`、`Permissions-Policy: camera=(), microphone=(), geolocation=()`。HTML 响应额外附加 CSP：`default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`，已去掉 `style-src` 的 `'unsafe-inline'`。JSON/文件下载等非 HTML 响应不附加 CSP，安全头与缓存/下载头保持原有行为。
+- **范围边界**：Trusted 转发路径（`/_forward/`）仍返回目标网站自己的 CSP（仅叠加 `worker-src 'none'; frame-ancestors 'none'; object-src 'none'`），不套用主应用 CSP；隔离预览 Worker 使用独立 CSP（`default-src 'none'`、nonce 脚本），不受主应用收紧影响。
+- **无内联 style 属性**：前端源码与 `frontend/public` 脚本不再输出内联 `style="..."` 属性或 `setAttribute('style', ...)`。主机 OS 图标颜色由 `systemIcon` 输出受控的 `data-os="#RRGGBB"`（颜色来自固定调色板/品牌色并做十六进制校验），挂载后经 CSSOM 写入 `style.background`（`.style.*`、`style.setProperty`、`cssText` 均属于 CSSOM，不受 `style-src` 限制）。`frontend/public/sw.js` 的离线兜底页由 Service Worker 在本地合成响应、不带主应用 CSP 头，其 `<style>` 元素不受影响。
+- **`includeSubDomains` 部署注意**：HSTS 会要求当前域名及其所有子域在有效期内（最长 1 年）仅使用 HTTPS。使用自定义域名（如 `ssh.example.com`）时，`example.com` 及其他所有子域都必须支持 HTTPS，否则这些子域将无法再通过 HTTP 访问；若仅主站经 Cloudflare 代理、其他子域未启用 HTTPS，请先补齐证书或改用独立域名。`workers.dev` 为公共后缀，HSTS 不跨注册域生效。确需回滚时需将 HSTS 改为 `max-age=0` 清除并等待浏览器缓存过期。
+
 ## 操作建议
 
 - Access 策略或 GitHub 管理员配置只允许明确管理员身份。

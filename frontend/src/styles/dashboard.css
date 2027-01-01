@@ -235,7 +235,7 @@ body[data-route]:not([data-route='workspace']) .toast-region {
 .host-row:hover { border-color: var(--home-accent); background: var(--home-accent-soft); }
 .host-symbol { display: grid; place-items: center; border-radius: 8px; background: var(--home-bg); width: 36px; height: 36px; color: var(--home-muted); overflow: hidden; }
 .host-symbol svg { width: 22px; height: 22px; }
-.host-os-tile { display: grid; place-items: center; width: 100%; height: 100%; border-radius: inherit; color: #fff; background: var(--host-os-color); }
+.host-os-tile { display: grid; place-items: center; width: 100%; height: 100%; border-radius: inherit; color: #fff; }
 #dashboard .host-os-tile svg { width: 20px; height: 20px; fill: currentColor; stroke: none; }
 #dashboard .host-os-tile path { fill: currentColor; stroke: none; }
 .host-copy { min-width: 0; }
