@@ -62,6 +62,15 @@ edgessh scheduled run JOB_ID
 edgessh history list --limit 10
 edgessh history show JOB_ID
 edgessh record export RECORDING_ID -o session.cast
+edgessh snippets list
+edgessh snippets show <id|name> --json
+edgessh keychain list
+edgessh keychain show KEY_ID
+edgessh keychain diagnostics
+edgessh recordings list --limit 10
+edgessh recordings show RECORDING_ID --json
+edgessh health HOST_ID --range 24h
+edgessh forward-rules list --json
 edgessh connect "日本服务器"
 edgessh ls "日本服务器" /var/log
 edgessh get "日本服务器" /var/log/nginx/error.log ./error.log
@@ -180,6 +189,29 @@ edgessh record export RECORDING_ID --output - > session.cast
 - 录制 ID 仅允许 `[A-Za-z0-9_-]{1,64}`；非法 ID、缺少 `-o`、额外参数以及 `--force`/`--agent` 等组合在联网前以 `usage`（退出码 2）拒绝。
 - 权限与服务端一致：越权主机范围或令牌缺少 `read`（403）归 `auth`（退出码 3），录制不存在/已过期（404）等服务端错误归 `remote`（退出码 4）；`--json` 按统一 `{"error","kind"}` 写 stderr。
 - 导出文件符合 asciicast v2：header 行为 `{"version":2,"width":80,"height":24,"timestamp":...,"title":...}`，事件行为 `[time, "o", data]`（时间相对会话开始、单位秒；终端/stdout/stderr 均映射为 `o`，录制不含输入所以没有 `i`）。响应带 `Cache-Control: no-store` 与安全文件名 `edgessh-recording-<id>.cast`。
+
+## 只读查询命令（snippets / keychain / recordings / health / forward-rules）
+
+以下命令只发起 `GET` 请求，复用现有 CLI 认证缓存、step-up、daemon 与 `--timings` 路径，不建立 SSH/SFTP 会话，也不提供任何创建/修改/删除或导出操作。默认输出人类可读文本（长内容按固定上限截断并标明），`--json` 输出完整字段；stdout 始终是命令结果，错误与 `--timings` 只写 stderr。
+
+```sh
+edgessh snippets list [--json]
+edgessh snippets show <id|name> [--json]
+edgessh keychain list [--json]
+edgessh keychain show <id> [--json]
+edgessh keychain diagnostics [--json]
+edgessh recordings list [--limit N] [--json]
+edgessh recordings show <id> [--json]
+edgessh health <host> [--range 24h|7d|30d|90d] [--json]
+edgessh forward-rules list [--json]
+```
+
+- `snippets list|show`：读取 `GET /api/snippets` 与 `GET /api/snippets/<id>`（服务端只读查询需 `read` 令牌，写操作仍需 `manage`）；`show` 接受 UUID 或唯一名称（名称按列表匹配，重名以 `usage` 2 拒绝）。人类可读 `show` 对 `command`/`runbook` 各按 16 KiB 字节上限截断并提示原始字节数，`--json` 返回完整字段。
+- `keychain list|show|diagnostics`：`list`/`show` 只输出密钥元数据（名称、公钥类型/摘要、指纹、证书信息、更新时间），**永不输出私钥或口令**；服务端没有单条密钥详情路由，`show` 按 `GET /api/keychain` 列表过滤实现，未命中以 `remote` 4 报错。服务端 `/api/keychain` 要求 `manage` 令牌；`diagnostics` 复用 `GET /api/keychain/diagnostics`（同样要求 `manage`，且启用 MFA 时需要 step-up，可用 `EDGESSH_STEP_UP_CODE` 自动完成一次重试），只输出健康状态与问题摘要。人类可读输出对公钥/证书分别按 4 KiB/8 KiB 截断。
+- `recordings list|show`：读取 `GET /api/recordings` 与 `GET /api/recording/<id>`（需 `read` 令牌，服务端按令牌主机范围过滤）。`--limit` 为 1..50 的整数（默认 20），列表输出 `{ recordings, total, limit, hasMore }`；`show` 只输出录制元数据与事件计数/时长摘要，不返回事件正文。**不提供导出**：导出需要 step-up 与审计，继续使用 `edgessh record export` 或网页入口。
+- `health <host>`：读取 `GET /api/host-health/<hostId>?range=24h|7d|30d|90d`（需 `read` 令牌，账号隔离并按令牌主机范围过滤）；`<host>` 支持主机 ID 或唯一名称（名称先经 `GET /api/hosts` 解析），`--range` 默认 `7d`。人类可读输出在线率、延迟分位（avg/p50/p95）与离线事件摘要；`--json` 返回完整历史（summary/daily/weekly/events）。
+- `forward-rules list`：读取 `GET /api/forward-rules`（服务端要求 `manage` 令牌），只输出规则元数据（id/name/hostId/port/mode/updatedAt），**不输出任何凭据**；规则创建/修改/删除仍只在网页或既有接口完成。
+- 错误与退出码沿用统一约定：参数错误 `usage` 2；登录/令牌失效或 403 权限不足 `auth` 3（`--json` 时 stderr 为 `{"error","kind"}`）；404/429/5xx 与网络错误 `remote` 4。`--force`、`--agent` 等不适用于只读查询的组合在联网前以 `usage` 2 拒绝。
 
 ## 加密备份与恢复（export/import）
 
@@ -352,7 +384,7 @@ CLI 配置默认位于 `$XDG_CONFIG_HOME/edgessh/config.json`，未设置时为 
 
 ## Shell 补全（completions）
 
-`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward`/`scheduled`/`history`/`record` 子命令以及 `--on-conflict` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
+`edgessh completions <bash|zsh|fish>` 输出对应 shell 的补全脚本（纯静态脚本、零额外依赖、不读取配置也不访问网络），覆盖全部主命令、常用选项、`completions` 的 shell 参数、`forward`/`scheduled`/`history`/`record`/`snippets`/`keychain`/`recordings`/`forward-rules` 子命令以及 `--on-conflict`/`--range` 取值。补全不会查询远端主机/路径（避免阻塞或泄露信息）。
 
 ```sh
 # bash
@@ -385,6 +417,7 @@ edgessh completions fish > ~/.config/fish/completions/edgessh.fish
 - `--agent` 不读取或上传目标私钥；只向 Worker/网络发送目标公钥 blob，并由本机 agent 对目标 `publickey` 用户认证数据签名（ProxyJump 跳板机仍使用已保存凭据）。Agent 连接仅存在于本机 CLI 进程期间；不建立额外 SSH/DO 会话，不增加 Workers 配额系数；跳板机 hop 暂不支持 agent。
 - `export/import` 使用本地 `scrypt` + `AES-256-GCM` 加密/解密备份，输出文件权限尽量设为 0600；口令只从 `EDGESSH_BACKUP_PASSPHRASE` 或 `--passphrase-file` 读取，不进入命令行参数、配置或网络请求；导入 dry-run 不发写入请求。备份包含所有主机与密钥链凭据，访问文件即等同访问这些秘密。
 - `record export` 只调用现有 `GET /api/recording/<id>/export`，不建立 SSH 会话或 Durable Object；服务端逐分片解密并流式输出，单录制大小受既有 `RECORDING_MAX_BYTES`（默认 1 MiB、硬上限 5 MiB）约束；导出会写 `recording.export` 审计（仅录制 ID 与来源，不含内容）。
+- `snippets`/`keychain`/`recordings`/`health`/`forward-rules` 只读查询只调用对应 `GET` 接口，不建立 SSH 会话或 Durable Object；daemon 启用时复用同一 HTTP 连接池与 `--timings` 阶段，`recordings show` 不返回事件正文，`keychain` 永不读取或输出私钥/口令。
 
 ```sh
 edgessh put HOST_ID ./backup.tar /tmp/backup.tar

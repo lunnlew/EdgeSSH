@@ -78,6 +78,10 @@ test('片段增改删、持久化、加密与账户隔离', async (context) => {
   assert.equal(created.status, 201);
   const { snippet } = await created.json() as { snippet: Snippet };
   assert.deepEqual((await f.list()).find((item) => item.id === snippet.id), snippet);
+  const single = await f.request('GET', snippet.id);
+  assert.equal(single.status, 200);
+  assert.deepEqual((await single.json() as { snippet: Snippet }).snippet, snippet);
+  await assert.rejects(f.request('GET', '00000000-0000-4000-8000-000000000099'), /不存在/);
   const row = f.sqlite.prepare('SELECT encrypted_payload FROM snippets WHERE id = ?').get(snippet.id)!;
   assert.equal(String(row.encrypted_payload).includes('private-token'), false);
   await assert.rejects(decryptHost(String(row.encrypted_payload), f.env.ENCRYPTION_KEY, 'owner', snippet.id));
