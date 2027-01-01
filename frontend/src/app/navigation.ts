@@ -1,4 +1,5 @@
 import { api } from '../shared/cloud-api';
+import { bilingual } from '../shared/i18n.ts';
 import type { HostStore } from '../features/hosts/store';
 import type { CloudHost } from '../../../src/shared/host-contracts';
 import { hasConnectionLinkParameters } from '../features/workspace/connection-link';
@@ -51,7 +52,7 @@ export class AppNavigator {
       this.authenticated = false;
       this.deps.endLinkLoading();
       this.deps.shell.handleSignedOut();
-      this.deps.shell.notice(error instanceof Error ? error.message : '无法验证管理员身份。');
+      this.deps.shell.notice(error instanceof Error ? error.message : bilingual('无法验证管理员身份。', 'Could not verify the administrator.'));
     }
 
     const current = matchRoute(location.pathname);
@@ -143,7 +144,7 @@ export class AppNavigator {
       host = await this.deps.hostStore.lookupHost(hostId);
     } catch (error) {
       if (generation !== this.activation) return;
-      await this.recoverFromConnect(error instanceof Error ? error.message : '读取主机失败。');
+      await this.recoverFromConnect(error instanceof Error ? error.message : bilingual('读取主机失败。', 'Failed to load hosts.'));
       return;
     }
     if (generation !== this.activation) {
@@ -151,7 +152,7 @@ export class AppNavigator {
       return;
     }
     if (!host) {
-      await this.recoverFromConnect('链接中的主机不存在或已删除。');
+      await this.recoverFromConnect(bilingual('链接中的主机不存在或已删除。', 'The host in this link does not exist or was deleted.'));
       return;
     }
     try {
@@ -161,7 +162,7 @@ export class AppNavigator {
         this.deps.endLinkLoading();
         return;
       }
-      await this.recoverFromConnect(error instanceof Error ? error.message : '连接准备失败。');
+      await this.recoverFromConnect(error instanceof Error ? error.message : bilingual('连接准备失败。', 'Failed to prepare the connection.'));
       return;
     }
     if (generation !== this.activation) {

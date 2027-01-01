@@ -3,17 +3,15 @@ export function connectionPanelTemplate(): string {
     id="panel-scrim"
     class="panel-scrim"
     type="button"
-    aria-label="关闭连接面板"
-    data-i18n-aria-label-zh="关闭连接面板"
-    data-i18n-aria-label-en="Close connection panel"
+    aria-label="关闭连接面板" data-i18n-aria-label-zh="关闭连接面板" data-i18n-aria-label-en="Close connection panel"
     hidden
   ></button>
   <aside
     id="connection-panel"
     class="connection-panel"
     aria-label="连接管理"
-    data-i18n-aria-label-zh="连接管理"
-    data-i18n-aria-label-en="Connection management"
+   
+    data-i18n-aria-label-zh="连接管理" data-i18n-aria-label-en="Connection management"
   >
     <div class="panel-heading">
       <div>
@@ -57,12 +55,10 @@ export function connectionPanelTemplate(): string {
         <div
           class="segmented-control"
           role="radiogroup"
-          aria-label="身份认证方式"
-          data-i18n-aria-label-zh="身份认证方式"
-          data-i18n-aria-label-en="Authentication method"
+          aria-label="身份认证方式" data-i18n-aria-label-zh="身份认证方式" data-i18n-aria-label-en="Authentication method"
         >
           <label><input type="radio" name="authMethod" value="password" checked /><span data-i18n-zh="密码" data-i18n-en="Password">密码</span></label>
-          <label><input type="radio" name="authMethod" value="publickey" /><span data-i18n-zh="上传私钥" data-i18n-en="Private key">上传私钥</span></label>
+          <label><input type="radio" name="authMethod" value="publickey" /><span data-i18n-zh="私钥" data-i18n-en="Private key">上传私钥</span></label>
           <label><input type="radio" name="authMethod" value="keychain" /><span data-i18n-zh="密钥链" data-i18n-en="Keychain">密钥链</span></label>
         </div>
 
@@ -73,7 +69,7 @@ export function connectionPanelTemplate(): string {
           </label>
           <span class="input-action-wrap">
             <input id="password" name="password" type="password" maxlength="4096" autocomplete="current-password" />
-            <button id="reveal-password" class="input-action" type="button" aria-label="显示密码" aria-pressed="false">
+            <button id="reveal-password" class="input-action" type="button" aria-label="显示密码" data-i18n-aria-label-zh="显示密码" data-i18n-aria-label-en="Show password" aria-pressed="false">
               <svg class="reveal-icon reveal-icon-eye" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
                 <circle cx="12" cy="12" r="3" />
@@ -90,7 +86,7 @@ export function connectionPanelTemplate(): string {
 
         <div id="keychain-field" class="field" hidden>
           <label for="keychain-id" data-i18n-zh="已有密钥" data-i18n-en="Saved key">已有密钥</label>
-          <select id="keychain-id"><option value="">选择密钥</option></select>
+          <select id="keychain-id"><option value="" data-i18n-zh="选择密钥" data-i18n-en="Select a key">选择密钥</option></select>
           <button id="manage-keychain" class="secondary-button" type="button" data-i18n-zh="管理密钥链" data-i18n-en="Manage keychain">管理密钥链</button>
         </div>
         <div id="key-field" class="key-field" hidden>
@@ -104,7 +100,7 @@ export function connectionPanelTemplate(): string {
           <label class="file-picker">
             <input id="key-file" type="file" accept=".pem,.key,.openssh,text/plain" />
             <span data-i18n-zh="选择密钥文件" data-i18n-en="Choose key file">选择密钥文件</span>
-            <small id="key-file-name">未选择文件</small>
+            <small id="key-file-name"><span data-i18n-zh="未选择文件" data-i18n-en="No file chosen">未选择文件</span></small>
           </label>
         </div>
         <div id="certificate-field" class="field" hidden>
@@ -163,8 +159,8 @@ export function connectionPanelTemplate(): string {
               type="text"
               maxlength="128"
               placeholder="首次使用后自动保存"
-              data-i18n-placeholder-zh="首次使用后自动保存"
-              data-i18n-placeholder-en="Saved after first use"
+             
+              data-i18n-placeholder-zh="首次使用后自动保存" data-i18n-placeholder-en="Saved after first use"
               spellcheck="false"
             />
           </label>
@@ -196,15 +192,15 @@ export function connectionPanelTemplate(): string {
       <div class="form-actions">
         <button id="connect-button" class="primary-button" type="submit">
           <span class="button-icon" aria-hidden="true">&gt;_</span>
-          <span>连接</span>
+          <span><span data-i18n-zh="连接" data-i18n-en="Connect">连接</span></span>
         </button>
         <button
           id="share-link"
           class="icon-button bordered"
           type="button"
           aria-label="复制连接链接（不含凭据）"
-          data-i18n-aria-label-zh="复制连接链接（不含凭据）"
-          data-i18n-aria-label-en="Copy connection link (without credentials)"
+         
+          data-i18n-aria-label-zh="复制连接链接（不含凭据）" data-i18n-aria-label-en="Copy connection link (without credentials)"
         >
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>
         </button>
@@ -213,8 +209,8 @@ export function connectionPanelTemplate(): string {
 
     <p
       class="privacy-note"
-      data-i18n-zh="成功连接后，主机资料、密码或私钥会使用 Worker 密钥加密并保存至 D1。浏览器不持久化凭据。"
-      data-i18n-en="Successful connections save host details and credentials encrypted in D1. Credentials are not persisted in the browser."
+     
+      data-i18n-zh="成功连接后，主机资料、密码或私钥会使用 Worker 密钥加密并保存至 D1。浏览器不持久化凭据。" data-i18n-en="Successful connections save host details and credentials encrypted in D1. Credentials are not persisted in the browser."
     >成功连接后，主机资料、密码或私钥会使用 Worker 密钥加密并保存至 D1。浏览器不持久化凭据。</p>
   </aside>`;
 }

@@ -1,4 +1,5 @@
 import type { ConnectionStageResult } from '../../../../src/shared/connection-diagnostics';
+import { bilingual } from '../../shared/i18n.ts';
 
 export type HostFormControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
@@ -34,7 +35,7 @@ export class HostEditorDom {
     const container = this.get('#host-connection-stages');
     container.replaceChildren();
     if (!stages.length) { container.hidden = true; return; }
-    const statusLabels: Record<string, string> = { ok: '通过', failed: '失败', skipped: '未执行', pending: '进行中' };
+    const statusLabels: Record<string, string> = { ok: bilingual('通过', "Passed"), failed: bilingual('失败', "Failed"), skipped: bilingual('未执行', "Not run"), pending: bilingual('进行中', "In progress") };
     const list = document.createElement('ol');
     list.className = 'connection-stage-list';
     for (const stage of stages) {
@@ -57,7 +58,7 @@ export class HostEditorDom {
     if (suggestion) {
       const tip = document.createElement('p');
       tip.className = 'connection-suggestion';
-      tip.textContent = `修复建议：${suggestion}`;
+      tip.textContent = bilingual(`修复建议：${suggestion}`, `Suggested fix: ${suggestion}`);
       container.append(tip);
     }
     container.hidden = false;

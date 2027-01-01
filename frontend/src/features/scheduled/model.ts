@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 /** 与 src/schedule/scheduled-routes.ts 对齐的前端只读视图与表单载荷构造。 */
 
 export interface ScheduledJobSchedule {
@@ -135,17 +136,17 @@ export function extractInlineParams(command: string): string[] {
 
 function integerInRange(value: number, min: number, max: number, label: string): number {
   if (!Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`${label} 必须为 ${min}..${max} 的整数。`);
+    throw new Error(bilingual(`${label} 必须为 ${min}..${max} 的整数。`, `${label} must be an integer between ${min} and ${max}.`));
   }
   return value;
 }
 
 function parseClock(value: string): { minute: number; hour: number } {
   const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
-  if (!match) throw new Error('时间必须为 HH:MM 格式。');
+  if (!match) throw new Error(bilingual('时间必须为 HH:MM 格式。', "Time must use the HH:MM format."));
   const hour = Number(match[1]);
   const minute = Number(match[2]);
-  if (hour > 23 || minute > 59) throw new Error('时间必须为 00:00–23:59。');
+  if (hour > 23 || minute > 59) throw new Error(bilingual('时间必须为 00:00–23:59。', "Time must be between 00:00 and 23:59."));
   return { minute, hour };
 }
 
@@ -154,18 +155,18 @@ export function buildSchedulePayload(
   schedule: ScheduleFormOptions,
 ): { scheduleType: 'interval' | 'cron' | 'once'; intervalMinutes?: number; cron?: string; runAt?: number } {
   if (schedule.mode === 'interval') {
-    const minutes = integerInRange(schedule.intervalMinutes, SCHEDULED_LIMITS.minIntervalMinutes, SCHEDULED_LIMITS.maxIntervalMinutes, '执行间隔');
+    const minutes = integerInRange(schedule.intervalMinutes, SCHEDULED_LIMITS.minIntervalMinutes, SCHEDULED_LIMITS.maxIntervalMinutes, bilingual('执行间隔', "Interval"));
     return { scheduleType: 'interval', intervalMinutes: minutes };
   }
   if (schedule.mode === 'once') {
     const raw = (schedule.runAt ?? '').trim();
-    if (!raw) throw new Error('请选择一次性任务的执行时刻。');
+    if (!raw) throw new Error(bilingual('请选择一次性任务的执行时刻。', "Choose the run time for a one-time task."));
     const runAt = Date.parse(raw);
-    if (!Number.isFinite(runAt)) throw new Error('执行时刻格式无效。');
+    if (!Number.isFinite(runAt)) throw new Error(bilingual('执行时刻格式无效。', "Invalid run time format."));
     const now = Date.now();
-    if (runAt <= now) throw new Error('执行时刻必须为未来时间。');
+    if (runAt <= now) throw new Error(bilingual('执行时刻必须为未来时间。', "The run time must be in the future."));
     if (runAt > now + SCHEDULED_LIMITS.maxOnceFutureDays * 86_400_000) {
-      throw new Error(`执行时刻不能超过未来 ${SCHEDULED_LIMITS.maxOnceFutureDays} 天。`);
+      throw new Error(bilingual(`执行时刻不能超过未来 ${SCHEDULED_LIMITS.maxOnceFutureDays} 天。`, `The run time cannot be more than ${SCHEDULED_LIMITS.maxOnceFutureDays} days in the future.`));
     }
     return { scheduleType: 'once', runAt };
   }
@@ -176,13 +177,13 @@ export function buildSchedulePayload(
   if (schedule.mode === 'weekly') {
     const { minute, hour } = parseClock(schedule.weeklyTime);
     if (!Number.isInteger(schedule.weeklyDay) || schedule.weeklyDay < 0 || schedule.weeklyDay > 6) {
-      throw new Error('星期无效。');
+      throw new Error(bilingual('星期无效。', "Invalid weekday."));
     }
     return { scheduleType: 'cron', cron: `${minute} ${hour} * * ${schedule.weeklyDay}` };
   }
   const cron = schedule.customCron.trim();
   if (!cron || cron.length > 64 || /\s{2,}/.test(cron) || cron.split(/\s+/).length !== 5) {
-    throw new Error('自定义 cron 必须为 5 字段 UTC 表达式（分 时 日 月 周）。');
+    throw new Error(bilingual('自定义 cron 必须为 5 字段 UTC 表达式（分 时 日 月 周）。', "Custom cron must be a 5-field UTC expression (minute hour day month weekday)."));
   }
   return { scheduleType: 'cron', cron };
 }
@@ -221,15 +222,15 @@ export function scheduleToForm(schedule: ScheduledJobSchedule): ScheduleFormOpti
 export function buildScheduledPayload(form: ScheduledFormOptions): Record<string, unknown> {
   const name = form.name.trim();
   if (!name || name.length > SCHEDULED_LIMITS.maxNameChars) {
-    throw new Error(`任务名称必须为 1..${SCHEDULED_LIMITS.maxNameChars} 个字符。`);
+    throw new Error(bilingual(`任务名称必须为 1..${SCHEDULED_LIMITS.maxNameChars} 个字符。`, `Task name must be 1..${SCHEDULED_LIMITS.maxNameChars} characters.`));
   }
   if (form.hosts.length < 1 || form.hosts.length > SCHEDULED_LIMITS.maxHosts) {
-    throw new Error(`请选择 1..${SCHEDULED_LIMITS.maxHosts} 台主机。`);
+    throw new Error(bilingual(`请选择 1..${SCHEDULED_LIMITS.maxHosts} 台主机。`, `Select 1..${SCHEDULED_LIMITS.maxHosts} hosts.`));
   }
-  const concurrency = integerInRange(form.concurrency, SCHEDULED_LIMITS.minConcurrency, SCHEDULED_LIMITS.maxConcurrency, '并发数');
-  const timeoutSeconds = integerInRange(form.timeoutSeconds, 1, SCHEDULED_LIMITS.maxTimeoutSeconds, '总超时');
-  const taskTimeoutSeconds = integerInRange(form.taskTimeoutSeconds, 1, SCHEDULED_LIMITS.maxTaskTimeoutSeconds, '单命令超时');
-  const maxOutputKiB = integerInRange(form.maxOutputKiB, 1, SCHEDULED_LIMITS.maxOutputKiB, '输出上限');
+  const concurrency = integerInRange(form.concurrency, SCHEDULED_LIMITS.minConcurrency, SCHEDULED_LIMITS.maxConcurrency, bilingual('并发数', "Concurrency"));
+  const timeoutSeconds = integerInRange(form.timeoutSeconds, 1, SCHEDULED_LIMITS.maxTimeoutSeconds, bilingual('总超时', "Total timeout"));
+  const taskTimeoutSeconds = integerInRange(form.taskTimeoutSeconds, 1, SCHEDULED_LIMITS.maxTaskTimeoutSeconds, bilingual('单命令超时', "Per-command timeout"));
+  const maxOutputKiB = integerInRange(form.maxOutputKiB, 1, SCHEDULED_LIMITS.maxOutputKiB, bilingual('输出上限', "Output limit"));
   const params: Record<string, string> = {};
   for (const [key, value] of Object.entries(form.params)) {
     if (typeof value === 'string' && value.length > 0) params[key] = value;
@@ -247,14 +248,14 @@ export function buildScheduledPayload(form: ScheduledFormOptions): Record<string
   };
   if (form.source === 'command') {
     const command = form.command.trim();
-    if (!command) throw new Error('请输入要定时执行的命令。');
+    if (!command) throw new Error(bilingual('请输入要定时执行的命令。', "Enter the command to run on schedule."));
     if (new TextEncoder().encode(command).length > SCHEDULED_LIMITS.maxCommandBytes) {
-      throw new Error(`命令超过 ${SCHEDULED_LIMITS.maxCommandBytes} 字节上限。`);
+      throw new Error(bilingual(`命令超过 ${SCHEDULED_LIMITS.maxCommandBytes} 字节上限。`, `The command exceeds the ${SCHEDULED_LIMITS.maxCommandBytes}-byte limit.`));
     }
     payload.command = command;
     if (form.confirmDangerous) payload.confirmDangerous = true;
   } else {
-    if (!form.runbookId) throw new Error('请选择一个已保存的 Runbook。');
+    if (!form.runbookId) throw new Error(bilingual('请选择一个已保存的 Runbook。', "Select a saved Runbook."));
     payload.runbookId = form.runbookId;
   }
   return payload;
@@ -268,10 +269,10 @@ export function jobStatus(job: ScheduledJobView): ScheduledJobStatus {
 }
 
 export function jobStatusLabel(status: ScheduledJobStatus): string {
-  if (status === 'ok') return '上次成功';
-  if (status === 'refused') return '已拒绝';
-  if (status === 'failed') return '上次失败';
-  return '未运行';
+  if (status === 'ok') return bilingual('上次成功', "Last OK");
+  if (status === 'refused') return bilingual('已拒绝', "Refused");
+  if (status === 'failed') return bilingual('上次失败', "Last failed");
+  return bilingual('未运行', "Not run");
 }
 
 export const SCHEDULED_JOB_PAGE_SIZE = 20;
@@ -287,25 +288,25 @@ export function formatTime(ms: number | null): string {
 
 export function formatRunDuration(ms: number | undefined): string {
   if (!Number.isFinite(ms) || !ms) return '';
-  return ` · 耗时 ${(ms / 1000).toFixed(1)}s`;
+  return bilingual(` · 耗时 ${(ms / 1000).toFixed(1)}s`, ` · ${(ms / 1000).toFixed(1)}s`);
 }
 
 export function runSummaryText(summary: ScheduledRunSummary): string {
   if (summary.status === 'ok') {
-    return `手动执行完成：成功 ${summary.ok ?? 0} / ${summary.total ?? 0}${formatRunDuration(summary.durationMs)}。`;
+    return bilingual(`手动执行完成：成功 ${summary.ok ?? 0} / ${summary.total ?? 0}${formatRunDuration(summary.durationMs)}。`, `Manual run complete: ${summary.ok ?? 0} of ${summary.total ?? 0} succeeded${formatRunDuration(summary.durationMs)}.`);
   }
-  if (summary.status === 'refused') return `手动执行被拒绝：${summary.error ?? '危险命令未确认'}。`;
-  return `手动执行失败：${summary.error ?? '请稍后重试。'}`;
+  if (summary.status === 'refused') return bilingual(`手动执行被拒绝：${summary.error ?? '危险命令未确认'}。`, `Manual run refused: ${summary.error ?? 'dangerous command not confirmed'}.`);
+  return bilingual(`手动执行失败：${summary.error ?? '请稍后重试。'}`, `Manual run failed: ${summary.error ?? 'Please try again later.'}`);
 }
 
 export function scheduledRunStatusLabel(status: ScheduledRunRecord['status']): string {
-  if (status === 'ok') return '成功';
-  if (status === 'refused') return '已拒绝';
-  return '失败';
+  if (status === 'ok') return bilingual('成功', "OK");
+  if (status === 'refused') return bilingual('已拒绝', "Refused");
+  return bilingual('失败', "Failed");
 }
 
 /** 7 天成功率摘要：无 ok/failed 数据时显示「暂无」。 */
 export function formatSuccessRate(stats: ScheduledJobStats7d | undefined): string {
-  if (!stats || stats.successRate === null) return '7 天成功率：暂无数据';
-  return `7 天成功率：${stats.successRate}%（成功 ${stats.ok} · 失败 ${stats.failed} · 拒绝 ${stats.refused}）`;
+  if (!stats || stats.successRate === null) return bilingual('7 天成功率：暂无数据', "7-day success rate: no data yet");
+  return bilingual(`7 天成功率：${stats.successRate}%（成功 ${stats.ok} · 失败 ${stats.failed} · 拒绝 ${stats.refused}）`, `7-day success rate: ${stats.successRate}% (${stats.ok} OK · ${stats.failed} failed · ${stats.refused} refused)`);
 }

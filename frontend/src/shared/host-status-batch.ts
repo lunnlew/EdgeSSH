@@ -1,4 +1,5 @@
 import { api, APIError, isHostStatusResult } from './cloud-api';
+import { bilingual } from './i18n';
 import type { HostStatusResult } from '../../../src/shared/host-contracts';
 
 /**
@@ -11,7 +12,7 @@ export async function probeHostStatusBatch(ids: readonly string[]): Promise<Reco
   const unique = [...new Set(ids.map((id) => id.toLowerCase()))];
   const data = await api<{ results?: Record<string, unknown> }>('/api/hosts/status', 'POST', { ids: unique });
   if (!data?.results || typeof data.results !== 'object' || Array.isArray(data.results)) {
-    throw new APIError('在线状态检测暂不可用。', 502);
+    throw new APIError(bilingual('在线状态检测暂不可用。', 'Online status checks are temporarily unavailable.'), 502);
   }
   const results: Record<string, HostStatusResult> = {};
   for (const [id, value] of Object.entries(data.results)) {

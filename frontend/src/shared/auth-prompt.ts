@@ -1,3 +1,5 @@
+import { bilingual } from './i18n';
+
 export interface AuthPromptChallenge {
   id: string;
   name: string;
@@ -72,9 +74,7 @@ export class AuthPromptDialog {
 
   prompt(challenge: AuthPromptChallenge, targetLabel: string): Promise<string[] | null> {
     if (this.pending) this.finish(null);
-    const fallbackTitle = document.documentElement.lang === 'en'
-      ? 'Additional verification required'
-      : 'SSH 需要额外验证';
+    const fallbackTitle = bilingual('SSH 需要额外验证', 'Additional verification required');
     this.title.textContent = challenge.name.trim() || fallbackTitle;
     this.target.textContent = targetLabel || '--';
     const instruction = challenge.instruction.trim();

@@ -1,4 +1,5 @@
 import './page.css';
+import { bilingual } from '../../shared/i18n.ts';
 import { api, APIError, securityOtpStatus, type AuditListResponse } from '../../shared/cloud-api';
 import { clearStepUpToken, requestStepUpToken } from '../../shared/step-up';
 import { buildAuditQueryString } from '../../shared/audit-query';
@@ -49,6 +50,7 @@ export class BatchConsolePage {
     this.bindEvents();
     this.runbooks.addEventListener('change', () => this.renderRunbookOptions());
     window.addEventListener('auth-required', () => this.clear());
+    window.addEventListener('edgessh:language-change', () => { if (!this.root.hidden) this.show(); });
   }
 
   private get<T extends HTMLElement = HTMLElement>(selector: string): T {
@@ -85,7 +87,7 @@ export class BatchConsolePage {
     this.get('#batch-danger-cancel').addEventListener('click', () => {
       this.pendingDangerousPayload = null;
       this.closeDangerDialog();
-      this.setStatus('已取消危险命令确认，批量任务未执行。', 'error');
+      this.setStatus(bilingual('已取消危险命令确认，批量任务未执行。', "Dangerous command confirmation was cancelled; the batch task was not executed."), 'error');
     });
     this.get<HTMLFormElement>('#batch-danger-form').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -153,7 +155,7 @@ export class BatchConsolePage {
     this.closeDangerDialog();
     this.renderHostList();
     this.renderRunbookOptions();
-    this.setStatus('登录状态已失效，请重新登录。', 'error');
+    this.setStatus(bilingual('登录状态已失效，请重新登录。', "Your session has expired. Please sign in again."), 'error');
   }
 
   setHosts(hosts: CloudHost[]): void {
@@ -180,7 +182,7 @@ export class BatchConsolePage {
       this.renderHostList();
     } catch (error) {
       if (token !== this.loadToken) return;
-      this.setStatus(`主机列表加载失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`主机列表加载失败：${error instanceof Error ? error.message : '请重试。'}`, `Failed to load hosts: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     }
   }
 
@@ -191,10 +193,10 @@ export class BatchConsolePage {
       const enabled = status.enabled || (status.passkeys?.length ?? 0) > 0;
       this.mfaEnabled = enabled;
       hint.textContent = enabled
-        ? '已启用 TOTP 或 Passkey：危险命令需 step-up 二次验证。'
-        : '未启用 MFA（TOTP 或 Passkey）：危险命令需显式勾选确认。';
+        ? bilingual('已启用 TOTP 或 Passkey：危险命令需 step-up 二次验证。', "TOTP or Passkey is enabled: dangerous commands require step-up verification.")
+        : bilingual('未启用 MFA（TOTP 或 Passkey）：危险命令需显式勾选确认。', "MFA (TOTP or Passkey) is not enabled: dangerous commands require explicit confirmation.");
     } catch {
-      hint.textContent = '危险命令执行前需 step-up 二次验证或显式确认。';
+      hint.textContent = bilingual('危险命令执行前需 step-up 二次验证或显式确认。', "Dangerous commands require step-up verification or explicit confirmation.");
     }
   }
 
@@ -209,7 +211,9 @@ export class BatchConsolePage {
     list.replaceChildren();
     const visible = this.filteredHosts();
     if (visible.length === 0) {
-      list.append(document.createTextNode(this.hosts.length === 0 ? '暂无可用主机，请先在总览添加主机。' : '没有匹配的主机。'));
+      list.append(document.createTextNode(this.hosts.length === 0
+        ? bilingual('暂无可用主机，请先在总览添加主机。', "No hosts available. Add a host from the overview first.")
+        : bilingual('没有匹配的主机。', "No matching hosts.")));
     }
     for (const host of visible) {
       const label = document.createElement('label');
@@ -254,7 +258,7 @@ export class BatchConsolePage {
     select.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = '选择 Runbook…';
+    placeholder.textContent = bilingual('选择 Runbook…', "Select Runbook…");
     select.append(placeholder);
     for (const item of this.runbooks.items) {
       const option = document.createElement('option');
@@ -332,7 +336,7 @@ export class BatchConsolePage {
     const reasons = this.dangerReasons();
     warning.hidden = reasons.length === 0;
     warning.textContent = reasons.length
-      ? `检测到危险命令特征（${reasons.join('、')}）：提交后将要求 step-up 二次验证或显式确认。`
+      ? bilingual(`检测到危险命令特征（${reasons.join('、')}）：提交后将要求 step-up 二次验证或显式确认。`, `Dangerous command pattern detected (${reasons.join(', ')}): submitting will require step-up verification or explicit confirmation.`)
       : '';
   }
 
@@ -342,7 +346,7 @@ export class BatchConsolePage {
 
   private markStepUpCancelled(): void {
     const status = this.get('#batch-status');
-    status.textContent = '已取消二次验证（step-up 中断），批量任务未执行。';
+    status.textContent = bilingual('已取消二次验证（step-up 中断），批量任务未执行。', "Verification was cancelled (step-up interrupted); the batch task was not executed.");
     status.dataset.kind = 'error';
     status.dataset.stepUp = 'cancelled';
   }
@@ -364,7 +368,7 @@ export class BatchConsolePage {
         maxOutputKiB: this.numberField('#batch-max-output'),
       });
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : '请检查批量执行参数。', 'error');
+      this.setStatus(error instanceof Error ? error.message : bilingual('请检查批量执行参数。', "Check the batch execution parameters."), 'error');
       return;
     }
     this.lastPayload = payload;
@@ -378,7 +382,7 @@ export class BatchConsolePage {
       if (reasons.length > 0) {
         if (this.mfaEnabled === null) await this.refreshSecurityHint();
         if (this.mfaEnabled) {
-          this.setStatus('危险命令需要二次验证，请完成 step-up 验证…', 'info');
+          this.setStatus(bilingual('危险命令需要二次验证，请完成 step-up 验证…', "Dangerous commands require verification. Complete step-up verification…"), 'info');
           const token = await requestStepUpToken().catch(() => null);
           if (!token) {
             this.markStepUpCancelled();
@@ -387,15 +391,15 @@ export class BatchConsolePage {
         } else {
           this.pendingDangerousPayload = payload;
           this.get('#batch-danger-reason').textContent =
-            `检测到危险命令（${reasons.join('、')}），当前未启用 TOTP/Passkey 二次验证，需显式确认后才会执行。`;
+            bilingual(`检测到危险命令（${reasons.join('、')}），当前未启用 TOTP/Passkey 二次验证，需显式确认后才会执行。`, `Dangerous command detected (${reasons.join(', ')}). TOTP/Passkey step-up is not enabled, so explicit confirmation is required before running.`);
           this.get<HTMLInputElement>('#batch-danger-ack').checked = false;
           this.get('#batch-danger-error').hidden = true;
           this.get<HTMLDialogElement>('#batch-danger-dialog').showModal();
-          this.setStatus('危险命令需要显式确认，尚未执行。', 'error');
+          this.setStatus(bilingual('危险命令需要显式确认，尚未执行。', "Dangerous commands require explicit confirmation and have not run yet."), 'error');
           return;
         }
       }
-      this.setStatus('正在执行批量任务，请稍候…', 'info');
+      this.setStatus(bilingual('正在执行批量任务，请稍候…', "Running batch task, please wait…"), 'info');
       try {
         const response = await api<BatchExecApiResponse>('/api/batch/exec', 'POST', payload);
         clearStepUpToken();
@@ -411,21 +415,21 @@ export class BatchConsolePage {
   }
 
   private handleExecutionError(error: unknown, payload: BatchExecPayload): void {
-    const message = error instanceof Error ? error.message : '批量执行失败，请重试。';
+    const message = error instanceof Error ? error.message : bilingual('批量执行失败，请重试。', "Batch execution failed. Please try again.");
     if (error instanceof APIError && error.status === 403 && error.code === 'dangerous_command_confirmation_required') {
       this.pendingDangerousPayload = payload;
       this.get('#batch-danger-reason').textContent = message;
       this.get<HTMLInputElement>('#batch-danger-ack').checked = false;
       this.get('#batch-danger-error').hidden = true;
       this.get<HTMLDialogElement>('#batch-danger-dialog').showModal();
-      this.setStatus('危险命令需要显式确认，尚未执行。', 'error');
+      this.setStatus(bilingual('危险命令需要显式确认，尚未执行。', "Dangerous commands require explicit confirmation and have not run yet."), 'error');
       return;
     }
-    if (message.includes('已取消二次验证')) {
+    if (message.includes(bilingual('已取消二次验证', "Verification cancelled"))) {
       this.markStepUpCancelled();
       return;
     }
-    this.setStatus(`批量执行失败：${message}`, 'error');
+    this.setStatus(bilingual(`批量执行失败：${message}`, `Batch execution failed: ${message}`), 'error');
   }
 
   private async confirmDangerous(): Promise<void> {
@@ -435,14 +439,14 @@ export class BatchConsolePage {
     this.pendingDangerousPayload = null;
     this.running = true;
     this.get<HTMLButtonElement>('#batch-run').disabled = true;
-    this.setStatus('已确认危险命令，正在重新提交…', 'info');
+    this.setStatus(bilingual('已确认危险命令，正在重新提交…', "Dangerous command confirmed; resubmitting…"), 'info');
     try {
       const response = await api<BatchExecApiResponse>('/api/batch/exec', 'POST', { ...payload, confirmDangerous: true });
       clearStepUpToken();
       this.renderResults(response);
     } catch (error) {
       clearStepUpToken();
-      this.setStatus(`批量执行失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`批量执行失败：${error instanceof Error ? error.message : '请重试。'}`, `Batch execution failed: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     } finally {
       this.running = false;
       this.get<HTMLButtonElement>('#batch-run').disabled = false;
@@ -460,8 +464,8 @@ export class BatchConsolePage {
     const panel = this.get('#batch-results');
     panel.hidden = false;
     this.get('#batch-summary').textContent =
-      `任务 ${summary.jobId} · 共 ${summary.total} 台 · 成功 ${summary.ok} · 失败 ${summary.failed}` +
-      ` · 条件跳过 ${summary.skipped} · 总耗时 ${formatDuration(summary.durationMs)}`;
+      bilingual(`任务 ${summary.jobId} · 共 ${summary.total} 台 · 成功 ${summary.ok} · 失败 ${summary.failed}`, `Task ${summary.jobId} · ${summary.total} hosts · ${summary.ok} succeeded · ${summary.failed} failed`) +
+      bilingual(` · 条件跳过 ${summary.skipped} · 总耗时 ${formatDuration(summary.durationMs)}`, ` · conditionally skipped ${summary.skipped} · total ${formatDuration(summary.durationMs)}`);
     const alerts = batchAlerts(response);
     const alertList = this.get<HTMLUListElement>('#batch-alerts');
     alertList.replaceChildren();
@@ -475,7 +479,7 @@ export class BatchConsolePage {
     list.replaceChildren();
     for (const result of response.results) list.append(renderHostResult(result));
     this.setStatus(
-      `批量执行完成：成功 ${summary.ok} / ${summary.total}${summary.failed ? `，失败 ${summary.failed}` : ''}${summary.timedOut ? '，批次已超时' : ''}。`,
+      bilingual(`批量执行完成：成功 ${summary.ok} / ${summary.total}${summary.failed ? `，失败 ${summary.failed}` : ''}${summary.timedOut ? '，批次已超时' : ''}。`, `Batch complete: ${summary.ok} of ${summary.total} succeeded${summary.failed ? `, ${summary.failed} failed` : ''}${summary.timedOut ? ', the batch timed out' : ''}.`),
       summary.failed > 0 || summary.timedOut ? 'error' : 'ok',
     );
     // 本次执行已落历史库：切到历史标签时强制刷新第一页。
@@ -488,7 +492,7 @@ export class BatchConsolePage {
     const list = this.get<HTMLUListElement>('#batch-audit-list');
     details.hidden = false;
     details.open = false;
-    this.get('#batch-audit-summary').textContent = '审计记录（加载中…）';
+    this.get('#batch-audit-summary').textContent = bilingual('审计记录（加载中…）', "Audit entries (loading…)");
     list.replaceChildren();
     const query = buildAuditQueryString({
       actions: ['batch.exec', 'batch.exec.host_ok', 'batch.exec.host_failed', 'dangerous_command'],
@@ -497,9 +501,9 @@ export class BatchConsolePage {
     try {
       const { entries } = await api<AuditListResponse>(`/api/audit${query}`);
       const related = entries.filter((entry) => entry.targetId === jobId || (entry.targetId !== null && hostIds.includes(entry.targetId)));
-      this.get('#batch-audit-summary').textContent = `审计记录（${related.length} 条）`;
+      this.get('#batch-audit-summary').textContent = bilingual(`审计记录（${related.length} 条）`, `Audit entries (${related.length})`);
       if (related.length === 0) {
-        list.append(document.createTextNode('暂无匹配的审计记录。'));
+        list.append(document.createTextNode(bilingual('暂无匹配的审计记录。', "No matching audit entries.")));
         return;
       }
       for (const entry of related) {
@@ -509,8 +513,8 @@ export class BatchConsolePage {
         list.append(item);
       }
     } catch (error) {
-      this.get('#batch-audit-summary').textContent = '审计记录（暂不可用）';
-      list.append(document.createTextNode(error instanceof Error ? error.message : '无法读取审计记录。'));
+      this.get('#batch-audit-summary').textContent = bilingual('审计记录（暂不可用）', "Audit entries (unavailable)");
+      list.append(document.createTextNode(error instanceof Error ? error.message : bilingual('无法读取审计记录。', "Could not load audit entries.")));
     }
   }
 
@@ -529,7 +533,7 @@ export class BatchConsolePage {
     const token = ++this.historyLoadToken;
     this.historyLoading = true;
     this.get<HTMLButtonElement>('#batch-history-more').disabled = true;
-    if (reset) this.setHistoryStatus('历史加载中…', 'info');
+    if (reset) this.setHistoryStatus(bilingual('历史加载中…', "Loading history…"), 'info');
     try {
       const page = await api<BatchHistoryListResponse>(buildBatchHistoryQuery(offset));
       if (token !== this.historyLoadToken || this.get('#batch-history-view').hidden) return;
@@ -545,15 +549,15 @@ export class BatchConsolePage {
       this.historyDirty = false;
       const summary = this.get('#batch-history-summary');
       summary.textContent = page.jobs.length === 0 && page.total === 0
-        ? '保留期内暂无批量执行历史。'
-        : `共 ${page.total} 条任务 · 保留期 ${page.retentionDays} 天 · 每页 ${page.limit} 条。`;
+        ? bilingual('保留期内暂无批量执行历史。', "No batch execution history within the retention window.")
+        : bilingual(`共 ${page.total} 条任务 · 保留期 ${page.retentionDays} 天 · 每页 ${page.limit} 条。`, `${page.total} job${page.total === 1 ? '' : 's'} · ${page.retentionDays}-day retention · ${page.limit} per page.`);
       const more = this.get<HTMLButtonElement>('#batch-history-more');
       more.hidden = page.nextOffset === null;
       more.disabled = false;
-      this.setHistoryStatus(page.jobs.length === 0 && page.total > 0 ? '当前页没有任务。' : '', 'info');
+      this.setHistoryStatus(page.jobs.length === 0 && page.total > 0 ? bilingual('当前页没有任务。', "No jobs on this page.") : '', 'info');
     } catch (error) {
       if (token !== this.historyLoadToken) return;
-      this.setHistoryStatus(`历史加载失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setHistoryStatus(bilingual(`历史加载失败：${error instanceof Error ? error.message : '请重试。'}`, `Failed to load history: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     } finally {
       if (token === this.historyLoadToken) {
         this.historyLoading = false;
@@ -572,7 +576,7 @@ export class BatchConsolePage {
       this.expandedJobs.delete(jobId);
       container.hidden = true;
       container.replaceChildren();
-      button.textContent = '查看';
+      button.textContent = bilingual('查看', "View");
       button.setAttribute('aria-expanded', 'false');
       return;
     }
@@ -584,33 +588,33 @@ export class BatchConsolePage {
       openItem.querySelector<HTMLElement>('.batch-history-detail')!.replaceChildren();
       const openButton = openItem.querySelector<HTMLButtonElement>('button[data-history-job]');
       if (openButton) {
-        openButton.textContent = '查看';
+        openButton.textContent = bilingual('查看', "View");
         openButton.setAttribute('aria-expanded', 'false');
       }
       this.expandedJobs.delete(openJobId);
     }
-    button.textContent = '收起';
+    button.textContent = bilingual('收起', "Collapse");
     button.setAttribute('aria-expanded', 'true');
     this.expandedJobs.add(jobId);
     container.hidden = false;
-    container.replaceChildren(document.createTextNode('结果加载中…'));
+    container.replaceChildren(document.createTextNode(bilingual('结果加载中…', "Loading results…")));
     try {
       const detail = await api<BatchHistoryDetailResponse>(`/api/batch/history/${encodeURIComponent(jobId)}`);
       if (!this.expandedJobs.has(jobId)) return;
       container.replaceChildren(renderHistoryDetail(detail));
     } catch (error) {
       if (!this.expandedJobs.has(jobId)) return;
-      container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : '结果加载失败，请重试。'));
+      container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : bilingual('结果加载失败，请重试。', "Failed to load results. Please try again.")));
     }
   }
 
   /** B6：下载服务端导出的批量历史 CSV（按当前账号与令牌主机范围过滤）。 */
   private async exportHistory(): Promise<void> {
-    this.setHistoryStatus('正在导出批量历史 CSV…', 'info');
+    this.setHistoryStatus(bilingual('正在导出批量历史 CSV…', "Exporting batch history CSV…"), 'info');
     try {
       const response = await fetch(buildBatchHistoryExportPath(), { credentials: 'same-origin' });
       if (!response.ok) {
-        let message = '导出批量历史失败，请重试。';
+        let message = bilingual('导出批量历史失败，请重试。', "Failed to export batch history. Please try again.");
         try {
           const data = await response.json() as { error?: string };
           if (typeof data.error === 'string' && data.error) message = data.error;
@@ -629,9 +633,9 @@ export class BatchConsolePage {
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
-      this.setHistoryStatus('已导出批量历史 CSV。', 'info');
+      this.setHistoryStatus(bilingual('已导出批量历史 CSV。', "Batch history CSV exported."), 'info');
     } catch (error) {
-      this.setHistoryStatus(`导出失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setHistoryStatus(bilingual(`导出失败：${error instanceof Error ? error.message : '请重试。'}`, `Export failed: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     }
   }
 
@@ -647,6 +651,6 @@ export class BatchConsolePage {
     anchor.click();
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    this.setStatus(`已导出 ${format.toUpperCase()} 结果。`, 'info');
+    this.setStatus(bilingual(`已导出 ${format.toUpperCase()} 结果。`, `Exported ${format.toUpperCase()} results.`), 'info');
   }
 }

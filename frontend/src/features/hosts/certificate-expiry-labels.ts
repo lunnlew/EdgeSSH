@@ -1,4 +1,4 @@
-import { bilingual, getLanguage } from '../../shared/i18n';
+import { bilingual, getLanguage } from '../../shared/i18n.ts';
 import type { CertificateValidityInfo } from './certificate-expiry';
 
 export interface CertificateExpiryBadge {
@@ -62,7 +62,7 @@ export function certificateHint(info: CertificateValidityInfo | undefined): Cert
   if (info.state === 'not-yet-valid') {
     const from = formatDate(info.validAfterMs);
     return {
-      text: bilingual(`证书尚未生效（生效时间 ${from || '未知'}）。`, `The certificate is not valid yet (valid from ${from || 'unknown'}).`),
+      text: bilingual(`证书尚未生效（生效时间 ${from || bilingual('未知', "Unknown")}）。`, `The certificate is not valid yet (valid from ${from || 'unknown'}).`),
       tone: 'warning',
     };
   }

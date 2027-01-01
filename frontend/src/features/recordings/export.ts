@@ -3,6 +3,7 @@
  * 服务端在启用 MFA 时要求 step-up，遇到 403 step_up_required 自动完成二次验证并重试一次。
  */
 import { APIError, performRequest } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import { clearStepUpToken, requestStepUpToken } from '../../shared/step-up';
 
 export async function fetchRecordingCast(id: string): Promise<{ filename: string; blob: Blob }> {
@@ -13,12 +14,12 @@ export async function fetchRecordingCast(id: string): Promise<{ filename: string
     const data = await response.clone().json().catch(() => ({}) as Record<string, unknown>) as Record<string, unknown>;
     if (data.code === 'step_up_required' || data.stepUp === 'otp') {
       const token = await requestStepUpToken();
-      if (!token) throw new APIError('已取消二次验证，请稍后重试。', 403);
+      if (!token) throw new APIError(bilingual('已取消二次验证，请稍后重试。', "Verification was cancelled. Please try again later."), 403);
       response = await perform();
     }
   }
   if (!response.ok) {
-    let message = '导出录制失败，请重试。';
+    let message = bilingual('导出录制失败，请重试。', "Failed to export the recording. Please try again.");
     try {
       const data = await response.json() as { error?: string };
       if (typeof data.error === 'string' && data.error) message = data.error;

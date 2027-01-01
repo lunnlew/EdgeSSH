@@ -1,4 +1,5 @@
 import { api, jumpAtHop, toWireJump, type JumpHostInput } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import { cancelAuthPrompt, promptAuth, readAuthPrompt } from '../../shared/auth-prompt';
 import {
   ConnectionDiagnosticsTracker, type ConnectionStageId, type ConnectionStageResult,
@@ -55,7 +56,7 @@ interface ServerMessage {
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 function failureMessage(stages: ConnectionStageResult[]): string {
-  return stages.find((stage) => stage.status === 'failed')?.detail ?? '连接失败，请检查主机信息与凭据后重试。';
+  return stages.find((stage) => stage.status === 'failed')?.detail ?? bilingual('连接失败，请检查主机信息与凭据后重试。', "Connection failed. Check the host details and credentials and try again.");
 }
 
 /**
@@ -74,11 +75,11 @@ export async function testConnection(
   const diagnostics = new ConnectionDiagnosticsTracker();
   if (location.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
     diagnostics.onFailure({
-      message: '发送 SSH 凭据前必须使用 HTTPS。', stage: 'tcp', errorCode: 'https_required',
+      message: bilingual('发送 SSH 凭据前必须使用 HTTPS。', "HTTPS is required before sending SSH credentials."), stage: 'tcp', errorCode: 'https_required',
     });
     return {
       ok: false,
-      message: '发送 SSH 凭据前必须使用 HTTPS。',
+      message: bilingual('发送 SSH 凭据前必须使用 HTTPS。', "HTTPS is required before sending SSH credentials."),
       stages: diagnostics.results(),
       failedStage: 'tcp',
       ...(diagnostics.suggestion() ? { suggestion: diagnostics.suggestion() } : {}),
@@ -133,7 +134,7 @@ export async function testConnection(
     const armTimer = (): void => {
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
-        const message = `连接测试超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络可达性与防火墙设置。`;
+        const message = bilingual(`连接测试超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络可达性与防火墙设置。`, `Connection test timed out (${Math.round(timeoutMs / 1000)}s). Check network reachability and firewall settings.`);
         diagnostics.onTimeout(message);
         finish({ ok: false, message, fingerprint: serverFingerprint });
       }, timeoutMs);
@@ -158,7 +159,7 @@ export async function testConnection(
         const challenge = readAuthPrompt(message as unknown as Record<string, unknown>);
         if (!challenge) {
           diagnostics.onFailure({
-            message: '收到无效的 SSH 验证请求。', stage: 'auth', errorKind: 'auth', errorCode: 'auth_prompt_invalid',
+            message: bilingual('收到无效的 SSH 验证请求。', "Received an invalid SSH verification request."), stage: 'auth', errorKind: 'auth', errorCode: 'auth_prompt_invalid',
           });
           finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
           return;
@@ -167,13 +168,13 @@ export async function testConnection(
         const hopIndex = challenge.hopIndex ?? 1;
         const jumpHop = challenge.hop === 'jump' ? jumpAtHop(input.jump, hopIndex) : undefined;
         const targetLabel = challenge.hop === 'jump'
-          ? `${jumpHop?.host ?? '跳板机'}:${jumpHop?.port ?? 22}（跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}）`
+          ? `${jumpHop?.host ?? bilingual('跳板机', "Jump host")}:${jumpHop?.port ?? 22}${hopIndex > 1 ? bilingual(`（跳板机 #${hopIndex}）`, ` (jump host #${hopIndex})`) : bilingual('（跳板机）', ' (jump host)')}`
           : `${input.host}:${input.port}`;
         void promptAuth(challenge, targetLabel).then((responses) => {
           if (settled) return;
           if (socket.readyState !== WebSocket.OPEN) {
             diagnostics.onFailure({
-              message: 'SSH 连接在验证完成前已关闭。', stage: 'auth', errorKind: 'auth', errorCode: 'connection_closed',
+              message: bilingual('SSH 连接在验证完成前已关闭。', "The SSH connection closed before verification completed."), stage: 'auth', errorKind: 'auth', errorCode: 'connection_closed',
             });
             finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
             return;
@@ -181,7 +182,7 @@ export async function testConnection(
           if (responses === null) {
             socket.send(JSON.stringify({ type: 'auth_response', id: challenge.id, cancelled: true }));
             diagnostics.onFailure({
-              message: '交互式验证已取消。', stage: 'auth', errorKind: 'auth', errorCode: 'auth_interactive_cancelled',
+              message: bilingual('交互式验证已取消。', "Interactive verification was cancelled."), stage: 'auth', errorKind: 'auth', errorCode: 'auth_interactive_cancelled',
             });
             finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
             return;
@@ -191,7 +192,7 @@ export async function testConnection(
         }).catch(() => {
           if (settled) return;
           diagnostics.onFailure({
-            message: '交互式验证失败，请重试。', stage: 'auth', errorKind: 'auth', errorCode: 'auth_interactive_failed',
+            message: bilingual('交互式验证失败，请重试。', "Interactive verification failed. Please try again."), stage: 'auth', errorKind: 'auth', errorCode: 'auth_interactive_failed',
           });
           finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
         });
@@ -217,8 +218,8 @@ export async function testConnection(
         });
         if (pinned && message.fingerprint !== pinned) {
           const text = isJump
-            ? `跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}指纹不匹配：请核对跳板机指纹。`
-            : '主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。';
+            ? bilingual(`跳板机${hopIndex > 1 ? ` #${hopIndex}` : ''}指纹不匹配：请核对跳板机指纹。`, `Jump host${hopIndex > 1 ? ` #${hopIndex}` : ''} fingerprint mismatch: verify the jump host fingerprint.`)
+            : bilingual('主机指纹不匹配：请核对服务器指纹与高级设置里的主机指纹。', "Host key fingerprint mismatch: verify the server fingerprint and the pinned host fingerprint in Advanced options.");
           diagnostics.onFailure({ message: text, stage: 'host_key', errorKind: 'host_key', errorCode: 'host_key_mismatch' });
           finish({ ok: false, message: failureMessage(diagnostics.results()), fingerprint: serverFingerprint });
           return;
@@ -234,7 +235,9 @@ export async function testConnection(
         diagnostics.onReady();
         finish({
           ok: true,
-          message: serverFingerprint && !input.fingerprint && !input.hostCaKey ? 'SSH 认证成功，请核对下方指纹后保存。' : 'SSH 认证成功，可以保存这台主机。',
+          message: serverFingerprint && !input.fingerprint && !input.hostCaKey
+            ? bilingual('SSH 认证成功，请核对下方指纹后保存。', "SSH authentication succeeded; verify the fingerprint below before saving.")
+            : bilingual('SSH 认证成功，可以保存这台主机。', "SSH authentication succeeded; this host can now be saved."),
           fingerprint: serverFingerprint,
           ...(serverPublicKey ? { publicKey: serverPublicKey } : {}),
         });
@@ -258,7 +261,7 @@ export async function testConnection(
     });
 
     socket.addEventListener('error', () => {
-      const message = 'WebSocket 连接失败，请检查 Worker 部署与登录状态。';
+      const message = bilingual('WebSocket 连接失败，请检查 Worker 部署与登录状态。', "WebSocket connection failed. Check the Worker deployment and your sign-in state.");
       diagnostics.onTransportError(message);
       finish({ ok: false, message, fingerprint: serverFingerprint });
     });

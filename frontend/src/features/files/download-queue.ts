@@ -1,4 +1,5 @@
 import type { LocalizedText } from './model';
+import { bilingual } from '../../shared/i18n.ts';
 
 /**
  * 与后端 src/backend/sftp-limits.ts 的 MAX_QUEUED_DOWNLOADS 保持一致：
@@ -403,10 +404,10 @@ export function buildDownloadProgressView(tasks: readonly DownloadTask[]): Downl
   }
   let label = base;
   if (summary.total > 1) {
-    const zhParts = [`已完成 ${summary.done}/${summary.total}`];
+    const zhParts = [bilingual(`已完成 ${summary.done}/${summary.total}`, `Done ${summary.done}/${summary.total}`)];
     const enParts = [`${summary.done}/${summary.total} complete`];
     if (summary.failed > 0) {
-      zhParts.push(`失败 ${summary.failed}`);
+      zhParts.push(bilingual(`失败 ${summary.failed}`, `Failed ${summary.failed}`));
       enParts.push(`${summary.failed} failed`);
     }
     label = {
@@ -460,14 +461,14 @@ export function finalDownloadStatus(tasks: readonly DownloadTask[]): LocalizedTe
   if (failed === 0 && cancelled === 0) {
     return { zh: `已下载 ${done}/${tasks.length} 项`, en: `Downloaded ${done}/${tasks.length} items` };
   }
-  const zhParts = [`已完成 ${done}/${tasks.length}`];
+  const zhParts = [bilingual(`已完成 ${done}/${tasks.length}`, `Done ${done}/${tasks.length}`)];
   const enParts = [`${done}/${tasks.length} complete`];
   if (failed > 0) {
-    zhParts.push(`失败 ${failed}`);
+    zhParts.push(bilingual(`失败 ${failed}`, `Failed ${failed}`));
     enParts.push(`${failed} failed`);
   }
   if (cancelled > 0) {
-    zhParts.push(`已取消 ${cancelled}`);
+    zhParts.push(bilingual(`已取消 ${cancelled}`, `Cancelled ${cancelled}`));
     enParts.push(`${cancelled} cancelled`);
   }
   return { zh: `下载结束：${zhParts.join('，')}`, en: `Downloads finished: ${enParts.join(', ')}` };

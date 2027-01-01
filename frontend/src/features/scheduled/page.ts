@@ -1,4 +1,5 @@
 import './page.css';
+import { bilingual } from '../../shared/i18n.ts';
 import { api, APIError } from '../../shared/cloud-api';
 import { RunbookStore } from '../snippets/store';
 import { parseRunbookParams } from '../batch/model';
@@ -48,6 +49,7 @@ export class ScheduledJobsPage {
     this.bindEvents();
     this.runbooks.addEventListener('change', () => this.renderRunbookOptions());
     window.addEventListener('auth-required', () => this.clear());
+    window.addEventListener('edgessh:language-change', () => { if (!this.root.hidden) this.show(); });
   }
 
   private get<T extends HTMLElement = HTMLElement>(selector: string): T {
@@ -112,8 +114,8 @@ export class ScheduledJobsPage {
     this.resetForm();
     this.get('#sched-job-list').replaceChildren();
     this.get<HTMLButtonElement>('#sched-more').hidden = true;
-    this.get('#sched-jobs-summary').textContent = '尚未创建定时任务。';
-    this.setStatus('登录状态已失效，请重新登录。', 'error');
+    this.get('#sched-jobs-summary').textContent = bilingual('尚未创建定时任务。', "No scheduled tasks yet.");
+    this.setStatus(bilingual('登录状态已失效，请重新登录。', "Your session has expired. Please sign in again."), 'error');
   }
 
   setHosts(hosts: CloudHost[]): void {
@@ -152,7 +154,9 @@ export class ScheduledJobsPage {
     list.replaceChildren();
     const visible = this.filteredHosts();
     if (visible.length === 0) {
-      list.append(document.createTextNode(this.hosts.length === 0 ? '暂无可用主机，请先在总览添加主机。' : '没有匹配的主机。'));
+      list.append(document.createTextNode(this.hosts.length === 0
+        ? bilingual('暂无可用主机，请先在总览添加主机。', "No hosts available. Add a host from the overview first.")
+        : bilingual('没有匹配的主机。', "No matching hosts.")));
     }
     for (const host of visible) {
       const label = document.createElement('label');
@@ -197,7 +201,7 @@ export class ScheduledJobsPage {
     select.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = '选择 Runbook…';
+    placeholder.textContent = bilingual('选择 Runbook…', "Select Runbook…");
     select.append(placeholder);
     for (const item of this.runbooks.items) {
       const option = document.createElement('option');
@@ -261,7 +265,7 @@ export class ScheduledJobsPage {
     const warning = this.get('#sched-danger-warning');
     warning.hidden = reasons.length === 0;
     warning.textContent = reasons.length
-      ? `检测到危险命令特征（${reasons.join('、')}）：定时场景没有在线确认环节，需要勾选下方显式确认（或启用 TOTP 或 Passkey 后通过 step-up 验证）。`
+      ? bilingual(`检测到危险命令特征（${reasons.join('、')}）：定时场景没有在线确认环节，需要勾选下方显式确认（或启用 TOTP 或 Passkey 后通过 step-up 验证）。`, `Dangerous command pattern detected (${reasons.join(', ')}): scheduled runs have no interactive confirmation, so tick the explicit confirmation below (or enable TOTP or Passkey for step-up verification).`)
       : '';
     this.editingDangerous = reasons.length > 0 && this.editingId !== null;
     const ackRow = this.get('#sched-danger-ack-row');
@@ -316,7 +320,7 @@ export class ScheduledJobsPage {
     this.toggleSource();
     this.renderScheduleFields();
     this.renderHostList();
-    this.get<HTMLButtonElement>('#sched-submit').textContent = '创建定时任务';
+    this.get<HTMLButtonElement>('#sched-submit').textContent = bilingual('创建定时任务', "Create scheduled task");
     this.get('#sched-cancel-edit').hidden = true;
     this.get<HTMLInputElement>('#sched-danger-ack').checked = false;
     this.renderParams();
@@ -342,7 +346,7 @@ export class ScheduledJobsPage {
         confirmDangerous: this.get<HTMLInputElement>('#sched-danger-ack').checked,
       });
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : '请检查定时任务参数。', 'error');
+      this.setStatus(error instanceof Error ? error.message : bilingual('请检查定时任务参数。', "Check the scheduled task parameters."), 'error');
       return;
     }
     this.submitting = true;
@@ -351,11 +355,11 @@ export class ScheduledJobsPage {
     try {
       if (editing) {
         await api(`/api/scheduled/jobs/${encodeURIComponent(editing)}`, 'PUT', payload);
-        this.setStatus('定时任务已更新。', 'ok');
+        this.setStatus(bilingual('定时任务已更新。', "Scheduled task updated."), 'ok');
         this.resetForm();
       } else {
         await api('/api/scheduled/jobs', 'POST', payload);
-        this.setStatus('定时任务已创建，到期后将自动执行并写入批量执行历史。', 'ok');
+        this.setStatus(bilingual('定时任务已创建，到期后将自动执行并写入批量执行历史。', "Scheduled task created; it will run automatically when due and appear in batch history."), 'ok');
         this.resetForm();
       }
       await this.loadJobs(true);
@@ -364,7 +368,7 @@ export class ScheduledJobsPage {
         this.get<HTMLInputElement>('#sched-danger-ack').checked = false;
         this.get('#sched-danger-ack-row').hidden = false;
       }
-      this.setStatus(`${editing ? '更新' : '创建'}失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`${editing ? '更新' : '创建'}失败：${error instanceof Error ? error.message : '请重试。'}`, `Failed to ${editing ? 'update' : 'create'}: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     } finally {
       this.submitting = false;
       this.get<HTMLButtonElement>('#sched-submit').disabled = false;
@@ -393,14 +397,14 @@ export class ScheduledJobsPage {
       this.nextOffset = page.nextOffset;
       const summary = this.get('#sched-jobs-summary');
       summary.textContent = this.total === 0
-        ? '尚未创建定时任务。创建后由 Cloudflare Cron 每 5 分钟检查到期任务，实际执行在调度 Durable Object 的 alarm 内完成。'
-        : `共 ${this.total} 个任务 · 结果写入「批量执行」历史，可按任务内最近结果跳转查看。`;
+        ? bilingual('尚未创建定时任务。创建后由 Cloudflare Cron 每 5 分钟检查到期任务，实际执行在调度 Durable Object 的 alarm 内完成。', "No scheduled tasks yet. After creation, Cloudflare Cron checks due tasks every 5 minutes and execution happens in the scheduler Durable Object alarm.")
+        : bilingual(`共 ${this.total} 个任务 · 结果写入「批量执行」历史，可按任务内最近结果跳转查看。`, `${this.total} task${this.total === 1 ? '' : 's'} · results are written to Batch execution history and can be opened from each task's latest result.`);
       const more = this.get<HTMLButtonElement>('#sched-more');
       more.hidden = page.nextOffset === null;
       more.disabled = false;
     } catch (error) {
       if (token !== this.loadToken.value) return;
-      this.setStatus(`任务列表加载失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`任务列表加载失败：${error instanceof Error ? error.message : '请重试。'}`, `Failed to load tasks: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     } finally {
       if (token === this.loadToken.value) {
         this.loading = false;
@@ -421,14 +425,14 @@ export class ScheduledJobsPage {
     }
     this.expandedRuns.add(id);
     container.hidden = false;
-    container.replaceChildren(document.createTextNode('运行记录加载中…'));
+    container.replaceChildren(document.createTextNode(bilingual('运行记录加载中…', "Loading run history…")));
     try {
       const detail = await api<ScheduledJobDetail>(`/api/scheduled/jobs/${encodeURIComponent(id)}`);
       if (!this.expandedRuns.has(id)) return;
       container.replaceChildren(renderScheduledRuns(detail.recentRuns, detail.stats7d));
     } catch (error) {
       if (!this.expandedRuns.has(id)) return;
-      container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : '运行记录加载失败，请重试。'));
+      container.replaceChildren(document.createTextNode(error instanceof Error ? error.message : bilingual('运行记录加载失败，请重试。', "Failed to load run history. Please try again.")));
     }
   }
 
@@ -441,7 +445,7 @@ export class ScheduledJobsPage {
     const id = button.dataset.schedId!;
     if (action === 'result') {
       void this.navigate?.('batch');
-      this.setStatus('已跳转到批量执行页，可在「历史」标签回溯最近结果。', 'info');
+      this.setStatus(bilingual('已跳转到批量执行页，可在「历史」标签回溯最近结果。', "Switched to Batch execution; open the History tab to review recent results."), 'info');
       return;
     }
     if (action === 'history') {
@@ -462,34 +466,36 @@ export class ScheduledJobsPage {
   private async toggleJob(id: string, enabled: boolean): Promise<void> {
     try {
       await api(`/api/scheduled/jobs/${encodeURIComponent(id)}/toggle`, 'POST', { enabled });
-      this.setStatus(enabled ? '任务已启用，将按计划自动执行。' : '任务已停用。', 'ok');
+      this.setStatus(enabled
+        ? bilingual('任务已启用，将按计划自动执行。', "Task enabled; it will run automatically on schedule.")
+        : bilingual('任务已停用。', "Task disabled."), 'ok');
       await this.loadJobs(true);
     } catch (error) {
-      this.setStatus(`操作失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`操作失败：${error instanceof Error ? error.message : '请重试。'}`, `Action failed: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     }
   }
 
   private async deleteJob(id: string): Promise<void> {
-    if (!confirm('删除该定时任务？已产生的批量执行历史会保留。')) return;
+    if (!confirm(bilingual('删除该定时任务？已产生的批量执行历史会保留。', "Delete this scheduled task? Existing batch history is kept."))) return;
     try {
       await api(`/api/scheduled/jobs/${encodeURIComponent(id)}`, 'DELETE');
-      this.setStatus('定时任务已删除。', 'ok');
+      this.setStatus(bilingual('定时任务已删除。', "Scheduled task deleted."), 'ok');
       if (this.editingId === id) this.resetForm();
       await this.loadJobs(true);
     } catch (error) {
-      this.setStatus(`删除失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`删除失败：${error instanceof Error ? error.message : '请重试。'}`, `Delete failed: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     }
   }
 
   private async runNow(id: string): Promise<void> {
     const job = this.jobById(id);
-    this.setStatus('手动执行中，请稍候…', 'info');
+    this.setStatus(bilingual('手动执行中，请稍候…', "Running manually, please wait…"), 'info');
     try {
       const summary = await api<ScheduledRunSummary>(`/api/scheduled/jobs/${encodeURIComponent(id)}/run`, 'POST', {});
-      this.setStatus(`${job?.name ?? '任务'}：${runSummaryText(summary)}`, summary.status === 'ok' ? 'ok' : 'error');
+      this.setStatus(`${job?.name ?? bilingual('任务', "Task")}：${runSummaryText(summary)}`, summary.status === 'ok' ? 'ok' : 'error');
       await this.loadJobs(true);
     } catch (error) {
-      this.setStatus(`手动执行失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`手动执行失败：${error instanceof Error ? error.message : '请重试。'}`, `Manual run failed: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     }
   }
 
@@ -532,12 +538,12 @@ export class ScheduledJobsPage {
       this.get<HTMLInputElement>('#sched-danger-ack').checked = false;
       this.renderHostList();
       this.renderParams();
-      this.get<HTMLButtonElement>('#sched-submit').textContent = '保存修改';
+      this.get<HTMLButtonElement>('#sched-submit').textContent = bilingual('保存修改', "Save changes");
       this.get('#sched-cancel-edit').hidden = false;
       this.root.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      this.setStatus(`正在编辑「${detail.name}」。保存后按新计划重新计算下次执行时间。`, 'info');
+      this.setStatus(bilingual(`正在编辑「${detail.name}」。保存后按新计划重新计算下次执行时间。`, `Editing "${detail.name}". After saving, the next run time is recalculated from the new schedule.`), 'info');
     } catch (error) {
-      this.setStatus(`读取任务失败：${error instanceof Error ? error.message : '请重试。'}`, 'error');
+      this.setStatus(bilingual(`读取任务失败：${error instanceof Error ? error.message : '请重试。'}`, `Failed to load task: ${error instanceof Error ? error.message : 'Please try again.'}`), 'error');
     }
   }
 }

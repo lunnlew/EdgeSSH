@@ -3,6 +3,7 @@
  * 单独成模块避免把这些函数随 shared/cloud-api 带进入口 chunk。
  */
 import { api, APIError, performRequest } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import { clearStepUpToken, requestStepUpToken } from '../../shared/step-up';
 
 /** 快照元数据（不含凭据，服务端只保留时间/大小/计数/结果）。 */
@@ -44,12 +45,12 @@ export async function fetchBackupSnapshot(id: string): Promise<{ filename: strin
     const data = await response.json().catch(() => ({}) as Record<string, unknown>) as Record<string, unknown>;
     if (data.code === 'step_up_required' || data.stepUp === 'otp') {
       const token = await requestStepUpToken();
-      if (!token) throw new APIError('已取消二次验证，请稍后重试。', 403);
+      if (!token) throw new APIError(bilingual('已取消二次验证，请稍后重试。', "Verification was cancelled. Please try again later."), 403);
       response = await perform();
     }
   }
   if (!response.ok) {
-    let message = '下载备份快照失败，请重试。';
+    let message = bilingual('下载备份快照失败，请重试。', "Failed to download the backup snapshot. Please try again.");
     try {
       const data = await response.json() as { error?: string };
       if (typeof data.error === 'string' && data.error) message = data.error;

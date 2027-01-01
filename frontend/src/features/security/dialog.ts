@@ -21,7 +21,7 @@ import {
 import {
   currentPushSubscription, pushEndpointHash, pushSupported, subscribePush, unsubscribePush,
 } from './push-browser';
-import { bilingual } from '../../shared/i18n';
+import { bilingual } from '../../shared/i18n.ts';
 import { clearStepUpToken } from '../../shared/step-up';
 import { createPasskeyCredential, passkeyErrorMessage } from '../../shared/webauthn';
 import '../../shared/security.css';
@@ -36,12 +36,12 @@ export interface SecurityDialogOptions {
 }
 
 const CLI_ACTION_LABELS: Record<CliTokenAction, string> = {
-  read: '读取主机',
-  connect: '终端/转发',
-  exec: '命令执行',
-  sftp: '文件传输',
-  credentials: '读取主机凭据',
-  manage: '全部管理',
+  read: bilingual('读取主机', "Read hosts"),
+  connect: bilingual('终端/转发', "Terminal / forwarding"),
+  exec: bilingual('命令执行', "Command execution"),
+  sftp: bilingual('文件传输', "File transfer"),
+  credentials: bilingual('读取主机凭据', "Read host credentials"),
+  manage: bilingual('全部管理', "Full management"),
 };
 
 function formatAuditTime(createdAt: number): string {
@@ -51,9 +51,11 @@ function formatAuditTime(createdAt: number): string {
 }
 
 function describeOtpStatus(status: SecurityOtpStatus): string {
-  if (!status.enabled) return '未启用 · 敏感操作仅要求管理员登录。启用后需输入身份验证器中的 6 位动态验证码。';
-  const enabledAt = status.enabledAt && Number.isFinite(status.enabledAt) ? `（${formatAuditTime(status.enabledAt)} 启用）` : '';
-  return `已启用${enabledAt} · 敏感操作需要 6 位动态验证码，验证通过后 5 分钟内免重复输入。`;
+  if (!status.enabled) return bilingual('未启用 · 敏感操作仅要求管理员登录。启用后需输入身份验证器中的 6 位动态验证码。', "Disabled · sensitive actions only require an administrator sign-in. When enabled, a 6-digit code from your authenticator is required.");
+  const enabledAt = status.enabledAt && Number.isFinite(status.enabledAt)
+    ? bilingual(`（${formatAuditTime(status.enabledAt)} 启用）`, ` (enabled ${formatAuditTime(status.enabledAt)})`)
+    : '';
+  return bilingual(`已启用${enabledAt} · 敏感操作需要 6 位动态验证码，验证通过后 5 分钟内免重复输入。`, `Enabled${enabledAt} · sensitive actions require a 6-digit code; after verification, you are exempt for 5 minutes.`);
 }
 
 export class SecurityDialog {
@@ -112,7 +114,7 @@ export class SecurityDialog {
     this.get('#session-revoke-github').hidden = this.provider() !== 'github';
     this.get('#session-revoke-access').hidden = this.provider() === 'github';
     this.resetAuditView();
-    this.setStatus('#audit-status', '正在加载审计记录…');
+    this.setStatus('#audit-status', bilingual('正在加载审计记录…', "Loading audit entries…"));
     this.get('#audit-list').replaceChildren();
     this.resetBackupView();
     this.root.showModal();
@@ -289,14 +291,14 @@ export class SecurityDialog {
     this.passkeys = [];
     this.input('#security-passkey-name').value = '';
     this.renderPasskeys([]);
-    this.setStatus('#security-passkey-status', '正在读取 Passkey 状态…');
+    this.setStatus('#security-passkey-status', bilingual('正在读取 Passkey 状态…', "Loading passkey status…"));
     this.get('#security-passkey-status').classList.remove('is-enabled');
   }
 
   private resetRecoveryView(): void {
     this.recoveryCodes = [];
     this.renderRecoveryCodes();
-    this.setStatus('#security-recovery-status', '正在读取恢复码状态…');
+    this.setStatus('#security-recovery-status', bilingual('正在读取恢复码状态…', "Loading recovery code status…"));
     this.get('#security-recovery-status').classList.remove('is-enabled');
   }
 
@@ -305,14 +307,14 @@ export class SecurityDialog {
     const status = this.get('#security-passkey-status');
     status.classList.toggle('is-enabled', passkeys.length > 0);
     status.textContent = passkeys.length
-      ? `已注册 ${passkeys.length} 个 Passkey · 登录与敏感操作可使用 Passkey 验证。`
-      : '未注册 Passkey · 注册后登录将要求 Passkey、TOTP 或恢复码二次验证。';
+      ? bilingual(`已注册 ${passkeys.length} 个 Passkey · 登录与敏感操作可使用 Passkey 验证。`, `${passkeys.length} passkey${passkeys.length === 1 ? '' : 's'} registered · Passkeys can verify sign-in and sensitive actions.`)
+      : bilingual('未注册 Passkey · 注册后登录将要求 Passkey、TOTP 或恢复码二次验证。', "No passkeys registered · after registering, sign-in requires a passkey, TOTP or recovery code as a second factor.");
     const list = this.get('#security-passkey-list');
     list.replaceChildren();
     if (!passkeys.length) {
       const empty = document.createElement('p');
       empty.className = 'audit-empty';
-      empty.textContent = '尚未注册 Passkey。';
+      empty.textContent = bilingual('尚未注册 Passkey。', "No passkeys registered yet.");
       list.append(empty);
       return;
     }
@@ -328,17 +330,19 @@ export class SecurityDialog {
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'home-text-button security-passkey-remove';
-      remove.textContent = '移除';
-      remove.title = `移除 Passkey「${passkey.name}」`;
+      remove.textContent = bilingual('移除', "Remove");
+      remove.title = bilingual(`移除 Passkey「${passkey.name}」`, `Remove passkey "${passkey.name}"`);
       remove.disabled = this.actionBusy;
       remove.addEventListener('click', () => void this.removePasskey(passkey));
       head.append(name, remove);
       const created = document.createElement('div');
       created.className = 'cli-token-entry-created';
-      created.textContent = `创建于 ${formatTokenTime(passkey.createdAt)}`;
+      created.textContent = bilingual(`创建于 ${formatTokenTime(passkey.createdAt)}`, `Created ${formatTokenTime(passkey.createdAt)}`);
       const used = document.createElement('div');
       used.className = 'cli-token-entry-used';
-      used.textContent = passkey.lastUsedAt ? `上次使用：${formatTokenTime(passkey.lastUsedAt)}` : '尚未使用';
+      used.textContent = passkey.lastUsedAt
+        ? bilingual(`上次使用：${formatTokenTime(passkey.lastUsedAt)}`, `Last used: ${formatTokenTime(passkey.lastUsedAt)}`)
+        : bilingual('尚未使用', "Never used");
       row.append(head, created, used);
       list.append(row);
     }
@@ -349,8 +353,8 @@ export class SecurityDialog {
     const enabled = Boolean(status.enabled) && status.total > 0;
     node.classList.toggle('is-enabled', enabled && status.remaining > 0);
     node.textContent = enabled
-      ? `已生成 ${status.total} 个恢复码，剩余 ${status.remaining} 个可用。`
-      : '尚未生成恢复码。';
+      ? bilingual(`已生成 ${status.total} 个恢复码，剩余 ${status.remaining} 个可用。`, `${status.total} recovery codes generated, ${status.remaining} remaining.`)
+      : bilingual('尚未生成恢复码。', "No recovery codes generated yet.");
   }
 
   private renderRecoveryCodes(): void {
@@ -372,14 +376,14 @@ export class SecurityDialog {
     const nameInput = this.input('#security-passkey-name');
     const name = nameInput.value.trim() || 'Passkey';
     if (name.length > 80) {
-      this.setPasskeyMessage('Passkey 名称不能超过 80 个字符。', 'error');
+      this.setPasskeyMessage(bilingual('Passkey 名称不能超过 80 个字符。', "Passkey name cannot exceed 80 characters."), 'error');
       nameInput.focus();
       return;
     }
     const generation = this.generation;
     this.setActionBusy(true);
     this.setPasskeyMessage('');
-    this.setStatus('#security-passkey-status', '正在创建 Passkey…');
+    this.setStatus('#security-passkey-status', bilingual('正在创建 Passkey…', "Creating passkey…"));
     try {
       const options = await startSecurityPasskeyRegistration();
       const credential = await createPasskeyCredential(options.publicKey);
@@ -387,12 +391,12 @@ export class SecurityDialog {
       clearStepUpToken();
       if (generation !== this.generation || !this.root.open) return;
       nameInput.value = '';
-      this.setPasskeyMessage('Passkey 已注册。下次登录需使用 Passkey、TOTP 或恢复码完成二次验证。', 'success');
+      this.setPasskeyMessage(bilingual('Passkey 已注册。下次登录需使用 Passkey、TOTP 或恢复码完成二次验证。', "Passkey registered. Next sign-in will require a passkey, TOTP code or recovery code."), 'success');
       await this.loadOtpStatus(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setPasskeyMessage(passkeyErrorMessage(error, '注册 Passkey 失败，请重试。'), 'error');
+      this.setPasskeyMessage(passkeyErrorMessage(error, bilingual('注册 Passkey 失败，请重试。', "Failed to register the passkey. Please try again.")), 'error');
       await this.loadOtpStatus(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -401,7 +405,7 @@ export class SecurityDialog {
 
   private async removePasskey(passkey: SecurityPasskey): Promise<void> {
     if (this.actionBusy) return;
-    if (!window.confirm(`移除 Passkey「${passkey.name}」？该设备将无法再用于登录或二次验证。`)) return;
+    if (!window.confirm(bilingual(`移除 Passkey「${passkey.name}」？该设备将无法再用于登录或二次验证。`, `Remove passkey "${passkey.name}"? This device can no longer be used for sign-in or verification.`))) return;
     const generation = this.generation;
     this.setActionBusy(true);
     this.setPasskeyMessage('');
@@ -411,15 +415,15 @@ export class SecurityDialog {
       if (generation !== this.generation || !this.root.open) return;
       this.setPasskeyMessage(
         result.remaining > 0
-          ? `Passkey「${passkey.name}」已移除。`
-          : `Passkey「${passkey.name}」已移除，已无注册 Passkey，登录将回退为普通 GitHub 登录。`,
+          ? bilingual(`Passkey「${passkey.name}」已移除。`, `Passkey "${passkey.name}" removed.`)
+          : bilingual(`Passkey「${passkey.name}」已移除，已无注册 Passkey，登录将回退为普通 GitHub 登录。`, `Passkey "${passkey.name}" removed. No passkeys remain, so sign-in falls back to regular GitHub sign-in.`),
         'success',
       );
       await this.loadOtpStatus(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setPasskeyMessage(error instanceof Error ? error.message : '移除 Passkey 失败，请重试。', 'error');
+      this.setPasskeyMessage(error instanceof Error ? error.message : bilingual('移除 Passkey 失败，请重试。', "Failed to remove the passkey. Please try again."), 'error');
       await this.loadOtpStatus(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -437,12 +441,12 @@ export class SecurityDialog {
       if (generation !== this.generation || !this.root.open) return;
       this.recoveryCodes = Array.isArray(result.codes) ? result.codes : [];
       this.renderRecoveryCodes();
-      this.setRecoveryMessage('恢复码已生成，仅显示一次，请立即复制或下载保存。旧恢复码已作废。', 'success');
+      this.setRecoveryMessage(bilingual('恢复码已生成，仅显示一次，请立即复制或下载保存。旧恢复码已作废。', "Recovery codes generated. They are shown only once; copy or download them now. Previous codes are invalid."), 'success');
       await this.loadOtpStatus(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setRecoveryMessage(error instanceof Error ? error.message : '生成恢复码失败，请重试。', 'error');
+      this.setRecoveryMessage(error instanceof Error ? error.message : bilingual('生成恢复码失败，请重试。', "Failed to generate recovery codes. Please try again."), 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }
@@ -453,16 +457,16 @@ export class SecurityDialog {
     try {
       await navigator.clipboard.writeText(this.recoveryCodes.join('\n'));
       if (!this.root.open) return;
-      this.setRecoveryMessage('恢复码已复制到剪贴板。', 'success');
+      this.setRecoveryMessage(bilingual('恢复码已复制到剪贴板。', "Recovery codes copied to the clipboard."), 'success');
     } catch {
       if (!this.root.open) return;
-      this.setRecoveryMessage('无法访问剪贴板，请手动选中并复制。', 'error');
+      this.setRecoveryMessage(bilingual('无法访问剪贴板，请手动选中并复制。', "Clipboard unavailable. Select the text and copy it manually."), 'error');
     }
   }
 
   private downloadRecoveryCodes(): void {
     if (!this.recoveryCodes.length) return;
-    const content = `EdgeSSH 一次性恢复码\n每个恢复码只能使用一次，请妥善保存。\n\n${this.recoveryCodes.join('\n')}\n`;
+    const content = bilingual(`EdgeSSH 一次性恢复码\n每个恢复码只能使用一次，请妥善保存。\n\n${this.recoveryCodes.join('\n')}\n`, `EdgeSSH one-time recovery codes\nEach code can be used once; keep them safe.\n\n${this.recoveryCodes.join('\n')}\n`);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -473,7 +477,7 @@ export class SecurityDialog {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    this.setRecoveryMessage('恢复码文件已下载。', 'success');
+    this.setRecoveryMessage(bilingual('恢复码文件已下载。', "Recovery codes file downloaded."), 'success');
   }
 
   private hideSetup(): void {
@@ -487,7 +491,7 @@ export class SecurityDialog {
   private resetPushView(): void {
     this.pushStatus = null;
     this.browserPushHash = null;
-    this.setStatus('#push-status', '正在读取 Web Push 状态…');
+    this.setStatus('#push-status', bilingual('正在读取 Web Push 状态…', "Loading Web Push status…"));
     this.get('#push-status').classList.remove('is-enabled');
     this.get('#push-unsupported').hidden = true;
     this.get('#push-actions').hidden = true;
@@ -514,7 +518,7 @@ export class SecurityDialog {
       this.pushStatus = null;
       this.get('#push-actions').hidden = true;
       this.get('#push-unsupported').hidden = true;
-      this.setStatus('#push-status', error instanceof Error ? error.message : 'Web Push 状态读取失败。');
+      this.setStatus('#push-status', error instanceof Error ? error.message : bilingual('Web Push 状态读取失败。', "Failed to load Web Push status."));
     }
   }
 
@@ -528,7 +532,7 @@ export class SecurityDialog {
     const rows = Array.isArray(status.subscriptions) ? status.subscriptions : [];
     if (!status.enabled) {
       statusNode.classList.remove('is-enabled');
-      statusNode.textContent = '未启用 · 服务端未配置 VAPID 密钥，不会发送任何推送请求。';
+      statusNode.textContent = bilingual('未启用 · 服务端未配置 VAPID 密钥，不会发送任何推送请求。', "Disabled · VAPID keys are not configured on the server, so no push requests are sent.");
       unsupported.hidden = true;
       actions.hidden = true;
       this.get('#push-list').replaceChildren();
@@ -537,7 +541,7 @@ export class SecurityDialog {
     unsupported.hidden = supported;
     if (!supported) {
       statusNode.classList.remove('is-enabled');
-      statusNode.textContent = '当前浏览器不支持 Web Push 或未在 HTTPS 安全上下文打开。';
+      statusNode.textContent = bilingual('当前浏览器不支持 Web Push 或未在 HTTPS 安全上下文打开。', "This browser does not support Web Push or the page is not in a secure HTTPS context.");
       actions.hidden = true;
       this.renderPushList(rows);
       return;
@@ -546,11 +550,11 @@ export class SecurityDialog {
     const hasServerRow = Boolean(this.browserPushHash && rows.some((row) => row.endpointHash === this.browserPushHash));
     statusNode.classList.toggle('is-enabled', browserSubscribed && hasServerRow);
     if (browserSubscribed && hasServerRow) {
-      statusNode.textContent = `本机已订阅并登记 · 已登记 ${rows.length}/${status.maxSubscriptions} 个设备订阅。`;
+      statusNode.textContent = bilingual(`本机已订阅并登记 · 已登记 ${rows.length}/${status.maxSubscriptions} 个设备订阅。`, `Subscribed on this device and registered · ${rows.length}/${status.maxSubscriptions} device subscriptions registered.`);
     } else if (browserSubscribed) {
-      statusNode.textContent = '本机已有浏览器订阅但尚未登记到服务端，请点击「订阅推送通知」重新登记。';
+      statusNode.textContent = bilingual('本机已有浏览器订阅但尚未登记到服务端，请点击「订阅推送通知」重新登记。', "This device has a browser subscription that is not registered with the server. Click \"Subscribe to push notifications\" to register it.");
     } else {
-      statusNode.textContent = `未订阅 · 已登记 ${rows.length}/${status.maxSubscriptions} 个设备订阅。`;
+      statusNode.textContent = bilingual(`未订阅 · 已登记 ${rows.length}/${status.maxSubscriptions} 个设备订阅。`, `Not subscribed · ${rows.length}/${status.maxSubscriptions} device subscriptions registered.`);
     }
     actions.hidden = false;
     subscribe.hidden = browserSubscribed && hasServerRow;
@@ -564,7 +568,7 @@ export class SecurityDialog {
     if (!rows.length) {
       const empty = document.createElement('p');
       empty.className = 'audit-empty';
-      empty.textContent = '还没有登记任何设备订阅。';
+      empty.textContent = bilingual('还没有登记任何设备订阅。', "No device subscriptions registered yet.");
       list.append(empty);
       return;
     }
@@ -576,18 +580,18 @@ export class SecurityDialog {
       const head = document.createElement('div');
       head.className = 'cli-token-entry-head';
       const name = document.createElement('strong');
-      name.textContent = `${row.endpointHost}${this.browserPushHash && row.endpointHash === this.browserPushHash ? '（本机）' : ''}`;
+      name.textContent = `${row.endpointHost}${this.browserPushHash && row.endpointHash === this.browserPushHash ? bilingual('（本机）', ' (this device)') : ''}`;
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'home-text-button push-remove';
-      remove.textContent = '移除';
+      remove.textContent = bilingual('移除', "Remove");
       remove.dataset.id = row.id;
       remove.disabled = this.actionBusy;
-      remove.title = '移除该设备的 Web Push 订阅';
+      remove.title = bilingual('移除该设备的 Web Push 订阅', "Remove this device's Web Push subscription");
       head.append(name, remove);
       const meta = document.createElement('div');
       meta.className = 'cli-token-entry-created';
-      meta.textContent = `登记于 ${formatAuditTime(row.createdAt)} · 最近上报 ${formatAuditTime(row.lastSeenAt)}`;
+      meta.textContent = bilingual(`登记于 ${formatAuditTime(row.createdAt)} · 最近上报 ${formatAuditTime(row.lastSeenAt)}`, `Registered ${formatAuditTime(row.createdAt)} · last seen ${formatAuditTime(row.lastSeenAt)}`);
       item.append(head, meta);
       list.append(item);
     }
@@ -597,7 +601,7 @@ export class SecurityDialog {
     if (this.actionBusy) return;
     const status = this.pushStatus;
     if (!status?.enabled || !status.publicKey) {
-      this.setPushMessage('服务端未启用 Web Push，请先配置 VAPID 密钥。', 'error');
+      this.setPushMessage(bilingual('服务端未启用 Web Push，请先配置 VAPID 密钥。', "Web Push is not enabled on the server. Configure VAPID keys first."), 'error');
       return;
     }
     const generation = this.generation;
@@ -608,14 +612,16 @@ export class SecurityDialog {
       const result = await registerPushSubscription(payload);
       if (generation !== this.generation || !this.root.open) return;
       this.setPushMessage(
-        result.created ? '已订阅，关站后也会通过系统通知接收告警。' : '已刷新当前设备的推送订阅。',
+        result.created
+          ? bilingual('已订阅，关站后也会通过系统通知接收告警。', "Subscribed; alerts arrive through system notifications even after the site is closed.")
+          : bilingual('已刷新当前设备的推送订阅。', "Push subscription refreshed for this device."),
         'success',
       );
       await this.loadPush(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setPushMessage(error instanceof Error ? error.message : '订阅失败，请检查通知权限后重试。', 'error');
+      this.setPushMessage(error instanceof Error ? error.message : bilingual('订阅失败，请检查通知权限后重试。', "Subscription failed. Check notification permission and try again."), 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }
@@ -638,14 +644,16 @@ export class SecurityDialog {
       }
       if (generation !== this.generation || !this.root.open) return;
       this.setPushMessage(
-        removedBrowser || removedServer ? '已取消本机推送订阅，服务端登记已移除。' : '本机没有活动的推送订阅。',
+        removedBrowser || removedServer
+          ? bilingual('已取消本机推送订阅，服务端登记已移除。', "This device's push subscription was cancelled and removed from the server.")
+          : bilingual('本机没有活动的推送订阅。', "This device has no active push subscription."),
         'success',
       );
       await this.loadPush(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setPushMessage(error instanceof Error ? error.message : '取消订阅失败，请重试。', 'error');
+      this.setPushMessage(error instanceof Error ? error.message : bilingual('取消订阅失败，请重试。', "Failed to unsubscribe. Please try again."), 'error');
       await this.loadPush(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -654,7 +662,7 @@ export class SecurityDialog {
 
   private async removeServerPush(id: string): Promise<void> {
     if (!id || this.actionBusy) return;
-    if (!window.confirm('移除该设备的 Web Push 订阅？移除后该设备不再接收推送告警。')) return;
+    if (!window.confirm(bilingual('移除该设备的 Web Push 订阅？移除后该设备不再接收推送告警。', "Remove this device's Web Push subscription? This device will stop receiving push alerts."))) return;
     const generation = this.generation;
     this.setActionBusy(true);
     this.setPushMessage('');
@@ -665,12 +673,12 @@ export class SecurityDialog {
       }
       await removePushSubscription(id);
       if (generation !== this.generation || !this.root.open) return;
-      this.setPushMessage('推送订阅已移除。', 'success');
+      this.setPushMessage(bilingual('推送订阅已移除。', "Push subscription removed."), 'success');
       await this.loadPush(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setPushMessage(error instanceof Error ? error.message : '移除推送订阅失败，请重试。', 'error');
+      this.setPushMessage(error instanceof Error ? error.message : bilingual('移除推送订阅失败，请重试。', "Failed to remove the push subscription. Please try again."), 'error');
       await this.loadPush(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -679,7 +687,7 @@ export class SecurityDialog {
 
   private resetBackupView(): void {
     this.backupJobs = [];
-    this.setStatus('#backup-jobs-status', '正在读取备份配置…');
+    this.setStatus('#backup-jobs-status', bilingual('正在读取备份配置…', "Loading backup configuration…"));
     this.get('#backup-jobs-status').classList.remove('is-enabled');
     this.renderBackupJobs();
   }
@@ -693,7 +701,7 @@ export class SecurityDialog {
       if (generation !== this.generation || !this.root.open) return;
       this.get('#backup-jobs-active').hidden = true;
       this.get('#backup-jobs-disabled').hidden = true;
-      this.setStatus('#backup-jobs-status', error instanceof Error ? error.message : '备份配置读取失败。');
+      this.setStatus('#backup-jobs-status', error instanceof Error ? error.message : bilingual('备份配置读取失败。', "Failed to load backup configuration."));
     }
   }
 
@@ -704,11 +712,11 @@ export class SecurityDialog {
     this.get('#backup-jobs-disabled').hidden = active;
     statusNode.classList.toggle('is-enabled', active);
     const interval = status.intervalMinutes % 60 === 0
-      ? `${status.intervalMinutes / 60} 小时`
-      : `${status.intervalMinutes} 分钟`;
+      ? bilingual(`${status.intervalMinutes / 60} 小时`, `${status.intervalMinutes / 60} hour${status.intervalMinutes === 60 ? '' : 's'}`)
+      : bilingual(`${status.intervalMinutes} 分钟`, `${status.intervalMinutes} minute${status.intervalMinutes === 1 ? '' : 's'}`);
     statusNode.textContent = active
-      ? `已启用 · 每 ${interval} 快照一次，保留最近 ${status.retention} 份成功快照。`
-      : '未启用 · 服务端不会创建快照，也不会写入任何备份数据。';
+      ? bilingual(`已启用 · 每 ${interval} 快照一次，保留最近 ${status.retention} 份成功快照。`, `Enabled · snapshot every ${interval}, keeping the latest ${status.retention} successful snapshots.`)
+      : bilingual('未启用 · 服务端不会创建快照，也不会写入任何备份数据。', "Disabled · the server will not create snapshots or write any backup data.");
     this.backupJobs = Array.isArray(status.backups) ? status.backups : [];
     this.renderBackupJobs();
   }
@@ -726,7 +734,7 @@ export class SecurityDialog {
     if (!this.backupJobs.length) {
       const empty = document.createElement('p');
       empty.className = 'audit-empty';
-      empty.textContent = '还没有备份记录。点击「立即备份」创建第一份快照，或等待定时任务执行。';
+      empty.textContent = bilingual('还没有备份记录。点击「立即备份」创建第一份快照，或等待定时任务执行。', "No backups yet. Click \"Back up now\" to create the first snapshot or wait for the scheduled task.");
       list.append(empty);
       return;
     }
@@ -741,12 +749,14 @@ export class SecurityDialog {
       title.textContent = formatTokenTime(job.createdAt);
       const badge = document.createElement('span');
       badge.className = `backup-job-badge ${job.status === 'ok' ? 'is-ok' : 'is-failed'}`;
-      badge.textContent = job.status === 'ok' ? (job.trigger === 'manual' ? '手动成功' : '定时成功') : '失败';
+      badge.textContent = job.status === 'ok'
+        ? (job.trigger === 'manual' ? bilingual('手动成功', "Manual OK") : bilingual('定时成功', "Scheduled OK"))
+        : bilingual('失败', "Failed");
       head.append(title, badge);
       const meta = document.createElement('div');
       meta.className = 'cli-token-entry-created';
-      const parts = [`${job.hostCount} 台主机`, `${job.keychainCount} 个密钥`, SecurityDialog.formatBackupSize(job.sizeBytes)];
-      if (job.error) parts.push(`失败原因：${job.error}`);
+      const parts = [bilingual(`${job.hostCount} 台主机`, `${job.hostCount} host(s)`), bilingual(`${job.keychainCount} 个密钥`, `${job.keychainCount} keys`), SecurityDialog.formatBackupSize(job.sizeBytes)];
+      if (job.error) parts.push(bilingual(`失败原因：${job.error}`, `Failure reason: ${job.error}`));
       meta.textContent = parts.join(' · ');
       row.append(head, meta);
       if (job.status === 'ok') {
@@ -755,10 +765,10 @@ export class SecurityDialog {
         const download = document.createElement('button');
         download.type = 'button';
         download.className = 'home-text-button backup-download';
-        download.textContent = '下载';
+        download.textContent = bilingual('下载', "Download");
         download.dataset.id = job.id;
         download.disabled = this.actionBusy;
-        download.title = '下载解密后的快照数据文件（含全部凭据，可在「备份与恢复」中导入）';
+        download.title = bilingual('下载解密后的快照数据文件（含全部凭据，可在「备份与恢复」中导入）', "Download the decrypted snapshot data file (includes all credentials; import it in Backup & restore)");
         actions.append(download);
         row.append(actions);
       }
@@ -778,17 +788,17 @@ export class SecurityDialog {
       const backup = result.backup;
       const automation = typeof backup.snippetCount === 'number' && typeof backup.forwardRuleCount === 'number'
         && typeof backup.scheduledJobCount === 'number'
-        ? `、${backup.snippetCount} 个片段/Runbook、${backup.forwardRuleCount} 条转发规则、${backup.scheduledJobCount} 个定时任务`
+        ? bilingual(`、${backup.snippetCount} 个片段/Runbook、${backup.forwardRuleCount} 条转发规则、${backup.scheduledJobCount} 个定时任务`, `, ${backup.snippetCount} snippet/Runbook, ${backup.forwardRuleCount} forwarding rule(s) and ${backup.scheduledJobCount} scheduled task(s)`)
         : '';
       this.setBackupMessage(
-        `快照已创建：${backup.hostCount} 台主机、${backup.keychainCount} 个密钥${automation}、${SecurityDialog.formatBackupSize(backup.sizeBytes)}。`,
+        bilingual(`快照已创建：${backup.hostCount} 台主机、${backup.keychainCount} 个密钥${automation}、${SecurityDialog.formatBackupSize(backup.sizeBytes)}。`, `Snapshot created: ${backup.hostCount} hosts, ${backup.keychainCount} keys${automation}, ${SecurityDialog.formatBackupSize(backup.sizeBytes)}.`),
         'success',
       );
       await this.loadBackups(generation);
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setBackupMessage(error instanceof Error ? error.message : '备份失败，请稍后重试。', 'error');
+      this.setBackupMessage(error instanceof Error ? error.message : bilingual('备份失败，请稍后重试。', "Backup failed. Please try again later."), 'error');
       await this.loadBackups(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -814,10 +824,10 @@ export class SecurityDialog {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       clearStepUpToken();
       if (generation !== this.generation || !this.root.open) return;
-      this.setBackupMessage('快照数据文件已下载（含明文凭据，请与口令分开妥善保管）。可在「备份与恢复」对话框导入校验或恢复。', 'success');
+      this.setBackupMessage(bilingual('快照数据文件已下载（含明文凭据，请与口令分开妥善保管）。可在「备份与恢复」对话框导入校验或恢复。', "Snapshot data file downloaded (contains plaintext credentials; store it separately from the passphrase). Import it in the Backup & restore dialog to validate or restore."), 'success');
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setBackupMessage(error instanceof Error ? error.message : '下载备份快照失败，请重试。', 'error');
+      this.setBackupMessage(error instanceof Error ? error.message : bilingual('下载备份快照失败，请重试。', "Failed to download the backup snapshot. Please try again."), 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }
@@ -838,7 +848,7 @@ export class SecurityDialog {
       this.applyOtpStatus(status);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setStatus('#security-otp-status', error instanceof Error ? error.message : '二次验证状态读取失败。');
+      this.setStatus('#security-otp-status', error instanceof Error ? error.message : bilingual('二次验证状态读取失败。', "Failed to load verification status."));
     }
   }
 
@@ -846,7 +856,7 @@ export class SecurityDialog {
     if (this.actionBusy) return;
     this.setActionBusy(true);
     this.setMessage('');
-    this.get('#security-otp-status').textContent = '正在生成 TOTP 密钥…';
+    this.get('#security-otp-status').textContent = bilingual('正在生成 TOTP 密钥…', "Generating TOTP secret…");
     try {
       const setup = await startSecurityOtpSetup();
       if (!this.root.open) return;
@@ -854,9 +864,9 @@ export class SecurityDialog {
       this.get('#security-otp-secret').textContent = setup.secret;
       this.get('#security-otp-uri').textContent = setup.uri;
       const stepUpHint = this.passkeys.length > 0
-        ? '已注册 Passkey：提交时会先要求完成二次验证（可使用 Passkey 或恢复码），通过后才会启用 TOTP。'
+        ? bilingual('已注册 Passkey：提交时会先要求完成二次验证（可使用 Passkey 或恢复码），通过后才会启用 TOTP。', "Passkeys are registered: submitting first requires second-factor verification (with a passkey or recovery code) before TOTP is enabled.")
         : '';
-      this.setStatus('#security-otp-status', `等待验证：请将密钥添加到身份验证器，并输入当前的 6 位验证码。${stepUpHint}`);
+      this.setStatus('#security-otp-status', bilingual(`等待验证：请将密钥添加到身份验证器，并输入当前的 6 位验证码。${stepUpHint}`, `Waiting for verification: add the secret to your authenticator and enter the current 6-digit code.${stepUpHint}`));
       this.get('#security-otp-disabled').hidden = true;
       this.get('#security-otp-setup').hidden = false;
       this.setActionBusy(false);
@@ -865,15 +875,15 @@ export class SecurityDialog {
       this.setActionBusy(false);
       if (!this.root.open) return;
       this.setStatus('#security-otp-status', '');
-      this.setMessage(error instanceof Error ? error.message : '无法生成 TOTP 密钥，请重试。', 'error');
+      this.setMessage(error instanceof Error ? error.message : bilingual('无法生成 TOTP 密钥，请重试。', "Could not generate the TOTP secret. Please try again."), 'error');
     }
   }
 
   private async enable(): Promise<void> {
     if (this.actionBusy) return;
     const code = this.input('#security-otp-enable-code').value.trim();
-    if (!this.setupSecret) { this.setMessage('请先点击「设置二次验证」生成密钥。', 'error'); return; }
-    if (!/^\d{6}$/.test(code)) { this.setMessage('请输入身份验证器中的 6 位数字验证码。', 'error'); this.input('#security-otp-enable-code').focus(); return; }
+    if (!this.setupSecret) { this.setMessage(bilingual('请先点击「设置二次验证」生成密钥。', "Click \"Set up verification\" to generate a secret first."), 'error'); return; }
+    if (!/^\d{6}$/.test(code)) { this.setMessage(bilingual('请输入身份验证器中的 6 位数字验证码。', "Enter the 6-digit code from your authenticator."), 'error'); this.input('#security-otp-enable-code').focus(); return; }
     const generation = this.generation;
     this.setActionBusy(true);
     this.setMessage('');
@@ -883,15 +893,15 @@ export class SecurityDialog {
       if (generation !== this.generation || !this.root.open) return;
       this.hideSetup();
       this.applyOtpStatus(status);
-      this.setMessage('二次验证已启用。后续敏感操作会要求输入动态验证码。', 'success');
+      this.setMessage(bilingual('二次验证已启用。后续敏感操作会要求输入动态验证码。', "Verification enabled. Sensitive actions will now require a one-time code."), 'success');
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      const message = error instanceof Error ? error.message : '启用二次验证失败，请重试。';
+      const message = error instanceof Error ? error.message : bilingual('启用二次验证失败，请重试。', "Failed to enable verification. Please try again.");
       // 已有 Passkey（或其它 MFA 因子）时，enableSecurityOtp 会先触发 step-up 对话框；
       // 用户取消或验证失败时明确提示 TOTP 尚未启用，并说明可用的验证方式。
       const stepUpHint = this.passkeys.length > 0 && /二次验证/.test(message)
-        ? 'TOTP 尚未启用：已注册 Passkey 的账号添加 TOTP 前需完成二次验证（Passkey 或恢复码）。'
+        ? bilingual('TOTP 尚未启用：已注册 Passkey 的账号添加 TOTP 前需完成二次验证（Passkey 或恢复码）。', "TOTP is not enabled yet: accounts with a registered passkey must complete second-factor verification (passkey or recovery code) before adding TOTP.")
         : '';
       this.setMessage(stepUpHint ? `${message} ${stepUpHint}` : message, 'error');
     } finally {
@@ -902,7 +912,7 @@ export class SecurityDialog {
   private async disable(): Promise<void> {
     if (this.actionBusy) return;
     const code = this.input('#security-otp-disable-code').value.trim();
-    if (!/^\d{6}$/.test(code)) { this.setMessage('请输入当前 6 位验证码以关闭二次验证。', 'error'); this.input('#security-otp-disable-code').focus(); return; }
+    if (!/^\d{6}$/.test(code)) { this.setMessage(bilingual('请输入当前 6 位验证码以关闭二次验证。', "Enter the current 6-digit code to disable verification."), 'error'); this.input('#security-otp-disable-code').focus(); return; }
     const generation = this.generation;
     this.setActionBusy(true);
     this.setMessage('');
@@ -912,11 +922,11 @@ export class SecurityDialog {
       if (generation !== this.generation || !this.root.open) return;
       this.input('#security-otp-disable-code').value = '';
       this.applyOtpStatus(status);
-      this.setMessage('二次验证已关闭，敏感操作仅要求管理员登录。', 'success');
+      this.setMessage(bilingual('二次验证已关闭，敏感操作仅要求管理员登录。', "Verification disabled. Sensitive actions now only require an administrator sign-in."), 'success');
       void this.loadAudit(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setMessage(error instanceof Error ? error.message : '关闭二次验证失败，请重试。', 'error');
+      this.setMessage(error instanceof Error ? error.message : bilingual('关闭二次验证失败，请重试。', "Failed to disable verification. Please try again."), 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }
@@ -955,8 +965,8 @@ export class SecurityDialog {
     const select = this.select('#audit-filter-action');
     const all = document.createElement('option');
     all.value = '';
-    all.textContent = '全部动作';
-    all.dataset.i18nZh = '全部动作';
+    all.textContent = bilingual('全部动作', "All actions");
+    all.dataset.i18nZh = bilingual('全部动作', "All actions");
     all.dataset.i18nEn = 'All actions';
     select.replaceChildren(all);
     for (const action of AUDIT_ACTIONS) {
@@ -1216,23 +1226,23 @@ export class SecurityDialog {
       github.hidden = true;
       refresh.hidden = true;
       this.resetTokenDisplay();
-      status.textContent = '当前站点使用 Cloudflare Access 登录，CLI 直接通过 Access 授权，不需要创建 CLI 令牌。';
+      status.textContent = bilingual('当前站点使用 Cloudflare Access 登录，CLI 直接通过 Access 授权，不需要创建 CLI 令牌。', "This site uses Cloudflare Access sign-in; the CLI authorizes through Access directly, so no CLI token is needed.");
       return;
     }
     access.hidden = true;
     github.hidden = false;
     refresh.hidden = false;
-    status.textContent = '正在加载 CLI 令牌…';
+    status.textContent = bilingual('正在加载 CLI 令牌…', "Loading CLI tokens…");
     try {
       const tokens = await listCliTokens();
       if (generation !== this.generation || !this.root.open) return;
       this.renderTokens(tokens);
       status.textContent = tokens.length
-        ? `已有 ${tokens.length} 个有效令牌（每个账号最多 50 个）`
-        : '暂无有效的 CLI 令牌。';
+        ? bilingual(`已有 ${tokens.length} 个有效令牌（每个账号最多 50 个）`, `${tokens.length} active token${tokens.length === 1 ? '' : 's'} (up to 50 per account)`)
+        : bilingual('暂无有效的 CLI 令牌。', "No valid CLI tokens yet.");
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      status.textContent = error instanceof Error ? error.message : 'CLI 令牌加载失败，请重试。';
+      status.textContent = error instanceof Error ? error.message : bilingual('CLI 令牌加载失败，请重试。', "Failed to load CLI tokens. Please try again.");
     }
   }
 
@@ -1242,7 +1252,7 @@ export class SecurityDialog {
     if (!tokens.length) {
       const empty = document.createElement('p');
       empty.className = 'audit-empty';
-      empty.textContent = '暂无有效的 CLI 令牌。';
+      empty.textContent = bilingual('暂无有效的 CLI 令牌。', "No valid CLI tokens yet.");
       list.append(empty);
       return;
     }
@@ -1259,8 +1269,8 @@ export class SecurityDialog {
       const revoke = document.createElement('button');
       revoke.type = 'button';
       revoke.className = 'home-text-button cli-token-revoke';
-      revoke.textContent = '撤销';
-      revoke.title = `撤销 CLI 令牌「${token.name}」`;
+      revoke.textContent = bilingual('撤销', "Revoke");
+      revoke.title = bilingual(`撤销 CLI 令牌「${token.name}」`, `Revoke CLI token "${token.name}"`);
       revoke.disabled = this.actionBusy;
       revoke.addEventListener('click', () => void this.revokeToken(token));
       head.append(name, revoke);
@@ -1268,15 +1278,15 @@ export class SecurityDialog {
       meta.className = 'cli-token-entry-meta';
       const actions = token.actions.map((action) => CLI_ACTION_LABELS[action] ?? action).join(' / ');
       const scope = token.hostIds === null
-        ? '全部主机'
-        : `指定 ${token.hostIds.length} 台主机`;
-      meta.textContent = `权限：${actions} · 主机：${scope} · 到期：${formatTokenTime(token.expiresAt)}`;
+        ? bilingual('全部主机', "All hosts")
+        : bilingual(`指定 ${token.hostIds.length} 台主机`, `${token.hostIds.length} specified host${token.hostIds.length === 1 ? '' : 's'}`);
+      meta.textContent = bilingual(`权限：${actions} · 主机：${scope} · 到期：${formatTokenTime(token.expiresAt)}`, `Permissions: ${actions} · Hosts: ${scope} · Expires: ${formatTokenTime(token.expiresAt)}`);
       if (token.hostIds !== null) {
-        meta.title = token.hostIds.map((id) => hosts.find((host) => host.id === id)?.name ?? id).join('、');
+        meta.title = token.hostIds.map((id) => hosts.find((host) => host.id === id)?.name ?? id).join(bilingual('、', ', '));
       }
       const created = document.createElement('div');
       created.className = 'cli-token-entry-created';
-      created.textContent = `创建于 ${formatTokenTime(token.createdAt)}`;
+      created.textContent = bilingual(`创建于 ${formatTokenTime(token.createdAt)}`, `Created ${formatTokenTime(token.createdAt)}`);
       const used = document.createElement('div');
       used.className = 'cli-token-entry-used';
       used.textContent = formatTokenLastUsed(token.lastUsedAt);
@@ -1291,18 +1301,18 @@ export class SecurityDialog {
     const daysInput = this.input('#cli-token-days');
     const name = nameInput.value.trim();
     if (!name) {
-      this.setTokenMessage('请输入令牌名称，便于识别使用场景。', 'error');
+      this.setTokenMessage(bilingual('请输入令牌名称，便于识别使用场景。', "Enter a token name so you can identify its use."), 'error');
       nameInput.focus();
       return;
     }
     if (name.length > 80) {
-      this.setTokenMessage('令牌名称不能超过 80 个字符。', 'error');
+      this.setTokenMessage(bilingual('令牌名称不能超过 80 个字符。', "Token name cannot exceed 80 characters."), 'error');
       nameInput.focus();
       return;
     }
     const days = Number(daysInput.value.trim());
     if (!Number.isInteger(days) || days < 1 || days > 365) {
-      this.setTokenMessage('有效期需为 1 到 365 天的整数。', 'error');
+      this.setTokenMessage(bilingual('有效期需为 1 到 365 天的整数。', "Expiry must be an integer between 1 and 365 days."), 'error');
       daysInput.focus();
       return;
     }
@@ -1318,14 +1328,14 @@ export class SecurityDialog {
         [...this.root.querySelectorAll<HTMLInputElement>('#cli-token-hosts input:checked')].map((input) => input.value),
       )];
       if (!hostIds.length) {
-        this.setTokenMessage('请至少选择一台可访问的主机。', 'error');
+        this.setTokenMessage(bilingual('请至少选择一台可访问的主机。', "Select at least one accessible host."), 'error');
         return;
       }
     }
     const generation = this.generation;
     this.setActionBusy(true);
     this.setTokenMessage('');
-    this.setStatus('#cli-tokens-status', '正在创建 CLI 令牌…');
+    this.setStatus('#cli-tokens-status', bilingual('正在创建 CLI 令牌…', "Creating CLI token…"));
     try {
       const created = await createCliToken({ name, actions, hostIds, expiresInDays: days });
       if (generation !== this.generation || !this.root.open) return;
@@ -1333,11 +1343,11 @@ export class SecurityDialog {
       this.get('#cli-token-created').textContent = created.token;
       this.get('#cli-token-created-wrap').hidden = false;
       nameInput.value = '';
-      this.setTokenMessage(`CLI 令牌「${created.name}」已创建。请立即复制保存，关闭对话框后无法再次查看完整令牌。`, 'success');
+      this.setTokenMessage(bilingual(`CLI 令牌「${created.name}」已创建。请立即复制保存，关闭对话框后无法再次查看完整令牌。`, `CLI token "${created.name}" created. Copy and save it now; the full token cannot be viewed again after closing the dialog.`), 'success');
       await this.loadCliTokens(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setTokenMessage(error instanceof Error ? error.message : '创建 CLI 令牌失败，请重试。', 'error');
+      this.setTokenMessage(error instanceof Error ? error.message : bilingual('创建 CLI 令牌失败，请重试。', "Failed to create the CLI token. Please try again."), 'error');
       await this.loadCliTokens(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -1346,19 +1356,19 @@ export class SecurityDialog {
 
   private async revokeToken(token: CliToken): Promise<void> {
     if (this.actionBusy) return;
-    if (!window.confirm(`撤销 CLI 令牌「${token.name}」？使用它的 CLI 请求会立即失效。`)) return;
+    if (!window.confirm(bilingual(`撤销 CLI 令牌「${token.name}」？使用它的 CLI 请求会立即失效。`, `Revoke CLI token "${token.name}"? CLI requests using it will stop working immediately.`))) return;
     const generation = this.generation;
     this.setActionBusy(true);
     this.setTokenMessage('');
-    this.setStatus('#cli-tokens-status', '正在撤销 CLI 令牌…');
+    this.setStatus('#cli-tokens-status', bilingual('正在撤销 CLI 令牌…', "Revoking CLI token…"));
     try {
       await revokeCliToken(token.id);
       if (generation !== this.generation || !this.root.open) return;
-      this.setTokenMessage(`CLI 令牌「${token.name}」已撤销。`, 'success');
+      this.setTokenMessage(bilingual(`CLI 令牌「${token.name}」已撤销。`, `CLI token "${token.name}" revoked.`), 'success');
       await this.loadCliTokens(generation);
     } catch (error) {
       if (generation !== this.generation || !this.root.open) return;
-      this.setTokenMessage(error instanceof Error ? error.message : '撤销 CLI 令牌失败，请重试。', 'error');
+      this.setTokenMessage(error instanceof Error ? error.message : bilingual('撤销 CLI 令牌失败，请重试。', "Failed to revoke the CLI token. Please try again."), 'error');
       await this.loadCliTokens(generation);
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
@@ -1370,10 +1380,10 @@ export class SecurityDialog {
     try {
       await navigator.clipboard.writeText(this.createdToken);
       if (!this.root.open) return;
-      this.setTokenMessage('完整令牌已复制到剪贴板。', 'success');
+      this.setTokenMessage(bilingual('完整令牌已复制到剪贴板。', "Full token copied to the clipboard."), 'success');
     } catch {
       if (!this.root.open) return;
-      this.setTokenMessage('无法访问剪贴板，请手动选中并复制。', 'error');
+      this.setTokenMessage(bilingual('无法访问剪贴板，请手动选中并复制。', "Clipboard unavailable. Select the text and copy it manually."), 'error');
     }
   }
 }

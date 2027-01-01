@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 // Web Push（Q6）：浏览器订阅/退订与当前状态辅助；仅在生产 HTTPS（或本机 localhost）可用。
 // 单独成模块，由懒加载的「安全与审计」对话框引入，避免把推送辅助带进入口 chunk。
 export interface BrowserPushSubscriptionPayload {
@@ -15,7 +16,7 @@ export function pushSupported(): boolean {
 
 export function urlBase64ToUint8Array(value: string): Uint8Array<ArrayBuffer> {
   const normalized = value.trim().replaceAll('-', '+').replaceAll('_', '/');
-  if (!normalized || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) throw new Error('VAPID 公钥格式无效');
+  if (!normalized || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) throw new Error(bilingual('VAPID 公钥格式无效', "Invalid VAPID public key format"));
   const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
@@ -56,10 +57,12 @@ export async function currentPushSubscription(): Promise<PushSubscription | null
 
 /** 必须在用户手势（点击）中调用：请求通知权限并订阅推送，返回可上报服务端的订阅负载。 */
 export async function subscribePush(applicationServerKey: string): Promise<BrowserPushSubscriptionPayload> {
-  if (!pushSupported()) throw new Error('当前浏览器不支持 Web Push 或页面不在安全上下文中');
+  if (!pushSupported()) throw new Error(bilingual('当前浏览器不支持 Web Push 或页面不在安全上下文中', "This browser does not support Web Push or the page is not in a secure context"));
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') {
-    throw new Error(permission === 'denied' ? '通知权限已被拒绝，请在浏览器站点设置中允许通知' : '需要允许通知权限才能接收推送');
+    throw new Error(permission === 'denied'
+      ? bilingual('通知权限已被拒绝，请在浏览器站点设置中允许通知', "Notification permission was denied. Allow notifications in the browser's site settings.")
+      : bilingual('需要允许通知权限才能接收推送', "Notification permission is required to receive push messages."));
   }
   const registration = await pushRegistration();
   const existing = await registration.pushManager.getSubscription();
@@ -71,7 +74,7 @@ export async function subscribePush(applicationServerKey: string): Promise<Brows
   const endpoint = json.endpoint ?? subscription.endpoint;
   const p256dh = json.keys?.p256dh;
   const auth = json.keys?.auth;
-  if (!endpoint || !p256dh || !auth) throw new Error('浏览器未返回完整的推送订阅信息');
+  if (!endpoint || !p256dh || !auth) throw new Error(bilingual('浏览器未返回完整的推送订阅信息', "The browser did not return complete push subscription details"));
   return { endpoint, keys: { p256dh, auth } };
 }
 

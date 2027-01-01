@@ -3,6 +3,7 @@
  * 创建/重试/下载在服务端启用 MFA 时要求 step-up，复用 shared/cloud-api 的自动二次验证流程。
  */
 import { api, APIError, performRequest } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import { clearStepUpToken, requestStepUpToken } from '../../shared/step-up';
 
 export type FolderExportStatus = 'pending' | 'running' | 'ready' | 'failed' | 'cancelled' | 'expired';
@@ -87,11 +88,11 @@ export async function downloadFolderExport(id: string): Promise<void> {
     const data = await response.clone().json().catch(() => ({}) as Record<string, unknown>) as Record<string, unknown>;
     if (data.code === 'step_up_required' || data.stepUp === 'otp') {
       const token = await requestStepUpToken();
-      if (!token) throw new APIError('已取消二次验证，请稍后重试。', 403);
+      if (!token) throw new APIError(bilingual('已取消二次验证，请稍后重试。', "Verification was cancelled. Please try again later."), 403);
       response = await perform();
     }
   }
-  if (!response.ok) throw await errorFromResponse(response, '下载后台导出失败，请重试。');
+  if (!response.ok) throw await errorFromResponse(response, bilingual('下载后台导出失败，请重试。', "Failed to download the background export. Please try again."));
   clearStepUpToken();
   const filename = filenameFromDisposition(
     response.headers.get('Content-Disposition') ?? '',
@@ -119,7 +120,7 @@ export async function downloadFolderExport(id: string): Promise<void> {
       await writable.close();
     } catch (error) {
       await writable.abort().catch(() => undefined);
-      throw error instanceof Error ? error : new Error('下载后台导出失败，请重试。');
+      throw error instanceof Error ? error : new Error(bilingual('下载后台导出失败，请重试。', "Failed to download the background export. Please try again."));
     }
     return;
   }

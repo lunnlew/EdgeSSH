@@ -3,6 +3,7 @@
  * 只被按需加载的批量面板引用，不进入入口 chunk，避免首屏体积增长。
  */
 import { api, APIError } from '../../../shared/cloud-api';
+import { bilingual } from '../../../shared/i18n.ts';
 import { clearStepUpToken } from '../../../shared/step-up';
 
 /** 批量修改/删除主机：逐台结果回执，越权或不存在的主机单独列明，不影响其余主机。 */
@@ -26,7 +27,7 @@ export function hostsExportPath(format: 'csv' | 'ssh-config'): string {
 export async function fetchHostsExport(format: 'csv' | 'ssh-config'): Promise<{ filename: string; blob: Blob }> {
   const response = await fetch(hostsExportPath(format), { credentials: 'same-origin' });
   if (!response.ok) {
-    let message = '导出主机清单失败，请重试。';
+    let message = bilingual('导出主机清单失败，请重试。', "Failed to export the host inventory. Please try again.");
     try {
       const data = await response.json() as { error?: string };
       if (typeof data.error === 'string' && data.error) message = data.error;

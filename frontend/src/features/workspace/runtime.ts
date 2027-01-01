@@ -1,7 +1,7 @@
 import '../../styles/workspace.css';
 import { createElement, Maximize, Minimize } from 'lucide';
 import type { KeychainKey } from '../../shared/cloud-api';
-import { bilingual, getLanguage } from '../../shared/i18n';
+import { bilingual, getLanguage } from '../../shared/i18n.ts';
 import { fillKeychainSelect } from '../keychain/select';
 import { applyLanguageAttributes } from '../../app/language';
 import type { FilePage } from '../files/page';

@@ -77,10 +77,10 @@ export function fileManagerPanelTemplate(): string {
         id="file-manager-progress-cancel"
         class="file-progress-cancel"
         type="button"
-        data-i18n-zh="取消"
-        data-i18n-en="Cancel"
-        data-i18n-aria-label-zh="取消文件传输"
-        data-i18n-aria-label-en="Cancel file transfer"
+       
+        data-i18n-zh="取消" data-i18n-en="Cancel"
+       
+        data-i18n-aria-label-zh="取消文件传输" data-i18n-aria-label-en="Cancel file transfer"
         aria-label="取消文件传输"
       >取消</button>
     </div>
@@ -89,8 +89,8 @@ export function fileManagerPanelTemplate(): string {
       class="file-download-queue"
       role="list"
       aria-label="下载队列"
-      data-i18n-aria-label-zh="下载队列"
-      data-i18n-aria-label-en="Download queue"
+     
+      data-i18n-aria-label-zh="下载队列" data-i18n-aria-label-en="Download queue"
       hidden
     ></div>
     <div
@@ -98,8 +98,8 @@ export function fileManagerPanelTemplate(): string {
       class="file-download-queue file-export-queue"
       role="list"
       aria-label="后台导出任务"
-      data-i18n-aria-label-zh="后台导出任务"
-      data-i18n-aria-label-en="Background export tasks"
+     
+      data-i18n-aria-label-zh="后台导出任务" data-i18n-aria-label-en="Background export tasks"
       hidden
     ></div>
   </div>

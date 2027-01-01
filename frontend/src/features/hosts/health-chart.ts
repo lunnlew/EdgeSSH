@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 import type {
   HostHealthDailyPoint, HostHealthRange, HostHealthSummary,
 } from '../../../../src/shared/host-contracts';
@@ -167,7 +168,9 @@ export function renderHealthChartSvg(geometry: HealthChartGeometry): string {
     `<line x1="${geometry.plotLeft}" y1="${line.y}" x2="${geometry.plotRight}" y2="${line.y}" class="health-chart-grid"/>`
   ).join('');
   const bars = geometry.bars.map((bar) => {
-    const title = bar.value === null ? `${bar.day} 无已知采样` : `${bar.day} 在线率 ${formatHealthRate(bar.value)}`;
+    const title = bar.value === null
+      ? bilingual(`${bar.day} 无已知采样`, `${bar.day} no known samples`)
+      : bilingual(`${bar.day} 在线率 ${formatHealthRate(bar.value)}`, `${bar.day} uptime ${formatHealthRate(bar.value)}`);
     return `<rect x="${bar.x}" y="${bar.y}" width="${bar.width}" height="${bar.height}" rx="1.5" class="health-chart-bar ${barTone(bar.value)}"><title>${escapeAttribute(title)}</title></rect>`;
   }).join('');
   const avgLine = geometry.avgPoints.length
@@ -177,14 +180,14 @@ export function renderHealthChartSvg(geometry: HealthChartGeometry): string {
     ? `<polyline points="${polylinePoints(geometry.p95Points)}" class="health-chart-line health-line-p95"/>`
     : '';
   const avgDots = geometry.avgPoints.map((point) =>
-    `<circle cx="${point.x}" cy="${point.y}" r="2.4" class="health-chart-dot health-dot-avg"><title>${escapeAttribute(`${point.day} 平均 ${formatHealthLatency(point.value)}`)}</title></circle>`
+    `<circle cx="${point.x}" cy="${point.y}" r="2.4" class="health-chart-dot health-dot-avg"><title>${escapeAttribute(bilingual(`${point.day} 平均 ${formatHealthLatency(point.value)}`, `${point.day} average ${formatHealthLatency(point.value)}`))}</title></circle>`
   ).join('');
   const p95Dots = geometry.p95Points.map((point) =>
     `<circle cx="${point.x}" cy="${point.y}" r="2" class="health-chart-dot health-dot-p95"><title>${escapeAttribute(`${point.day} P95 ${formatHealthLatency(point.value)}`)}</title></circle>`
   ).join('');
-  const topLabel = `<text x="${geometry.plotLeft}" y="${geometry.rateTop - 3}" class="health-chart-axis">在线率 100%</text>`;
-  const maxLabel = `<text x="${geometry.plotRight}" y="${geometry.latencyTop - 4}" text-anchor="end" class="health-chart-axis">延迟上限 ${formatHealthLatency(geometry.latencyMaxMs)}</text>`;
-  return `<svg viewBox="0 0 ${geometry.width} ${geometry.height}" role="img" aria-label="主机在线率与延迟趋势" preserveAspectRatio="none">${topLabel}${maxLabel}${grid}${bars}${p95Line}${avgLine}${p95Dots}${avgDots}</svg>`;
+  const topLabel = bilingual(`<text x="${geometry.plotLeft}" y="${geometry.rateTop - 3}" class="health-chart-axis">在线率 100%</text>`, `<text x="${geometry.plotLeft}" y="${geometry.rateTop - 3}" class="health-chart-axis">Uptime 100%</text>`);
+  const maxLabel = bilingual(`<text x="${geometry.plotRight}" y="${geometry.latencyTop - 4}" text-anchor="end" class="health-chart-axis">延迟上限 ${formatHealthLatency(geometry.latencyMaxMs)}</text>`, `<text x="${geometry.plotRight}" y="${geometry.latencyTop - 4}" text-anchor="end" class="health-chart-axis">Latency cap ${formatHealthLatency(geometry.latencyMaxMs)}</text>`);
+  return bilingual(`<svg viewBox="0 0 ${geometry.width} ${geometry.height}" role="img" aria-label="主机在线率与延迟趋势" preserveAspectRatio="none">${topLabel}${maxLabel}${grid}${bars}${p95Line}${avgLine}${p95Dots}${avgDots}</svg>`, `<svg viewBox="0 0 ${geometry.width} ${geometry.height}" role="img" aria-label="Host uptime and latency trends" preserveAspectRatio="none">${topLabel}${maxLabel}${grid}${bars}${p95Line}${avgLine}${p95Dots}${avgDots}</svg>`);
 }
 
 export function formatHealthRate(value: number | null | undefined): string {
@@ -202,11 +205,11 @@ export function formatHealthLatency(value: number | null | undefined): string {
 export function formatHealthDuration(value: number | null | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '—';
   const seconds = Math.round(value / 1000);
-  if (seconds < 60) return `${Math.max(1, seconds)} 秒`;
+  if (seconds < 60) return bilingual(`${Math.max(1, seconds)} 秒`, `${Math.max(1, seconds)}s`);
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
+  if (minutes < 60) return bilingual(`${minutes} 分 ${seconds % 60} 秒`, `${minutes}m ${seconds % 60}s`);
   const hours = Math.floor(minutes / 60);
-  return `${hours} 小时 ${minutes % 60} 分`;
+  return bilingual(`${hours} 小时 ${minutes % 60} 分`, `${hours}h ${minutes % 60}m`);
 }
 
 export function formatHealthTime(timestamp: number): string {
@@ -218,28 +221,28 @@ export function formatHealthTime(timestamp: number): string {
 
 export function healthRangeLabel(range: HostHealthRange): string {
   switch (range) {
-    case '24h': return '24 小时';
-    case '7d': return '7 天';
-    case '30d': return '30 天';
-    case '90d': return '90 天';
+    case '24h': return bilingual('24 小时', "24 hours");
+    case '7d': return bilingual('7 天', "7 days");
+    case '30d': return bilingual('30 天', "30 days");
+    case '90d': return bilingual('90 天', "90 days");
   }
 }
 
 export function healthEventTypeLabel(type: 'offline' | 'recovered' | 'degraded' | 'degraded_recovered'): string {
   switch (type) {
-    case 'offline': return '连续离线';
-    case 'recovered': return '恢复在线';
-    case 'degraded': return '在线率过低';
-    case 'degraded_recovered': return '在线率恢复';
+    case 'offline': return bilingual('连续离线', "Consecutive offline");
+    case 'recovered': return bilingual('恢复在线', "Back online");
+    case 'degraded': return bilingual('在线率过低', "Low uptime");
+    case 'degraded_recovered': return bilingual('在线率恢复', "Uptime recovered");
   }
 }
 
 export function summarizeHealthSummary(summary: HostHealthSummary): string {
   const parts = [
-    `在线率 ${formatHealthRate(summary.onlineRate)}`,
-    `平均延迟 ${formatHealthLatency(summary.avgLatencyMs)}`,
+    bilingual(`在线率 ${formatHealthRate(summary.onlineRate)}`, `Uptime ${formatHealthRate(summary.onlineRate)}`),
+    bilingual(`平均延迟 ${formatHealthLatency(summary.avgLatencyMs)}`, `Avg latency ${formatHealthLatency(summary.avgLatencyMs)}`),
     `P95 ${formatHealthLatency(summary.p95LatencyMs)}`,
-    `离线 ${summary.offlineEvents} 次 / ${formatHealthDuration(summary.offlineDurationMs)}`,
+    bilingual(`离线 ${summary.offlineEvents} 次 / ${formatHealthDuration(summary.offlineDurationMs)}`, `${summary.offlineEvents} offline event(s) / ${formatHealthDuration(summary.offlineDurationMs)}`),
   ];
   return parts.join(' · ');
 }

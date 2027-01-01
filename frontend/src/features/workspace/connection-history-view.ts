@@ -1,6 +1,6 @@
 import { countryFlag } from '../../shared/country-flag';
 import { hostIdentityLabel } from '../../shared/host-identity';
-import { bilingual, getLanguage } from '../../shared/i18n';
+import { bilingual, getLanguage } from '../../shared/i18n.ts';
 import { jumpHopCount } from '../../shared/cloud-api';
 import type { SavedProfile } from '../hosts/store';
 import type { ConnectionFormElements } from './connection-form-types';
@@ -55,8 +55,8 @@ export function renderProfileList(
     const address = document.createElement('span');
     address.className = 'profile-address';
     const jumpCount = jumpHopCount(profile.jump);
-    address.textContent = jumpCount ? `${label} · 经 ${jumpCount} 跳` : label;
-    address.title = jumpCount ? `经 ${jumpCount} 跳 · ${label}` : label;
+    address.textContent = jumpCount ? bilingual(`${label} · 经 ${jumpCount} 跳`, `${label} · via ${jumpCount} hop(s)`) : label;
+    address.title = jumpCount ? bilingual(`经 ${jumpCount} 跳 · ${label}`, `via ${jumpCount} hop(s) · ${label}`) : label;
     const lastConnected = document.createElement('time');
     const connectedAt = new Date(Math.min(profile.updatedAt, Date.now()));
     lastConnected.dateTime = connectedAt.toISOString();

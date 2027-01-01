@@ -1,4 +1,4 @@
-import { bilingual, bilingualServerMessage, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
+import { bilingual, bilingualServerMessage, messageTranslation, type LocalizedMessage } from '../../shared/i18n.ts';
 import type { FileWorkspace } from '../files/workspace';
 import type { ProcessWorkspace } from '../processes/workspace';
 import type { WorkspaceChrome } from './chrome';
@@ -69,7 +69,7 @@ export function handleSessionMessage(message: SessionMessage, host: SessionMessa
     return;
   }
   if (type === 'error') {
-    const text = bilingualServerMessage(message.message, message.event, 'The SSH session failed.', 'SSH 错误');
+    const text = bilingualServerMessage(message.message, message.event, 'The SSH session failed.', bilingual('SSH 错误', "SSH error"));
     const failedSocket = host.socket();
     host.chrome.event(text, message.event ?? 'error', true);
     host.form.showFormError(text);

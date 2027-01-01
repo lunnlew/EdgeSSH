@@ -672,6 +672,7 @@ Random Encryption Key
 | Git 智能传输 | ✅ CLI 0.24.0+ `git-ssh` 作为 `GIT_SSH_COMMAND`/`core.sshCommand` 适配器（配 simple 变体）经有界流式 `exec` 透传 `git-upload-pack`/`git-receive-pack`；默认输入 64 MiB、stdout+stderr 输出合计 64 MiB、600 秒，不重试/不续传，不支持 Git LFS SSH 鉴权或任意远端命令 |
 | 本地端口转发（CLI） | ✅ CLI 0.26.0+ `forward` 仅监听回环地址（默认 `127.0.0.1`，可选 `::1`/`localhost`），支持 TCP `--local` 与 SOCKS5 CONNECT-only `--socks`；单条 forward SSH 会话复用最多 24 个 `direct-tcpip` 通道，每方向 256 KiB 流控、单帧 64 KiB，默认/最长 600 秒；无 UDP、无远程 `-R`、无后台任务/审计；`save/list/run/check/remove` 本地命名配置与端口/主机健康检查 |
 | Encrypted Private Keys | ✅ OpenSSH 新格式（bcrypt KDF / AES-CTR·CBC）、PKCS#8（PBES2 + PBKDF2 + AES-CBC） |
+| 界面语言 | ✅ 中文 / English 双语界面：顶栏语言按钮切换，偏好保存在浏览器 `localStorage`；前端硬编码中文由 AST 审计脚本与 `tests/i18n-drift.test.ts` 持续校验（0 个未覆盖用户可见文案） |
 
 加密私钥支持 `-----BEGIN OPENSSH PRIVATE KEY-----` 新格式（bcrypt KDF、aes128/192/256-ctr/cbc）以及 PKCS#8 `BEGIN ENCRYPTED PRIVATE KEY`（PBES2 + PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC），均支持 Ed25519 / RSA / ECDSA；口令与私钥一起以 AES-256-GCM 加密存 D1，认证后即从内存清零；不支持旧式 OpenSSL 加密 PEM（`Proc-Type` / `DEK-Info`）。CLI 可用 `--agent` 通过本机 SSH agent 完成公钥认证：Worker 只接收公钥并由 CLI 本地签名，私钥不发送到服务端；ProxyJump 目标主机可使用 agent（跳板机各跳继续使用已保存凭据），不支持 agent 中的证书 key，代理选择与签名数据范围校验见 CLI 文档。
 

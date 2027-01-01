@@ -141,7 +141,7 @@ export class FileActionController {
     if (!this.deps.isReady() || !entry || this.deps.hasTransfer() || (entry.type !== 'file' && entry.type !== 'directory')) return;
     const currentUid = uidGidValue(entry.uid);
     const currentGid = uidGidValue(entry.gid);
-    const ownerLabel = entry.owner ? `${entry.owner}${currentUid === null ? '' : ` (${currentUid})`}` : currentUid === null ? '未知' : String(currentUid);
+    const ownerLabel = entry.owner ? `${entry.owner}${currentUid === null ? '' : ` (${currentUid})`}` : currentUid === null ? this.deps.localize({ zh: '未知', en: 'Unknown' }) : String(currentUid);
     const uidInput = await this.deps.promptAction(this.deps.localize({
       zh: `输入“${entry.name}”的新属主 UID（当前：${ownerLabel}）`,
       en: `Enter the new owner UID for “${entry.name}” (current: ${ownerLabel})`,
@@ -155,7 +155,7 @@ export class FileActionController {
       }));
       return;
     }
-    const groupLabel = entry.group ? `${entry.group}${currentGid === null ? '' : ` (${currentGid})`}` : currentGid === null ? '未知' : String(currentGid);
+    const groupLabel = entry.group ? `${entry.group}${currentGid === null ? '' : ` (${currentGid})`}` : currentGid === null ? this.deps.localize({ zh: '未知', en: 'Unknown' }) : String(currentGid);
     const gidInput = await this.deps.promptAction(this.deps.localize({
       zh: `输入“${entry.name}”的新属组 GID（当前：${groupLabel}；留空沿用当前组）`,
       en: `Enter the new group GID for “${entry.name}” (current: ${groupLabel}; leave empty to keep the current group)`,

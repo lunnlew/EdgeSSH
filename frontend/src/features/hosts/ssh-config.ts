@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 /**
  * 浏览器本地解析 OpenSSH 客户端配置（~/.ssh/config）中的连接元数据。
  * 只读取 Host/HostName/User/Port/ProxyJump/IdentityFile；不读取私钥或证书内容，不发起网络请求。
@@ -167,7 +168,7 @@ function parseProxyTarget(token: string): ParsedProxyTarget | undefined {
 export function parseSshConfig(source: string): ParsedSshConfig {
   const warnings: string[] = [];
   if (source.length > MAX_SSH_CONFIG_BYTES) {
-    return { hosts: [], warnings: [`SSH 配置超过 ${MAX_SSH_CONFIG_BYTES / 1024} KiB，未解析。`] };
+    return { hosts: [], warnings: [bilingual(`SSH 配置超过 ${MAX_SSH_CONFIG_BYTES / 1024} KiB，未解析。`, `The SSH config exceeds ${MAX_SSH_CONFIG_BYTES / 1024} KiB and was not parsed.`)] };
   }
   const globalBlock: OptionBlock = { patterns: [], options: new Map() };
   const blocks: OptionBlock[] = [];
@@ -181,7 +182,7 @@ export function parseSshConfig(source: string): ParsedSshConfig {
     if (!option) continue;
     if (option.keyword === 'host') {
       if (!option.args.length) {
-        warnings.push(`第 ${option.line} 行 Host 缺少模式，已跳过该块。`);
+        warnings.push(bilingual(`第 ${option.line} 行 Host 缺少模式，已跳过该块。`, `Host on line ${option.line} has no pattern; the block was skipped.`));
         ignored = true;
         continue;
       }
@@ -193,7 +194,7 @@ export function parseSshConfig(source: string): ParsedSshConfig {
     if (option.keyword === 'match') {
       ignored = true;
       if (!warnedMatch) {
-        warnings.push(`已忽略 Match 条件块（第 ${option.line} 行起）；请将需要导入的主机改写为 Host 块。`);
+        warnings.push(bilingual(`已忽略 Match 条件块（第 ${option.line} 行起）；请将需要导入的主机改写为 Host 块。`, `Ignored a Match block starting at line ${option.line}; rewrite hosts you want to import as Host blocks.`));
         warnedMatch = true;
       }
       continue;
@@ -203,15 +204,15 @@ export function parseSshConfig(source: string): ParsedSshConfig {
       if (!warnedDirectives.has(option.keyword)) {
         warnedDirectives.add(option.keyword);
         warnings.push(option.keyword === 'include'
-          ? '已忽略 Include 指令；请先把被包含文件的内容合并到配置文本再解析。'
-          : '已忽略 ProxyCommand；如需经跳板机连接，请改用 ProxyJump 或手动配置跳板机链。');
+          ? bilingual('已忽略 Include 指令；请先把被包含文件的内容合并到配置文本再解析。', "Ignored the Include directive; merge the included files into the config text before parsing.")
+          : bilingual('已忽略 ProxyCommand；如需经跳板机连接，请改用 ProxyJump 或手动配置跳板机链。', "Ignored ProxyCommand; use ProxyJump or configure the jump host chain manually to connect through a bastion."));
       }
       continue;
     }
     const value = option.args[0] ?? '';
     if (option.keyword === 'port') {
       if (parsePort(value.trim()) === undefined) {
-        warnings.push(`第 ${option.line} 行端口无效（${clip(value.trim())}），已忽略。`);
+        warnings.push(bilingual(`第 ${option.line} 行端口无效（${clip(value.trim())}），已忽略。`, `Invalid port on line ${option.line} (${clip(value.trim())}), ignored.`));
         continue;
       }
     }
@@ -231,12 +232,12 @@ export function parseSshConfig(source: string): ParsedSshConfig {
     }
   }
   if (!aliases.length) {
-    warnings.push('未找到可导入的具体 Host 别名（`Host *` 等通配模式不会生成主机）。');
+    warnings.push(bilingual('未找到可导入的具体 Host 别名（`Host *` 等通配模式不会生成主机）。', "No concrete Host aliases found (wildcard patterns such as `Host *` do not create hosts)."));
     return { hosts: [], warnings };
   }
   const limited = aliases.slice(0, MAX_SSH_CONFIG_HOSTS);
   if (aliases.length > limited.length) {
-    warnings.push(`配置包含 ${aliases.length} 个主机，仅显示前 ${MAX_SSH_CONFIG_HOSTS} 个。`);
+    warnings.push(bilingual(`配置包含 ${aliases.length} 个主机，仅显示前 ${MAX_SSH_CONFIG_HOSTS} 个。`, `The config contains ${aliases.length} hosts; only the first ${MAX_SSH_CONFIG_HOSTS} are shown.`));
   }
 
   const resolvedOptions = (alias: string): Map<string, string> => {
@@ -269,7 +270,7 @@ export function parseSshConfig(source: string): ParsedSshConfig {
     if (!raw || raw.toLowerCase() === 'none') return [];
     const tokens = raw.split(',').map((token) => token.trim()).filter(Boolean);
     if (tokens.length > MAX_SSH_CONFIG_JUMP_HOPS) {
-      hostWarnings.push(`ProxyJump 超过 ${MAX_SSH_CONFIG_JUMP_HOPS} 跳，无法导入跳板机链，已保留目标主机直连配置。`);
+      hostWarnings.push(bilingual(`ProxyJump 超过 ${MAX_SSH_CONFIG_JUMP_HOPS} 跳，无法导入跳板机链，已保留目标主机直连配置。`, `ProxyJump exceeds ${MAX_SSH_CONFIG_JUMP_HOPS} hops; the jump chain was not imported and a direct target host config was kept.`));
       return [];
     }
     const jumps: SshConfigJumpHost[] = [];
@@ -277,7 +278,7 @@ export function parseSshConfig(source: string): ParsedSshConfig {
       if (token.toLowerCase() === 'none') return [];
       const target = parseProxyTarget(token);
       if (!target) {
-        hostWarnings.push(`无法解析 ProxyJump 目标（${clip(token)}），已跳过整条跳板机链。`);
+        hostWarnings.push(bilingual(`无法解析 ProxyJump 目标（${clip(token)}），已跳过整条跳板机链。`, `Could not parse the ProxyJump target (${clip(token)}); the whole jump chain was skipped.`));
         return [];
       }
       const referenced = aliasMap.get(target.host.toLowerCase());
@@ -290,14 +291,14 @@ export function parseSshConfig(source: string): ParsedSshConfig {
         });
       } else {
         if (referenced) {
-          hostWarnings.push('ProxyJump 不能引用目标主机自身，已跳过整条跳板机链。');
+          hostWarnings.push(bilingual('ProxyJump 不能引用目标主机自身，已跳过整条跳板机链。', "ProxyJump cannot reference the target host itself; the whole jump chain was skipped."));
           return [];
         }
         jumps.push({ host: target.host, port: target.port ?? 22, username: target.username });
       }
     }
     if (jumps.length) {
-      hostWarnings.push('已导入 ProxyJump 跳板机链；每一跳仍需补充认证凭据，并确认首跳公网、后续跳内网约束。');
+      hostWarnings.push(bilingual('已导入 ProxyJump 跳板机链；每一跳仍需补充认证凭据，并确认首跳公网、后续跳内网约束。', "Imported the ProxyJump chain; each hop still needs credentials, and the first hop must be public while later hops must be internal."));
     }
     return jumps;
   };
@@ -307,9 +308,9 @@ export function parseSshConfig(source: string): ParsedSshConfig {
     const detail = hostDetails.get(alias.toLowerCase())!;
     const hostWarnings: string[] = [];
     const jumps = resolveJumps(alias, options, hostWarnings);
-    if (!detail.username) hostWarnings.push('未指定 User，请在保存前填写 SSH 用户名。');
+    if (!detail.username) hostWarnings.push(bilingual('未指定 User，请在保存前填写 SSH 用户名。', "No User specified; enter an SSH username before saving."));
     if (detail.identityFile) {
-      hostWarnings.push(`IdentityFile ${clip(detail.identityFile)} 仅作为提示；浏览器无法读取本机私钥，请在保存前上传或填写私钥。`);
+      hostWarnings.push(bilingual(`IdentityFile ${clip(detail.identityFile)} 仅作为提示；浏览器无法读取本机私钥，请在保存前上传或填写私钥。`, `IdentityFile ${clip(detail.identityFile)} is shown as a hint only; browsers cannot read local private keys, so upload or paste the key before saving.`));
     }
 
     return {

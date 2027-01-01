@@ -1,4 +1,5 @@
 import { SnippetList } from './list';
+import { bilingual } from '../../shared/i18n.ts';
 import { SnippetEditor } from './editor';
 import { SnippetStore } from './store';
 import type { Snippet } from '../../../../src/accounts/snippet-data';
@@ -12,13 +13,13 @@ export class SnippetPanel {
   constructor(private readonly container: HTMLElement, store: SnippetStore, editor: SnippetEditor, use: (snippet: Snippet) => void, openLibrary: () => void) {
     this.root.id = 'snippet-panel';
     this.root.className = 'snippet-panel snippet-surface';
-    this.root.setAttribute('aria-label', '代码片段浮窗');
+    this.root.setAttribute('aria-label', bilingual('代码片段浮窗', "Snippets panel"));
     this.root.innerHTML = `<header class="snippet-panel-heading">
-      <button class="snippet-drag" type="button" aria-label="移动代码片段窗口" title="拖动移动，也可用方向键移动、Home 键复位">
-        <span class="snippet-symbol" aria-hidden="true">{ }</span><strong>代码片段</strong><span class="snippet-grip" aria-hidden="true">⠿</span>
-      </button><button class="snippet-manage" type="button" aria-label="管理代码片段" title="管理代码片段">↗</button>
+      <button class="snippet-drag" type="button" aria-label="移动代码片段窗口" data-i18n-aria-label-zh="移动代码片段窗口" data-i18n-aria-label-en="Move snippets window" title="拖动移动，也可用方向键移动、Home 键复位" data-i18n-title-zh="拖动移动，也可用方向键移动、Home 键复位" data-i18n-title-en="Drag to move, use arrow keys, or press Home to reset">
+        <span class="snippet-symbol" aria-hidden="true">{ }</span><strong><span data-i18n-zh="代码片段" data-i18n-en="Snippets">代码片段</span></strong><span class="snippet-grip" aria-hidden="true">⠿</span>
+      </button><button class="snippet-manage" type="button" aria-label="管理代码片段" data-i18n-aria-label-zh="管理代码片段" data-i18n-aria-label-en="Manage snippets" title="管理代码片段" data-i18n-title-zh="管理代码片段" data-i18n-title-en="Manage snippets">↗</button>
       <button class="snippet-collapse" type="button" aria-controls="snippet-panel-body"></button>
-    </header><div id="snippet-panel-body"><p class="snippet-panel-hint">常用命令，一次保存，随时取用。</p></div>`;
+    </header><div id="snippet-panel-body"><p class="snippet-panel-hint"><span data-i18n-zh="常用命令，一次保存，随时取用。" data-i18n-en="Save common commands once and reuse them anytime.">常用命令，一次保存，随时取用。</span></p></div>`;
     this.body = this.root.querySelector('#snippet-panel-body')!;
     this.toggle = this.root.querySelector('.snippet-collapse')!;
     this.body.append(new SnippetList(store, editor, { compact: true, use: (snippet) => {
@@ -40,8 +41,8 @@ export class SnippetPanel {
     this.root.classList.toggle('is-collapsed', collapsed);
     this.toggle.textContent = collapsed ? '＋' : '−';
     this.toggle.setAttribute('aria-expanded', String(!collapsed));
-    this.toggle.setAttribute('aria-label', collapsed ? '展开代码片段' : '收起代码片段');
-    this.toggle.title = collapsed ? '展开代码片段' : '收起代码片段';
+    this.toggle.setAttribute('aria-label', collapsed ? bilingual('展开代码片段', "Expand snippets") : bilingual('收起代码片段', "Collapse snippets"));
+    this.toggle.title = collapsed ? bilingual('展开代码片段', "Expand snippets") : bilingual('收起代码片段', "Collapse snippets");
     this.constrain();
   }
 

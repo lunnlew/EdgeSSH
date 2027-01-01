@@ -1,4 +1,5 @@
 import { isLand } from 'mappo';
+import { bilingual } from '../../shared/i18n.ts';
 import type { CloudHost, HostReachabilityState } from '../../../../src/shared/host-contracts';
 import { countryFlagEmoji } from '../../shared/country-flag';
 
@@ -95,7 +96,7 @@ export class HostGlobe {
       const marker: GlobeMarker = {
         point: sphere(location.latitude, location.longitude),
         button, hostId: host.id,
-        label: `连接 ${host.name}，${location.city || location.country}`,
+        label: bilingual(`连接 ${host.name}，${location.city || location.country}`, `Connect to ${host.name}, ${location.city || location.country}`),
       };
       this.applyMarkerStatus(marker, this.statusFor(host.id));
       return marker;
@@ -118,12 +119,12 @@ export class HostGlobe {
   private applyMarkerStatus(marker: GlobeMarker, status?: GlobeHostStatus): void {
     marker.button.classList.remove(...STATUS_CLASSES);
     if (status) marker.button.classList.add(`status-${status}`);
-    const text = status === 'online' ? '端口可达'
-      : status === 'offline' ? '端口不可达'
-        : status === 'unknown' ? '状态未知'
-          : status === 'checking' ? '检测中' : '';
-    marker.button.setAttribute('aria-label', text ? `${marker.label}，${text}` : marker.label);
-    marker.button.title = text ? `在线状态：${text}` : '';
+    const text = status === 'online' ? bilingual('端口可达', "Port reachable")
+      : status === 'offline' ? bilingual('端口不可达', "Port unreachable")
+        : status === 'unknown' ? bilingual('状态未知', "Unknown status")
+          : status === 'checking' ? bilingual('检测中', "Checking") : '';
+    marker.button.setAttribute('aria-label', text ? bilingual(`${marker.label}，${text}`, `${marker.label}, ${text}`) : marker.label);
+    marker.button.title = text ? bilingual(`在线状态：${text}`, `Online status: ${text}`) : '';
   }
 
   private schedule(): void {

@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 export interface CommandPaletteItem {
   id: string;
   group: string;
@@ -36,20 +37,20 @@ export class CommandPalette {
   constructor(container: HTMLElement) {
     this.dialog = document.createElement('dialog');
     this.dialog.className = 'command-palette-dialog';
-    this.dialog.setAttribute('aria-label', '命令面板');
+    this.dialog.setAttribute('aria-label', bilingual('命令面板', "Command palette"));
     this.dialog.innerHTML = `
       <div class="command-palette-panel">
         <label class="command-palette-search">
           <span class="command-palette-search-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg></span>
-          <input id="command-palette-input" type="text" role="combobox" aria-label="搜索主机和操作" aria-autocomplete="list" aria-expanded="true" aria-controls="command-palette-list" placeholder="搜索主机、分组、IP 或操作…" autocomplete="off" spellcheck="false" />
+          <input id="command-palette-input" type="text" role="combobox" aria-label="搜索主机和操作" data-i18n-aria-label-zh="搜索主机和操作" data-i18n-aria-label-en="Search hosts and actions" aria-autocomplete="list" aria-expanded="true" aria-controls="command-palette-list" placeholder="搜索主机、分组、IP 或操作…" data-i18n-placeholder-zh="搜索主机、分组、IP 或操作…" data-i18n-placeholder-en="Search hosts, groups, IPs or actions…" autocomplete="off" spellcheck="false" />
           <kbd>Esc</kbd>
         </label>
-        <div id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令与主机"></div>
-        <p id="command-palette-empty" class="command-palette-empty" role="status" hidden>没有匹配的主机或操作</p>
+        <div id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令与主机" data-i18n-aria-label-zh="命令与主机" data-i18n-aria-label-en="Commands and hosts"></div>
+        <p id="command-palette-empty" class="command-palette-empty" role="status" hidden><span data-i18n-zh="没有匹配的主机或操作" data-i18n-en="No matching hosts or actions">没有匹配的主机或操作</span></p>
         <div class="command-palette-footer" aria-hidden="true">
-          <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-          <span><kbd>Enter</kbd> 确认</span>
-          <span><kbd>Esc</kbd> 关闭</span>
+          <span><kbd>↑</kbd><kbd>↓</kbd> <span data-i18n-zh="选择" data-i18n-en="Select">选择</span></span>
+          <span><kbd>Enter</kbd> <span data-i18n-zh="确认" data-i18n-en="Confirm">确认</span></span>
+          <span><kbd>Esc</kbd> <span data-i18n-zh="关闭" data-i18n-en="Close">关闭</span></span>
         </div>
       </div>`;
     container.append(this.dialog);

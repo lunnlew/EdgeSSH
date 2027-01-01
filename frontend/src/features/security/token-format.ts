@@ -1,3 +1,4 @@
+import { bilingual } from '../../shared/i18n.ts';
 export function formatTokenTime(value: number | null | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   const date = new Date(value);
@@ -11,5 +12,5 @@ export function formatTokenTime(value: number | null | undefined): string {
 export function formatTokenLastUsed(lastUsedAt: number | null | undefined): string {
   const used = typeof lastUsedAt === 'number' && Number.isFinite(lastUsedAt)
     ? formatTokenTime(lastUsedAt) : null;
-  return `最后使用：${used ?? '从未使用'}`;
+  return bilingual(`最后使用：${used ?? '从未使用'}`, `Last used: ${used ?? 'never used'}`);
 }

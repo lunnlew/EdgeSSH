@@ -1,6 +1,6 @@
 import type { CloudHost } from '../../../../src/shared/host-contracts';
 import { updateHostTrust, type HostTrustInput } from '../../shared/cloud-api';
-import { bilingual } from '../../shared/i18n';
+import { bilingual } from '../../shared/i18n.ts';
 import {
   exportKnownHosts,
   formatKnownHostsTarget,

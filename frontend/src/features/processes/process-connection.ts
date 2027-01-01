@@ -1,4 +1,5 @@
 import type { ProcessClientMessage } from '../../../../src/shared/protocol';
+import { bilingual } from '../../shared/i18n.ts';
 
 // Auto-reconnect for the process monitor after an unexpected drop.
 const RECONNECT_MAX_ATTEMPTS = 3;
@@ -42,7 +43,7 @@ export class ProcessConnection {
     const generation = ++this.generation;
     const socket = new WebSocket(target);
     this.socket = socket;
-    this.host.setStatus('正在启动进程监控…', 'Starting process monitor…');
+    this.host.setStatus(bilingual('正在启动进程监控…', "Starting process monitor…"), 'Starting process monitor…');
     socket.addEventListener('open', () => {
       if (!this.isCurrent(socket, generation)) return;
       if (this.reconnectAttempts > 0) {
@@ -121,7 +122,7 @@ export class ProcessConnection {
       `[WS-Reconnect] ${new Date().toISOString()} | Process | reconnect_attempt | attempt=${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS}`,
     );
     if (this.reconnectAttempts === 1) this.host.onReconnectNotice?.();
-    this.host.setStatus('进程监控连接已断开，正在重连…', 'Process monitor disconnected; reconnecting…');
+    this.host.setStatus(bilingual('进程监控连接已断开，正在重连…', "Process monitor disconnected; reconnecting…"), 'Process monitor disconnected; reconnecting…');
     const attempts = this.reconnectAttempts;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;

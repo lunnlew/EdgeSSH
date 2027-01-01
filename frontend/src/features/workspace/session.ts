@@ -1,5 +1,5 @@
 import type { JumpHostInput } from '../../shared/cloud-api';
-import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n';
+import { bilingual, bilingualServerMessage, localize, localized, messageTranslation, type LocalizedMessage } from '../../shared/i18n.ts';
 import { SessionTimers } from './session-timers';
 import { SessionReconnectController } from './session-reconnect';
 import { SessionStatusView } from './session-status-view';
@@ -442,8 +442,8 @@ export class SshSession {
       const message = classifyConnectFailure(error) === 'cancelled'
         ? bilingual('连接授权已取消。', 'Connection authorization was cancelled.')
         : error instanceof Error
-          ? bilingualServerMessage(error.message, undefined, undefined, '连接失败')
-          : bilingualServerMessage(String(error), undefined, undefined, '连接失败');
+          ? bilingualServerMessage(error.message, undefined, undefined, bilingual('连接失败', "Connection failed"))
+          : bilingualServerMessage(String(error), undefined, undefined, bilingual('连接失败', "Connection failed"));
       this.deps.form.showFormError(message);
       this.deps.chrome.event(message, 'authorization', true);
       this.deps.chrome.toast(message, 'error');

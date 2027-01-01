@@ -1,4 +1,5 @@
 import { probeHostStatus, probeHostStatusBatch } from '../../shared/cloud-api';
+import { bilingual } from '../../shared/i18n.ts';
 import type { CloudHost, HostReachabilityState, HostStatusResult, HostStatusScope } from '../../../../src/shared/host-contracts';
 import { HOST_STATUS_BATCH_MAX } from '../../../../src/shared/host-status-limits';
 
@@ -44,27 +45,28 @@ export function hostStatusSignature(host: CloudHost): string {
 }
 
 export function hostStatusLabel(entry?: HostStatusEntry): string {
-  if (!entry || entry.state === 'checking') return '检测中';
-  if (entry.state === 'unknown') return '未知';
+  if (!entry || entry.state === 'checking') return bilingual('检测中', "Checking");
+  if (entry.state === 'unknown') return bilingual('未知', "Unknown");
   const online = entry.state === 'online';
-  if (entry.scope === 'gateway') return online ? '入口可达' : '入口离线';
-  if (entry.scope === 'mesh') return online ? '节点可达' : '节点离线';
-  return online ? '在线' : '离线';
+  if (entry.scope === 'gateway') return online ? bilingual('入口可达', "Entry reachable") : bilingual('入口离线', "Entry offline");
+  if (entry.scope === 'mesh') return online ? bilingual('节点可达', "Node reachable") : bilingual('节点离线', "Node offline");
+  return online ? bilingual('在线', "Online") : bilingual('离线', "Offline");
 }
 
 export function hostStatusDescription(entry?: HostStatusEntry): string {
-  if (!entry || entry.state === 'checking') return '正在检测 TCP 端口连通性…';
+  if (!entry || entry.state === 'checking') return bilingual('正在检测 TCP 端口连通性…', "Checking TCP port reachability…");
   const checkedAt = entry.checkedAt
     ? ` · ${new Date(entry.checkedAt).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
     : '';
   if (entry.state === 'unknown') {
-    return `无法判断在线状态${entry.detail ? `：${entry.detail}` : ''}${checkedAt}`;
+    return bilingual(`无法判断在线状态${entry.detail ? `：${entry.detail}` : ''}${checkedAt}`, `Unable to determine online status${entry.detail ? `: ${entry.detail}` : ''}${checkedAt}`);
   }
-  const target = entry.scope === 'gateway' ? '第一跳公网入口'
-    : entry.scope === 'mesh' ? 'Mesh 节点' : '目标主机';
+  const target = entry.scope === 'gateway' ? bilingual('第一跳公网入口', "First-hop public entry")
+    : entry.scope === 'mesh' ? bilingual('Mesh 节点', "Mesh node") : bilingual('目标主机', "Target host");
+  const reachable = entry.state === 'online' ? bilingual('可连接', "reachable") : bilingual('不可连接', "unreachable");
   const latency = entry.latencyMs === undefined ? '' : ` · ${Math.round(entry.latencyMs)} ms`;
   const detail = entry.detail ? ` · ${entry.detail}` : '';
-  return `${target} TCP 端口${entry.state === 'online' ? '可连接' : '不可连接'}${latency}${detail}${checkedAt}（仅检测端口，不验证 SSH 登录）`;
+  return bilingual(`${target} TCP 端口${reachable}${latency}${detail}${checkedAt}（仅检测端口，不验证 SSH 登录）`, `${target} TCP port ${reachable}${latency}${detail}${checkedAt} (port probe only; SSH login is not verified)`);
 }
 
 export interface HostStatusDependencies {
@@ -270,7 +272,7 @@ export class HostStatusController {
       latencyMs: result.latencyMs, scope: result.scope, detail: result.detail,
     } : {
       signature: candidate.signature, state: 'unknown', checkedAt: this.now(),
-      detail: error instanceof Error && error.message ? error.message : '在线状态检测暂不可用。',
+      detail: error instanceof Error && error.message ? error.message : bilingual('在线状态检测暂不可用。', "Online status checks are temporarily unavailable."),
     };
     this.entries.set(candidate.hostId, entry);
     this.deps.onEntry(candidate.hostId);

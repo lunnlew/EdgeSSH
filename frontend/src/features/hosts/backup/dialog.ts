@@ -1,3 +1,4 @@
+import { bilingual } from '../../../shared/i18n.ts';
 /** 首页加密备份/恢复对话框：浏览器本地加解密，导出下载与校验/恢复。 */
 export class BackupDialog {
   private readonly dialog: HTMLDialogElement;
@@ -30,8 +31,8 @@ export class BackupDialog {
   }, restored = false): string {
     if (result.snippets + result.forwardRules + result.scheduledJobs === 0) return '';
     return restored
-      ? `、${result.restoredSnippets} 个片段/Runbook、${result.restoredForwardRules} 条转发规则、${result.restoredScheduledJobs} 个定时任务`
-      : `、${result.snippets} 个片段/Runbook、${result.forwardRules} 条转发规则、${result.scheduledJobs} 个定时任务`;
+      ? bilingual(`、${result.restoredSnippets} 个片段/Runbook、${result.restoredForwardRules} 条转发规则、${result.restoredScheduledJobs} 个定时任务`, `, ${result.restoredSnippets} snippet/Runbook, ${result.restoredForwardRules} forwarding rule(s) and ${result.restoredScheduledJobs} scheduled task(s)`)
+      : bilingual(`、${result.snippets} 个片段/Runbook、${result.forwardRules} 条转发规则、${result.scheduledJobs} 个定时任务`, `, ${result.snippets} snippet/Runbook, ${result.forwardRules} forwarding rule(s) and ${result.scheduledJobs} scheduled task(s)`);
   }
 
   open(): void {
@@ -83,11 +84,11 @@ export class BackupDialog {
     const passphrase = this.get<HTMLInputElement>('#backup-export-passphrase').value;
     const confirmation = this.get<HTMLInputElement>('#backup-export-confirm').value;
     if (passphrase !== confirmation) {
-      this.setBackupStatus('backup-export-status', '两次输入的口令不一致。', 'error');
+      this.setBackupStatus('backup-export-status', bilingual('两次输入的口令不一致。', "The passphrases do not match."), 'error');
       return;
     }
     this.setBackupControlsDisabled(true);
-    this.setBackupStatus('backup-export-status', '正在准备导出…');
+    this.setBackupStatus('backup-export-status', bilingual('正在准备导出…', "Preparing export…"));
     try {
       const { createBrowserBackup } = await import('./client');
       const result = await createBrowserBackup(passphrase, (message) => this.setBackupStatus('backup-export-status', message));
@@ -101,9 +102,9 @@ export class BackupDialog {
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      this.setBackupStatus('backup-export-status', `已导出 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥；加密文件已下载。`, 'success');
+      this.setBackupStatus('backup-export-status', bilingual(`已导出 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥；加密文件已下载。`, `Exported ${result.hosts} hosts and ${result.keychain} keychain keys; the encrypted file was downloaded.`), 'success');
     } catch (error) {
-      this.setBackupStatus('backup-export-status', error instanceof Error ? error.message : '导出失败。', 'error');
+      this.setBackupStatus('backup-export-status', error instanceof Error ? error.message : bilingual('导出失败。', "Export failed."), 'error');
     } finally {
       this.get<HTMLInputElement>('#backup-export-passphrase').value = '';
       this.get<HTMLInputElement>('#backup-export-confirm').value = '';
@@ -116,41 +117,41 @@ export class BackupDialog {
     const fileInput = this.get<HTMLInputElement>('#backup-import-file');
     const file = fileInput.files?.[0];
     if (!file) {
-      this.setBackupStatus('backup-import-status', '请选择要恢复的备份文件。', 'error');
+      this.setBackupStatus('backup-import-status', bilingual('请选择要恢复的备份文件。', "Select a backup file to restore."), 'error');
       return;
     }
     if (file.size > 32 * 1024 * 1024) {
-      this.setBackupStatus('backup-import-status', '备份文件超过 32 MiB 上限。', 'error');
+      this.setBackupStatus('backup-import-status', bilingual('备份文件超过 32 MiB 上限。', "The backup file exceeds the 32 MiB limit."), 'error');
       return;
     }
     const passphrase = this.get<HTMLInputElement>('#backup-import-passphrase').value;
     const dryRun = this.get<HTMLInputElement>('#backup-import-dry-run').checked;
     this.setBackupControlsDisabled(true);
-    this.setBackupStatus('backup-import-status', '正在读取备份文件…');
+    this.setBackupStatus('backup-import-status', bilingual('正在读取备份文件…', "Reading the backup file…"));
     try {
       let text: string;
       try { text = await file.text(); }
-      catch { throw new Error('读取备份文件失败。'); }
+      catch { throw new Error(bilingual('读取备份文件失败。', "Failed to read the backup file.")); }
       const { restoreBrowserBackup } = await import('./client');
       const result = await restoreBrowserBackup(text, passphrase, {
         dryRun, onProgress: (message) => this.setBackupStatus('backup-import-status', message),
       });
       if (result.dryRun) {
         this.setBackupStatus('backup-import-status',
-          `校验通过：备份包含 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥${BackupDialog.automationSummary(result)}（未写入）。`, 'success');
+          bilingual(`校验通过：备份包含 ${result.hosts} 台主机、${result.keychain} 个密钥链密钥${BackupDialog.automationSummary(result)}（未写入）。`, `Validation passed: the backup contains ${result.hosts} hosts and ${result.keychain} keychain keys${BackupDialog.automationSummary(result)} (nothing was written).`), 'success');
       } else {
         await this.deps.refresh();
         fileInput.value = '';
         // 自动化资产逐项重建：失败项不中断整体恢复，但必须让用户看到哪些没有恢复及原因。
-        const summary = `已恢复 ${result.restoredHosts} 台主机、${result.restoredKeychain} 个密钥链密钥${BackupDialog.automationSummary(result, true)}。`;
+        const summary = bilingual(`已恢复 ${result.restoredHosts} 台主机、${result.restoredKeychain} 个密钥链密钥${BackupDialog.automationSummary(result, true)}。`, `Restored ${result.restoredHosts} hosts and ${result.restoredKeychain} keychain keys${BackupDialog.automationSummary(result, true)}.`);
         if (result.failures.length > 0) {
-          this.setBackupStatus('backup-import-status', `${summary}另有 ${result.failures.length} 项未恢复：${result.failures.join('；')}`, 'error');
+          this.setBackupStatus('backup-import-status', bilingual(`${summary}另有 ${result.failures.length} 项未恢复：${result.failures.join('；')}`, `${summary} ${result.failures.length} item(s) could not be restored: ${result.failures.join('; ')}`), 'error');
         } else {
           this.setBackupStatus('backup-import-status', summary, 'success');
         }
       }
     } catch (error) {
-      this.setBackupStatus('backup-import-status', error instanceof Error ? error.message : '恢复失败。', 'error');
+      this.setBackupStatus('backup-import-status', error instanceof Error ? error.message : bilingual('恢复失败。', "Restore failed."), 'error');
     } finally {
       this.get<HTMLInputElement>('#backup-import-passphrase').value = '';
       this.setBackupControlsDisabled(false);

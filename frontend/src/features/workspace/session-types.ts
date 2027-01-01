@@ -1,5 +1,5 @@
 import type { JumpHostInput } from '../../shared/cloud-api';
-import type { LocalizedMessage } from '../../shared/i18n';
+import type { LocalizedMessage } from '../../shared/i18n.ts';
 import type { FilePage } from '../files/page';
 import type { FileWorkspace } from '../files/workspace';
 import type { HostStore } from '../hosts/store';

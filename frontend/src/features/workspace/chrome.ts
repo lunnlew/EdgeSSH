@@ -1,7 +1,7 @@
 import {
   EVENT_LABELS, bilingual, localize, messageTranslation, translate,
   type LocalizedMessage,
-} from '../../shared/i18n';
+} from '../../shared/i18n.ts';
 import { resolveConnectionPanel } from './ui-state';
 import { showToast } from '../../app/toast';
 

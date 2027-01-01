@@ -1,4 +1,5 @@
 import { buildAuditQueryString, type AuditQueryFilters } from './audit-query';
+import { bilingual } from './i18n';
 import type { PasskeyCreationOptionsJSON, PasskeyRequestOptionsJSON } from './webauthn';
 import { demoApiResult } from './demo-hosts';
 import { cachedStepUpToken, clearStepUpToken, requestStepUpToken, STEP_UP_HEADER } from './step-up';
@@ -39,9 +40,9 @@ async function readAPIResponse(response: Response): Promise<Record<string, unkno
     if (response.status === 401) {
       clearStepUpToken();
       window.dispatchEvent(new Event('auth-required'));
-      throw new APIError('登录已过期，请重新登录。', 401);
+      throw new APIError(bilingual('登录已过期，请重新登录。', "Your sign-in has expired. Please sign in again."), 401);
     }
-    throw new APIError('请求失败，请重试。', response.status);
+    throw new APIError(bilingual('请求失败，请重试。', "Request failed. Please try again."), response.status);
   }
   return await response.json() as Record<string, unknown>;
 }
@@ -79,7 +80,7 @@ export async function apiRequest<T>(
   let data = await readAPIResponse(response);
   if (response.status === 403 && (data.code === 'step_up_required' || data.stepUp === 'otp')) {
     const token = await requestStepUpToken();
-    if (!token) throw new APIError('已取消二次验证，请在需要时重试。', 403);
+    if (!token) throw new APIError(bilingual('已取消二次验证，请在需要时重试。', "Verification was cancelled. Try again when needed."), 403);
     response = await send();
     if (response.status === 304) return notModified(response);
     data = await readAPIResponse(response);
@@ -90,7 +91,7 @@ export async function apiRequest<T>(
       window.dispatchEvent(new Event('auth-required'));
     }
     throw new APIError(
-      typeof data.error === 'string' ? data.error : '请求失败，请重试。',
+      typeof data.error === 'string' ? data.error : bilingual('请求失败，请重试。', "Request failed. Please try again."),
       response.status,
       typeof data.code === 'string' ? data.code : undefined,
     );
@@ -102,7 +103,7 @@ export async function api<T>(
   path: string, method = 'GET', body?: unknown, options?: ApiRequestOptions,
 ): Promise<T> {
   const result = await apiRequest<T>(path, method, body, options);
-  if (result.notModified || result.data === null) throw new APIError('请求未修改。', 304);
+  if (result.notModified || result.data === null) throw new APIError(bilingual('请求未修改。', "The request was not modified."), 304);
   return result.data;
 }
 
@@ -176,7 +177,7 @@ export function isHostStatusResult(value: unknown): value is HostStatusResult {
 
 export async function probeHostStatus(id: string): Promise<HostStatusResult> {
   const result = await api<unknown>(`/api/hosts/${id}/status`);
-  if (!isHostStatusResult(result)) throw new APIError('在线状态检测暂不可用。', 502);
+  if (!isHostStatusResult(result)) throw new APIError(bilingual('在线状态检测暂不可用。', "Online status checks are temporarily unavailable."), 502);
   return result;
 }
 
@@ -413,7 +414,7 @@ export async function fetchAuditExport(
 ): Promise<{ filename: string; blob: Blob }> {
   const response = await fetch(auditExportPath(format, filters), { credentials: 'same-origin' });
   if (!response.ok) {
-    let message = '导出审计记录失败，请重试。';
+    let message = bilingual('导出审计记录失败，请重试。', "Failed to export audit entries. Please try again.");
     try {
       const data = await response.json() as { error?: string };
       if (typeof data.error === 'string' && data.error) message = data.error;

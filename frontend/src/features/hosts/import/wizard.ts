@@ -1,4 +1,5 @@
 import './import.css';
+import { bilingual } from '../../../shared/i18n.ts';
 import { importHosts, type HostImportResult } from '../../../shared/cloud-api';
 import type { CloudHost } from '../../../../../src/shared/host-contracts';
 import { hostCsvIdentityKey, parseHostCsv, type HostCsvRow } from '../../../../../src/shared/host-csv';
@@ -18,23 +19,23 @@ const MAX_CSV_BYTES = 200 * 1024;
 /** 客户端预览级校验（服务端仍是权威）：端口/长度/标签格式/文件内与既有主机重复。 */
 function previewIssue(row: HostCsvRow, seen: Set<string>, existingKeys: Set<string>): string | null {
   const key = hostCsvIdentityKey(row.host, row.port, row.username);
-  if (seen.has(key)) return '与文件内前面的行重复（同一地址、端口与用户名）。';
+  if (seen.has(key)) return bilingual('与文件内前面的行重复（同一地址、端口与用户名）。', "Duplicate of an earlier row in the file (same host, port and username).");
   seen.add(key);
-  if (existingKeys.has(key)) return '该主机已存在（同一地址、端口与用户名）。';
+  if (existingKeys.has(key)) return bilingual('该主机已存在（同一地址、端口与用户名）。', "This host already exists (same host, port and username).");
   const rawPort = row.port.trim();
-  if (!/^\d+$/.test(rawPort)) return '端口必须是 1–65535 的整数。';
+  if (!/^\d+$/.test(rawPort)) return bilingual('端口必须是 1–65535 的整数。', "Port must be an integer between 1 and 65535.");
   const port = Number(rawPort);
-  if (port < 1 || port > 65535) return '端口必须是 1–65535 的整数。';
-  if (port === 25) return '不支持端口 25。';
-  if (row.name.length > 80) return '名称不能超过 80 个字符。';
-  if (row.group.length > 40) return '分组不能超过 40 个字符。';
+  if (port < 1 || port > 65535) return bilingual('端口必须是 1–65535 的整数。', "Port must be an integer between 1 and 65535.");
+  if (port === 25) return bilingual('不支持端口 25。', "Port 25 is not supported.");
+  if (row.name.length > 80) return bilingual('名称不能超过 80 个字符。', "Name cannot exceed 80 characters.");
+  if (row.group.length > 40) return bilingual('分组不能超过 40 个字符。', "Group cannot exceed 40 characters.");
   if (row.tags) {
     const tags = row.tags.split(',');
-    if (tags.length > 20) return '标签最多 20 个。';
+    if (tags.length > 20) return bilingual('标签最多 20 个。', "At most 20 tags.");
     for (const raw of tags) {
       const tag = raw.trim();
       if (!tag) continue;
-      if (tag.length > 32 || /[\u0000-\u001f\u007f]/.test(tag)) return '标签格式无效（每个不超过 32 个字符）。';
+      if (tag.length > 32 || /[\u0000-\u001f\u007f]/.test(tag)) return bilingual('标签格式无效（每个不超过 32 个字符）。', "Invalid tag format (each tag at most 32 characters).");
     }
   }
   return null;
@@ -123,14 +124,14 @@ export class HostImportWizard {
     const file = input.files?.[0];
     if (!file) return;
     if (file.size > MAX_CSV_BYTES) {
-      this.setError('CSV 文件超过 200 KiB 上限，请拆分后分批导入。');
+      this.setError(bilingual('CSV 文件超过 200 KiB 上限，请拆分后分批导入。', "The CSV file exceeds the 200 KiB limit. Split it and import in batches."));
       input.value = '';
       return;
     }
     try {
       this.get<HTMLTextAreaElement>('#host-import-text').value = await file.text();
     } catch {
-      this.setError('读取 CSV 文件失败，请重试。');
+      this.setError(bilingual('读取 CSV 文件失败，请重试。', "Failed to read the CSV file. Please try again."));
       input.value = '';
     }
   }
@@ -144,14 +145,14 @@ export class HostImportWizard {
     const csv = this.currentCsv();
     this.setError('');
     if (!csv.trim()) {
-      this.setError('请先选择 CSV 文件或粘贴 CSV 文本。');
+      this.setError(bilingual('请先选择 CSV 文件或粘贴 CSV 文本。', "Choose a CSV file or paste CSV text first."));
       return;
     }
     this.setBusy(true);
     try {
       const parsed = parseHostCsv(csv);
       if (parsed.headerErrors.length > 0) {
-        this.setError(`CSV 格式无效：${parsed.headerErrors.join('')}`);
+        this.setError(bilingual(`CSV 格式无效：${parsed.headerErrors.join('')}`, `Invalid CSV format: ${parsed.headerErrors.join('')}`));
         return;
       }
       const existingKeys = new Set(this.deps.hosts().map((host) =>
@@ -175,8 +176,8 @@ export class HostImportWizard {
     const rows = this.preview;
     const problemCount = rows.filter((item) => item.issue !== null).length;
     this.get('#host-import-preview-summary').textContent = rows.length === 0
-      ? '没有解析到数据行，请检查 CSV 内容。'
-      : `共 ${rows.length} 行 · ${rows.length - problemCount} 行可导入 · ${problemCount} 行存在问题（最终以服务端校验结果为准）。`;
+      ? bilingual('没有解析到数据行，请检查 CSV 内容。', "No data rows were parsed. Check the CSV content.")
+      : bilingual(`共 ${rows.length} 行 · ${rows.length - problemCount} 行可导入 · ${problemCount} 行存在问题（最终以服务端校验结果为准）。`, `${rows.length} rows · ${rows.length - problemCount} ready to import · ${problemCount} with issues (final validation happens on the server).`);
     const body = this.get('#host-import-table-body');
     body.replaceChildren();
     for (const { row, issue } of rows) {
@@ -192,7 +193,7 @@ export class HostImportWizard {
       }
       const status = document.createElement('td');
       status.className = issue ? 'host-import-status problem' : 'host-import-status ok';
-      status.textContent = issue ?? '可导入';
+      status.textContent = issue ?? bilingual('可导入', "Ready to import");
       status.title = issue ?? '';
       tr.append(status);
       body.append(tr);
@@ -207,8 +208,8 @@ export class HostImportWizard {
       const summary = this.get('#host-import-receipt-summary');
       const failed = this.result.failed;
       summary.textContent = failed.length === 0
-        ? `全部 ${this.result.imported} 行导入成功。`
-        : `成功导入 ${this.result.imported} 行，${failed.length} 行失败（未写入）。`;
+        ? bilingual(`全部 ${this.result.imported} 行导入成功。`, `All ${this.result.imported} rows were imported.`)
+        : bilingual(`成功导入 ${this.result.imported} 行，${failed.length} 行失败（未写入）。`, `Imported ${this.result.imported} rows; ${failed.length} failed (not written).`);
       const failures = this.get('#host-import-receipt-failures');
       failures.replaceChildren();
       if (failed.length === 0) {
@@ -219,14 +220,14 @@ export class HostImportWizard {
         list.className = 'host-import-failure-list';
         for (const item of failed) {
           const li = document.createElement('li');
-          li.textContent = `第 ${item.line} 行${item.name ? ` · ${item.name}` : ''}：${item.reason}`;
+          li.textContent = bilingual(`第 ${item.line} 行${item.name ? ` · ${item.name}` : ''}：${item.reason}`, `Line ${item.line}${item.name ? ` · ${item.name}` : ''}: ${item.reason}`);
           list.append(li);
         }
         failures.append(list);
       }
       this.showStep('receipt');
     } catch (error) {
-      this.setError(error instanceof Error ? error.message : '导入失败，请重试。');
+      this.setError(error instanceof Error ? error.message : bilingual('导入失败，请重试。', "Import failed. Please try again."));
       this.showStep('input');
     } finally {
       this.setBusy(false);
