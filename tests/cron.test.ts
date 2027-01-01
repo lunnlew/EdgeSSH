@@ -48,7 +48,7 @@ const MIGRATIONS = [
   '0013_cli_token_last_used.sql', '0014_revoked_sessions.sql', '0015_audit_source.sql',
   '0016_metadata_index.sql', '0017_step_up_uses.sql', '0018a_cron.sql', '0021_batch_jobs.sql',
   '0022_backup_jobs.sql', '0023_scheduled_jobs.sql', '0024_scheduled_once_and_batch_scheduled_job.sql',
-  '0025_push_subscriptions.sql', '0026_host_certificates.sql', '0031_audit_details.sql',
+  '0025_push_subscriptions.sql', '0026_host_certificates.sql', '0031_audit_details.sql', '0032_alert_channels.sql',
 ];
 
 function fixture(overrides: Partial<Env> = {}) {

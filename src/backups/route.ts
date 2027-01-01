@@ -84,7 +84,8 @@ export async function backupsRoute(
         id: result.jobId, trigger: 'manual', status: 'ok', sizeBytes: result.sizeBytes,
         hostCount: result.hostCount, keychainCount: result.keychainCount,
         snippetCount: result.snippetCount, forwardRuleCount: result.forwardRuleCount,
-        scheduledJobCount: result.scheduledJobCount, createdAt: Date.now(),
+        scheduledJobCount: result.scheduledJobCount, alertChannelCount: result.alertChannelCount,
+        createdAt: Date.now(),
       },
       deleted: result.deleted ?? 0,
     }, 201);
@@ -109,7 +110,7 @@ export async function backupsRoute(
       if (field !== 'confirm' && field !== 'dryRun') throw new APIError(`请求包含不支持的字段：${field}。`, 400);
     }
     if (body.confirm !== true) {
-      throw new APIError('恢复是破坏性操作：将把主机、密钥链、片段/Runbook、转发规则与定时任务替换为快照状态，审计日志与登录会话不受影响。请显式传入 confirm: true 确认。', 400, 'backup_restore_confirmation_required');
+      throw new APIError('恢复是破坏性操作：将把主机、密钥链、片段/Runbook、转发规则、定时任务与告警渠道替换为快照状态，审计日志与登录会话不受影响。请显式传入 confirm: true 确认。', 400, 'backup_restore_confirmation_required');
     }
     const dryRun = body.dryRun === true;
     // 恢复会写入全部主机与密钥链凭据，与导出私钥/下载快照同级：启用 MFA 时要求二次验证。
