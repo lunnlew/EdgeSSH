@@ -35,15 +35,7 @@ const opsStatus = {
   storage: {
     d1: {
       approximate: true, truncated: false, rows: 124, estimatedBytes: 1_048_576,
-      quotaBytes: 5 * 1024 * 1024 * 1024, ratio: 0.0002, warning: false,
-    },
-    r2: {
-      objects: 5, bytes: 9 * 1024 * 1024 * 1024, truncated: false,
-      buckets: [
-        { bucket: 'RECORDINGS', configured: true, objects: 3, bytes: 1 * 1024 * 1024 * 1024, truncated: false, unavailable: false },
-        { bucket: 'BACKUPS', configured: true, objects: 2, bytes: 8 * 1024 * 1024 * 1024, truncated: false, unavailable: false },
-      ],
-      quotaBytes: 10 * 1024 * 1024 * 1024, ratio: 0.9, warning: true,
+      quotaBytes: 5 * 1024 * 1024 * 1024, ratio: 0.9, warning: true,
     },
     warningRatio: 0.8, cached: false, cacheTtlMs: 60_000, measuredAt: base,
   },
@@ -115,15 +107,13 @@ test('运维状态中心按需加载并集中展示健康总览、离线事件�
   await expect(hostCertList.locator('li[data-host-id="alpha"]')).toContainText('剩余 3 天');
   await expect(hostCertList.locator('li[data-host-id="beta"]')).toContainText('已过期');
 
-  // 存储水位（B3）：D1 估算与 R2 两桶计数、配额占比与 80% 告警提示。
+  // 存储水位（B3）：仅 D1 估算与配额占比（R2 已停用，不再展示桶用量）。
   await expect(page.locator('#ops-storage-count')).toContainText('接近配额');
   await expect(page.locator('#ops-storage-stats')).toContainText('D1 估算用量');
-  await expect(page.locator('#ops-storage-stats')).toContainText('R2 配额占比');
+  await expect(page.locator('#ops-storage-stats')).toContainText('D1 配额占比');
   await expect(page.locator('#ops-storage-stats')).toContainText('90.0%');
-  await expect(page.locator('.ops-storage-card[data-bucket="RECORDINGS"]')).toContainText('会话录制');
-  await expect(page.locator('.ops-storage-card[data-bucket="RECORDINGS"]')).toContainText('3 个对象');
-  await expect(page.locator('.ops-storage-card[data-bucket="BACKUPS"]')).toContainText('云端备份');
-  await expect(page.locator('.ops-storage-card[data-bucket="BACKUPS"]')).toContainText('2 个对象');
+  await expect(page.locator('#ops-storage-stats')).not.toContainText('R2');
+  await expect(page.locator('#ops-storage-note')).toContainText('R2 存储已停用');
   await expect(page.locator('#ops-storage-note')).toContainText('缓存 60 秒');
 
   // 四个巡检任务最近运行时间与状态。

@@ -153,7 +153,7 @@ export class SSHSessionDO implements DurableObject {
       return await this.handleMcpSession(request, url.pathname === '/mcp-exec' ? 'exec' : 'sftp');
     }
     // 大目录后台导出（B2）：Worker 已创建 D1 任务并完成鉴权/配额校验，
-    // 这里在 waitUntil 中无头建立 SFTP、流式打包 ZIP 到 BACKUPS R2 并回写任务状态。
+    // 后台导出功能已停用（R2 存储移除）：执行器直接把任务标记 failed，不再建立 SSH/SFTP 连接。
     if (url.pathname === '/folder-export') {
       return await this.handleFolderExport(request);
     }

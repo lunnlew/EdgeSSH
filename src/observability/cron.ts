@@ -24,8 +24,7 @@ import {
  * - 每个任务按配置间隔（默认小时/天）在 cron_state 中节流，避免每分钟触发造成 D1 写入放大；
  * - 主机探测每轮只处理最久未检查的有限数量主机，结果批量写入 cron_host_status；
  * - 通知只包含计数与主机哈希，不包含主机地址、IP、凭据或原始主机名；
- * - 备份任务（C5）独立开关 CRON_BACKUP_ENABLED 且必须绑定 BACKUPS 桶：未启用/未绑定时
- *   不写 D1、不发存储请求；告警任务与备份任务互不依赖，可单独开启（备份不需要 CRON_ENABLED）。
+ * - 备份任务（C5）已随部署去 R2 停用：始终跳过，不写 D1、不发存储请求。
  */
 
 export const CRON_DEFAULT_INTERVALS_MINUTES = {
@@ -150,7 +149,7 @@ export interface CronSummary {
   cleanup: CleanupSummary;
   /** 云端加密备份（C5）：本轮快照汇总（未启用/跳过时全为 0）。 */
   backup: BackupSnapshotSummary;
-  /** 审计日志自动归档（C2）：本轮归档/清理汇总（无 R2 绑定时 skipped=no_r2_binding）。 */
+  /** 审计日志自动归档（C2）：已停用，本轮汇总固定为 skipped=r2_disabled。 */
   auditArchive: AuditArchiveTaskSummary;
   hasAlerts: boolean;
   notified: boolean;
@@ -535,7 +534,7 @@ export async function runCleanupTask(env: Env, now: number): Promise<CleanupSumm
     ['orphanHostStatus', 'DELETE FROM cron_host_status WHERE host_id IN (SELECT host_id FROM cron_host_status WHERE host_id NOT IN (SELECT id FROM hosts) LIMIT 500)', []],
     ['orphanHostCertificates', `DELETE FROM host_certificates WHERE rowid IN (SELECT hc.rowid FROM host_certificates hc WHERE NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = hc.host_id AND h.account_id = hc.account_id) LIMIT 500)`, []],
   ];
-  // 配置了 R2 归档桶时，审计行只由归档任务在成功写入 R2 对象与清单后删除，避免清理任务先删未归档行。
+  // R2 审计归档已停用：清理任务照常按 CRON_AUDIT_MAX_AGE_DAYS 裁剪审计行。
   if (!auditArchiveBucket(env)) {
     deletes.splice(5, 0, ['auditLog', 'DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE created_at < ? LIMIT 500)', [auditCutoff]]);
   }
@@ -922,7 +921,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
     skippedTasks.push(...CRON_TASKS);
   }
 
-  // 云端加密备份（C5）：独立开关 + BACKUPS 绑定；关闭时只记录 skipped，不访问 D1/存储。
+  // 云端加密备份（C5）已随部署去 R2 停用：始终只记录 skipped，不访问 D1/存储。
   if (backupOn) {
     const backupResult = await execute('backup', () => runBackupTask(env, now));
     if (backupResult) backup = backupResult;
@@ -930,8 +929,7 @@ export async function runCron(env: Env, options: CronRunOptions = {}): Promise<C
     skippedTasks.push('backup');
   }
 
-  // 审计日志自动归档（C2）：随定时巡检或绑定 R2 归档桶时运行（不改变既有任务列表/状态键）；
-  // 无 R2 绑定时安全降级（跳过且不删除 D1 行），失败由归档任务记录结构化日志并下轮重试。
+  // 审计日志自动归档（C2）已随部署去 R2 停用：调用归档任务仅返回 skipped，不修改 D1 行。
   if (cronEnabled(env) || archiveOn) {
     try {
       auditArchive = await runAuditArchiveTask(env, now);

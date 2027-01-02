@@ -167,10 +167,6 @@ export interface Env {
   CRON_WEBHOOK_RETRY_DELAY_MS?: string;
   /** 每账户单写者审计哈希链 DO（N-4）。 */
   AUDIT_CHAIN?: DurableObjectNamespace;
-  /** 录制正文 R2 存储（优先）；未绑定时退回 D1 分片。 */
-  RECORDINGS?: R2Bucket;
-  /** 云端加密备份（C5）快照 R2 桶；未绑定时定时与手动备份均拒绝执行，不写 D1。 */
-  BACKUPS?: R2Bucket;
   /** 定时批量执行调度 Durable Object（C3，SQLite 后端）；未绑定时定时派发与手动执行均拒绝。 */
   SCHEDULED_JOBS?: DurableObjectNamespace;
   ASSETS?: Fetcher;
@@ -180,11 +176,11 @@ export interface Env {
   AUDIT_LIMIT?: string;
   /** session.create 审计开关/采样：on（默认，逐条记录）、off（不记录）、或 N（每 N 条记录 1 条）。 */
   AUDIT_SESSION_CREATE?: string;
-  /** 审计归档单批行数（1–500，默认 300）；D1 超过 AUDIT_LIMIT 时按最旧顺序分批归档到 R2。 */
+  /** 审计归档单批行数（已停用：部署不再使用 R2，归档任务安全跳过）。 */
   AUDIT_ARCHIVE_BATCH_SIZE?: string;
-  /** R2 审计归档按天数保留（1–3650，默认 365）；与保留份数任一超限即清理旧对象。 */
+  /** 审计归档保留配置（已停用：部署不再使用 R2）。 */
   AUDIT_ARCHIVE_RETENTION_DAYS?: string;
-  /** R2 审计归档按份数保留（1–10000，默认 1000）；更旧的归档对象先删对象再标记清单已清理。 */
+  /** 审计归档保留配置（已停用：部署不再使用 R2）。 */
   AUDIT_ARCHIVE_RETENTION_COUNT?: string;
   /** 批量执行历史保留天数（C2）：1–365 的整数，默认 30；过期任务按有界删除自动清理。 */
   BATCH_HISTORY_RETENTION_DAYS?: string;
@@ -194,15 +190,15 @@ export interface Env {
   RECORDING_QUOTA_BYTES?: string;
   RECORDING_D1_MAX_BYTES?: string;
   RECORDING_RETENTION_DAYS?: string;
-  /** 大目录后台导出（B2）：单包最大未压缩字节数（默认 1 GiB，硬上限 4 GiB 减 1 MiB）。 */
+  /** 大目录后台导出（B2）旧环境变量（功能已停用）。 */
   FOLDER_EXPORT_MAX_BYTES?: string;
-  /** 大目录后台导出单包最大文件/条目数（默认 10000，硬上限 50000）。 */
+  /** 大目录后台导出（B2）旧环境变量（功能已停用）。 */
   FOLDER_EXPORT_MAX_FILES?: string;
-  /** 每账户后台导出总配额（进行中任务按单包上限预留，就绪任务按实际 ZIP 大小计；默认 2 GiB，硬上限 10 GiB）。 */
+  /** 大目录后台导出（B2）旧环境变量（功能已停用）。 */
   FOLDER_EXPORT_QUOTA_BYTES?: string;
-  /** 每账户同时进行中的后台导出任务数（默认 1，硬上限 4）。 */
+  /** 大目录后台导出（B2）旧环境变量（功能已停用）。 */
   FOLDER_EXPORT_CONCURRENCY?: string;
-  /** 导出 ZIP 在 R2 的保留小时数（默认 24，1–168）；过期由路由触发有界清理删除对象。 */
+  /** 导出 ZIP 在保留期内保留的小时数（默认 24，1–168）；后台导出功能已停用。 */
   FOLDER_EXPORT_RETENTION_HOURS?: string;
   MESH?: { connect(address: string): Promise<Socket> };
   MESH_API_TOKEN?: string;

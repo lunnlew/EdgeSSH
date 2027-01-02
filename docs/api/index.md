@@ -116,7 +116,7 @@ SSH 密钥链（私钥导出需 step-up 与审计）
 
 ### Recordings
 
-会话录制列表、回放与 asciicast 导出
+会话录制列表、回放与 asciicast 导出（统一 D1 存储，R2 路径已停用）
 
 | 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -126,27 +126,27 @@ SSH 密钥链（私钥导出需 step-up 与审计）
 
 ### Backups
 
-云端加密备份与一键恢复（C5/C1）
+云端加密备份与一键恢复（C5/C1，已停用：仅返回不可用状态与明确 409）
 
 | 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
 | --- | --- | --- | --- | --- | --- | --- |
-| GET | `/api/backups` | 备份配置摘要与快照列表 | 浏览器会话 / CLI Bearer | read | — | — |
-| POST | `/api/backups` | 手动触发云端快照 | 浏览器会话 / CLI Bearer | manage | — | — |
-| POST | `/api/backups/{id}/download` | 解密下载快照 | 浏览器会话 / CLI Bearer | manage | — | 需要 |
-| GET | `/api/backups/{id}/preview-restore` | 预览恢复计划（只读） | 浏览器会话 / CLI Bearer | manage | backupRestore | — |
-| POST | `/api/backups/{id}/restore` | 一键恢复快照（破坏性，需 confirm） | 浏览器会话 / CLI Bearer | manage | backupRestore | 需要 |
+| GET | `/api/backups` | 备份配置摘要与快照列表（云端备份已停用：固定返回 enabled=false 与空列表） | 浏览器会话 / CLI Bearer | read | — | — |
+| POST | `/api/backups` | 手动触发云端快照（已停用：固定 409 backup_not_configured） | 浏览器会话 / CLI Bearer | manage | — | — |
+| POST | `/api/backups/{id}/download` | 解密下载快照（已停用：固定 409 backup_not_configured） | 浏览器会话 / CLI Bearer | manage | — | — |
+| GET | `/api/backups/{id}/preview-restore` | 预览恢复计划（已停用：固定 409 backup_not_configured） | 浏览器会话 / CLI Bearer | manage | — | — |
+| POST | `/api/backups/{id}/restore` | 一键恢复快照（已停用：固定 409 backup_not_configured） | 浏览器会话 / CLI Bearer | manage | — | — |
 
 ### Audit
 
-审计日志、哈希链校验与 R2 归档
+审计日志与哈希链校验（R2 自动归档已停用）
 
 | 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
 | --- | --- | --- | --- | --- | --- | --- |
 | GET | `/api/audit` | 查询审计日志 | 浏览器会话 / CLI Bearer | manage | — | — |
-| GET | `/api/audit/archives` | 列出 R2 审计归档清单 | 浏览器会话 / CLI Bearer | manage | — | — |
-| GET | `/api/audit/archives/{id}/download` | 解密下载审计归档 JSONL | 浏览器会话 / CLI Bearer | manage | — | — |
+| GET | `/api/audit/archives` | 列出审计归档清单（已停用：固定返回 enabled=false 与空清单） | 浏览器会话 / CLI Bearer | manage | — | — |
+| GET | `/api/audit/archives/{id}/download` | 解密下载审计归档 JSONL（已停用：固定 410） | 浏览器会话 / CLI Bearer | manage | — | — |
 | GET | `/api/audit/export` | 导出审计日志（json/csv） | 浏览器会话 / CLI Bearer | manage | — | — |
-| GET | `/api/audit/verify` | 校验审计哈希链（含归档衔接） | 浏览器会话 / CLI Bearer | manage | — | — |
+| GET | `/api/audit/verify` | 校验审计哈希链（仅 D1 现存行与 DO 锚点；R2 归档已停用） | 浏览器会话 / CLI Bearer | manage | — | — |
 
 ### Forward Rules
 
@@ -238,20 +238,20 @@ CLI 令牌管理（仅浏览器会话）
 
 ### Folder Exports
 
-大目录后台导出（B2）
+大目录后台导出（B2，已停用：创建/重试/下载返回 409）
 
 | 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
 | --- | --- | --- | --- | --- | --- | --- |
 | GET | `/api/folder-exports` | 列出后台导出任务 | 浏览器会话 / CLI Bearer | read | — | — |
-| POST | `/api/folder-exports` | 创建大目录后台导出任务 | 浏览器会话 / CLI Bearer | sftp | — | 需要 |
+| POST | `/api/folder-exports` | 创建大目录后台导出任务（已停用：固定 409） | 浏览器会话 / CLI Bearer | sftp | — | — |
 | GET | `/api/folder-exports/{id}` | 查询导出任务状态 | 浏览器会话 / CLI Bearer | read | — | — |
-| POST | `/api/folder-exports/{id}/cancel` | 取消导出任务 | 浏览器会话 / CLI Bearer | sftp | — | — |
-| GET | `/api/folder-exports/{id}/download` | 下载导出 ZIP（支持 Range） | 浏览器会话 / CLI Bearer | sftp | — | 需要 |
-| POST | `/api/folder-exports/{id}/retry` | 重试导出任务 | 浏览器会话 / CLI Bearer | sftp | — | 需要 |
+| POST | `/api/folder-exports/{id}/cancel` | 取消导出任务（仅更新 D1 状态，不访问 R2） | 浏览器会话 / CLI Bearer | sftp | — | — |
+| GET | `/api/folder-exports/{id}/download` | 下载导出 ZIP（已停用：固定 409） | 浏览器会话 / CLI Bearer | sftp | — | — |
+| POST | `/api/folder-exports/{id}/retry` | 重试导出任务（已停用：固定 409） | 浏览器会话 / CLI Bearer | sftp | — | — |
 
 ### Ops
 
-只读运维状态汇总
+只读运维状态汇总（存储水位仅 D1，R2 已停用）
 
 | 方法 | 路径 | 说明 | 认证 | CLI 动作 | 限流 | step-up |
 | --- | --- | --- | --- | --- | --- | --- |

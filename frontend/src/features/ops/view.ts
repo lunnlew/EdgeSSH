@@ -53,7 +53,6 @@ export function opsStatusPageTemplate(): string {
         <span class="ops-count" id="ops-storage-count"></span>
       </div>
       <div class="ops-stat-grid" id="ops-storage-stats"></div>
-      <div class="ops-cron-grid ops-storage-grid" id="ops-storage-buckets"></div>
       <p class="ops-flagged" id="ops-storage-note"></p>
     </section>
     <section class="ops-section" aria-labelledby="ops-scheduled-heading">

@@ -41,9 +41,9 @@ export const TAGS = [
   { name: 'Sessions', description: 'SSH/SFTP/进程 WebSocket 与会话票据' },
   { name: 'Snippets', description: '片段与 Runbook' },
   { name: 'Keychain', description: 'SSH 密钥链（私钥导出需 step-up 与审计）' },
-  { name: 'Recordings', description: '会话录制列表、回放与 asciicast 导出' },
-  { name: 'Backups', description: '云端加密备份与一键恢复（C5/C1）' },
-  { name: 'Audit', description: '审计日志、哈希链校验与 R2 归档' },
+  { name: 'Recordings', description: '会话录制列表、回放与 asciicast 导出（统一 D1 存储，R2 路径已停用）' },
+  { name: 'Backups', description: '云端加密备份与一键恢复（C5/C1，已停用：仅返回不可用状态与明确 409）' },
+  { name: 'Audit', description: '审计日志与哈希链校验（R2 自动归档已停用）' },
   { name: 'Forward Rules', description: '端口转发规则与导入' },
   { name: 'Host Health', description: '主机健康历史' },
   { name: 'Forwarding', description: 'HTTP/WebSocket 端口转发会话与代理入口' },
@@ -51,8 +51,8 @@ export const TAGS = [
   { name: 'Batch', description: '批量执行与历史记录' },
   { name: 'Security', description: 'TOTP/Passkey/恢复码、step-up 与 Web Push 订阅' },
   { name: 'CLI Tokens', description: 'CLI 令牌管理（仅浏览器会话）' },
-  { name: 'Folder Exports', description: '大目录后台导出（B2）' },
-  { name: 'Ops', description: '只读运维状态汇总' },
+  { name: 'Folder Exports', description: '大目录后台导出（B2，已停用：创建/重试/下载返回 409）' },
+  { name: 'Ops', description: '只读运维状态汇总（存储水位仅 D1，R2 已停用）' },
   { name: 'Mesh', description: 'Cloudflare Mesh 节点管理' },
   { name: 'Process Logs', description: '进程监控 WebSocket 中的受限日志跟随（C10）' },
   { name: 'Alert Channels', description: '账户级告警渠道配置与事件路由（C7）' },
@@ -365,25 +365,24 @@ export const API_ROUTES = [
 
   // --- Backups ---
   route('GET', '/api/backups', {
-    tag: 'Backups', summary: '备份配置摘要与快照列表', auth: 'either', tokenAction: 'read', source: 'src/backups/route.ts',
+    tag: 'Backups', summary: '备份配置摘要与快照列表（云端备份已停用：固定返回 enabled=false 与空列表）', auth: 'either', tokenAction: 'read', source: 'src/backups/route.ts',
     responses: { 200: ok('备份列表') },
   }),
   route('POST', '/api/backups', {
-    tag: 'Backups', summary: '手动触发云端快照', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
-    audit: ['backup.create'], responses: { 201: ok('已创建快照', ref('BackupResult')), 409: ERROR_RESPONSES[409] },
+    tag: 'Backups', summary: '手动触发云端快照（已停用：固定 409 backup_not_configured）', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
   route('POST', '/api/backups/{id}/download', {
-    tag: 'Backups', summary: '解密下载快照', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
-    stepUp: true, audit: ['backup.download'], responses: { 200: { description: '快照 JSON 文件', content: { 'application/json': { schema: { type: 'object' } } } } },
+    tag: 'Backups', summary: '解密下载快照（已停用：固定 409 backup_not_configured）', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
   route('POST', '/api/backups/{id}/restore', {
-    tag: 'Backups', summary: '一键恢复快照（破坏性，需 confirm）', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
-    rateLimit: 'backupRestore', stepUp: true, audit: ['backup.restore'], request: body(ref('BackupRestoreRequest')),
-    responses: { 200: ok('恢复或 dryRun 摘要', ref('BackupRestoreResult')) },
+    tag: 'Backups', summary: '一键恢复快照（已停用：固定 409 backup_not_configured）', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
   route('GET', '/api/backups/{id}/preview-restore', {
-    tag: 'Backups', summary: '预览恢复计划（只读）', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
-    rateLimit: 'backupRestore', responses: { 200: ok('恢复预览', ref('BackupRestoreResult')) },
+    tag: 'Backups', summary: '预览恢复计划（已停用：固定 409 backup_not_configured）', auth: 'either', tokenAction: 'manage', source: 'src/backups/route.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
 
   // --- Audit ---
@@ -404,16 +403,16 @@ export const API_ROUTES = [
     responses: { 200: { description: '导出文件', content: { 'application/json': { schema: { type: 'object' } }, 'text/csv': { schema: { type: 'string' } } } } },
   }),
   route('GET', '/api/audit/verify', {
-    tag: 'Audit', summary: '校验审计哈希链（含归档衔接）', auth: 'either', tokenAction: 'manage', source: 'src/accounts/audit.ts',
+    tag: 'Audit', summary: '校验审计哈希链（仅 D1 现存行与 DO 锚点；R2 归档已停用）', auth: 'either', tokenAction: 'manage', source: 'src/accounts/audit.ts',
     responses: { 200: ok('校验结果') },
   }),
   route('GET', '/api/audit/archives', {
-    tag: 'Audit', summary: '列出 R2 审计归档清单', auth: 'either', tokenAction: 'manage', source: 'src/accounts/audit.ts',
+    tag: 'Audit', summary: '列出审计归档清单（已停用：固定返回 enabled=false 与空清单）', auth: 'either', tokenAction: 'manage', source: 'src/accounts/audit.ts',
     responses: { 200: ok('归档列表', object({ enabled: { type: 'boolean' }, archives: { type: 'array', items: { type: 'object' } } })) },
   }),
   route('GET', '/api/audit/archives/{id}/download', {
-    tag: 'Audit', summary: '解密下载审计归档 JSONL', auth: 'either', tokenAction: 'manage', source: 'src/accounts/audit.ts',
-    audit: ['audit.archive.download'], responses: { 200: { description: 'NDJSON 文件', content: { 'application/x-ndjson': { schema: { type: 'string' } } } } },
+    tag: 'Audit', summary: '解密下载审计归档 JSONL（已停用：固定 410）', auth: 'either', tokenAction: 'manage', source: 'src/accounts/audit.ts',
+    responses: { 410: { description: '审计归档功能已停用，历史归档对象不可访问' } },
   }),
 
   // --- Forward rules ---
@@ -604,9 +603,8 @@ export const API_ROUTES = [
 
   // --- Folder exports ---
   route('POST', '/api/folder-exports', {
-    tag: 'Folder Exports', summary: '创建大目录后台导出任务', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
-    audit: ['folder_export.create'], stepUp: 'with-mfa', request: body(ref('FolderExportRequest')),
-    responses: { 202: ok('已创建任务', object({ export: ref('FolderExportTask') })) },
+    tag: 'Folder Exports', summary: '创建大目录后台导出任务（已停用：固定 409）', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
   route('GET', '/api/folder-exports', {
     tag: 'Folder Exports', summary: '列出后台导出任务', auth: 'either', tokenAction: 'read', source: 'src/exports/folder-export.ts',
@@ -617,17 +615,16 @@ export const API_ROUTES = [
     responses: { 200: ok('任务状态', object({ export: ref('FolderExportTask') })) },
   }),
   route('GET', '/api/folder-exports/{id}/download', {
-    tag: 'Folder Exports', summary: '下载导出 ZIP（支持 Range）', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
-    stepUp: 'with-mfa', audit: ['folder_export.download'],
-    responses: { 200: { description: 'ZIP 字节流' }, 206: { description: 'Partial Content' } },
+    tag: 'Folder Exports', summary: '下载导出 ZIP（已停用：固定 409）', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
   route('POST', '/api/folder-exports/{id}/cancel', {
-    tag: 'Folder Exports', summary: '取消导出任务', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
+    tag: 'Folder Exports', summary: '取消导出任务（仅更新 D1 状态，不访问 R2）', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
     audit: ['folder_export.cancel'], responses: { 200: ok('已取消') },
   }),
   route('POST', '/api/folder-exports/{id}/retry', {
-    tag: 'Folder Exports', summary: '重试导出任务', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
-    stepUp: 'with-mfa', audit: ['folder_export.retry'], responses: { 202: ok('已重试') },
+    tag: 'Folder Exports', summary: '重试导出任务（已停用：固定 409）', auth: 'either', tokenAction: 'sftp', source: 'src/exports/folder-export.ts',
+    responses: { 409: ERROR_RESPONSES[409] },
   }),
 
   // --- Ops ---

@@ -298,12 +298,11 @@ export async function recordAuditBatch(
   }
 }
 
-export type AuditRetentionEnv = Pick<Env, 'DB' | 'AUDIT_LIMIT'> & Partial<Pick<Env, 'BACKUPS' | 'RECORDINGS'>>;
+export type AuditRetentionEnv = Pick<Env, 'DB' | 'AUDIT_LIMIT'>;
 
 /**
  * 低频同步可配置保留窗口：在列出/导出审计时写入 audit_retention 并按当前上限裁剪一次。
- * 绑定可用 R2 归档桶时不在此处删除超出窗口的行（由归档任务先加密归档再删除，避免丢行）；
- * 未绑定 R2 时保持原有语义，直接按保留窗口裁剪（优雅降级）。
+ * R2 审计归档已停用，保持原有保留窗口裁剪语义。
  */
 async function syncAuditRetention(env: AuditRetentionEnv, accountId: string): Promise<number> {
   const retention = auditRetentionLimit(env);
@@ -448,9 +447,9 @@ export function parseAuditPagination(params: URLSearchParams): { limit: number; 
  * GET /api/audit：列出保留窗口内最近记录，支持 action（可重复或逗号分隔）、
  * from/to（闭区间，ISO 8601 或 Unix 秒）、limit/offset 分页。
  * GET /api/audit/export?format=json|csv：复用相同筛选条件，导出当前窗口内全部匹配记录。
- * GET /api/audit/verify：校验当前账户审计哈希链（含 R2 归档跨归档衔接），返回被篡改记录与链头信息。
- * GET /api/audit/archives：列出当前账户已归档的 R2 清单（不含对象键与密文）。
- * GET /api/audit/archives/:id/download：解密下载一份归档的 JSONL 审计行并记录审计事件。
+ * GET /api/audit/verify：校验当前账户审计哈希链（仅 D1 现存行；R2 归档已停用）。
+ * GET /api/audit/archives：R2 归档已停用，返回 enabled=false 与空清单。
+ * GET /api/audit/archives/:id/download：R2 归档已停用，返回 410 明确停用错误。
  */
 export async function auditRoute(
   request: Request, env: Env, accountId: string, pathname: string,
@@ -458,7 +457,7 @@ export async function auditRoute(
 ): Promise<Response> {
   if (pathname === '/api/audit/archives') {
     if (request.method !== 'GET') throw new APIError('不支持的请求方法。', 405);
-    return json({ enabled: auditArchiveEnabled(env), archives: await listAuditArchives(env, accountId) });
+    return json({ enabled: auditArchiveEnabled(env), archives: [] });
   }
   const archiveDownload = /^\/api\/audit\/archives\/([a-f0-9-]{36})\/download$/.exec(pathname);
   if (archiveDownload) {

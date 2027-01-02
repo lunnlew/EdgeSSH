@@ -438,9 +438,9 @@ SSH 握手、认证、密钥交换以及 Channel 通信,都在 Worker 一侧完�
 
 存放加密后的主机资料、管理员信息和代码片段，以及审计/录制元数据与链头。
 
-**R2**
+**R2（已停用）**
 
-可选录制正文存储（`RECORDINGS` 桶，免费额度内）；未绑定或未启用时录制分片回退 D1。
+不再使用 R2 桶，也不需要 R2 权限；会话录制分片统一写入 D1 `recording_chunks`。依赖 R2 的云端加密备份、后台打包导出与审计归档均已停用。
 
 **TCP Sockets**
 
@@ -506,7 +506,7 @@ EdgeSSH 是一个 **Single-admin Workspace**。
 
 ### 审计防篡改与会话录制
 
-敏感操作审计记录（含单条与批量执行/危险命令/定时批量）写入每账户单调哈希链（`seq` + `prev_hash` + HMAC-SHA256），由 `AUDIT_CHAIN` Durable Object 单写者串行追加（单条 `/append` 保持单条 `INSERT`，批量 `/append-batch` 一次分配连续序号并在单次 D1 batch 中原子写入）；`edgessh audit verify` 或 `GET /api/audit/verify` 可校验整条链、定位被改写/删除/链头不匹配的记录，并对升级前未上链的 legacy 行报告 `legacy_rows:<n>` 且标记失败/告警（旧行无法回填）。会话录制默认关闭，仅在连接时显式开启，只录制输出流（不录输入、凭据、MFA、命令或环境变量），先尽力脱敏再分片加密存储到 R2（未绑定时回退 D1），受单会话/账户配额与保留期约束；回放页按时间戳复现终端输出。
+敏感操作审计记录（含单条与批量执行/危险命令/定时批量）写入每账户单调哈希链（`seq` + `prev_hash` + HMAC-SHA256），由 `AUDIT_CHAIN` Durable Object 单写者串行追加（单条 `/append` 保持单条 `INSERT`，批量 `/append-batch` 一次分配连续序号并在单次 D1 batch 中原子写入）；`edgessh audit verify` 或 `GET /api/audit/verify` 可校验整条链、定位被改写/删除/链头不匹配的记录，并对升级前未上链的 legacy 行报告 `legacy_rows:<n>` 且标记失败/告警（旧行无法回填）。会话录制默认关闭，仅在连接时显式开启，只录制输出流（不录输入、凭据、MFA、命令或环境变量），先尽力脱敏再分片加密存储到 D1（R2 存储路径已停用），受单会话/账户配额与保留期约束；回放页按时间戳复现终端输出。
 
 ### Host Key Verification
 
@@ -651,7 +651,7 @@ Random Encryption Key
 | 目录递归传输（网页） | ✅ 网页文件管理器上传目录、目录由服务端流式打包为 ZIP 下载；单次最多 10,000 项、64 层，跳过符号链接与特殊文件；上传合计 2 GiB、下载合计 64 MiB |
 | 加密备份/恢复 | ✅ CLI `export/import <file>` 与网页端「备份 / 恢复」格式互通；本地 scrypt + AES-256-GCM 加密全部主机凭据/跳板凭据/密钥链私钥；网页端口令不发给服务端、可仅校验，CLI 支持 `--dry-run` 与 `--on-conflict create|skip|overwrite|rename`（逐项结果、部分失败报告）；非事务、最多 200 主机/100 密钥链/32 MiB |
 | 安全与审计 | ✅ 可选 TOTP（RFC 6238，6 位/30 秒）、Passkey（WebAuthn，ES256/RS256/EdDSA）与 10 个一次性恢复码二次验证：查看主机/跳板机凭据、导出私钥、删除主机或密钥、修改主机连接目标/凭据/信任配置时要求动态验证码、Passkey 或恢复码（每个验证码/恢复码仅能成功使用一次，Passkey signCount 递增防重放），通过后 5 分钟内免重复输入；注册 Passkey 后 GitHub 网页登录需额外二次验证，无 Passkey 时回退普通登录；恢复码仅存哈希、用后作废，耗尽后可重新生成；连续 5 次错误锁定 5 分钟；CLI 令牌（GitHub 模式）命名、按主机/操作（含 `credentials` 读取主机/跳板机密钥与密码，新令牌需显式勾选，旧令牌经 `0028_cli_token_credentials.sql` 回填）限制、1–365 天独立有效期、可随时撤销，单账号最多 50 个，入口一次 D1 校验并展示最后使用时间（最多每 60 秒条件更新一次），创建/撤销写入审计；Cloudflare 模式固定校验部署的管理员邮箱；每账号保留最近 200 条敏感操作审计（仅操作/目标/时间，不含凭据、命令或 IP）；新审计记录（含批量执行、危险命令与定时批量）写入每账户 HMAC-SHA256 哈希链（DO `AUDIT_CHAIN` 单写者串行 + 原子批量 + D1 链头），`GET /api/audit/verify` 与 `edgessh audit verify` 可检测字段改写、删除与链头篡改，并报告未上链 legacy 行（`valid=false`、`reason: legacy_rows:<n>`） |
-| 会话录制与回放 | ✅ 可选、按会话开启（网页勾选「录制会话」或 CLI `connect`/`exec --record`，仅终端/exec）；只录输出不录输入/凭据，输出尽力脱敏后按约 8 KiB 分片用 AES-256-GCM 增量加密，优先存 R2（`RECORDINGS`）并回退 D1；单会话默认 1 MiB、账户默认 16 MiB、保留默认 7 天，列表/读取时惰性清理；`/api/recordings`、`/api/recording/<id>` 按账户/CLI 主机范围授权；网页 `/recordings` 复用 xterm 按时间戳回放（播放/暂停/倍速） |
+| 会话录制与回放 | ✅ 可选、按会话开启（网页勾选「录制会话」或 CLI `connect`/`exec --record`，仅终端/exec）；只录输出不录输入/凭据，输出尽力脱敏后按约 8 KiB 分片用 AES-256-GCM 增量加密，统一存储到 D1 `recording_chunks`（R2 路径已停用）；单会话默认 1 MiB（D1 上限 256 KiB）、账户默认 16 MiB、保留默认 7 天，列表/读取时惰性清理；`/api/recordings`、`/api/recording/<id>` 按账户/CLI 主机范围授权；网页 `/recordings` 复用 xterm 按时间戳回放（播放/暂停/倍速） |
 | 主机新标签页打开 | ✅ 主机行链接使用 `/connect/<ID>` 在新标签页进独立会话；只含主机 ID，连接开始后地址栏替换为 `/workspace`，主机不存在时只提示 |
 | Recursive Delete | ✅ 网页文件管理器确认后递归删除，单次最多 10,000 项 / 64 层，不跟随符号链接 |
 | Process Monitor | ✅ 支持进程快照与结束进程，并可查看/跟随选定进程日志（`journalctl _PID` 或 `/var/log/` 下受限 `tail -F`，默认 200 行/上限 2000 行，流式分块、暂停/继续/停止、写 `process.logs` 审计） |

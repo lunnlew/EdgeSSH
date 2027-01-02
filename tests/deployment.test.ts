@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse, stringify } from 'smol-toml';
 import { ensureDatabase } from '../scripts/cloudflare-d1.ts';
-import { ensureR2Bucket } from '../scripts/cloudflare-r2.ts';
 import { createDeploymentConfig, createPreviewDeploymentConfig, readDeploymentSettings } from '../scripts/deployment-config.ts';
 
 const templateText = await readFile(new URL('../wrangler.toml', import.meta.url), 'utf8');
@@ -30,9 +29,9 @@ test('public template contains no account, database ID, custom domain or runtime
   assert.deepEqual(template.d1_databases, [{
     binding: 'DB', database_name: 'edgessh-accounts', migrations_dir: 'migrations',
   }]);
+  assert.deepEqual(template.r2_buckets, undefined);
   assert.deepEqual(template.vars, {
     CONNECT_TIMEOUT_MS: '10000', SESSION_IDLE_TIMEOUT_MINUTES: '1440', HOST_HEALTH_ENABLED: 'false', CRON_ENABLED: 'false',
-    CRON_BACKUP_ENABLED: 'false', CRON_BACKUP_INTERVAL_MINUTES: '1440', CRON_BACKUP_RETENTION: '7',
     CRON_SCHEDULED_ENABLED: 'false',
   });
   assert.deepEqual(template.triggers, { crons: ['0 * * * *', '*/5 * * * *'] });
@@ -371,24 +370,17 @@ test('workflows gate deployments and run only the required scopes on push', asyn
   assert.ok(docs.includes('npm run test:docs'));
 });
 
-test('R2 recording bucket lookup reuses existing bucket and creates it once when missing', async () => {
-  const r2Settings = { accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_API_TOKEN, bucketName: 'edgessh-recordings' };
-  const calls: string[] = [];
-  let created = false;
-  const fetcher: typeof fetch = async (input, init) => {
-    calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
-    if (init?.method === 'GET') {
-      return json({ buckets: created ? [{ name: 'edgessh-recordings' }] : [] });
-    }
-    assert.deepEqual(JSON.parse(String(init?.body)), { name: 'edgessh-recordings' });
-    created = true;
-    return json({ name: 'edgessh-recordings' });
-  };
-  assert.deepEqual(await ensureR2Bucket(r2Settings, fetcher), { name: 'edgessh-recordings' });
-  assert.deepEqual(await ensureR2Bucket(r2Settings, fetcher), { name: 'edgessh-recordings' });
-  assert.deepEqual(calls, [
-    `GET https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/buckets?per_page=100&page=1`,
-    `POST https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/buckets`,
-    `GET https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/r2/buckets?per_page=100&page=1`,
-  ]);
+test('deployment path never calls R2 APIs and no longer requires R2 permissions or buckets', async () => {
+  const deploySource = await readFile(new URL('../scripts/deploy.ts', import.meta.url), 'utf8');
+  const configSource = await readFile(new URL('../scripts/deployment-config.ts', import.meta.url), 'utf8');
+  assert.equal(deploySource.includes('cloudflare-r2'), false);
+  assert.equal(deploySource.includes('ensureR2Buckets'), false);
+  assert.equal(deploySource.includes('r2_buckets'), false);
+  assert.equal(deploySource.includes('/r2/buckets'), false);
+  assert.equal(configSource.includes('r2_buckets'), false);
+  assert.equal(template.r2_buckets, undefined);
+  await assert.rejects(readFile(new URL('../scripts/cloudflare-r2.ts', import.meta.url), 'utf8'), { code: 'ENOENT' });
+  const config = createDeploymentConfig(template, settings, database);
+  assert.equal(config.r2_buckets, undefined);
+  assert.throws(() => readDeploymentSettings(template, { ...env, CLOUDFLARE_API_TOKEN: '' }), /CLOUDFLARE_API_TOKEN/);
 });

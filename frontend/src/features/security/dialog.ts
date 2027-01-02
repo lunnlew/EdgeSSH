@@ -11,10 +11,6 @@ import {
   type SecurityOtpStatus, type SecurityPasskey, type SecurityRecoveryCodeStatus,
 } from '../../shared/cloud-api';
 import {
-  fetchBackupSnapshot, listBackups, triggerBackup,
-  type BackupJobSummary, type BackupListStatus,
-} from './backup-api';
-import {
   getPushStatus, registerPushSubscription, removePushSubscription,
   type PushStatus, type PushSubscriptionSummary,
 } from './push-api';
@@ -73,7 +69,6 @@ export class SecurityDialog {
   private auditEntries: AuditEntry[] = [];
   private auditNextOffset: number | null = null;
   private auditRequestId = 0;
-  private backupJobs: BackupJobSummary[] = [];
   private pushStatus: PushStatus | null = null;
   private browserPushHash: string | null = null;
 
@@ -117,13 +112,11 @@ export class SecurityDialog {
     this.resetAuditView();
     this.setStatus('#audit-status', bilingual('正在加载审计记录…', "Loading audit entries…"));
     this.get('#audit-list').replaceChildren();
-    this.resetBackupView();
     this.root.showModal();
     const generation = this.generation;
     void this.loadOtpStatus(generation);
     void this.loadAudit(generation);
     void this.loadCliTokens(generation);
-    void this.loadBackups(generation);
     void this.loadPush(generation);
   }
 
@@ -185,12 +178,6 @@ export class SecurityDialog {
     root.querySelector('#cli-token-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.refreshCliTokens(); });
     root.querySelector('#cli-token-form')!.addEventListener('submit', (event) => { event.preventDefault(); void this.createToken(); });
     root.querySelector('#cli-token-copy')!.addEventListener('click', () => void this.copyCreatedToken());
-    root.querySelector('#backup-jobs-refresh')!.addEventListener('click', () => { if (!this.actionBusy) void this.loadBackups(this.generation); });
-    root.querySelector('#backup-trigger-button')!.addEventListener('click', () => void this.triggerBackupNow());
-    root.querySelector('#backup-jobs-list')!.addEventListener('click', (event) => {
-      const target = event.target instanceof HTMLElement ? event.target.closest<HTMLButtonElement>('.backup-download') : null;
-      if (target && !this.actionBusy) void this.downloadBackup(target.dataset.id ?? '');
-    });
     root.querySelector('[data-cli-action="manage"]')!.addEventListener('change', () => this.applyManageConstraint());
     for (const radio of root.querySelectorAll<HTMLInputElement>('input[name="cli-token-host-scope"]')) {
       radio.addEventListener('change', () => this.updateHostScope());
@@ -225,10 +212,6 @@ export class SecurityDialog {
     this.setMessageNode('#security-recovery-message', message, tone);
   }
 
-  private setBackupMessage(message: string, tone?: 'success' | 'error'): void {
-    this.setMessageNode('#backup-jobs-message', message, tone);
-  }
-
   private setPushMessage(message: string, tone?: 'success' | 'error'): void {
     this.setMessageNode('#push-message', message, tone);
   }
@@ -247,7 +230,6 @@ export class SecurityDialog {
     this.setSessionMessage('');
     this.setPasskeyMessage('');
     this.setRecoveryMessage('');
-    this.setBackupMessage('');
     this.setPushMessage('');
     const status = this.get('#security-otp-status');
     status.classList.remove('is-enabled');
@@ -262,7 +244,7 @@ export class SecurityDialog {
   private setActionBusy(disabled: boolean): void {
     this.actionBusy = disabled;
     for (const button of this.root.querySelectorAll<HTMLButtonElement>(
-      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #security-passkey-register-button, #security-recovery-generate-button, #security-recovery-copy, #security-recovery-download, .security-passkey-remove, #session-revoke-button, #push-refresh, #push-subscribe-button, #push-unsubscribe-button, .push-remove, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, #backup-jobs-refresh, #backup-trigger-button, .backup-download, .cli-token-revoke',
+      '#close-security-dialog, #security-otp-setup-button, #security-otp-setup-cancel, #security-otp-enable-button, #security-otp-disable-button, #security-passkey-register-button, #security-recovery-generate-button, #security-recovery-copy, #security-recovery-download, .security-passkey-remove, #session-revoke-button, #push-refresh, #push-subscribe-button, #push-unsubscribe-button, .push-remove, #audit-refresh, #audit-export-csv, #audit-export-json, #audit-load-more, #cli-token-refresh, #cli-token-create-button, #cli-token-copy, .cli-token-revoke',
     )) button.disabled = disabled;
     for (const input of this.root.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
       '#security-otp-enable-code, #security-otp-disable-code, #security-passkey-name, #audit-filter-action, #audit-filter-range, #audit-filter-from, #audit-filter-to, #cli-token-name, #cli-token-days, input[name="cli-token-host-scope"], #cli-token-hosts input, [data-cli-action]',
@@ -681,154 +663,6 @@ export class SecurityDialog {
       if (generation !== this.generation || !this.root.open) return;
       this.setPushMessage(error instanceof Error ? error.message : bilingual('移除推送订阅失败，请重试。', "Failed to remove the push subscription. Please try again."), 'error');
       await this.loadPush(generation);
-    } finally {
-      if (generation === this.generation && this.root.open) this.setActionBusy(false);
-    }
-  }
-
-  private resetBackupView(): void {
-    this.backupJobs = [];
-    this.setStatus('#backup-jobs-status', bilingual('正在读取备份配置…', "Loading backup configuration…"));
-    this.get('#backup-jobs-status').classList.remove('is-enabled');
-    this.renderBackupJobs();
-  }
-
-  private async loadBackups(generation: number): Promise<void> {
-    try {
-      const status = await listBackups();
-      if (generation !== this.generation || !this.root.open) return;
-      this.applyBackups(status);
-    } catch (error) {
-      if (generation !== this.generation || !this.root.open) return;
-      this.get('#backup-jobs-active').hidden = true;
-      this.get('#backup-jobs-disabled').hidden = true;
-      this.setStatus('#backup-jobs-status', error instanceof Error ? error.message : bilingual('备份配置读取失败。', "Failed to load backup configuration."));
-    }
-  }
-
-  private applyBackups(status: BackupListStatus): void {
-    const statusNode = this.get('#backup-jobs-status');
-    const active = status.enabled;
-    this.get('#backup-jobs-active').hidden = !active;
-    this.get('#backup-jobs-disabled').hidden = active;
-    statusNode.classList.toggle('is-enabled', active);
-    const interval = status.intervalMinutes % 60 === 0
-      ? bilingual(`${status.intervalMinutes / 60} 小时`, `${status.intervalMinutes / 60} hour${status.intervalMinutes === 60 ? '' : 's'}`)
-      : bilingual(`${status.intervalMinutes} 分钟`, `${status.intervalMinutes} minute${status.intervalMinutes === 1 ? '' : 's'}`);
-    statusNode.textContent = active
-      ? bilingual(`已启用 · 每 ${interval} 快照一次，保留最近 ${status.retention} 份成功快照。`, `Enabled · snapshot every ${interval}, keeping the latest ${status.retention} successful snapshots.`)
-      : bilingual('未启用 · 服务端不会创建快照，也不会写入任何备份数据。', "Disabled · the server will not create snapshots or write any backup data.");
-    this.backupJobs = Array.isArray(status.backups) ? status.backups : [];
-    this.renderBackupJobs();
-  }
-
-  private static formatBackupSize(sizeBytes: number): string {
-    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return '0 B';
-    if (sizeBytes < 1024) return `${sizeBytes} B`;
-    if (sizeBytes < 1024 * 1024) return `${(sizeBytes / 1024).toFixed(1)} KiB`;
-    return `${(sizeBytes / (1024 * 1024)).toFixed(2)} MiB`;
-  }
-
-  private renderBackupJobs(): void {
-    const list = this.get('#backup-jobs-list');
-    list.replaceChildren();
-    if (!this.backupJobs.length) {
-      const empty = document.createElement('p');
-      empty.className = 'audit-empty';
-      empty.textContent = bilingual('还没有备份记录。点击「立即备份」创建第一份快照，或等待定时任务执行。', "No backups yet. Click \"Back up now\" to create the first snapshot or wait for the scheduled task.");
-      list.append(empty);
-      return;
-    }
-    for (const job of this.backupJobs) {
-      const row = document.createElement('div');
-      row.className = 'cli-token-entry';
-      row.setAttribute('role', 'listitem');
-      row.dataset.id = job.id;
-      const head = document.createElement('div');
-      head.className = 'cli-token-entry-head';
-      const title = document.createElement('strong');
-      title.textContent = formatTokenTime(job.createdAt);
-      const badge = document.createElement('span');
-      badge.className = `backup-job-badge ${job.status === 'ok' ? 'is-ok' : 'is-failed'}`;
-      badge.textContent = job.status === 'ok'
-        ? (job.trigger === 'manual' ? bilingual('手动成功', "Manual OK") : bilingual('定时成功', "Scheduled OK"))
-        : bilingual('失败', "Failed");
-      head.append(title, badge);
-      const meta = document.createElement('div');
-      meta.className = 'cli-token-entry-created';
-      const parts = [bilingual(`${job.hostCount} 台主机`, `${job.hostCount} host(s)`), bilingual(`${job.keychainCount} 个密钥`, `${job.keychainCount} keys`), SecurityDialog.formatBackupSize(job.sizeBytes)];
-      if (job.error) parts.push(bilingual(`失败原因：${job.error}`, `Failure reason: ${job.error}`));
-      meta.textContent = parts.join(' · ');
-      row.append(head, meta);
-      if (job.status === 'ok') {
-        const actions = document.createElement('div');
-        actions.className = 'cli-token-entry-head backup-job-actions';
-        const download = document.createElement('button');
-        download.type = 'button';
-        download.className = 'home-text-button backup-download';
-        download.textContent = bilingual('下载', "Download");
-        download.dataset.id = job.id;
-        download.disabled = this.actionBusy;
-        download.title = bilingual('下载解密后的快照数据文件（含全部凭据，可在「备份与恢复」中导入）', "Download the decrypted snapshot data file (includes all credentials; import it in Backup & restore)");
-        actions.append(download);
-        row.append(actions);
-      }
-      list.append(row);
-    }
-  }
-
-  private async triggerBackupNow(): Promise<void> {
-    if (this.actionBusy) return;
-    const generation = this.generation;
-    this.setActionBusy(true);
-    this.setBackupMessage('');
-    try {
-      const result = await triggerBackup();
-      clearStepUpToken();
-      if (generation !== this.generation || !this.root.open) return;
-      const backup = result.backup;
-      const automation = typeof backup.snippetCount === 'number' && typeof backup.forwardRuleCount === 'number'
-        && typeof backup.scheduledJobCount === 'number'
-        ? bilingual(`、${backup.snippetCount} 个片段/Runbook、${backup.forwardRuleCount} 条转发规则、${backup.scheduledJobCount} 个定时任务`, `, ${backup.snippetCount} snippet/Runbook, ${backup.forwardRuleCount} forwarding rule(s) and ${backup.scheduledJobCount} scheduled task(s)`)
-        : '';
-      this.setBackupMessage(
-        bilingual(`快照已创建：${backup.hostCount} 台主机、${backup.keychainCount} 个密钥${automation}、${SecurityDialog.formatBackupSize(backup.sizeBytes)}。`, `Snapshot created: ${backup.hostCount} hosts, ${backup.keychainCount} keys${automation}, ${SecurityDialog.formatBackupSize(backup.sizeBytes)}.`),
-        'success',
-      );
-      await this.loadBackups(generation);
-      void this.loadAudit(generation);
-    } catch (error) {
-      if (generation !== this.generation || !this.root.open) return;
-      this.setBackupMessage(error instanceof Error ? error.message : bilingual('备份失败，请稍后重试。', "Backup failed. Please try again later."), 'error');
-      await this.loadBackups(generation);
-    } finally {
-      if (generation === this.generation && this.root.open) this.setActionBusy(false);
-    }
-  }
-
-  private async downloadBackup(id: string): Promise<void> {
-    if (!id || this.actionBusy) return;
-    const generation = this.generation;
-    this.setActionBusy(true);
-    this.setBackupMessage('');
-    try {
-      const { filename, text } = await fetchBackupSnapshot(id);
-      const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      link.rel = 'noopener';
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      clearStepUpToken();
-      if (generation !== this.generation || !this.root.open) return;
-      this.setBackupMessage(bilingual('快照数据文件已下载（含明文凭据，请与口令分开妥善保管）。可在「备份与恢复」对话框导入校验或恢复。', "Snapshot data file downloaded (contains plaintext credentials; store it separately from the passphrase). Import it in the Backup & restore dialog to validate or restore."), 'success');
-    } catch (error) {
-      if (generation !== this.generation || !this.root.open) return;
-      this.setBackupMessage(error instanceof Error ? error.message : bilingual('下载备份快照失败，请重试。', "Failed to download the backup snapshot. Please try again."), 'error');
     } finally {
       if (generation === this.generation && this.root.open) this.setActionBusy(false);
     }

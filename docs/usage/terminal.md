@@ -45,7 +45,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 
 回放页的「导出 .cast」按钮或 CLI `edgessh record export <id> -o session.cast` 可把录制导出为标准 asciicast v2 文件（`.cast`，可被 asciinema player 离线回放）。导出与回放使用相同权限（当前账号或 CLI `read` 令牌并按主机范围过滤，跨账号/过期/不存在返回 404、越权返回 403）；启用 MFA 时需要二次验证（网页自动弹出 step-up 对话框，CLI 使用 `EDGESSH_STEP_UP_CODE`），成功导出会写入 `recording.export` 审计。导出文件仅包含已尽力脱敏的输出，不含输入内容；导出后请按敏感运维资料保管。
 
-录制与云端备份会占用 R2 用量；「运维状态中心」`/ops` 页的「存储水位」区只读展示当前账号 D1 估算用量与 `RECORDINGS` / `BACKUPS` 两桶对象数、字节数及 Free 配额占比（80% 阈值提示），口径与有界计数/60 秒缓存说明见[支持范围与限制](/reference/limits)。
+R2 相关功能已停用，录制统一使用 D1；「运维状态中心」`/ops` 页的「存储水位」区只读展示当前账号 D1 估算用量与 Free 配额占比（80% 阈值提示），口径与 60 秒缓存说明见[支持范围与限制](/reference/limits)。
 
 ## 认证方式
 

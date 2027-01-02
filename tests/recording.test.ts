@@ -117,7 +117,7 @@ function insertRecordingRow(
   sqlite.prepare(`INSERT INTO recordings(id, account_id, host_id, session_id, mode, storage, status, size_bytes,
     chunk_count, started_at, ended_at, expires_at, redacted_count, truncated)
     VALUES (?, ?, ?, ?, 'terminal', ?, 'complete', ?, 0, ?, ?, ?, 0, 0)`).run(
-    row.id, row.accountId ?? 'owner', row.hostId ?? hostA, 's1', row.storage ?? 'r2',
+    row.id, row.accountId ?? 'owner', row.hostId ?? hostA, 's1', row.storage ?? 'd1',
     row.sizeBytes ?? 0, startedAt, startedAt, row.expiresAt,
   );
 }
@@ -205,16 +205,15 @@ test('AES-256-GCM 分片加密绑定账户与上下文，错误账户/分片无�
   await assert.rejects(() => decryptBytes(encrypted, encryptionKey, 'owner', 'recording:r1:1'));
 });
 
-test('SessionRecorder 优先写 R2 加密分片，脱敏输出并仅 finalize 写元数据', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+test('SessionRecorder 统一写入 D1 加密分片，脱敏输出并仅 finalize 写元数据', async (context) => {
+  const f = fixture();
   context.after(() => f.sqlite.close());
   let clock = 10_000;
   const recorder = new SessionRecorder({
     env: f.env, accountId: 'owner', hostId: hostA, sessionId: 'session-1', mode: 'terminal',
     now: () => clock,
   });
-  assert.equal(recorder.storage, 'r2');
+  assert.equal(recorder.storage, 'd1');
   recorder.record('terminal', encoder.encode('hello '));
   clock += 500;
   recorder.record('terminal', encoder.encode('password=hunter2\n'));
@@ -222,7 +221,7 @@ test('SessionRecorder 优先写 R2 加密分片，脱敏输出并仅 finalize �
   recorder.record('stderr', encoder.encode('warn Bearer abcdefghijklmnop\n'));
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recordings').get()!.count, 0);
   const metadata = await recorder.finalize();
-  assert.equal(metadata.storage, 'r2');
+  assert.equal(metadata.storage, 'd1');
   assert.equal(metadata.status, 'complete');
   assert.equal(metadata.truncated, false);
   assert.equal(metadata.hostId, hostA);
@@ -231,13 +230,11 @@ test('SessionRecorder 优先写 R2 加密分片，脱敏输出并仅 finalize �
   assert.equal(metadata.redactedCount, 2);
   assert.equal(metadata.chunkCount, 1);
   assert.equal(metadata.expiresAt, clock + RECORDING_DEFAULT_RETENTION_DAYS * 86_400_000);
-  assert.equal(bucket.objects.size, 1);
-  const key = `recordings/owner/${recorder.id}/000000.enc`;
-  const stored = bucket.objects.get(key)!;
+  const stored = (f.sqlite.prepare('SELECT payload FROM recording_chunks WHERE recording_id = ?').get(recorder.id) as any).payload as string;
   assert.match(stored, /^v2\./);
   assert.equal(stored.includes('hunter2'), false);
   assert.equal(stored.includes('hello'), false);
-  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recording_chunks').get()!.count, 0);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recording_chunks').get()!.count, 1);
 
   const detail = await getRecording(f.env, 'owner', recorder.id, clock);
   assert.ok(detail);
@@ -257,8 +254,7 @@ test('SessionRecorder 优先写 R2 加密分片，脱敏输出并仅 finalize �
 });
 
 test('大输出按 4KiB 事件拆分并增量生成多个加密分片，跨分片 UTF-8 正确还原', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const recorder = new SessionRecorder({
     env: f.env, accountId: 'owner', hostId: hostA, mode: 'exec', now: () => 5000,
@@ -272,10 +268,11 @@ test('大输出按 4KiB 事件拆分并增量生成多个加密分片，跨分�
   assert.equal(metadata.sizeBytes, 20_000 + world.length);
   assert.ok(metadata.chunkCount >= 3, `chunkCount=${metadata.chunkCount}`);
   assert.equal(metadata.status, 'complete');
-  assert.equal(bucket.objects.size, metadata.chunkCount);
-  for (const value of bucket.objects.values()) {
-    assert.equal(value.includes('aaaa'), false);
-    assert.match(value, /^v2\./);
+  const chunks = f.sqlite.prepare('SELECT payload FROM recording_chunks WHERE recording_id = ? ORDER BY chunk_index').all(recorder.id) as Array<{ payload: string }>;
+  assert.equal(chunks.length, metadata.chunkCount);
+  for (const chunk of chunks) {
+    assert.equal(chunk.payload.includes('aaaa'), false);
+    assert.match(chunk.payload, /^v2\./);
   }
   const detail = await getRecording(f.env, 'owner', recorder.id, 5000);
   assert.ok(detail);
@@ -285,7 +282,7 @@ test('大输出按 4KiB 事件拆分并增量生成多个加密分片，跨分�
   assert.equal(stderr, '世界');
 });
 
-test('无 R2 绑定时退回 D1 分片并受更小的 D1 上限约束', async (context) => {
+test('录制统一走 D1 分片并受更小的 D1 上限约束', async (context) => {
   const f = fixture({ RECORDING_MAX_BYTES: '4096', RECORDING_D1_MAX_BYTES: '64' });
   context.after(() => f.sqlite.close());
   const recorder = new SessionRecorder({
@@ -319,8 +316,7 @@ test('无 R2 绑定时退回 D1 分片并受更小的 D1 上限约束', async (c
 });
 
 test('每会话上限截断输出；账户配额超限时丢弃后续分片并标记 truncated', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket, RECORDING_MAX_BYTES: '100' });
+  const f = fixture({ RECORDING_MAX_BYTES: '100' });
   context.after(() => f.sqlite.close());
   const recorder = new SessionRecorder({ env: f.env, accountId: 'owner', mode: 'terminal', now: () => 1000 });
   recorder.record('terminal', encoder.encode('z'.repeat(300)));
@@ -331,8 +327,7 @@ test('每会话上限截断输出；账户配额超限时丢弃后续分片并�
   const detail = await getRecording(f.env, 'owner', recorder.id, 1000);
   assert.equal(detail!.events.map((event) => event.d).join('').length, 100);
 
-  const quotaBucket = new FakeR2();
-  const q = fixture({ RECORDINGS: quotaBucket as unknown as R2Bucket, RECORDING_QUOTA_BYTES: '150' });
+  const q = fixture({ RECORDING_QUOTA_BYTES: '150' });
   context.after(() => q.sqlite.close());
   insertRecordingRow(q.sqlite, { id: 'existing', sizeBytes: 100, expiresAt: 999_999 });
   const limited = new SessionRecorder({ env: q.env, accountId: 'owner', mode: 'terminal', now: () => 1000 });
@@ -347,8 +342,7 @@ test('每会话上限截断输出；账户配额超限时丢弃后续分片并�
   const limitedDetail = await getRecording(q.env, 'owner', limited.id, 1000);
   assert.equal(limitedDetail!.events.map((event) => event.d).join(''), 'a'.repeat(40));
 
-  const zeroBucket = new FakeR2();
-  const zero = fixture({ RECORDINGS: zeroBucket as unknown as R2Bucket, RECORDING_QUOTA_BYTES: '0' });
+  const zero = fixture({ RECORDING_QUOTA_BYTES: '0' });
   context.after(() => zero.sqlite.close());
   const zeroRecorder = new SessionRecorder({ env: zero.env, accountId: 'owner', mode: 'terminal', now: () => 1000 });
   zeroRecorder.record('terminal', encoder.encode('blocked'));
@@ -356,12 +350,11 @@ test('每会话上限截断输出；账户配额超限时丢弃后续分片并�
   assert.equal(zeroMeta.status, 'truncated');
   assert.equal(zeroMeta.sizeBytes, 0);
   assert.equal(zeroMeta.chunkCount, 0);
-  assert.equal(zeroBucket.objects.size, 0);
+  assert.equal((zero.sqlite.prepare('SELECT COUNT(*) AS count FROM recording_chunks').get() as any).count, 0);
 });
 
-test('保留期清理：到期后列表隐藏并删除 R2 对象/分片，读取过期返回 null', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket, RECORDING_RETENTION_DAYS: '1' });
+test('保留期清理：到期后列表隐藏并删除 D1 分片与元数据，读取过期返回 null', async (context) => {
+  const f = fixture({ RECORDING_RETENTION_DAYS: '1' });
   context.after(() => f.sqlite.close());
   const recorder = new SessionRecorder({ env: f.env, accountId: 'owner', mode: 'terminal', now: () => 1000 });
   recorder.record('terminal', encoder.encode('expire me'));
@@ -373,11 +366,10 @@ test('保留期清理：到期后列表隐藏并删除 R2 对象/分片，读取
   const afterExpiry = metadata.expiresAt;
   const detail = await getRecording(f.env, 'owner', recorder.id, afterExpiry);
   assert.equal(detail, null);
-  assert.equal(bucket.objects.size, 0);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recordings').get()!.count, 0);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recording_chunks').get()!.count, 0);
 
-  // D1 分片同样被清理，且按账号过滤不影响其它账号。
+  // D1 分片按账号过滤清理，不影响其它账号。
   const d1 = fixture();
   context.after(() => d1.sqlite.close());
   const d1Recorder = new SessionRecorder({ env: d1.env, accountId: 'owner', mode: 'terminal', now: () => 1000 });
@@ -390,9 +382,22 @@ test('保留期清理：到期后列表隐藏并删除 R2 对象/分片，读取
   assert.equal(await purgeExpiredRecordings(d1.env, 2000, 'owner'), 0);
 });
 
+test('旧 R2 录制记录不再列出或可读，过期后清理元数据且不访问 R2', async (context) => {
+  const f = fixture();
+  context.after(() => f.sqlite.close());
+  const now = Date.now();
+  insertRecordingRow(f.sqlite, { id: 'legacy-r2', storage: 'r2', expiresAt: now + 60_000 });
+  insertRecordingRow(f.sqlite, { id: 'legacy-expired', storage: 'r2', expiresAt: now - 1 });
+  assert.equal((await listRecordings(f.env, 'owner', now)).length, 0);
+  assert.equal(await getRecording(f.env, 'owner', 'legacy-r2', now), null);
+  assert.equal((await f.callRoute('owner', '/api/recording/legacy-r2')).status, 404);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recordings').get()!.count, 1);
+  assert.equal(await purgeExpiredRecordings(f.env, now, 'owner'), 0);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS count FROM recordings').get()!.count, 1);
+});
+
 test('回放端点授权：账号隔离、CLI read 权限与主机范围过滤', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const now = Date.now();
   const make = async (accountId: string, hostId: string | undefined, text: string) => {
@@ -450,8 +455,7 @@ test('回放端点授权：账号隔离、CLI read 权限与主机范围过滤',
 });
 
 test('Worker 回放路由：CLI 令牌权限/主机范围与跨站写保护生效', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const now = Date.now();
   const make = async (hostId: string, text: string) => {
@@ -505,8 +509,7 @@ test('Worker 回放路由：CLI 令牌权限/主机范围与跨站写保护生�
 });
 
 test('SSHSession 仅在显式开启且提供录制上下文时旁路录制，关闭时 finalize 落盘', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const base = {
     type: 'connect', host: 'example.com', port: 22, username: 'root', authMethod: 'password', password: 'test',
@@ -604,8 +607,7 @@ test('asciicast v2 序列化：header/事件/时间换算、特殊字符与二�
 });
 
 test('录制导出路由：输出合规 asciicast v2、跨分片流式合并、no-store、安全文件名与审计写入', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const now = Date.now();
   let clock = now;
@@ -666,8 +668,7 @@ test('录制导出路由：输出合规 asciicast v2、跨分片流式合并、n
 });
 
 test('录制导出边界：空事件仅输出 header、过期/不存在/非法 ID 返回 404、非 GET 返回 405', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const now = Date.now();
   insertRecordingRow(f.sqlite, { id: 'empty-rec', expiresAt: now + 60_000, startedAt: now });
@@ -688,8 +689,7 @@ test('录制导出边界：空事件仅输出 header、过期/不存在/非法 I
 });
 
 test('录制导出授权：跨账号 404、主机范围 403、CLI read/manage 权限与审计来源', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const now = Date.now();
   const make = async (accountId: string, hostId: string | undefined, text: string) => {
@@ -731,8 +731,7 @@ test('录制导出授权：跨账号 404、主机范围 403、CLI read/manage �
 });
 
 test('录制导出 MFA step-up：未验证 403 step_up_required、令牌单次使用且审计仅在成功后写入', async (context) => {
-  const bucket = new FakeR2();
-  const f = fixture({ RECORDINGS: bucket as unknown as R2Bucket });
+  const f = fixture();
   context.after(() => f.sqlite.close());
   const now = Date.now();
   const secret = generateTotpSecret();

@@ -64,7 +64,7 @@ export class FilePage {
         <div class="files-panel-slot"></div>
       </section>
       <footer class="files-footer"><span><span data-i18n-zh="双击目录进入 · 输入名称筛选当前目录 · 新建文件夹支持 a/b/c 多级路径" data-i18n-en="Double-click a folder to open it · type a name to filter the current folder · new folders support nested paths like a/b/c">双击目录进入 · 输入名称筛选当前目录 · 新建文件夹支持 a/b/c 多级路径</span></span>
-        <span><span data-i18n-zh="单文件 ≤ 2 GiB · 目录 ZIP ≤ 64 MiB（更大目录用「后台打包」） · 递归操作需确认" data-i18n-en="Single file ≤ 2 GiB · folder ZIP ≤ 64 MiB (use &quot;Background pack&quot; for larger folders) · recursive actions need confirmation">单文件 ≤ 2 GiB · 目录 ZIP ≤ 64 MiB（更大目录用「后台打包」） · 递归操作需确认</span></span></footer>`;
+        <span><span data-i18n-zh="单文件 ≤ 2 GiB · 目录 ZIP ≤ 64 MiB · 递归操作需确认" data-i18n-en="Single file ≤ 2 GiB · folder ZIP ≤ 64 MiB · recursive actions need confirmation">单文件 ≤ 2 GiB · 目录 ZIP ≤ 64 MiB · 递归操作需确认</span></span></footer>`;
     this.select = this.get<HTMLSelectElement>('#files-host');
     this.connectButton = this.get<HTMLButtonElement>('#files-connect');
     this.select.addEventListener('change', () => this.renderConnection());

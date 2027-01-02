@@ -27,8 +27,6 @@ export interface FileControlsDeps {
   upload: (file: File) => void;
   uploadFolder: (files: File[]) => void;
   downloadSelected: () => void;
-  exportSelected: () => void;
-  canExportSelected: () => boolean;
   editSelected: () => void;
   cancelTransfer: () => void;
   createDirectory: () => void;
@@ -85,7 +83,6 @@ export class FileControlsController {
       }));
     }, { signal });
     elements.download.addEventListener('click', () => this.deps.downloadSelected(), { signal });
-    elements.export.addEventListener('click', () => this.deps.exportSelected(), { signal });
     elements.edit.addEventListener('click', () => this.deps.editSelected(), { signal });
     elements.progressCancel.addEventListener('click', () => this.deps.cancelTransfer(), { signal });
     elements.mkdir.addEventListener('click', () => this.deps.createDirectory(), { signal });
@@ -137,24 +134,6 @@ export class FileControlsController {
         : this.deps.localize({ zh: '下载', en: 'Download' });
     elements.download.title = downloadHint;
     elements.download.setAttribute('aria-label', downloadHint);
-    const exportAllowed = ready && this.deps.canExportSelected() && !this.deps.isUploadConfirmationPending();
-    elements.export.disabled = !exportAllowed;
-    const exportHint = exportAllowed
-      ? this.deps.localize({
-        zh: '后台打包导出此目录（适合大目录，突破 64 MiB 同步上限）',
-        en: 'Export this folder in the background (for large folders beyond the 64 MiB sync limit)',
-      })
-      : selected?.type === 'directory'
-        ? this.deps.localize({
-          zh: '后台打包导出需要连接已保存的主机并选择单个目录',
-          en: 'Background export requires a saved host and a single selected folder',
-        })
-        : this.deps.localize({
-          zh: '后台打包导出（请选择单个目录）',
-          en: 'Background export (select a single folder)',
-        });
-    elements.export.title = exportHint;
-    elements.export.setAttribute('aria-label', exportHint);
     const editable = selected !== null && this.deps.canEdit(selected);
     elements.edit.disabled = !idle || multi || this.deps.hasEditorSession() || !editable;
     const editLabel = editable || !selected

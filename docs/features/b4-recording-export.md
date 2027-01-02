@@ -6,13 +6,13 @@ N-4 会话录制此前只能在线回放，无法存档或离线回放。本能�
 
 - **接口**：`GET /api/recording/<id>/export`（注册于既有录制路由，`src/worker.ts` 透传）。
   - 鉴权与 `GET /api/recording/<id>` 一致：浏览器会话或 CLI 令牌 `read` 操作；按账户隔离，跨账户、过期、非法 ID 返回 404；CLI 令牌限定主机范围时按录制 `hostId` 过滤，越权返回 403。
-  - 启用 TOTP / Passkey（MFA）时要求 step-up，与导出私钥/下载云端备份同级；未携带或重复使用 `X-Step-Up-Token` 返回 403（`step_up_required` / `step_up_reused`）。
+  - 启用 TOTP / Passkey（MFA）时要求 step-up，与导出私钥同级；未携带或重复使用 `X-Step-Up-Token` 返回 403（`step_up_required` / `step_up_reused`）。
   - 每次成功导出写 `recording.export` 审计（`target_type = recording`，`target_id = <录制 ID>`，来源 `web` / `access` / `cli:<令牌名>`），不记录导出内容或任何秘密。
 - **格式**（`src/accounts/recording-asciicast.ts`）：
   - Header 行：`{"version":2,"width":80,"height":24,"timestamp":<开始时间秒>,"title":"EdgeSSH session recording"}`；不写主机、账号、会话 ID 或环境变量，避免泄露部署与连接信息。录制器不保存 PTY 行列，固定使用 80×24 默认尺寸。
   - 事件行：`[time, "o", data]`，`time` 为相对录制开始的秒（毫秒精度、非负且保证非递减），终端输出（`t`）、stdout（`o`）与 stderr（`e`）统一映射为 `"o"`。N-4 录制不采集输入，因此不产生 `"i"`；asciicast v2 无单独结束或 resize 事件，文件结束即会话结束。
   - 数据使用 `JSON.stringify` 转义引号、反斜杠、控制字符与任意 UTF-8 文本；每条事件为单行合法 JSON，不会因终端转义序列或换行破坏文件结构。
-- **流式与边界**：逐分片读取 R2 / D1 加密分片、解密并转换事件，单次仅在内存保留一个分片与约 16 KiB 输出批次，不整体展开全部事件；空事件录制输出仅含 header 的合法文件；截断录制导出已保存部分。响应带 `Cache-Control: no-store`、`Content-Type: application/x-asciicast; charset=utf-8`、`Content-Disposition: attachment; filename="edgessh-recording-<id>.cast"`；文件名字符经白名单校验，防头注入与路径穿越。
+- **流式与边界**：逐分片读取 D1 加密分片（R2 存储路径已停用，录制统一走 D1）、解密并转换事件，单次仅在内存保留一个分片与约 16 KiB 输出批次，不整体展开全部事件；空事件录制输出仅含 header 的合法文件；截断录制导出已保存部分。响应带 `Cache-Control: no-store`、`Content-Type: application/x-asciicast; charset=utf-8`、`Content-Disposition: attachment; filename="edgessh-recording-<id>.cast"`；文件名字符经白名单校验，防头注入与路径穿越。
 - **无新增依赖/资源**：不新增 Cron、Durable Object 或 npm 依赖，不改变既有录制写入/加密/保留期逻辑。
 
 ## 网页入口

@@ -274,26 +274,8 @@ export interface OpsStorageD1Summary {
   ratio: number;
   warning: boolean;
 }
-export interface OpsStorageR2BucketUsage {
-  bucket: 'RECORDINGS' | 'BACKUPS';
-  configured: boolean;
-  objects: number;
-  bytes: number;
-  truncated: boolean;
-  unavailable: boolean;
-}
-export interface OpsStorageR2Summary {
-  objects: number;
-  bytes: number;
-  truncated: boolean;
-  buckets: OpsStorageR2BucketUsage[];
-  quotaBytes: number;
-  ratio: number;
-  warning: boolean;
-}
 export interface OpsStorageSummary {
   d1: OpsStorageD1Summary;
-  r2: OpsStorageR2Summary;
   warningRatio: number;
   cached: boolean;
   cacheTtlMs: number;
@@ -433,8 +415,7 @@ export async function fetchAuditExport(
   };
 }
 
-/** 云端加密备份（C5）的 API 客户端在 features/security/backup-api.ts：只有懒加载的安全面板使用，
- *  放在本模块会随入口 chunk 分发；这里导出底层请求工具供其复用。 */
+/** 云端加密备份（C5，依赖 R2）已停用；本地备份对话框使用浏览器内加解密，不依赖云端备份 API。 */
 export { performRequest };
 
 export interface RecordingMetadata {
@@ -442,7 +423,7 @@ export interface RecordingMetadata {
   hostId: string | null;
   sessionId: string | null;
   mode: 'terminal' | 'exec';
-  storage: 'r2' | 'd1';
+  storage: 'd1';
   status: 'complete' | 'truncated' | 'failed';
   sizeBytes: number;
   chunkCount: number;

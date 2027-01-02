@@ -250,7 +250,7 @@ export class RecordingsPage {
   private renderMeta(item: RecordingMetadata): void {
     const parts = [
       bilingual(`模式：${item.mode === 'exec' ? 'exec' : '终端'}`, `Mode: ${item.mode === 'exec' ? 'exec' : 'terminal'}`),
-      bilingual(`存储：${item.storage === 'r2' ? 'R2' : 'D1'}`, `Storage: ${item.storage === 'r2' ? 'R2' : 'D1'}`),
+      bilingual('存储：D1', 'Storage: D1'),
       bilingual(`状态：${item.status}`, `Status: ${item.status}`),
       bilingual(`大小：${formatBytes(item.sizeBytes)}`, `Size: ${formatBytes(item.sizeBytes)}`),
       bilingual(`开始：${formatDate(item.startedAt)}`, `Started: ${formatDate(item.startedAt)}`),
