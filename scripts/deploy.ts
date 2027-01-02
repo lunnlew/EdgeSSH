@@ -3,7 +3,6 @@ import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { parse, stringify } from 'smol-toml';
 import { ensureDatabase } from './cloudflare-d1.ts';
-import { ensureR2Buckets } from './cloudflare-r2.ts';
 import { createDeploymentConfig, createPreviewDeploymentConfig, readDeploymentSettings } from './deployment-config.ts';
 import { CloudflareApi, resolveAccountId } from './cloudflare-api.ts';
 import { resolveWorkerHostname, resolveWorkersDevSubdomain } from './cloudflare-access.ts';
@@ -58,10 +57,7 @@ async function main(): Promise<void> {
     preview = previewOrigin(`https://${previewHostname}`, `https://${hostname}`);
   }
   const database = await ensureDatabase(settings);
-  // 确保录制与云端备份（C5）两个 R2 绑定桶都存在；备份桶缺失时备份任务在运行期自动跳过。
-  const r2BucketNames = ((template.r2_buckets as Array<{ binding?: string; bucket_name?: string }> | undefined) ?? [])
-    .map((binding) => binding.bucket_name ?? '').filter(Boolean);
-  if (r2BucketNames.length) await ensureR2Buckets(settings, r2BucketNames);
+  // 部署不再使用 R2：wrangler.toml 不声明 R2 桶绑定，也不会调用任何 R2 API 或要求 R2 权限。
   const workspace = await readWorkspaceState(api, settings, database);
   const deployedProvider = workspace.authProvider
     ?? await readWorkerVariable(api, settings, 'AUTH_PROVIDER');

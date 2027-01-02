@@ -260,7 +260,7 @@ edgessh record export RECORDING_ID -o session.cast   # 写文件并输出 JSON �
 edgessh record export RECORDING_ID --output -        # 原始 .cast 写到 stdout
 ```
 
-- 权限：与回放接口一致，需要浏览器会话或 CLI `read` 令牌，按令牌主机范围过滤；跨账号/不存在/已过期返回 404（`remote` 4），越权主机或缺少权限返回 403（`auth` 3）。启用 MFA 时导出要求 step-up（与导出私钥/下载云端备份同级）：设置 `EDGESSH_STEP_UP_CODE` 后 CLI 自动完成验证并重试一次，缺少或错误验证码以 `auth`（3）失败；每次成功导出写 `recording.export` 审计，只记录录制 ID 与来源，不含导出内容。
+- 权限：与回放接口一致，需要浏览器会话或 CLI `read` 令牌，按令牌主机范围过滤；跨账号/不存在/已过期返回 404（`remote` 4），越权主机或缺少权限返回 403（`auth` 3）。启用 MFA 时导出要求 step-up（与导出私钥同级）：设置 `EDGESSH_STEP_UP_CODE` 后 CLI 自动完成验证并重试一次，缺少或错误验证码以 `auth`（3）失败；每次成功导出写 `recording.export` 审计，只记录录制 ID 与来源，不含导出内容。
 - `-o, --output <file>` 必填；写入本地文件（0600）时 stdout 输出 `{ ok, file, bytes, filename, contentType }`，`-o -` 写原始 `.cast` 且不能同时使用 `--json`。录制 ID 仅允许 `[A-Za-z0-9_-]{1,64}`；非法 ID、缺少输出路径、`--force`/`--agent` 等组合在联网前以 `usage`（2）拒绝。
 - 格式：header 行含 `version: 2`、`width: 80`、`height: 24`、`timestamp` 与通用 `title`（不含主机/账号等敏感信息）；事件行为 `[time, "o", data]`，时间是相对录制开始的秒数（毫秒精度），终端输出、stdout 与 stderr 均映射为 `o`，录制不含输入因此不产生 `i`，文件结束即会话结束（asciicast v2 无单独结束/resize 事件）。输出经 JSON 转义保持单行，可安全包含控制字符与多字节 UTF-8。
 - 客户端不建立 SSH 会话或 Durable Object；响应带 `Cache-Control: no-store` 与安全文件名 `edgessh-recording-<id>.cast`，服务端逐分片解密流式输出，单录制受既有大小上限约束。

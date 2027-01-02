@@ -1,6 +1,6 @@
 # 创建 Cloudflare API Token
 
-部署 Token 只负责让 GitHub Actions 管理 Worker、D1 与自定义域名。它不是 EdgeSSH 的登录凭据，也不应作为 Worker 运行时变量。
+部署 Token 只负责让 GitHub Actions 管理 Worker、D1 与自定义域名（不再需要 R2 权限）。它不是 EdgeSSH 的登录凭据，也不应作为 Worker 运行时变量。
 
 ## 创建入口
 
@@ -20,7 +20,6 @@ Cloudflare 中文界面仍可能显示部分英文产品名或权限名，按括
 | --- | --- | --- | --- | --- |
 | 账户（Account） | Workers 脚本（Workers Scripts） | 编辑（Edit） | **始终需要** | 部署主/预览 Worker、Durable Object、变量和 Secret；管理 `workers.dev` 子域；绑定 Workers 自定义域名（Custom Domains） |
 | 账户（Account） | D1（D1） | 编辑（Edit） | **始终需要** | 查找/创建 D1、检查旧数据、查询工作区状态和执行 migration |
-| 账户（Account） | R2 存储（Workers R2 Storage） | 编辑（Edit） | **始终需要**（会话录制桶） | 查找/创建录制桶 `edgessh-recordings`，供 Worker 绑定 `RECORDINGS` 写入加密录制分片 |
 | 账户（Account） | 账户设置（Account Settings） | 读取（Read） | 未配置 `CLOUDFLARE_ACCOUNT_ID` 时需要 | 通过 `/accounts` 自动发现唯一账户；显式配置账户 ID 后可省略 |
 | 账户（Account） | 连接目录、帐户（Connectivity Directory, Accounts） | 管理员（Admin） | 启用 Mesh VPC 绑定时 | 允许 Worker 绑定 Workers VPC 网络（`vpc_networks`）；缺失时部署报 `10196` |
 | 账户（Account） | Access：应用和策略（Access: Apps and Policies） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 查找/创建 Access 应用，读取及更新邮箱策略 |
@@ -34,7 +33,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 ### GitHub 登录用户可直接核对的清单
 
-1. **Permissions** 添加 `Account → Workers Scripts → Edit`、`Account → D1 → Edit` 和 `Account → Workers R2 Storage → Edit`（会话录制桶 `edgessh-recordings`）。
+1. **Permissions** 添加 `Account → Workers Scripts → Edit` 和 `Account → D1 → Edit`；不需要 `Workers R2 Storage` 权限，部署脚本不会调用 R2 API 或创建 R2 桶。
 2. 默认自动发现账户时，再添加 `Account → Account Settings → Read`；如果已在 Fork 的 Actions **Variables** 设置 `CLOUDFLARE_ACCOUNT_ID`，可省略此项。该值是 32 位 **Account ID**，不是 Zone ID。
 3. 使用自定义域名或独立预览 Worker 时无需添加 Zone 权限；Workers 自定义域名由 `Workers Scripts → Edit` 覆盖。`PREVIEW_DOMAIN` 留空时默认使用预览 Worker 的 `workers.dev` 地址。
 4. 只有启用 Mesh VPC 绑定（`MESH`）时才添加 `Account → Connectivity Directory, Accounts → Admin`；缺失时部署报 `10196`。若还要自动创建 Mesh 节点，再配置独立的 `MESH_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`。
@@ -45,7 +44,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 不需要额外的 GitHub PAT、`repo`/组织权限、Access/IdP 权限或 Global API Key。不要为解决浏览器登录错误直接扩大所有权限。
 
-EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**；可以移除模板自带的 KV 权限。会话录制正文优先写入 **R2 存储（Workers R2 Storage）** 的 `edgessh-recordings` 桶（D1 仅存元数据，未绑定 R2 时回退 D1 分片），部署脚本会查找或创建该桶，因此需要 R2 权限。
+EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**，也不再使用 **R2 存储（Workers R2 Storage）**；可以移除模板自带的 KV 与 R2 权限。会话录制加密分片统一写入 D1 `recording_chunks`；云端自动加密备份、大目录后台打包导出、审计 R2 归档与录制 R2 存储路径等依赖 R2 的功能均已停用，详见 [R2 相关功能已停用](/deploy/api-token#r2-相关功能已停用)。部署不需要 R2 权限或提前创建任何 R2 桶。
 
 <ScreenshotPlaceholder
   title="API Token 权限与资源范围"
@@ -53,8 +52,20 @@ EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**；可以移除�
   filename="02-cloudflare-api-token-permissions.png"
   src="/screenshots/02-cloudflare-api-token-permissions.png"
   alt="Cloudflare API Token 模板选择页面"
-  caption="Cloudflare Token 模板入口示例；最终权限以本页最小权限表为准。可移除 KV 权限；自定义域名不需要 Zone 权限。"
+  caption="Cloudflare Token 模板入口示例；最终权限以本页最小权限表为准。可移除 KV 与 R2 权限；自定义域名不需要 Zone 权限。"
 />
+
+## R2 相关功能已停用
+
+EdgeSSH 当前部署不再声明或使用 R2 桶，也不需要给 `CLOUDFLARE_API_TOKEN` 增加任何 R2 权限：
+
+- 云端自动加密备份与一键恢复（C5/C1，含 D7 快照告警渠道段）：任务、API 与界面入口停用，相关请求返回明确错误；
+- 审计日志 R2 自动归档（C2）：归档任务跳过、不删除 D1 审计行，归档列表返回 `enabled: false`；
+- 大目录后台打包导出（B2/S3）：前端入口隐藏，接口返回停用错误，同步目录 ZIP 下载（≤ 64 MiB）仍可用；
+- 会话录制 R2 存储路径：统一使用既有 D1 分片，回放与 `.cast` 导出保持可用；
+- 运维状态中心不再展示 R2 桶存储水位。
+
+如果 Token 模板自动附带 `Account → Workers R2 Storage → Edit`，可以安全删除该权限。
 
 ## 保存到 GitHub
 

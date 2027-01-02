@@ -1164,13 +1164,11 @@ test('Remote MCP ops/backups：范围汇总、配置摘要、空结果与只读�
   assert.deepEqual(allOps.hosts.map((host: any) => host.id).sort(), [hostA, hostB]);
 
   const backups = JSON.parse((await f.callTool(scoped.token, 'backups', {})).result.content[0].text);
-  assert.equal(backups.enabled, true);
-  assert.equal(backups.configured, true);
+  assert.equal(backups.enabled, false);
+  assert.equal(backups.configured, false);
   assert.equal(backups.intervalMinutes, 360);
   assert.equal(backups.retention, 3);
-  assert.equal(backups.backups.length, 20, 'MCP 只返回 REST 默认的最近 20 条');
-  assert.equal(backups.backups[0].createdAt, now + 20);
-  assert.ok(backups.backups.every((backup: any) => !String(backup.id).startsWith('99999999')));
+  assert.deepEqual(backups.backups, [], '云端备份已停用，MCP 列表不再返回历史快照元数据');
 
   const invalidOps = await f.callTool(scoped.token, 'ops', { limit: 1 });
   assert.equal(invalidOps.body.error.code, -32602);

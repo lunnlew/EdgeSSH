@@ -41,9 +41,6 @@ run_worker_first = true
 # 开启前不探测主机、不写 D1。Webhook 等敏感值请用 wrangler secret / 控制台 Secret 配置。
 # 定时任务（N-1）：Workers Cron Trigger 每小时触发 scheduled handler。
 # Free 套餐建议小时/天级触发；默认关闭（CRON_ENABLED="false"），开启前不会执行任何任务或写入 D1。
-# 云端加密备份（C5）：默认关闭（CRON_BACKUP_ENABLED="false"），且未绑定 BACKUPS R2 桶时
-# 定时与手动备份都不会读写 D1 或 R2。开启后按 CRON_BACKUP_INTERVAL_MINUTES（默认每日）
-# 快照主机库/密钥链，加密写入 BACKUPS 桶并保留 CRON_BACKUP_RETENTION 份。
 # 定时批量执行（C3）：默认关闭（CRON_SCHEDULED_ENABLED="false"）；*/5 触发器只读 due 任务并
 # 投递到 ScheduledJobsDO（SQLite 后端），实际批量 SSH 在 DO alarm 内执行（Free Cron CPU 10ms
 # 上限内不内联 fan-out）。详细配置（webhook URL 等敏感值请用 wrangler secret put 或 Cloudflare
@@ -59,9 +56,6 @@ CONNECT_TIMEOUT_MS = "10000"
 SESSION_IDLE_TIMEOUT_MINUTES = "1440"
 HOST_HEALTH_ENABLED = "false"
 CRON_ENABLED = "false"
-CRON_BACKUP_ENABLED = "false"
-CRON_BACKUP_INTERVAL_MINUTES = "1440"
-CRON_BACKUP_RETENTION = "7"
 CRON_SCHEDULED_ENABLED = "false"
 
 [[durable_objects.bindings]]
@@ -96,16 +90,6 @@ new_sqlite_classes = ["AuditChainDO"]
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["ScheduledJobsDO"]
-
-[[r2_buckets]]
-binding = "RECORDINGS"
-bucket_name = "edgessh-recordings"
-
-# 云端加密备份（C5）：主机库/密钥链快照桶。删除本绑定（或未创建桶）时备份任务自动跳过，
-# 不写 D1、不发任何存储请求。
-[[r2_buckets]]
-binding = "BACKUPS"
-bucket_name = "edgessh-backups"
 
 [[d1_databases]]
 binding = "DB"

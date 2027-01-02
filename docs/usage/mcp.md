@@ -147,7 +147,7 @@ WWW-Authenticate: Bearer realm="edgessh-mcp", resource_metadata="https://ssh.exa
 | `history` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回任务摘要页；提供 `jobId` 返回任务与每主机结果。每个任务带 `scheduledJobId`（定时任务 id，手动批量执行为 `null`）；详情沿用 C2 的 `truncated` 存储截断标记，并在 MCP 侧把每流先限制为 8 KiB、完整序列化响应限制为 256 KiB；`mcpTruncated` 与 `mcpResponse.truncated` 显式声明 MCP 额外限幅。读取不清理过期任务 |
 | `scheduled` | 可选 `jobId`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 省略 `jobId` 返回定时任务摘要；提供 `jobId` 返回调度（`interval` / `cron` / 一次性 `once`，`once` 带 `runAt`）、主机集与解密后的命令/Runbook 引用和参数，以及 `recentRuns`（近 10 次运行）与 `stats7d`（7 天成功率/计数）。只读，不会创建、编辑、启停或执行任务 |
 | `scheduled_run` | `jobId` | 文本 JSON：执行状态、汇总计数与 `runJobId`（可继续交给 `history` 查询）；仅 `manage`（全部主机）令牌可用，未知或跨账号任务返回 404 |
-| `ops` | 无参数 | 文本 JSON：令牌范围内的主机健康、离线事件、证书临期汇总、巡检任务状态、存储水位（`storage`：当前账号 D1 行数估算与 R2 两桶有界计数，账号级统计）与定时任务状态（`scheduledTasks`，按账号与令牌主机范围过滤）；与 `GET /api/ops/status` 相同数据，不触发探测或 Durable Object |
+| `ops` | 无参数 | 文本 JSON：令牌范围内的主机健康、离线事件、证书临期汇总、巡检任务状态、存储水位（`storage`：当前账号 D1 行数估算，账号级统计；R2 已停用）与定时任务状态（`scheduledTasks`，按账号与令牌主机范围过滤）；与 `GET /api/ops/status` 相同数据，不触发探测或 Durable Object |
 | `backups` | 无参数 | 文本 JSON：备份 `enabled`/`configured`、间隔、保留份数与最近 20 条备份元数据（含失败记录）。不提供触发或下载；大响应与 step-up/manage 边界保留在 REST 和网页 |
 | `snippets` | 可选 `id`；列表可选 `limit`（1–50，默认 20）、`offset`（0–10000） | 只读访问当前账户已保存片段（与 `/api/runbooks`、`/api/snippets` 同一批记录，账户隔离）。省略 `id` 返回元数据摘要（`hasCommand`/`hasRunbook`、字节数、`updatedAt`）与分页；提供 `id` 返回 `command`/`runbook` 正文，每个字段按 16 KiB 字节上限截断并以 `truncated`/`commandTruncated`/`runbookTruncated` 等显式标记。不初始化默认片段库、不写 D1，也绝不创建/修改/删除片段；管理操作仍留在网页/REST 的 manage 边界 |
 | `keychain` | 可选 `keyId`；列表可选 `limit`（1–100，默认 50）、`offset`（0–10000） | 只读密钥链元数据概览（id、名称、公钥、指纹、`hasCertificate`、`updatedAt`），支持分页或按 `keyId` 查看单个密钥（含证书正文），**永不返回私钥或口令**，也不返回导出材料；公钥按 4 KiB、证书按 8 KiB 字节上限截断并显式标记。只读、账户隔离、不写 D1；创建/编辑/删除/导出私钥仍留在 REST/网页的 manage + step-up 边界 |
@@ -174,7 +174,7 @@ runbook 结果中的 `skipped` 表示因条件（`when.tags`/`hostType` 等）�
 
 - `health` 复用主机健康历史查询，`recordings` 只返回录制元数据（不返回回放事件与正文），`audit` 复用 `/api/audit` 的动作白名单、时间窗与分页语义；
 - `history` 复用批量历史列表/详情并按令牌主机范围过滤（任务带 `scheduledJobId`，定时任务运行非空、手动批量为 `null`），服务端对 D1 中的敏感字段密文透明解密后返回、损坏行带 `corrupted: true`；`scheduled` 复用定时任务列表/详情（含 `recentRuns` 与 `stats7d`，支持一次性 `once` 调度）并采用同样的全主机范围语义，`ops` 复用运维状态汇总（含 `scheduledTasks`）；
-- `backups` 只调用备份列表入口，返回配置摘要与最近 20 条元数据，不触发快照、不读取或下载 R2 对象；
+- `backups` 只调用备份列表入口，云端备份已停用，固定返回 `enabled: false`、`configured: false` 与空列表，不触发快照、不读取或下载 R2 对象；
 - `snippets` 只读列出/读取片段（不初始化默认片段库、不写 D1），`keychain` 只读密钥链元数据（优先解密账户级元数据索引，不回填、不写 D1，绝不返回私钥/口令）。两者均按账户隔离，内容/公钥/证书有明确字节上限与截断标记。
 - `alert_channels` 复用 `/api/alert-channels` 与 `/api/alert-routes`（仅掩码 URL/`hasToken`，不含 URL/令牌明文）；`folder_exports` 复用 `/api/folder-exports` 列表/单条（只返回任务元数据/进度，按令牌主机范围过滤，不含下载内容）；`forward_rules` 复用 `/api/forward-rules` 列表（仅白名单映射 `id`/`name`/`hostId`/`port`/`mode`/`updatedAt`，不含凭据，按令牌主机范围过滤）。三者的账户隔离由对应路由保证，跨账户或未知详情返回 404，范围外主机返回 403。
 

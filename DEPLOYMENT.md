@@ -137,7 +137,6 @@ GitHub OAuth App 必须由用户在 GitHub 创建；普通 GitHub Token 没有�
 | --- | --- | --- | --- | --- |
 | 账户（Account） | Workers 脚本（Workers Scripts） | 编辑（Edit） | **始终需要** | 部署主/预览 Worker、Durable Object、变量和 Secret；读取或注册 `workers.dev` 子域；绑定 Workers 自定义域名（Custom Domains） |
 | 账户（Account） | D1（D1） | 编辑（Edit） | **始终需要** | 查找/创建数据库、检查旧数据、查询工作区状态和执行 migration |
-| 账户（Account） | R2 存储（Workers R2 Storage） | 编辑（Edit） | **始终需要**（会话录制桶） | 查找/创建录制桶 `edgessh-recordings`，供 Worker 绑定 `RECORDINGS` 写入加密录制分片 |
 | 账户（Account） | 账户设置（Account Settings） | 读取（Read） | 未配置 `CLOUDFLARE_ACCOUNT_ID` 时需要 | 通过 `/accounts` 自动发现唯一账户；显式配置账户 ID 后可省略 |
 | 账户（Account） | Access：应用和策略（Access: Apps and Policies） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 查找/创建 Access 应用，读取及更新邮箱策略 |
 | 账户（Account） | Access：组织、身份提供程序和组（Access: Organizations, Identity Providers, and Groups） | 编辑（Edit） | **仅 Cloudflare 登录模式**的首次启用、切回或配置修复 | 读取 Zero Trust 团队域，查找身份提供程序，缺少时创建 OTP |
@@ -151,7 +150,7 @@ Cloudflare 可能拆分、合并或重命名 Access 权限。若 Cloudflare 登�
 
 EdgeSSH 的 `CUSTOM_DOMAIN` 使用账户级 **Workers 自定义域名（Workers Custom Domains）** API，该能力由 **Workers 脚本（Workers Scripts）：编辑（Edit）** 覆盖；现有配置不使用普通 Workers 路由。因此，无论使用 `workers.dev` 还是 `CUSTOM_DOMAIN`，都不需要模板自带的 **区域（Zone）> Workers 路由（Workers Routes）：编辑（Edit）** 或 **区域（Zone）：读取（Read）**。只有自行把 `wrangler` 配置改成普通 route pattern 时，才需要把这两项 Zone 权限加回并限定到目标 Zone。
 
-EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**；可以移除模板自带的 KV 权限。会话录制正文优先写入 **R2 存储（Workers R2 Storage）** 的 `edgessh-recordings` 桶（免费套餐额度内，D1 仅存元数据），部署脚本会查找或创建该桶，因此需要 R2 权限；未绑定 R2 时录制会回退 D1 分片。文档站由 GitHub Actions 自动发布到 GitHub Pages，使用 GitHub 内置 `GITHUB_TOKEN`（`pages: write` / `id-token: write`），不需要 Cloudflare API Token 或 Cloudflare Pages 权限。
+EdgeSSH 不使用 **Workers KV 存储（Workers KV Storage）**，也不再使用 **R2 存储（Workers R2 Storage）**；模板自带的 KV 与 R2 权限都可以移除。部署流程不调用任何 R2 API、不查找或创建 R2 桶，因此**不需要 R2 权限**。会话录制加密分片统一写入 D1 `recording_chunks`；依赖 R2 的云端自动加密备份（C5/C1）、R2 审计归档（C2）、大目录后台打包导出（B2/S3）与会话录制 R2 存储路径均已停用，开启入口与相关 UI 已隐藏或返回明确停用错误。文档站由 GitHub Actions 自动发布到 GitHub Pages，使用 GitHub 内置 `GITHUB_TOKEN`（`pages: write` / `id-token: write`），不需要 Cloudflare API Token 或 Cloudflare Pages 权限。
 
 API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入框。不要将 Token 填到 Run workflow 的邮箱字段。
 
@@ -181,7 +180,7 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 3. 有 `CUSTOM_DOMAIN` 时使用该入口；否则读取账户 `workers.dev` 子域，未注册时自动注册确定性名称。已有子域不改名，避免影响其他 Worker。
 4. 根据 `AUTH_PROVIDER` 仅准备所选认证：Cloudflare 普通重部署核对实际入口仍有 Access 网关，首次启用或从 GitHub 切回时核对应用、策略、Team Domain 与 AUD；GitHub 首次解析并固定管理员数字 ID，后续直接复用。
 5. GitHub 模式不调用 Zero Trust API；Cloudflare 模式不需要 GitHub OAuth 参数。既有 Access 应用不重写人工 IdP 配置。
-6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。查找或创建 R2 录制桶 `edgessh-recordings`（已存在则复用）。
+6. 按 ID 或名称复用 D1，不存在才创建；指定 ID 不存在时直接失败，不用新空库替代。不访问 R2 API，也不查找或创建任何 R2 桶。
 7. 已有 `ENCRYPTION_KEY` 或 `ENCRYPTION_KEYS` 则保留；显式配置 `ENCRYPTION_KEYS` 时同步写入该 Secret（不覆盖、不删除已有 `ENCRYPTION_KEY`）；没有密钥且 D1 没有主机资料时，用安全随机数生成 32 字节 `ENCRYPTION_KEY`。会话/step-up 签名密钥与数据加密密钥分离：显式配置 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 时同步到 Worker（未配置时保留原值并回退旧派生行为）；`SESSION_IDLE_TIMEOUT_MINUTES` 作为普通 Variable 写入生成配置。
 8. 执行远程 migration，仅应用增量 schema，不清空数据；单行 `workspace_state` 永久保存资料所有者、当前认证方式和会话代次。
 9. 自动沿用旧库唯一资料所有者 ID，新库使用固定 `admin`。即使主机表后来清空，工作区 ID 也不再重新推断。新增 Secret 通过标准输入交给 Wrangler；若配置了 `MESH_API_TOKEN` 会一并写入 Worker Secret，`CLOUDFLARE_ACCOUNT_ID` 作为运行时变量写入。部署后核对当前模式必需的 Secret，并输出入口和 GitHub 回调地址。
@@ -231,10 +230,20 @@ API Token 只存 GitHub Secret，不放普通变量、代码或命令行输入�
 | `RECORDING_ENABLED` | Variable | `off`/`0`/`false` 关闭会话录制；默认开启（仍需客户端显式 `record: true`） |
 | `RECORDING_MAX_BYTES` | Variable | 单会话录制上限，默认 1 MiB，硬上限 5 MiB |
 | `RECORDING_QUOTA_BYTES` | Variable | 每账户未过期录制总量上限，默认 16 MiB，硬上限 64 MiB（0 禁用新录制） |
-| `RECORDING_D1_MAX_BYTES` | Variable | 无 R2 回退 D1 时的单会话上限，默认 256 KiB |
+| `RECORDING_D1_MAX_BYTES` | Variable | D1 分片单会话上限，默认 256 KiB（录制统一走 D1） |
 | `RECORDING_RETENTION_DAYS` | Variable | 录制保留天数 1–30（默认 7） |
 
-`DB`、`AUDIT_CHAIN`、`SSH_SESSIONS`、`ASSETS`、`MESH`、`RECORDINGS` 是资源绑定，不是需要用户创建的变量；部署脚本自动查找/创建 D1 数据库与 R2 录制桶 `edgessh-recordings`。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
+`DB`、`AUDIT_CHAIN`、`SSH_SESSIONS`、`ASSETS`、`MESH` 是资源绑定，不是需要用户创建的变量；`wrangler.toml` 不声明任何 R2 桶绑定（`r2_buckets`），部署脚本只自动查找/创建 D1 数据库，不调用 R2 API。`CONNECT_TIMEOUT_MS` 已有默认值 `10000`。
+
+### R2 相关功能已停用
+
+本部署不再依赖 R2，以下功能已停用且不需要 R2 权限或建桶：
+
+- 云端自动加密备份与一键恢复（C5/C1，含 D7 快照 `alertChannels` 段）：`GET /api/backups` 仅返回不可用状态，其余备份/恢复入口返回 409；安全面板不再显示云端备份入口与按钮；定时任务始终跳过。
+- 审计日志自动归档到 R2（C2）：归档任务安全跳过且不删除 D1 审计行；`GET /api/audit/archives` 返回 `{ enabled: false, archives: [] }`，归档下载返回 410；审计仍保留既有 D1 保留窗口与哈希链校验。
+- 大目录后台打包导出（B2/S3）：前端「后台打包」入口已隐藏，创建/重试/下载返回 409 停用错误；同步目录 ZIP 下载仍保持 64 MiB 上限。
+- 会话录制 R2 存储路径（N-4）：录制与回放统一使用既有 D1 分片与回放/导出逻辑，上限受 `RECORDING_D1_MAX_BYTES` 约束；旧部署遗留的 R2 录制记录不再列出或可读。
+- 运维状态中心不再展示 R2 桶用量，仅保留 D1 存储水位估算。
 
 ## 定时任务与告警（可选，N-1）
 

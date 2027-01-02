@@ -31,9 +31,9 @@
 | `MESH_API_TOKEN` | Secret | 仅启用 Mesh 节点自动入网时填写；权限仅需 Cloudflare One Connector: WARP Edit 与 Zero Trust Read，不能复用主部署 Token |
 | `AUDIT_LIMIT` | Variable | 可选，每账号保留的审计记录条数，50–1000 的整数，缺省 200；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 200）。数据库硬上限 1000；单条审计写入仍为单条 INSERT，批量审计（`recordAuditBatch`）在单次 D1 batch 中写入多条带链记录 |
 | `AUDIT_SESSION_CREATE` | Variable | 可选，`session.create` 审计开关/采样：`on`（缺省，逐条记录）、`off`（不记录该动作）或整数 `N ≥ 2`（每 N 条记录 1 条；`1` 等价于 `on`）；非法值部署时拒绝（直接编辑 `wrangler.toml` 时运行时回退 `on`）。只影响 `session.create`，其它安全敏感审计动作不受影响 |
-| `AUDIT_ARCHIVE_BATCH_SIZE` | Variable | 可选，审计归档单批行数，1–500 的整数，缺省 300；非法值运行时回退 300。D1 行数超过 `AUDIT_LIMIT` 时按最旧顺序分批加密写入 R2，清单成功后再删除 D1 行 |
-| `AUDIT_ARCHIVE_RETENTION_DAYS` | Variable | 可选，R2 审计归档按天数保留，1–3650 的整数，缺省 365；非法值回退 365 |
-| `AUDIT_ARCHIVE_RETENTION_COUNT` | Variable | 可选，R2 审计归档按份数保留，1–10000 的整数，缺省 1000；非法值回退 1000。与天数任一超限即先删 R2 对象再标记清单 `pruned_at` |
+| `AUDIT_ARCHIVE_BATCH_SIZE` | Variable | **已停用**：R2 审计归档不再运行，配置保留仅为兼容旧环境变量，不产生任何效果 |
+| `AUDIT_ARCHIVE_RETENTION_DAYS` | Variable | **已停用**：R2 审计归档按天数保留配置，旧环境变量不再生效 |
+| `AUDIT_ARCHIVE_RETENTION_COUNT` | Variable | **已停用**：R2 审计归档按份数保留配置，旧环境变量不再生效 |
 | `PREVIEW_DOMAIN` | Variable | 仅 `部署预览 Worker` 使用；留空默认 `<WORKER_NAME>-preview.<账户 workers.dev 子域>.workers.dev`，需与主站跨 site；普通 `Deploy` 不创建预览 Worker |
 | `DEPLOY_PREVIEW_WORKER` | 复用的 workflow 内部输入 | 仅 `部署预览 Worker` 传入，不要手动保存为 Actions Variable |
 | `ENCRYPTION_KEY` | Secret，仅高级恢复/首次自备 | 32 字节 Base64；已有 Worker 密钥不会被覆盖 |
@@ -41,11 +41,13 @@
 | `SESSION_SIGNING_KEY` | Secret，可选（单签名密钥） | 32 字节 Base64，与资料加密密钥分离；独立用于浏览器会话 Cookie、step-up JWT 与无状态会话票据（S17）签名，JWT header 带派生 `kid`；仅在未配置 `SESSION_SIGNING_KEYS` 时生效；未配置任何会话签名密钥时回退 `ENCRYPTION_KEY` 派生 |
 | `SESSION_SIGNING_KEYS` | Secret，可选（轮换/多签名密钥） | `kid:base64key` 逗号分隔或 JSON 数组（最多 8 把）；**第一项为当前签发密钥，其余仅验签**；显式配置时同步到 Worker，留空/删除则保留 Worker 现有值；轮换后旧密钥留在列表即可继续验证旧会话，移除后对应 `kid` 令牌立即失效 |
 | `SESSION_IDLE_TIMEOUT_MINUTES` | Variable | 可选，浏览器会话空闲超时分钟数，5–43200 的整数，默认 `1440`（24 小时）；绝对有效期上限固定 30 天（活跃请求只滑动刷新活动时间，不延长绝对到期）；非法值部署时拒绝、运行时回退 24 小时；CLI Bearer 令牌与 Cloudflare Access 模式不受影响 |
-| `FOLDER_EXPORT_MAX_BYTES` | Variable | 可选，大目录后台导出单任务 ZIP 合计上限，默认 `1073741824`（1 GiB），硬上限 `4293918720`（4 GiB - 1 MiB）；非法值回退默认并收敛到硬上限 |
-| `FOLDER_EXPORT_MAX_FILES` | Variable | 可选，单任务文件与目录条目上限，默认 `10000`，硬上限 `50000` |
-| `FOLDER_EXPORT_QUOTA_BYTES` | Variable | 可选，每账户后台导出配额，默认 `2147483648`（2 GiB），硬上限 `10737418240`（10 GiB）；`0` 表示禁用，进行中任务按 `max_bytes` 预留、就绪任务按实际大小计入 |
-| `FOLDER_EXPORT_CONCURRENCY` | Variable | 可选，每账户同时进行中的后台导出任务数，默认 `1`，硬上限 `4` |
-| `FOLDER_EXPORT_RETENTION_HOURS` | Variable | 可选，就绪 ZIP 保留小时数，默认 `24`，范围 1–168；过期对象由路由入口有界清理 |
+| `FOLDER_EXPORT_MAX_BYTES` | Variable | **已停用**：大目录后台打包导出不再运行，旧环境变量不再生效；同步目录 ZIP 下载保持 64 MiB 上限 |
+| `FOLDER_EXPORT_MAX_FILES` | Variable | **已停用**：大目录后台打包导出不再运行，旧环境变量不再生效 |
+| `FOLDER_EXPORT_QUOTA_BYTES` | Variable | **已停用**：大目录后台打包导出不再运行，旧环境变量不再生效 |
+| `FOLDER_EXPORT_CONCURRENCY` | Variable | **已停用**：大目录后台打包导出不再运行，旧环境变量不再生效 |
+| `FOLDER_EXPORT_RETENTION_HOURS` | Variable | **已停用**：大目录后台打包导出不再运行，旧环境变量不再生效 |
+
+R2 相关的 `CRON_BACKUP_ENABLED`、`CRON_BACKUP_INTERVAL_MINUTES`、`CRON_BACKUP_RETENTION` 旧变量同样不再生效。部署不再声明 `r2_buckets` 绑定，也不需要 R2 权限；云端加密备份（C5/C1/D7 快照告警渠道段）、R2 审计归档、大目录后台导出与录制 R2 存储路径均已停用，详见 [R2 相关功能已停用](/deploy/api-token#r2-相关功能已停用)。
 
 ## 自动生成的 Worker 配置
 
@@ -63,7 +65,7 @@
 
 ## 绑定与本地开发
 
-`DB` 是 D1 binding，`SSH_SESSIONS` 是 Durable Object binding，`ASSETS` 是静态资源 binding，`MESH` 是可选 Workers VPC binding；不要创建同名普通变量。
+`DB` 是 D1 binding，`SSH_SESSIONS` 是 Durable Object binding，`ASSETS` 是静态资源 binding，`MESH` 是可选 Workers VPC binding；不要创建同名普通变量。部署模板不再声明任何 R2 桶绑定（不存在 `RECORDINGS` / `BACKUPS` 绑定），也不再需要 R2 权限；录制统一写入 D1 `recording_chunks`。
 
 `CONNECT_TIMEOUT_MS` 默认 `10000`，范围 2000–30000 毫秒。可选 `CONNECT_STAGGER_MS` 控制多地址 Happy Eyeballs 错峰竞速延迟（默认 `250`，范围 0–2000 毫秒；首地址失败时立即启动下一地址，不受此延迟等待）。出站公网解析缓存固定为每 isolate/DO 内存 TTL 60 秒、最多 128 个 hostname，不提供环境变量开关且不写 D1/KV。本地将 `.env.example` 复制为 `.dev.vars`，仅填所选模式参数，不提供匿名绕过。
 

@@ -10,6 +10,8 @@
 
 不打算使用自定义域名时，可将 `CUSTOM_DOMAIN` 留空，Action 会使用 `workers.dev` 地址；不要把 `*.workers.dev` 填进该变量。Token 权限见[创建 API Token](/deploy/api-token)。账户 ID、D1 ID 和加密密钥通常不需要填写。
 
+部署模板不再声明 R2 桶绑定，部署流程不调用 R2 API，也**不需要 R2 权限**；云端加密备份、后台打包导出、审计 R2 归档与录制 R2 存储路径均已停用，详见 [R2 相关功能已停用](/deploy/api-token#r2-相关功能已停用)。
+
 ## 2. 三选一填写配置
 
 ### 方案 A：Cloudflare Access
@@ -71,7 +73,7 @@ API Token、Client Secret 和加密密钥不能放普通 Variable。其他模式
 
 1. 配置格式校验、类型检查、测试、构建和 dry-run。
 2. 发现账户；有 `CUSTOM_DOMAIN` 时绑定自定义域名，否则获取 `workers.dev` 子域。多账户 Token 才需额外指定 `CLOUDFLARE_ACCOUNT_ID`。
-3. 只配置所选认证方式，按名称或显式 ID 复用 D1。
+3. 只配置所选认证方式，按名称或显式 ID 复用 D1；不访问 R2 API、不创建 R2 桶。
 4. 沿用旧库唯一资料所有者 ID，新库使用固定管理员 ID。
 5. 首次生成加密密钥，后续保留原值；显式配置 `ENCRYPTION_KEYS` 时同步多密钥列表（不删除旧 `ENCRYPTION_KEY`）；显式配置会话/step-up 独立签名密钥 `SESSION_SIGNING_KEYS` / `SESSION_SIGNING_KEY` 时同步到 Worker（未配置时回退旧派生），`SESSION_IDLE_TIMEOUT_MINUTES` 作为普通变量写入；执行数据库迁移。
 6. 通过标准输入同步所需 Secret 并部署，检查当前模式必需的 Secret 是否存在。

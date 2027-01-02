@@ -1,14 +1,10 @@
 /**
  * 大目录异步打包导出（B2）Worker 侧：任务表、配额/并发、过期清理与 HTTP 路由。
  *
- * - 同步目录下载（/api/sftp-download kind=folder）保持 64 MiB 上限不变；
- *   超过上限的目录由本模块创建 D1 任务并派发到 SSHSessionDO 的 /folder-export 内部入口，
- *   DO 在后台通过 SFTP 流式生成 store 模式 ZIP 写入 BACKUPS R2 桶的 exports/ 前缀。
+ * 本能力依赖 R2 存储桶保存导出 ZIP，已随部署去 R2 一并停用：创建、下载与重试入口
+ * 均在任何 D1/存储访问前返回明确的 409 停用错误；只读列表/状态仍可供既有任务记录查询，
+ * 过期任务清理不再访问任何 R2 对象。前端已隐藏「后台打包」入口。
  * - 任务状态：pending → running → ready / failed / cancelled / expired。
- * - 过期对象不新增 Cron Trigger：在创建/列表/查询/下载/取消/重试路由入口按账户有界清理
- *   （每次最多 200 条），先删除 R2 对象再把任务标记为 expired/failed，随后删除终态行。
- * - 鉴权与敏感操作一致：列表/状态需要 read；创建/下载/取消/重试需要 sftp；
- *   CLI 令牌按 hostIds 过滤；创建、下载与重试启用 MFA 时要求 step-up；写审计白名单动作。
  */
 import type { Env, SSHConnectionConfig } from '../types.ts';
 import { parseConnectMessage } from '../types.ts';
@@ -114,7 +110,7 @@ type FolderExportLimitsEnv = Partial<Pick<Env,
   'FOLDER_EXPORT_MAX_BYTES' | 'FOLDER_EXPORT_MAX_FILES' | 'FOLDER_EXPORT_QUOTA_BYTES'
   | 'FOLDER_EXPORT_CONCURRENCY' | 'FOLDER_EXPORT_RETENTION_HOURS'>>;
 
-export type FolderExportStoreEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'BACKUPS'>>;
+export type FolderExportStoreEnv = Pick<Env, 'DB'>;
 
 const ROW_COLUMNS = `id, account_id, host_id, path, root_name, object_key, status, max_bytes, max_files,
   size_bytes, processed_bytes, file_count, processed_files, error, etag, encryption, encryption_key,
@@ -209,7 +205,7 @@ export async function purgeExpiredFolderExports(
   let purged = 0;
   for (const row of rows.results ?? []) {
     try {
-      if (row.object_key && env.BACKUPS) await env.BACKUPS.delete(row.object_key);
+      // R2 存储已停用：仅更新/删除 D1 任务元数据，不再访问任何 R2 对象。
       const status = normalizeStatus(row.status);
       if (status === 'ready') {
         await env.DB.prepare(
@@ -362,58 +358,10 @@ async function markDispatchFailed(
 }
 
 async function createExport(
-  request: Request, env: Env, accountId: string, cliToken?: CliTokenContext,
+  _request: Request, _env: Env, _accountId: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
   assertCliTokenAction(cliToken, 'sftp');
-  const body = await readJSON(request);
-  for (const key of Object.keys(body)) {
-    if (key !== 'hostId' && key !== 'path') throw new APIError('请求包含不支持的字段。', 400);
-  }
-  const hostId = normalizeHostId(body.hostId);
-  const path = normalizeRemotePath(body.path);
-  if (!cliTokenAllowsHost(cliToken, hostId)) throw new APIError('CLI 令牌无权访问此主机。', 403);
-  if (!env.BACKUPS) {
-    throw new APIError('后台导出未配置：需要绑定 BACKUPS R2 桶。', 409, 'folder_export_not_configured');
-  }
-  await requireStepUp(request, env, accountId);
-  const now = Date.now();
-  await purgeExpiredFolderExports(env, now, accountId);
-  const limits = folderExportLimits(env);
-  const maxBytes = Math.min(limits.maxBytes, limits.quotaBytes);
-  if (maxBytes <= 0) {
-    throw new APIError('后台导出配额为 0，已禁用后台导出。', 429, 'folder_export_quota_exceeded');
-  }
-  const effectiveLimits: FolderExportLimits = { ...limits, maxBytes };
-  await assertExportCapacity(env, accountId, effectiveLimits, now);
-  const { config, placementHint } = await buildExportConnectConfig(env, accountId, hostId);
-  const id = crypto.randomUUID();
-  const objectKey = folderExportObjectKey(accountId, id);
-  const segments = path.replace(/\/+$/, '').split('/').filter(Boolean);
-  const rootName = segments[segments.length - 1] ?? '';
-  const expiresAt = now + FOLDER_EXPORT_ACTIVE_MAX_MS;
-  try {
-    await env.DB.prepare(
-      `INSERT INTO folder_exports(id, account_id, host_id, path, root_name, object_key, status, max_bytes, max_files,
-        size_bytes, processed_bytes, file_count, processed_files, error, etag, created_at, started_at, finished_at,
-        expires_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, 0, 0, 0, 0, NULL, NULL, ?, NULL, NULL, ?, ?)`,
-    ).bind(
-      id, accountId, hostId, path, rootName, objectKey, maxBytes, limits.maxFiles, now, expiresAt, now,
-    ).run();
-  } catch {
-    throw new APIError('创建后台导出任务失败，请稍后重试。', 500);
-  }
-  await recordAudit(env, accountId, 'folder_export.create', 'folder_export', id, requestAuditSource(env, cliToken));
-  const retentionMs = limits.retentionHours * 60 * 60 * 1000;
-  try {
-    await dispatchFolderExport(env, accountId, hostId, config, placementHint, id);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : '后台导出任务派发失败。';
-    await markDispatchFailed(env, accountId, id, message, now, retentionMs);
-    throw error instanceof APIError ? error : new APIError(message, 502, 'folder_export_dispatch_failed');
-  }
-  const row = await loadFolderExportRow(env, accountId, id);
-  return json({ export: row ? rowToTask(row) : null }, 202);
+  throw new APIError('大目录后台导出功能已停用：部署不再使用 R2 存储；请使用同步目录下载（≤64 MiB）或 CLI。', 409, 'folder_export_disabled');
 }
 
 async function listExports(
@@ -460,7 +408,6 @@ async function cancelExport(
     `UPDATE folder_exports SET status = 'cancelled', error = ?, finished_at = ?, expires_at = ?, updated_at = ?
      WHERE id = ? AND account_id = ? AND status IN ('pending', 'running')`,
   ).bind('已取消。', now, now + retentionMs, now, id, accountId).run();
-  if (row.object_key && env.BACKUPS) await env.BACKUPS.delete(row.object_key).catch(() => undefined);
   if (result.meta?.changes) {
     await recordAudit(env, accountId, 'folder_export.cancel', 'folder_export', id, requestAuditSource(env, cliToken));
   }
@@ -473,51 +420,10 @@ async function cancelExport(
 }
 
 async function retryExport(
-  request: Request, env: Env, accountId: string, id: string, cliToken?: CliTokenContext,
+  _request: Request, _env: Env, _accountId: string, _id: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
   assertCliTokenAction(cliToken, 'sftp');
-  if (!env.BACKUPS) {
-    throw new APIError('后台导出未配置：需要绑定 BACKUPS R2 桶。', 409, 'folder_export_not_configured');
-  }
-  await requireStepUp(request, env, accountId);
-  const now = Date.now();
-  await purgeExpiredFolderExports(env, now, accountId);
-  const row = await loadFolderExportRow(env, accountId, id);
-  if (!row) throw new APIError('导出任务不存在或已过期。', 404);
-  if (!cliTokenAllowsHost(cliToken, row.host_id)) throw new APIError('CLI 令牌无权访问此导出。', 403);
-  const status = normalizeStatus(row.status);
-  if (status !== 'failed' && status !== 'cancelled' && status !== 'expired') {
-    throw new APIError('仅失败、已取消或已过期的导出任务可以重试。', 409, 'folder_export_not_retryable');
-  }
-  const limits = folderExportLimits(env);
-  const maxBytes = Math.min(limits.maxBytes, limits.quotaBytes);
-  if (maxBytes <= 0) {
-    throw new APIError('后台导出配额为 0，已禁用后台导出。', 429, 'folder_export_quota_exceeded');
-  }
-  await assertExportCapacity(env, accountId, { ...limits, maxBytes }, now);
-  const { config, placementHint } = await buildExportConnectConfig(env, accountId, row.host_id);
-  const expiresAt = now + FOLDER_EXPORT_ACTIVE_MAX_MS;
-  const updated = await env.DB.prepare(
-    `UPDATE folder_exports SET status = 'pending', max_bytes = ?, max_files = ?, size_bytes = 0, processed_bytes = 0,
-      file_count = 0, processed_files = 0, error = NULL, etag = NULL, encryption = 'none', encryption_key = NULL,
-      encrypted_size_bytes = 0, started_at = NULL, finished_at = NULL, expires_at = ?, updated_at = ?
-     WHERE id = ? AND account_id = ? AND status = ?`,
-  ).bind(maxBytes, limits.maxFiles, expiresAt, now, id, accountId, row.status).run();
-  if (!updated.meta?.changes) {
-    throw new APIError('导出任务状态已变化，请刷新后重试。', 409, 'folder_export_not_retryable');
-  }
-  if (row.object_key && env.BACKUPS) await env.BACKUPS.delete(row.object_key).catch(() => undefined);
-  await recordAudit(env, accountId, 'folder_export.retry', 'folder_export', id, requestAuditSource(env, cliToken));
-  const retentionMs = limits.retentionHours * 60 * 60 * 1000;
-  try {
-    await dispatchFolderExport(env, accountId, row.host_id, config, placementHint, id);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : '后台导出任务派发失败。';
-    await markDispatchFailed(env, accountId, id, message, now, retentionMs);
-    throw error instanceof APIError ? error : new APIError(message, 502, 'folder_export_dispatch_failed');
-  }
-  const fresh = await loadFolderExportRow(env, accountId, id);
-  return json({ export: fresh ? rowToTask(fresh) : null }, 202);
+  throw new APIError('大目录后台导出功能已停用：部署不再使用 R2 存储；请使用同步目录下载（≤64 MiB）或 CLI。', 409, 'folder_export_disabled');
 }
 
 type ByteRange = { start: number; end: number };
@@ -573,153 +479,19 @@ async function readBodyBytes(body: ReadableStream<Uint8Array> | null, limit: num
 }
 
 /**
- * 解密型导出对象的下载准备：先校验密文对象总长与头部（魔数/版本/分块参数/明文总长），
- * 再用 D1 中包装的文件密钥解开密钥，按明文 Range 只读取覆盖所需密文块。
+ * 解密型导出对象的下载准备：后台导出功能已停用（依赖 R2 存储），直接返回明确停用错误。
  */
 async function prepareEncryptedDownload(
-  env: Env, accountId: string, row: FolderExportRow, total: number, range: ByteRange | null,
+  _env: Env, _accountId: string, _row: FolderExportRow, _total: number, _range: ByteRange | null,
 ): Promise<{ body: ReadableStream<Uint8Array> | null; etag: string }> {
-  const bucket = env.BACKUPS;
-  if (!bucket) throw new APIError('后台导出未配置：需要绑定 BACKUPS R2 桶。', 409, 'folder_export_not_configured');
-  const storedCipherSize = Number(row.encrypted_size_bytes);
-  if (!Number.isSafeInteger(storedCipherSize) || storedCipherSize <= 0) {
-    throw new APIError('导出文件元数据缺少密文长度，对象可能已损坏。', 500, 'folder_export_corrupted');
-  }
-  let etag = row.etag ?? '';
-  if (typeof bucket.head === 'function') {
-    const head = await bucket.head(row.object_key);
-    if (!head) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
-    if (Number(head.size) !== storedCipherSize) {
-      throw new APIError('导出文件已截断或大小异常，无法下载。', 500, 'folder_export_corrupted');
-    }
-    if (!etag && head.etag) etag = head.etag;
-  }
-  const headerObject = await bucket.get(row.object_key, {
-    range: { offset: 0, length: FOLDER_EXPORT_HEADER_SIZE },
-  });
-  if (!headerObject) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
-  if (!etag && headerObject.etag) etag = headerObject.etag;
-  let headerBytes: Uint8Array;
-  try {
-    headerBytes = await readBodyBytes(headerObject.body, FOLDER_EXPORT_HEADER_SIZE);
-  } catch {
-    throw new APIError('导出文件头部读取失败或对象已损坏。', 500, 'folder_export_corrupted');
-  }
-  let header;
-  try {
-    header = parseFolderExportHeader(headerBytes);
-  } catch (error) {
-    throw new APIError(
-      error instanceof Error ? error.message : '导出文件格式不受支持或已损坏。',
-      500,
-      'folder_export_corrupted',
-    );
-  }
-  if (header.plaintextSize !== total) {
-    throw new APIError('导出文件大小与任务记录不一致，对象可能已损坏。', 500, 'folder_export_corrupted');
-  }
-  let expectedCipherSize: number;
-  try {
-    expectedCipherSize = folderExportEncryptedSize(header.plaintextSize, header.chunkSize);
-  } catch {
-    throw new APIError('导出文件头部无效，无法下载。', 500, 'folder_export_corrupted');
-  }
-  if (expectedCipherSize !== storedCipherSize) {
-    throw new APIError('导出文件元数据不一致，对象可能已损坏。', 500, 'folder_export_corrupted');
-  }
-  if (!row.encryption_key) {
-    throw new APIError('导出文件缺少解密密钥。', 500, 'folder_export_decrypt_failed');
-  }
-  let key: CryptoKey;
-  try {
-    const raw = await unwrapFolderExportKey(row.encryption_key, env, accountId, row.id);
-    try {
-      key = await importFolderExportKey(raw);
-    } finally {
-      raw.fill(0);
-    }
-  } catch {
-    throw new APIError('导出文件解密失败：密钥不匹配或对象已损坏。', 500, 'folder_export_decrypt_failed');
-  }
-  if (total === 0) return { body: null, etag };
-  const start = range ? range.start : 0;
-  const end = range ? range.end : total - 1;
-  const cipherRange = folderExportCipherRange(header, start, end);
-  const cipherObject = await bucket.get(row.object_key, {
-    range: { offset: cipherRange.offset, length: cipherRange.length },
-  });
-  if (!cipherObject) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
-  if (!etag && cipherObject.etag) etag = cipherObject.etag;
-  const body = createFolderExportDecryptStream(cipherObject.body, {
-    key, header, accountId, taskId: row.id, start, end,
-  });
-  return { body, etag };
+  throw new APIError('大目录后台导出功能已停用：部署不再使用 R2 存储；请使用同步目录下载（≤64 MiB）或 CLI。', 409, 'folder_export_disabled');
 }
 
 async function downloadExport(
-  request: Request, env: Env, accountId: string, id: string, cliToken?: CliTokenContext,
+  _request: Request, _env: Env, _accountId: string, _id: string, cliToken?: CliTokenContext,
 ): Promise<Response> {
   assertCliTokenAction(cliToken, 'sftp');
-  if (!env.BACKUPS) {
-    throw new APIError('后台导出未配置：需要绑定 BACKUPS R2 桶。', 409, 'folder_export_not_configured');
-  }
-  const now = Date.now();
-  await purgeExpiredFolderExports(env, now, accountId);
-  const row = await loadFolderExportRow(env, accountId, id);
-  if (!row) throw new APIError('导出任务不存在或已过期。', 404);
-  if (!cliTokenAllowsHost(cliToken, row.host_id)) throw new APIError('CLI 令牌无权访问此导出。', 403);
-  const taskStatus = normalizeStatus(row.status);
-  if (taskStatus === 'expired') throw new APIError('导出已过期，请重新创建。', 410, 'folder_export_expired');
-  if (taskStatus === 'pending' || taskStatus === 'running') {
-    throw new APIError('导出任务仍在处理中，请稍后再试。', 409, 'folder_export_not_ready');
-  }
-  if (taskStatus === 'failed') {
-    throw new APIError(row.error ? `导出任务失败：${row.error}` : '导出任务失败，请重试。', 409, 'folder_export_not_ready');
-  }
-  if (taskStatus === 'cancelled') throw new APIError('导出任务已取消。', 409, 'folder_export_not_ready');
-  if (taskStatus !== 'ready') throw new APIError('导出任务不可下载。', 409, 'folder_export_not_ready');
-  // 下载完整目录内容与下载云端备份同属敏感操作：启用 MFA 时必须 step-up。
-  await requireStepUp(request, env, accountId);
-  const total = Number(row.size_bytes);
-  const range = parseExportRange(request.headers.get('Range'), total);
-  if (range === 'unsatisfiable') {
-    return secureResponse(Response.json(
-      { error: '请求的下载范围无效。', code: 'range_not_satisfiable' },
-      { status: 416, headers: { 'Cache-Control': 'no-store', 'Content-Range': `bytes */${total}` } },
-    ));
-  }
-  const partial = range !== null;
-  let body: ReadableStream<Uint8Array> | null;
-  let etag: string;
-  if (row.encryption === FOLDER_EXPORT_ENCRYPTION_V1) {
-    ({ body, etag } = await prepareEncryptedDownload(env, accountId, row, total, range));
-  } else {
-    // 迁移前创建的旧任务行 encryption = 'none'：R2 中为明文 ZIP，保持原有直读与 Range 语义。
-    const object = await env.BACKUPS.get(
-      row.object_key,
-      partial ? { range: { offset: range.start, length: range.end - range.start + 1 } } : undefined,
-    );
-    if (!object) throw new APIError('导出文件不存在或已过期，请重新创建。', 404, 'folder_export_missing');
-    etag = row.etag || object.etag || '';
-    body = object.body;
-  }
-  const headers = new Headers({
-    'Content-Type': 'application/zip',
-    'Content-Disposition': downloadContentDisposition(folderExportFilename(row.root_name, row.id)),
-    'Cache-Control': 'no-store',
-    'Accept-Ranges': 'bytes',
-    ...(etag ? { ETag: etag.startsWith('"') ? etag : `"${etag}"` } : {}),
-  });
-  let httpStatus = 200;
-  if (partial) {
-    httpStatus = 206;
-    headers.set('Content-Range', `bytes ${range.start}-${range.end}/${total}`);
-    headers.set('Content-Length', String(range.end - range.start + 1));
-  } else {
-    headers.set('Content-Length', String(total));
-  }
-  await recordAudit(env, accountId, 'folder_export.download', 'folder_export', id, requestAuditSource(env, cliToken));
-  return secureResponse(new Response(body, { status: httpStatus, headers }));
+  throw new APIError('大目录后台导出功能已停用：部署不再使用 R2 存储；请使用同步目录下载（≤64 MiB）或 CLI。', 409, 'folder_export_disabled');
 }
 
 /**

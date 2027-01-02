@@ -18,21 +18,13 @@ import {
 /**
  * 云端加密备份（C5）：主机库/密钥链的周期性服务端快照。
  *
- * 与 CLI / 网页「口令加解密、密钥不出浏览器」模型不同：服务端自动备份没有用户口令可用，
- * 快照使用 ENCRYPTION_KEY(S) 派生的密钥加密（与 D1 行级密文同一密钥体系、同一 v2 envelope，
- * AAD 绑定账户与固定用途 `backup:snapshot:v1`）。安全等价于 D1 本身：防「D1 丢失/损坏/误迁移」，
- * 不防「ENCRYPTION_KEY 泄露」——能读到 ENCRYPTION_KEY 的人同样能解开 R2 快照。
+ * 本能力依赖 R2 存储桶，现已随部署去 R2 一并停用：`backupEnabled()` 始终返回 false，
+ * 定时与手动快照、列表、下载与恢复入口都不会读写 D1 或任何存储，只返回明确的停用状态。
+ * 下方保留原始快照格式与校验/恢复计划辅助函数，供既有数据结构兼容与离线校验测试使用，
+ * 不再有任何 R2 绑定或网络/存储调用。
  *
- * R2 对象为 JSON wrapper：`{format:"edgessh-r2-backup", version, accountId, createdAt, payload}`
- * 其中 payload 是 `v2.<kid>.<iv>.<ciphertext>` 字符串，内层明文为与 CLI/网页恢复流程
- * 兼容的 `edgessh-backup-data` JSON（hosts + keychain 白名单字段）。
- * Q1 起内层数据额外携带自动化资产三段（snippets / forwardRules / scheduledJobs）：
- * 它们此前只存在于 D1，D1 丢失即无法重建；缺失三段的旧快照仍按原样恢复（视为空段）。
- * D7 起再增加可选段 alertChannels（告警渠道与事件路由）：URL/令牌以明文进入整体加密的快照载荷
- * （与 keychain 私钥同等保护），恢复时按 `alert-channel:<id>:url|token` 上下文重新加密写回 D1；
- * 缺失该段的旧快照仍按原样恢复（当前渠道保持不动）。Web Push 订阅是设备绑定的浏览器推送密钥，不纳入快照。
- * 未启用（CRON_BACKUP_ENABLED 非真值）或未绑定 BACKUPS 桶时，本模块的所有入口都会拒绝执行，
- * 不写 D1、不发任何存储或网络请求。
+ * 快照使用 ENCRYPTION_KEY(S) 派生的密钥加密（与 D1 行级密文同一密钥体系、同一 v2 envelope，
+ * AAD 绑定账户与固定用途 `backup:snapshot:v1`）。安全等价于 D1 本身。
  */
 
 export const BACKUP_SNAPSHOT_FORMAT = 'edgessh-r2-backup';
@@ -279,14 +271,14 @@ export interface BackupConfig {
   retention: number;
 }
 
-/** 备份能力开关：必须显式开启 CRON_BACKUP_ENABLED 且绑定 BACKUPS 桶；否则所有入口拒绝且不写 D1。 */
-export function backupEnabled(env: Pick<Env, 'CRON_BACKUP_ENABLED' | 'BACKUPS'>): boolean {
-  return boolEnv(env.CRON_BACKUP_ENABLED, false) && Boolean(env.BACKUPS);
+/** 备份能力开关：R2 相关功能已停用，始终返回 false；所有入口拒绝执行且不写 D1。 */
+export function backupEnabled(_env?: unknown): boolean {
+  return false;
 }
 
-export function backupConfig(env: Pick<Env, 'CRON_BACKUP_ENABLED' | 'BACKUPS' | 'CRON_BACKUP_INTERVAL_MINUTES' | 'CRON_BACKUP_RETENTION'>): BackupConfig {
+export function backupConfig(env: Partial<Pick<Env, 'CRON_BACKUP_INTERVAL_MINUTES' | 'CRON_BACKUP_RETENTION'>>): BackupConfig {
   return {
-    enabled: backupEnabled(env),
+    enabled: false,
     intervalMinutes: intEnv(env.CRON_BACKUP_INTERVAL_MINUTES, 1440, 60, 7 * 24 * 60),
     retention: intEnv(env.CRON_BACKUP_RETENTION, 7, 1, 100),
   };
@@ -800,20 +792,15 @@ function backupJobView(row: BackupJobRow): BackupJobView {
   };
 }
 
-/** 列出当前账户最近的备份任务（含失败记录，便于在网页上看到最近一次失败原因）。 */
-export async function listBackupJobs(env: Env, accountId: string, limit = LIST_LIMIT_DEFAULT): Promise<BackupListResponse> {
-  const config = backupConfig(env);
-  const bounded = Math.min(LIST_LIMIT_MAX, Math.max(1, Math.floor(Number(limit)) || LIST_LIMIT_DEFAULT));
-  const rows = (await env.DB.prepare(
-    `SELECT id, account_id, object_key, trigger_type, status, size_bytes, host_count, keychain_count, error, created_at
-     FROM backup_jobs WHERE account_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
-  ).bind(accountId, bounded).all<BackupJobRow>()).results;
+/** 列出当前账户最近的备份任务；R2 备份功能已停用，固定返回不可用状态与空列表。 */
+export async function listBackupJobs(_env: Env, _accountId: string, _limit = LIST_LIMIT_DEFAULT): Promise<BackupListResponse> {
+  const config = backupConfig(_env);
   return {
-    enabled: config.enabled,
-    configured: Boolean(env.BACKUPS),
+    enabled: false,
+    configured: false,
     intervalMinutes: config.intervalMinutes,
     retention: config.retention,
-    backups: rows.map(backupJobView),
+    backups: [],
   };
 }
 
@@ -844,12 +831,6 @@ async function pruneRetention(env: Env, accountId: string, retention: number, no
        (SELECT id FROM backup_jobs WHERE account_id = ? AND status = 'failed' AND created_at <= ? LIMIT ${FAILED_JOB_CLEANUP_LIMIT})`,
   ).bind(accountId, failedCutoff).run();
   deleted += Number(failedResult?.meta?.changes ?? 0) || 0;
-  const bucket = env.BACKUPS;
-  if (staleObjects.length && bucket) {
-    try { await bucket.delete(staleObjects); } catch {
-      // R2 清理失败不影响元数据清理；密文对象只对持有桶绑定的一方可见。
-    }
-  }
   return deleted;
 }
 
@@ -890,86 +871,16 @@ export interface BackupRunOptions {
 }
 
 /**
- * 执行一次快照：写 R2 对象 → 写 backup_jobs 元数据 → 按保留份数清理旧份。
- * 收集/加密失败与 R2 写入失败都会写入 failed 元数据行（不产生无对象的成功记录）；
- * D1 元数据写入失败时回滚删除已上传的 R2 对象。
+ * 执行一次快照：R2 云端备份已停用，入口在任何 D1/存储操作之前直接返回 disabled。
  */
-export async function runBackupSnapshot(env: Env, accountId: string, options: BackupRunOptions = {}): Promise<BackupRunResult> {
-  const now = options.now ?? Date.now();
-  const bucket = env.BACKUPS;
-  if (!backupEnabled(env) || !bucket) return { status: 'failed', skipped: 'disabled' };
-  const config = backupConfig(env);
-  const trigger = options.trigger ?? 'cron';
-  const preparedResult = await prepareSnapshot(env, accountId, now, options.collect);
-  if (!preparedResult.ok) {
-    try {
-      await insertFailedJob(env, accountId, trigger, now, preparedResult.error);
-    } catch {
-      // 元数据写入失败不掩盖原始错误。
-    }
-    return { status: 'failed', error: preparedResult.error };
-  }
-  const { data, objectBody, sizeBytes } = preparedResult.prepared;
-  const jobId = crypto.randomUUID();
-  const objectKey = `backups/${accountId}/${jobId}.json`;
-  try {
-    await bucket.put(objectKey, objectBody);
-  } catch (error) {
-    const message = error instanceof Error ? error.message.slice(0, 200) : 'storage_failed';
-    try {
-      await env.DB.prepare(
-        `INSERT INTO backup_jobs(id, account_id, object_key, trigger_type, status, size_bytes, host_count, keychain_count, error, created_at)
-         VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)`,
-      ).bind(jobId, accountId, objectKey, trigger, sizeBytes, data.hosts.length, data.keychain.length, message, now).run();
-    } catch {
-      // 元数据写入失败只记录日志语义的返回值。
-    }
-    return { status: 'failed', error: message };
-  }
-  try {
-    await env.DB.prepare(
-      `INSERT INTO backup_jobs(id, account_id, object_key, trigger_type, status, size_bytes, host_count, keychain_count, error, created_at)
-       VALUES (?, ?, ?, ?, 'ok', ?, ?, ?, NULL, ?)`,
-    ).bind(jobId, accountId, objectKey, trigger, sizeBytes, data.hosts.length, data.keychain.length, now).run();
-  } catch (error) {
-    // 元数据写失败时删除已上传对象，避免留下无法从网页定位的孤儿密文。
-    try { await bucket.delete(objectKey); } catch { /* 回滚失败只能等待人工清理。 */ }
-    throw error;
-  }
-  let deleted = 0;
-  try {
-    deleted = await pruneRetention(env, accountId, config.retention, now);
-  } catch {
-    // 清理失败不影响本次快照结果，下轮重试。
-  }
-  return {
-    status: 'ok', jobId, sizeBytes, hostCount: data.hosts.length, keychainCount: data.keychain.length,
-    snippetCount: data.snippets?.length ?? 0,
-    forwardRuleCount: data.forwardRules?.length ?? 0,
-    scheduledJobCount: data.scheduledJobs?.length ?? 0,
-    alertChannelCount: data.alertChannels?.length ?? 0,
-    deleted,
-  };
+export async function runBackupSnapshot(env: Env, _accountId: string, _options: BackupRunOptions = {}): Promise<BackupRunResult> {
+  if (!backupEnabled(env)) return { status: 'failed', skipped: 'disabled' };
+  return { status: 'failed', skipped: 'disabled' };
 }
 
-/** 读取一份快照并解密：仅限本人账户；返回与既有恢复流程兼容的 edgessh-backup-data 数据。 */
-export async function readBackupSnapshot(env: Env, accountId: string, jobId: string): Promise<{ job: BackupJobRow; data: BackupSnapshotData }> {
-  const row = await env.DB.prepare(
-    `SELECT id, account_id, object_key, trigger_type, status, size_bytes, host_count, keychain_count, error, created_at
-     FROM backup_jobs WHERE id = ? AND account_id = ?`,
-  ).bind(jobId, accountId).first<BackupJobRow>();
-  if (!row || row.status !== 'ok') throw new APIError('备份快照不存在或未成功生成。', 404);
-  const bucket = env.BACKUPS;
-  if (!bucket) throw new APIError('未配置备份存储桶。', 409, 'backup_not_configured');
-  const object = await bucket.get(row.object_key);
-  if (!object) throw new APIError('备份快照对象不存在（可能已被清理）。', 404, 'backup_object_missing');
-  const objectSize = (object as { size?: unknown }).size;
-  if (typeof objectSize === 'number' && Number.isFinite(objectSize) && objectSize > MAX_BACKUP_SNAPSHOT_ENVELOPE_BYTES) {
-    throw new APIError('备份快照对象超过 48 MiB 大小上限，已拒绝读取。', 413, 'backup_too_large');
-  }
-  const body = await object.text();
-  const data = await decryptSnapshotEnvelope(env, accountId, body);
-  return { job: row, data };
+/** 云端备份读取已随 R2 停用：始终返回明确错误，不访问存储。 */
+export async function readBackupSnapshot(_env: Env, _accountId: string, _jobId: string): Promise<{ job: BackupJobRow; data: BackupSnapshotData }> {
+  throw new APIError('云端加密备份功能已停用：部署不再使用 R2 存储；请使用网页「备份与恢复」或 CLI 在本地导出/导入加密备份。', 409, 'backup_disabled');
 }
 
 // ---------------------------------------------------------------------------
@@ -1565,50 +1476,12 @@ export async function applyRestorePlan(env: Env, plan: RestorePlan): Promise<voi
  * 只影响当前账户；审计写入由调用方（路由）负责，此函数不触碰 audit_log。
  */
 export async function restoreBackupSnapshot(
-  env: Env, accountId: string, jobId: string, dryRun: boolean,
+  _env: Env, _accountId: string, _jobId: string, _dryRun: boolean,
 ): Promise<RestoreResult> {
-  const { data } = await readBackupSnapshot(env, accountId, jobId);
-  const now = Date.now();
-  const plan = await buildRestorePlan(env, accountId, data, now);
-  if (dryRun) {
-    return { ok: true, dryRun: true, snapshotId: jobId, restoredAt: now, tables: plan.preview, applied: [] };
-  }
-  await applyRestorePlan(env, plan);
-  return { ok: true, dryRun: false, snapshotId: jobId, restoredAt: now, tables: plan.preview, applied: plan.coveredTables };
+  throw new APIError('云端快照一键恢复功能已停用：部署不再使用 R2 存储；请使用网页「备份与恢复」导入本地导出文件。', 409, 'backup_disabled');
 }
 
-/** 定时备份入口：对持有任一资产（主机/密钥链/片段/转发规则/定时任务/告警渠道）的每个账户执行一次快照（单管理员实例通常只有 1 个账户）。 */
-export async function runBackupTask(env: Env, now: number): Promise<BackupSnapshotSummary> {
-  const summary: BackupSnapshotSummary = { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 };
-  if (!backupEnabled(env)) return summary;
-  const accounts = (await env.DB.prepare(
-    `SELECT account_id FROM hosts
-     UNION
-     SELECT account_id FROM keychain
-     UNION
-     SELECT account_id FROM snippets
-     UNION
-     SELECT account_id FROM forward_rules
-     UNION
-     SELECT account_id FROM scheduled_jobs
-     UNION
-     SELECT account_id FROM alert_channels
-     LIMIT ?`,
-  ).bind(MAX_BACKUP_ACCOUNTS).all<{ account_id: string }>()).results;
-  for (const { account_id } of accounts) {
-    summary.accounts += 1;
-    try {
-      const result = await runBackupSnapshot(env, account_id, { trigger: 'cron', now });
-      if (result.status === 'ok') {
-        summary.created += 1;
-        summary.sizeBytes += result.sizeBytes ?? 0;
-        summary.deleted += result.deleted ?? 0;
-      } else {
-        summary.failed += 1;
-      }
-    } catch {
-      summary.failed += 1;
-    }
-  }
-  return summary;
+/** 定时备份入口：R2 云端备份已停用，始终返回零汇总且不访问 D1。 */
+export async function runBackupTask(_env: Env, _now: number): Promise<BackupSnapshotSummary> {
+  return { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 };
 }

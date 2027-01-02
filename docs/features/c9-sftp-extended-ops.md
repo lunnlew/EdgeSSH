@@ -27,7 +27,7 @@
 - **流式写入与清理**：先只读取中央目录（上限 2 MiB 内存），再逐条目读取局部头与压缩数据块，每个文件先写入目标目录内的隐藏临时文件（`.cf-webssh-extract-*`），核对条目声明大小与 CRC32 后以 SFTP v3 `RENAME` 原子落位；已存在的远端文件/目录或符号链接在写入前预检并拒绝覆盖。任一条目失败（CRC、大小、IO、写入权限）时删除本次写入的临时文件、已落位文件与新建目录，并返回明确错误；已存在的远端内容不被删除。
 - **安全防护**：条目名拒绝绝对路径、`C:` 盘符、`..`/`.`/空段、反斜杠、控制字符与超长名称，并限制目录深度；拒绝符号链接条目；逐级确认父目录为真实目录（拒绝符号链接祖先）并拒绝目标目录本身为符号链接；条目数、单条目大小、解压总量、压缩包大小与压缩比都有上限（见[支持范围与限制](/reference/limits)），防止 zip bomb 与 Worker 内存/CPU 耗尽。
 - **进度与审计**：通过现有 SFTP WebSocket 控制通道发送 `sftp_extract_progress`（已处理条目数/总条目数/已写字节/总字节）并在完成时发送 `sftp_extract_result`；失败沿用 `sftp_error` 与受控错误码（`extract_path_traversal`、`extract_symlink`、`extract_limit`、`extract_conflict`、`extract_corrupt`、`extract_unsupported`、`extract_invalid_path`、`extract_invalid_source`）。成功后写入 `sftp.extract` 审计（`target_type=sftp`，`target_id` 为 `主机|n=<条目数>|p=<压缩包>|-><目标目录>` 截断到 128 字符）。
-- **打包下载**：现有同步目录下载（`/api/sftp-download?kind=folder`，store 模式流式 ZIP，64 MiB 上限）与「后台打包」异步导出（B2/S3，R2 分块加密，默认 1 GiB）已覆盖选择目录 → ZIP 下载，本批不重复实现，仅确认与保留条目 mtime。
+- **打包下载**：现有同步目录下载（`/api/sftp-download?kind=folder`，store 模式流式 ZIP，64 MiB 上限）覆盖选择目录 → ZIP 下载并保留条目 mtime；依赖 R2 的「后台打包」异步导出（B2/S3）已停用，超过 64 MiB 的目录请改用 CLI + `tar` 等工具流式传输。
 
 ## 限制与验证
 

@@ -3,7 +3,7 @@ import {
   getOpsStatus, type OpsCertificateSummary, type OpsCronTaskState,
   type OpsHostCertificateItem, type OpsHostCertificateSummary, type OpsHostStatus,
   type OpsOfflineEvent, type OpsScheduledTaskState, type OpsStatusResponse,
-  type OpsStorageR2BucketUsage, type OpsStorageSummary,
+  type OpsStorageSummary,
 } from '../../shared/cloud-api';
 import { formatHealthDuration, formatHealthRate, formatHealthTime } from '../hosts/health-chart';
 import { alertChannelsApi } from '../alert-channels/api';
@@ -63,11 +63,6 @@ function formatPercent(ratio: number): string {
   return `${percent.toFixed(2)}%`;
 }
 
-const STORAGE_BUCKET_META: Record<OpsStorageR2BucketUsage['bucket'], { label: string; hint: string }> = {
-  RECORDINGS: { label: bilingual('会话录制', 'Session recordings'), hint: bilingual('RECORDINGS 桶 · 当前账号录制分片', 'RECORDINGS bucket · recording segments for this account') },
-  BACKUPS: { label: bilingual('云端备份', 'Cloud backups'), hint: bilingual('BACKUPS 桶 · 当前账号加密快照', 'BACKUPS bucket · encrypted snapshots for this account') },
-};
-
 /** 运维状态中心（C-4）：只读汇总页，按需在进入 /ops 路由时加载。 */
 export class OpsStatusPage {
   readonly root = document.createElement('section');
@@ -89,7 +84,6 @@ export class OpsStatusPage {
   private readonly scheduledGrid: HTMLElement;
   private readonly scheduledCount: HTMLElement;
   private readonly storageStats: HTMLElement;
-  private readonly storageBuckets: HTMLElement;
   private readonly storageCount: HTMLElement;
   private readonly storageNote: HTMLElement;
   private panel?: AlertChannelsHandle;
@@ -123,7 +117,6 @@ export class OpsStatusPage {
     this.scheduledGrid = this.get('#ops-scheduled-tasks');
     this.scheduledCount = this.get('#ops-scheduled-count');
     this.storageStats = this.get('#ops-storage-stats');
-    this.storageBuckets = this.get('#ops-storage-buckets');
     this.storageCount = this.get('#ops-storage-count');
     this.storageNote = this.get('#ops-storage-note');
     this.get('#ops-refresh').addEventListener('click', () => { void this.load(); });
@@ -474,85 +467,30 @@ export class OpsStatusPage {
       this.storageCount.textContent = '—';
       this.storageCount.classList.remove('is-warn');
       this.storageStats.replaceChildren();
-      this.storageBuckets.replaceChildren();
       this.storageNote.textContent = bilingual('当前服务端未返回存储水位数据。', 'The server did not return storage usage data.');
       return;
     }
-    const { d1, r2 } = storage;
-    const warning = d1.warning || r2.warning;
+    const { d1 } = storage;
+    const warning = d1.warning;
     this.storageCount.textContent = bilingual(`${warning ? '接近配额' : '正常'} · ${storage.cached ? '缓存结果' : '刚刚采集'} · 缓存 ${Math.round(storage.cacheTtlMs / 1000)} 秒`, `${warning ? 'Approaching quota' : 'OK'} · ${storage.cached ? 'cached' : 'just measured'} · cache ${Math.round(storage.cacheTtlMs / 1000)}s`);
     this.storageCount.classList.toggle('is-warn', warning);
     const d1Prefix = d1.truncated ? '≥ ' : '≈ ';
-    const r2Prefix = r2.truncated ? '≥ ' : '';
     const stats: Array<[string, string]> = [
       [bilingual('D1 估算用量', 'D1 estimated usage'), `${d1Prefix}${formatBytes(d1.estimatedBytes)}`],
       [bilingual('D1 配额占比', 'D1 quota share'), formatPercent(d1.ratio)],
-      [bilingual('R2 合计用量', 'R2 total usage'), `${r2Prefix}${formatBytes(r2.bytes)}`],
-      [bilingual('R2 配额占比', 'R2 quota share'), formatPercent(r2.ratio)],
-      [bilingual('R2 对象数', 'R2 objects'), `${r2Prefix}${bilingual(`${r2.objects} 个`, `${r2.objects}`)}`],
       [bilingual('采集时间', 'Measured at'), formatDate(storage.measuredAt)],
     ];
     const statNodes = stats.map(([label, value]) => this.statCell(label, value));
     if (d1.warning) statNodes[1].classList.add('is-warn');
-    if (r2.warning) statNodes[3].classList.add('is-warn');
     this.storageStats.replaceChildren(...statNodes);
-    this.storageBuckets.replaceChildren(...r2.buckets.map((bucket) => this.renderStorageBucket(bucket)));
     const notes: string[] = [];
-    if (warning) notes.push(bilingual(`存储用量已达配额的 ${formatPercent(storage.warningRatio)} 以上，建议尽快清理过期录制或旧备份。`, `Storage usage is at or above ${formatPercent(storage.warningRatio)} of quota; clean up expired recordings or old backups soon.`));
+    if (warning) notes.push(bilingual(`存储用量已达配额的 ${formatPercent(storage.warningRatio)} 以上，建议尽快清理过期录制等数据。`, `Storage usage is at or above ${formatPercent(storage.warningRatio)} of quota; clean up expired recordings and other data soon.`));
     notes.push(
       bilingual(`D1 为当前账号关键表有界行数估算（约 ${d1.rows} 行，按每行保守字节数推算${d1.truncated ? '，已达单表计数上限，显示为下界' : ''}），非物理库大小；`, `D1 is a bounded row-count estimate for this account's key tables (about ${d1.rows} rows, using conservative per-row bytes${d1.truncated ? '; the per-table cap was reached so this is a lower bound' : ''}), not the physical database size; `),
-      bilingual('R2 为当前账号前缀有界分页计数，达到上限时以 ≥ 标注（至少）；', 'R2 is a bounded paginated count under this account prefix, marked with ≥ (at least) when the cap is reached; '),
+      bilingual('R2 存储已停用，部署不再使用或统计 R2 桶；', 'R2 storage is disabled; this deployment no longer uses or counts R2 buckets; '),
       bilingual(`结果在 Worker 实例内缓存 ${Math.round(storage.cacheTtlMs / 1000)} 秒，多实例间不保证强一致。`, `Results are cached in a Worker instance for ${Math.round(storage.cacheTtlMs / 1000)}s and may not be strongly consistent across instances.`),
     );
     this.storageNote.textContent = notes.join('');
-  }
-
-  private renderStorageBucket(bucket: OpsStorageR2BucketUsage): HTMLElement {
-    const meta = STORAGE_BUCKET_META[bucket.bucket];
-    const card = document.createElement('article');
-    card.className = 'ops-storage-card';
-    card.dataset.bucket = bucket.bucket;
-    if (bucket.truncated) card.classList.add('is-truncated');
-
-    const head = document.createElement('div');
-    head.className = 'ops-cron-head';
-    const title = document.createElement('div');
-    title.className = 'ops-cron-title';
-    const label = document.createElement('strong');
-    label.textContent = meta.label;
-    const hint = document.createElement('small');
-    hint.textContent = `${bucket.bucket} · ${meta.hint}`;
-    title.append(label, hint);
-    head.append(title);
-    const status = document.createElement('span');
-    if (!bucket.configured) {
-      status.className = 'ops-cron-status is-idle';
-      status.textContent = bilingual('未绑定', 'Not bound');
-    } else if (bucket.unavailable) {
-      status.className = 'ops-cron-status is-failed';
-      status.textContent = bilingual('查询失败', 'Query failed');
-    } else if (bucket.truncated) {
-      status.className = 'ops-cron-status is-warn';
-      status.textContent = bilingual('至少', 'At least');
-    } else {
-      status.className = 'ops-cron-status is-ok';
-      status.textContent = bilingual('正常', 'OK');
-    }
-    status.setAttribute('aria-label', bilingual(`桶状态：${status.textContent}`, `Bucket status: ${status.textContent}`));
-    head.append(status);
-
-    const body = document.createElement('p');
-    body.className = 'ops-cron-body';
-    if (!bucket.configured) {
-      body.textContent = bilingual('未绑定 R2 桶，未产生该桶用量。', 'No R2 bucket is bound, so it has no usage.');
-    } else if (bucket.unavailable) {
-      body.textContent = bilingual('R2 列表查询失败，暂无法统计该桶用量。', 'R2 listing failed, so usage for this bucket is unavailable.');
-    } else {
-      const prefix = bucket.truncated ? bilingual('至少 ', 'at least ') : '';
-      body.textContent = bilingual(`${prefix}${bucket.objects} 个对象 · ${prefix}${formatBytes(bucket.bytes)}${bucket.truncated ? '（已达分页上限）' : ''}`, `${prefix}${bucket.objects} object${bucket.objects === 1 ? '' : 's'} · ${prefix}${formatBytes(bucket.bytes)}${bucket.truncated ? ' (page cap reached)' : ''}`);
-    }
-    card.append(head, body);
-    return card;
   }
 
   private renderScheduledTasks(tasks: OpsScheduledTaskState[]): void {

@@ -25,7 +25,7 @@ const decoder = new TextDecoder();
 export type RecordingMode = 'terminal' | 'exec';
 export type RecordingStream = 'terminal' | 'stdout' | 'stderr';
 export type RecordingStatus = 'complete' | 'truncated' | 'failed';
-export type RecordingStorage = 'r2' | 'd1';
+export type RecordingStorage = 'd1';
 
 export interface RecordingEvent {
   /** 相对录制开始的毫秒偏移。 */
@@ -59,7 +59,7 @@ export interface RecordingDetail {
 
 export type RecordingEnv = Pick<Env, 'DB' | 'ENCRYPTION_KEY' | 'AUTH_PROVIDER'>
   & Partial<Pick<Env,
-    'ENCRYPTION_KEYS' | 'RECORDINGS' | 'RECORDING_ENABLED' | 'RECORDING_MAX_BYTES'
+    'ENCRYPTION_KEYS' | 'RECORDING_ENABLED' | 'RECORDING_MAX_BYTES'
     | 'RECORDING_QUOTA_BYTES' | 'RECORDING_D1_MAX_BYTES' | 'RECORDING_RETENTION_DAYS'>>;
 
 export interface RecordingLimits {
@@ -179,7 +179,7 @@ const STREAM_CODE: Record<RecordingStream, 't' | 'o' | 'e'> = {
 
 /**
  * 会话旁路录制器：只接收输出流（不接触输入/凭据），增量脱敏并按小分片加密。
- * 分片优先写 R2；无 R2 绑定退回 D1 recording_chunks（受更小的 D1 上限约束）。
+ * R2 存储路径已停用，分片统一写入 D1 recording_chunks（受更小的 D1 上限约束）；
  * 元数据仅在 finalize 时写一行，避免逐请求 D1 写；加密/存储按队列串行执行以保持分片顺序。
  */
 export class SessionRecorder {
@@ -223,9 +223,9 @@ export class SessionRecorder {
     this.now = context.now ?? (() => Date.now());
     this.id = crypto.randomUUID();
     this.startedAt = this.now();
-    this.storage = this.env.RECORDINGS ? 'r2' : 'd1';
+    this.storage = 'd1';
     const limits = recordingLimits(this.env);
-    this.maxBytes = this.storage === 'd1' ? Math.min(limits.maxBytes, d1MaxBytes(this.env)) : limits.maxBytes;
+    this.maxBytes = Math.min(limits.maxBytes, d1MaxBytes(this.env));
     this.quotaBytes = limits.quotaBytes;
     this.retentionDays = limits.retentionDays;
   }
@@ -309,10 +309,6 @@ export class SessionRecorder {
     return true;
   }
 
-  private r2Key(index: number): string {
-    return `recordings/${this.accountId}/${this.id}/${String(index).padStart(6, '0')}.enc`;
-  }
-
   private async flushPending(): Promise<void> {
     if (this.failed) {
       this.pendingEvents = [];
@@ -344,14 +340,9 @@ export class SessionRecorder {
       const index = this.chunkIndex;
       try {
         const encrypted = await encryptBytes(payload, this.env, this.accountId, `recording:${this.id}:${index}`);
-        if (this.storage === 'r2') {
-          if (!this.env.RECORDINGS) throw new Error('Recording bucket is unavailable');
-          await this.env.RECORDINGS.put(this.r2Key(index), encrypted);
-        } else {
-          await this.env.DB.prepare(
-            'INSERT INTO recording_chunks(recording_id, chunk_index, payload, created_at) VALUES (?, ?, ?, ?)',
-          ).bind(this.id, index, encrypted, this.now()).run();
-        }
+        await this.env.DB.prepare(
+          'INSERT INTO recording_chunks(recording_id, chunk_index, payload, created_at) VALUES (?, ?, ?, ?)',
+        ).bind(this.id, index, encrypted, this.now()).run();
         this.chunkIndex++;
         this.persistedBytes += batchBytes;
       } catch {
@@ -425,7 +416,7 @@ function rowToMetadata(row: RecordingRow): RecordingMetadata {
     hostId: row.host_id ?? null,
     sessionId: row.session_id ?? null,
     mode: row.mode === 'exec' ? 'exec' : 'terminal',
-    storage: row.storage === 'r2' ? 'r2' : 'd1',
+    storage: 'd1',
     status: row.status === 'truncated' ? 'truncated' : row.status === 'failed' ? 'failed' : 'complete',
     sizeBytes: Number(row.size_bytes),
     chunkCount: Number(row.chunk_count),
@@ -438,7 +429,7 @@ function rowToMetadata(row: RecordingRow): RecordingMetadata {
 }
 
 export async function purgeExpiredRecordings(
-  env: Pick<Env, 'DB'> & Partial<Pick<Env, 'RECORDINGS'>>, now = Date.now(), accountId?: string,
+  env: Pick<Env, 'DB'>, now = Date.now(), accountId?: string,
 ): Promise<number> {
   let rows: { results?: Array<{ id: string; account_id: string; storage: string; chunk_count: number }> };
   try {
@@ -454,13 +445,7 @@ export async function purgeExpiredRecordings(
   let purged = 0;
   for (const row of expired) {
     try {
-      if (row.storage === 'r2' && env.RECORDINGS) {
-        const keys: string[] = [];
-        for (let index = 0; index < Number(row.chunk_count); index++) {
-          keys.push(`recordings/${row.account_id}/${row.id}/${String(index).padStart(6, '0')}.enc`);
-        }
-        if (keys.length > 0) await env.RECORDINGS.delete(keys);
-      }
+      // 旧部署曾把分片写入 R2；该存储路径已停用，仅清理本地元数据与 D1 分片，不再访问 R2。
       await env.DB.prepare('DELETE FROM recording_chunks WHERE recording_id = ?').bind(row.id).run();
       await env.DB.prepare('DELETE FROM recordings WHERE id = ?').bind(row.id).run();
       purged++;
@@ -478,18 +463,13 @@ export async function listRecordings(
   const rows = await env.DB.prepare(
     `SELECT id, account_id, host_id, session_id, mode, storage, status, size_bytes, chunk_count,
       started_at, ended_at, expires_at, redacted_count, truncated
-     FROM recordings WHERE account_id = ? AND expires_at > ? ORDER BY started_at DESC, rowid DESC LIMIT 100`,
+     FROM recordings WHERE account_id = ? AND expires_at > ? AND storage = 'd1'
+     ORDER BY started_at DESC, rowid DESC LIMIT 100`,
   ).bind(accountId, now).all<RecordingRow>();
   return (rows.results ?? []).map(rowToMetadata);
 }
 
 async function readEncryptedChunk(env: RecordingEnv, row: RecordingRow, index: number): Promise<string> {
-  if (row.storage === 'r2') {
-    if (!env.RECORDINGS) throw new Error('Recording bucket is unavailable');
-    const object = await env.RECORDINGS.get(`recordings/${row.account_id}/${row.id}/${String(index).padStart(6, '0')}.enc`);
-    if (!object) throw new Error('Recording chunk is missing');
-    return object.text();
-  }
   const chunk = await env.DB.prepare(
     'SELECT payload FROM recording_chunks WHERE recording_id = ? AND chunk_index = ?',
   ).bind(row.id, index).first<{ payload: string }>();
@@ -511,6 +491,8 @@ async function loadRecordingRow(
     if (options.purgeExpired !== false) await purgeExpiredRecordings(env, now, accountId);
     return null;
   }
+  // 旧部署写入 R2 的录制已不可读取（R2 存储路径已停用），按不存在处理以免暴露失效入口。
+  if (row.storage !== 'd1') return null;
   return row;
 }
 

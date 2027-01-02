@@ -26,14 +26,11 @@ export const OPS_HEALTH_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const OPS_OFFLINE_EVENT_LIMIT = 50;
 const OPS_CRON_CERT_WARNING_DAYS_DEFAULT = 14;
 
-// 存储水位（B3）：只读、有界、账号隔离的估算口径。
+// 存储水位（B3）：只读、有界、账号隔离的估算口径。R2 存储已停用，仅统计 D1。
 export const OPS_STORAGE_CACHE_MS = 60_000;
 export const OPS_STORAGE_WARN_RATIO = 0.8;
 export const OPS_STORAGE_D1_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;
-export const OPS_STORAGE_R2_QUOTA_BYTES = 10 * 1024 * 1024 * 1024;
 export const OPS_STORAGE_D1_TABLE_ROW_CAP = 1000;
-export const OPS_STORAGE_R2_PAGE_SIZE = 500;
-export const OPS_STORAGE_R2_MAX_PAGES = 4;
 
 export interface OpsStorageD1Summary {
   /** 始终为估算值：按当前账号关键表有界行数 × 每行保守字节数推算，非 SQLite 物理页大小。 */
@@ -50,34 +47,8 @@ export interface OpsStorageD1Summary {
   warning: boolean;
 }
 
-export interface OpsStorageR2BucketUsage {
-  bucket: 'RECORDINGS' | 'BACKUPS';
-  /** 是否绑定对应 R2 桶；未绑定不代表错误，计数为 0。 */
-  configured: boolean;
-  /** 当前账号前缀下已列举对象数。 */
-  objects: number;
-  /** 当前账号前缀下已列举对象字节数合计。 */
-  bytes: number;
-  /** 达到分页/对象上限，objects/bytes 为下界（至少）。 */
-  truncated: boolean;
-  /** list 查询失败；不影响其它桶与 D1 展示。 */
-  unavailable: boolean;
-}
-
-export interface OpsStorageR2Summary {
-  objects: number;
-  bytes: number;
-  /** 任一桶达到上限时为 true，合计与占比为下界。 */
-  truncated: boolean;
-  buckets: OpsStorageR2BucketUsage[];
-  quotaBytes: number;
-  ratio: number;
-  warning: boolean;
-}
-
 export interface OpsStorageSummary {
   d1: OpsStorageD1Summary;
-  r2: OpsStorageR2Summary;
   warningRatio: number;
   /** 是否命中进程内短缓存。 */
   cached: boolean;
@@ -577,42 +548,6 @@ async function estimateD1Storage(
   return { rows, estimatedBytes, truncated };
 }
 
-type R2ListBucket = Pick<Env, 'RECORDINGS' | 'BACKUPS'>[keyof Pick<Env, 'RECORDINGS' | 'BACKUPS'>];
-
-/** R2 当前账号前缀下有界分页计数；只返回计数/字节数，不泄露对象名。 */
-async function listBucketUsage(
-  bucket: R2ListBucket, prefix: string,
-): Promise<{ objects: number; bytes: number; truncated: boolean; unavailable: boolean }> {
-  if (!bucket) return { objects: 0, bytes: 0, truncated: false, unavailable: false };
-  let objects = 0;
-  let bytes = 0;
-  let cursor: string | undefined;
-  let truncated = false;
-  try {
-    for (let pageIndex = 0; pageIndex < OPS_STORAGE_R2_MAX_PAGES; pageIndex += 1) {
-      const page = await bucket.list({
-        prefix,
-        limit: OPS_STORAGE_R2_PAGE_SIZE,
-        ...(cursor ? { cursor } : {}),
-      });
-      for (const object of page.objects ?? []) {
-        objects += 1;
-        bytes += Math.max(0, asNumber(object.size));
-      }
-      if (!page.truncated) {
-        truncated = false;
-        break;
-      }
-      truncated = true;
-      if (!page.cursor) break;
-      cursor = page.cursor;
-    }
-  } catch {
-    return { objects: 0, bytes: 0, truncated: false, unavailable: true };
-  }
-  return { objects, bytes, truncated, unavailable: false };
-}
-
 function pruneStorageCache(now: number): void {
   if (storageCache.size <= 256) return;
   for (const [key, entry] of storageCache) {
@@ -626,25 +561,18 @@ function pruneStorageCache(now: number): void {
 }
 
 /**
- * 读取存储水位（B3）：当前账号 D1 估算 + RECORDINGS/BACKUPS 桶当前账号前缀有界 list 计数。
+ * 读取存储水位（B3）：仅估算当前账号 D1 用量；R2 存储已停用，不再列举任何 R2 桶。
  * 结果按账号在进程内短缓存 OPS_STORAGE_CACHE_MS（多实例不要求强一致），不写 D1、不调用 DO。
  */
 export async function loadOpsStorage(
-  env: Pick<Env, 'DB' | 'RECORDINGS' | 'BACKUPS'>, accountId: string, now = Date.now(),
+  env: Pick<Env, 'DB'>, accountId: string, now = Date.now(),
 ): Promise<OpsStorageSummary> {
   const cached = storageCache.get(accountId);
   if (cached && now >= cached.measuredAt && now - cached.measuredAt < OPS_STORAGE_CACHE_MS) {
     return { ...cached.value, cached: true };
   }
-  const [d1, recordings, backups] = await Promise.all([
-    estimateD1Storage(env, accountId),
-    listBucketUsage(env.RECORDINGS, `recordings/${accountId}/`),
-    listBucketUsage(env.BACKUPS, `backups/${accountId}/`),
-  ]);
+  const d1 = await estimateD1Storage(env, accountId);
   const d1Ratio = storageRatio(d1.estimatedBytes, OPS_STORAGE_D1_QUOTA_BYTES);
-  const r2Bytes = recordings.bytes + backups.bytes;
-  const r2Truncated = recordings.truncated || backups.truncated;
-  const r2Ratio = storageRatio(r2Bytes, OPS_STORAGE_R2_QUOTA_BYTES);
   const summary: OpsStorageSummary = {
     d1: {
       approximate: true,
@@ -654,18 +582,6 @@ export async function loadOpsStorage(
       quotaBytes: OPS_STORAGE_D1_QUOTA_BYTES,
       ratio: d1Ratio,
       warning: d1.estimatedBytes >= OPS_STORAGE_D1_QUOTA_BYTES * OPS_STORAGE_WARN_RATIO,
-    },
-    r2: {
-      objects: recordings.objects + backups.objects,
-      bytes: r2Bytes,
-      truncated: r2Truncated,
-      quotaBytes: OPS_STORAGE_R2_QUOTA_BYTES,
-      ratio: r2Ratio,
-      warning: r2Bytes >= OPS_STORAGE_R2_QUOTA_BYTES * OPS_STORAGE_WARN_RATIO,
-      buckets: [
-        { bucket: 'RECORDINGS', configured: Boolean(env.RECORDINGS), ...recordings },
-        { bucket: 'BACKUPS', configured: Boolean(env.BACKUPS), ...backups },
-      ],
     },
     warningRatio: OPS_STORAGE_WARN_RATIO,
     cached: false,

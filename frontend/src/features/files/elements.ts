@@ -9,7 +9,6 @@ export interface FileManagerElements {
   upload: HTMLButtonElement;
   uploadFolder: HTMLButtonElement;
   download: HTMLButtonElement;
-  export: HTMLButtonElement;
   edit: HTMLButtonElement;
   chmod: HTMLButtonElement;
   chown: HTMLButtonElement;
@@ -33,7 +32,6 @@ export interface FileManagerElements {
   progressBar: HTMLProgressElement;
   progressCancel: HTMLButtonElement;
   downloadQueue: HTMLElement;
-  exportQueue: HTMLElement;
 }
 
 function requiredElement<T extends Element>(root: ParentNode, id: string): T {
@@ -54,7 +52,6 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     upload: requiredElement(root, 'file-upload'),
     uploadFolder: requiredElement(root, 'file-upload-folder'),
     download: requiredElement(root, 'file-download'),
-    export: requiredElement(root, 'file-export'),
     edit: requiredElement(root, 'file-edit'),
     chmod: requiredElement(root, 'file-chmod'),
     chown: requiredElement(root, 'file-chown'),
@@ -78,6 +75,5 @@ export function collectFileManagerElements(root: ParentNode = document): FileMan
     progressBar: requiredElement(root, 'file-manager-progress-bar'),
     progressCancel: requiredElement(root, 'file-manager-progress-cancel'),
     downloadQueue: requiredElement(root, 'file-manager-download-queue'),
-    exportQueue: requiredElement(root, 'file-manager-export-queue'),
   };
 }

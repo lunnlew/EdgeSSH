@@ -10,7 +10,7 @@ import { generateSSHCertificate } from './fixtures/ssh-certificates.ts';
 // 与其他 cron/host-health 测试一致，经 esbuild 打包并用桩屏蔽真实套接字。
 const bundle = await build({
   stdin: {
-    contents: `export { loadOpsStatus, loadOpsStorage, opsStatusRoute, resetOpsStorageCache, OPS_STORAGE_CACHE_MS, OPS_STORAGE_D1_TABLE_ROW_CAP, OPS_STORAGE_R2_MAX_PAGES, OPS_STORAGE_R2_PAGE_SIZE } from './src/ops/ops-status.ts';`,
+    contents: `export { loadOpsStatus, loadOpsStorage, opsStatusRoute, resetOpsStorageCache, OPS_STORAGE_CACHE_MS, OPS_STORAGE_D1_TABLE_ROW_CAP } from './src/ops/ops-status.ts';`,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'ts',
   },
@@ -27,7 +27,7 @@ const bundle = await build({
 });
 const {
   loadOpsStatus, loadOpsStorage, opsStatusRoute, resetOpsStorageCache,
-  OPS_STORAGE_CACHE_MS, OPS_STORAGE_D1_TABLE_ROW_CAP, OPS_STORAGE_R2_MAX_PAGES, OPS_STORAGE_R2_PAGE_SIZE,
+  OPS_STORAGE_CACHE_MS, OPS_STORAGE_D1_TABLE_ROW_CAP,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`) as any;
 
 const HOST_A = '11111111-1111-4111-8111-111111111111';
@@ -331,14 +331,6 @@ test('开关缺省为关闭，空数据返回空汇总且不崩溃', async () =>
         approximate: true, truncated: false, rows: 0, estimatedBytes: 0,
         quotaBytes: 5 * 1024 * 1024 * 1024, ratio: 0, warning: false,
       },
-      r2: {
-        objects: 0, bytes: 0, truncated: false,
-        buckets: [
-          { bucket: 'RECORDINGS', configured: false, objects: 0, bytes: 0, truncated: false, unavailable: false },
-          { bucket: 'BACKUPS', configured: false, objects: 0, bytes: 0, truncated: false, unavailable: false },
-        ],
-        quotaBytes: 10 * 1024 * 1024 * 1024, ratio: 0, warning: false,
-      },
       warningRatio: 0.8,
       cached: false,
       cacheTtlMs: 60_000,
@@ -415,77 +407,58 @@ test('定时任务状态段：包含派发轮次与任务最近状态/时间，�
   assert.deepEqual(scoped.scheduledTasks.map((task: any) => task.jobId), [null, jobMine]);
 });
 
-test('存储水位：D1 按账号行数估算、R2 按账号前缀计数、短缓存复用且不泄露对象名', async () => {
-  const recordings = mockR2Bucket([
-    { key: 'recordings/owner/rec1/000000.enc', size: 100 },
-    { key: 'recordings/owner/rec1/000001.enc', size: 200 },
-    { key: 'recordings/other/rec2/000000.enc', size: 999 },
-    { key: 'misc/ignore.bin', size: 1 },
-  ]);
-  const backups = mockR2Bucket([
-    { key: 'backups/owner/job1.json', size: 500 },
-    { key: 'backups/other/job2.json', size: 777 },
-  ]);
-  const { sqlite, env } = fixture({ RECORDINGS: recordings.bucket, BACKUPS: backups.bucket });
-  insertHost(sqlite, { id: HOST_A });
-  const today = new Date(now).toISOString().slice(0, 10);
-  insertDaily(sqlite, HOST_A, today, { samples: 1, online: 1 });
-  insertState(sqlite, HOST_A, 'online', now);
-  insertEvent(sqlite, 'e-storage', HOST_A, now, null);
-  insertHost(sqlite, { id: HOST_B, accountId: OTHER_ACCOUNT });
+test('存储水位：仅统计 D1 估算用量、短缓存复用且不暴露 R2 字段', async () => {
+  const { sqlite, env } = fixture();
 
-  const first = await loadOpsStorage(env, ACCOUNT, now);
+  const empty = await loadOpsStorage(env, ACCOUNT, now);
+  assert.equal('r2' in empty, false);
+  assert.equal(empty.d1.rows, 0);
+
+  const sqliteFixture = fixture();
+  const fSqlite = sqliteFixture.sqlite;
+  const fEnv = sqliteFixture.env;
+  insertHost(fSqlite, { id: HOST_A });
+  const today = new Date(now).toISOString().slice(0, 10);
+  insertDaily(fSqlite, HOST_A, today, { samples: 1, online: 1 });
+  insertState(fSqlite, HOST_A, 'online', now);
+  insertEvent(fSqlite, 'e-storage', HOST_A, now, null);
+  insertHost(fSqlite, { id: HOST_B, accountId: OTHER_ACCOUNT });
+
+  const first = await loadOpsStorage(fEnv, ACCOUNT, now);
   assert.equal(first.d1.approximate, true);
   assert.equal(first.d1.truncated, false);
   assert.equal(first.d1.rows, 4);
   assert.equal(first.d1.estimatedBytes, 4096 + 512 + 1024 + 512);
   assert.equal(first.d1.quotaBytes, 5 * 1024 * 1024 * 1024);
   assert.equal(first.d1.warning, false);
-  assert.equal(first.r2.objects, 3);
-  assert.equal(first.r2.bytes, 800);
-  assert.equal(first.r2.truncated, false);
-  assert.equal(first.r2.warning, false);
-  assert.deepEqual(first.r2.buckets, [
-    { bucket: 'RECORDINGS', configured: true, objects: 2, bytes: 300, truncated: false, unavailable: false },
-    { bucket: 'BACKUPS', configured: true, objects: 1, bytes: 500, truncated: false, unavailable: false },
-  ]);
+  assert.equal(first.warningRatio, 0.8);
   assert.equal(first.cached, false);
   assert.equal(first.cacheTtlMs, 60_000);
   assert.equal(first.measuredAt, now);
-  // 仅返回计数/字节数，不含对象名或前缀细节。
-  const serialized = JSON.stringify(first);
-  for (const secret of ['rec1', 'rec2', 'job1', 'job2', 'misc/ignore']) {
-    assert.equal(serialized.includes(secret), false, '存储水位不应返回对象名');
-  }
+  assert.equal('r2' in first, false);
 
-  // 缓存窗口内复用结果，不重复 list。
-  const callsBefore = recordings.calls() + backups.calls();
-  const cached = await loadOpsStorage(env, ACCOUNT, now + 5_000);
+  // 缓存窗口内复用结果，不重新查询数据库。
+  const cached = await loadOpsStorage(fEnv, ACCOUNT, now + 5_000);
   assert.equal(cached.cached, true);
   assert.equal(cached.measuredAt, now);
   assert.equal(cached.d1.estimatedBytes, first.d1.estimatedBytes);
-  assert.equal(recordings.calls() + backups.calls(), callsBefore);
   // 超过缓存窗口后重新采集。
-  const refreshed = await loadOpsStorage(env, ACCOUNT, now + OPS_STORAGE_CACHE_MS);
+  insertHost(fSqlite, { id: 'host-extra' });
+  const refreshed = await loadOpsStorage(fEnv, ACCOUNT, now + OPS_STORAGE_CACHE_MS);
   assert.equal(refreshed.cached, false);
   assert.equal(refreshed.measuredAt, now + OPS_STORAGE_CACHE_MS);
-  assert.equal(recordings.calls() + backups.calls(), callsBefore + 2);
+  assert.equal(refreshed.d1.rows, 5);
 
-  // 另一账号只统计自己的 D1 行与 R2 前缀对象。
-  const other = await loadOpsStorage(env, OTHER_ACCOUNT, now);
+  // 另一账号只统计自己的 D1 行。
+  const other = await loadOpsStorage(fEnv, OTHER_ACCOUNT, now);
   assert.equal(other.d1.rows, 1);
   assert.equal(other.d1.estimatedBytes, 4096);
-  assert.equal(other.r2.objects, 2);
-  assert.equal(other.r2.bytes, 999 + 777);
-  assert.deepEqual(other.r2.buckets.map((bucket: any) => bucket.objects), [1, 1]);
+  sqlite.close();
+  fSqlite.close();
 });
 
-test('存储水位：D1 单表计数与 R2 分页达到上限时标注下界（至少）', async () => {
-  const total = OPS_STORAGE_R2_MAX_PAGES * OPS_STORAGE_R2_PAGE_SIZE + 10;
-  const recordings = mockR2Bucket(Array.from({ length: total }, (_, index) => ({
-    key: `recordings/owner/r/${String(index).padStart(5, '0')}`, size: 2,
-  })));
-  const { sqlite, env } = fixture({ RECORDINGS: recordings.bucket });
+test('存储水位：D1 单表计数达到上限时标注下界（至少）', async () => {
+  const { sqlite, env } = fixture();
   const insert = sqlite.prepare(
     'INSERT INTO audit_log(id, account_id, action, target_type, created_at) VALUES (?, ?, ?, ?, ?)',
   );
@@ -496,44 +469,23 @@ test('存储水位：D1 单表计数与 R2 分页达到上限时标注下界（�
   assert.equal(storage.d1.truncated, true);
   assert.equal(storage.d1.rows, OPS_STORAGE_D1_TABLE_ROW_CAP);
   assert.equal(storage.d1.estimatedBytes, OPS_STORAGE_D1_TABLE_ROW_CAP * 512);
-  const rec = storage.r2.buckets.find((bucket: any) => bucket.bucket === 'RECORDINGS');
-  assert.equal(rec.objects, OPS_STORAGE_R2_MAX_PAGES * OPS_STORAGE_R2_PAGE_SIZE);
-  assert.equal(rec.bytes, OPS_STORAGE_R2_MAX_PAGES * OPS_STORAGE_R2_PAGE_SIZE * 2);
-  assert.equal(rec.truncated, true);
-  assert.equal(storage.r2.truncated, true);
-  assert.equal(recordings.calls(), OPS_STORAGE_R2_MAX_PAGES);
-});
-
-test('存储水位：R2 用量达到配额 80% 阈值时告警', async () => {
-  const backups = mockR2Bucket([{ key: 'backups/owner/big.json', size: 8 * 1024 * 1024 * 1024 }]);
-  const { env } = fixture({ BACKUPS: backups.bucket });
-  const storage = await loadOpsStorage(env, ACCOUNT, now);
-  assert.equal(storage.r2.bytes, 8 * 1024 * 1024 * 1024);
-  assert.equal(storage.r2.ratio, 0.8);
-  assert.equal(storage.r2.warning, true);
-  assert.equal(storage.warningRatio, 0.8);
 });
 
 test('存储水位：CLI 令牌主机范围不影响账号存储统计，跨账号隔离', async () => {
-  const recordings = mockR2Bucket([
-    { key: 'recordings/owner/rec/000000.enc', size: 100 },
-    { key: 'recordings/other/rec/000000.enc', size: 900 },
-  ]);
-  const { sqlite, env } = fixture({ RECORDINGS: recordings.bucket });
+  const { sqlite, env } = fixture();
   seedOwnerAccount(sqlite);
   insertHost(sqlite, { id: HOST_C, accountId: OTHER_ACCOUNT });
   const scoped = await opsStatusRoute(new Request('https://ssh.example.com/api/ops/status'), env, ACCOUNT, {
     id: 'token-1', name: 'cli', actions: ['read'], hostIds: [HOST_A], expiresAt: now + 60_000, createdAt: now,
   });
   const scopedBody = await scoped.json() as any;
-  assert.equal(scopedBody.storage.r2.buckets.find((bucket: any) => bucket.bucket === 'RECORDINGS').bytes, 100);
+  assert.equal('r2' in scopedBody.storage, false);
   assert.equal(scopedBody.storage.d1.rows > 0, true);
-  assert.equal(JSON.stringify(scopedBody).includes('recordings/other'), false);
 
   const otherResponse = await opsStatusRoute(new Request('https://ssh.example.com/api/ops/status'), env, OTHER_ACCOUNT);
   const otherBody = await otherResponse.json() as any;
-  assert.equal(otherBody.storage.r2.bytes, 900);
   assert.equal(otherBody.storage.d1.rows, 1);
+  assert.equal('r2' in otherBody.storage, false);
 });
 
 test('证书扫描覆盖主机与跳板机证书：临期/过期/无效计数', async () => {

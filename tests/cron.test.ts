@@ -759,78 +759,33 @@ const noProbe = async (_env: Env, target: any) => ({
   status: 'unknown' as const, scope: target.scope, host: target.host, port: target.port, checkedAt: base,
 });
 
-test('云端备份任务默认关闭：跳过且不写 D1/存储', async () => {
+test('云端备份已停用：即使配置旧开关也不会创建快照或写入 D1/存储', async () => {
   const bucket = backupBucket();
-  const { sqlite, env } = fixture({ CRON_ENABLED: 'true', BACKUPS: bucket as unknown as Env['BACKUPS'] });
+  const { sqlite, env } = fixture({
+    CRON_ENABLED: 'true', CRON_BACKUP_ENABLED: 'true', CRON_BACKUP_INTERVAL_MINUTES: '60',
+  });
+  (env as any).BACKUPS = bucket;
   await insertBackupHost(sqlite, 'host-backup');
   const summary = await runCron(env, { cron: 'hourly', now: base, probe: noProbe });
   assert.ok(summary.skippedTasks.includes('backup'));
   assert.equal(summary.tasks.backup, undefined);
   assert.deepEqual(summary.backup, { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 });
+  assert.equal(summary.auditArchive.skipped, 'r2_disabled');
   assert.equal(bucket.puts, 0);
   assert.equal((sqlite.prepare('SELECT COUNT(*) AS total FROM backup_jobs').get() as any).total, 0);
   assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cron_state WHERE task = 'backup'").get() as any).total, 0);
 });
 
-test('云端备份任务未绑定 R2 时跳过且不写 backup_jobs', async () => {
-  const { sqlite, env } = fixture({ CRON_ENABLED: 'true', CRON_BACKUP_ENABLED: 'true' });
-  await insertBackupHost(sqlite, 'host-backup');
-  const summary = await runCron(env, { cron: 'hourly', now: base, probe: noProbe });
-  assert.ok(summary.skippedTasks.includes('backup'));
-  assert.equal(summary.tasks.backup, undefined);
-  assert.equal((sqlite.prepare('SELECT COUNT(*) AS total FROM backup_jobs').get() as any).total, 0);
-  assert.equal((sqlite.prepare("SELECT COUNT(*) AS total FROM cron_state WHERE task = 'backup'").get() as any).total, 0);
-});
-
-test('云端备份任务启用后按间隔快照并写 backup_jobs 与 cron_state', async () => {
-  const bucket = backupBucket();
-  const { sqlite, env } = fixture({
-    CRON_ENABLED: 'true', CRON_BACKUP_ENABLED: 'true', CRON_BACKUP_INTERVAL_MINUTES: '60',
-    BACKUPS: bucket as unknown as Env['BACKUPS'],
-  });
-  await insertBackupHost(sqlite, 'host-backup');
-  const first = await runCron(env, { cron: 'hourly', now: base, probe: noProbe });
-  assert.equal(first.tasks.backup.status, 'ok');
-  assert.equal(first.backup.accounts, 1);
-  assert.equal(first.backup.created, 1);
-  assert.equal(first.backup.failed, 0);
-  assert.ok(first.backup.sizeBytes > 0);
-  assert.equal(bucket.puts, 1);
-  const row = sqlite.prepare('SELECT * FROM backup_jobs').get() as any;
-  assert.equal(row.status, 'ok');
-  assert.equal(row.trigger_type, 'cron');
-  assert.equal(row.host_count, 1);
-  assert.equal(row.keychain_count, 0);
-  const state = sqlite.prepare("SELECT * FROM cron_state WHERE task = 'backup'").get() as any;
-  assert.equal(state.last_status, 'ok');
-  assert.equal(state.last_run_at, base);
-
-  // 未到期：不重复快照。
-  const second = await runCron(env, { cron: 'hourly', now: base + 30 * 60_000, probe: noProbe });
-  assert.ok(second.skippedTasks.includes('backup'));
-  assert.equal(bucket.puts, 1);
-
-  // 到期后再次快照；保留份数默认 7，两份都保留。
-  const third = await runCron(env, { cron: 'hourly', now: base + 61 * 60_000, probe: noProbe });
-  assert.equal(third.backup.created, 1);
-  assert.equal(bucket.puts, 2);
-  assert.equal((sqlite.prepare('SELECT COUNT(*) AS total FROM backup_jobs').get() as any).total, 2);
-});
-
-test('只开启备份时告警巡检保持跳过', async () => {
-  const bucket = backupBucket();
-  const { sqlite, env } = fixture({
-    CRON_ENABLED: 'false', CRON_BACKUP_ENABLED: 'true', BACKUPS: bucket as unknown as Env['BACKUPS'],
-  });
-  await insertBackupHost(sqlite, 'host-backup');
+test('只开启备份开关时定时入口保持关闭且不访问 D1', async () => {
+  const { sqlite, env } = fixture({ CRON_ENABLED: 'false', CRON_BACKUP_ENABLED: 'true' });
   const summary = await runCron(env, { cron: 'hourly', now: base, probe: noProbe });
   assert.equal(summary.enabled, false);
-  assert.deepEqual(Object.keys(summary.tasks), ['backup']);
-  assert.deepEqual([...summary.skippedTasks].sort(), ['anomaly', 'cert', 'cleanup', 'offline']);
-  assert.equal(summary.backup.created, 1);
+  assert.equal(summary.skipped, true);
+  assert.deepEqual(summary.tasks, {});
+  assert.deepEqual([...summary.skippedTasks].sort(), ['anomaly', 'backup', 'cert', 'cleanup', 'offline']);
+  assert.deepEqual(summary.backup, { accounts: 0, created: 0, failed: 0, deleted: 0, sizeBytes: 0 });
   assert.equal(summary.notified, false);
-  const state = sqlite.prepare('SELECT task FROM cron_state ORDER BY task').all() as any[];
-  assert.deepEqual(state.map((row) => row.task), ['backup']);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS total FROM cron_state').get() as any).total, 0);
 });
 
 // ---------------------------------------------------------------- 定时批量执行（C3）派发
