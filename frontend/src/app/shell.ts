@@ -65,17 +65,25 @@ export class AppShell {
   ) {
     const topbar = document.querySelector('#app .topbar-actions')!;
     const back = document.createElement('button');
-    back.className = 'icon-button home-back'; back.textContent = bilingual('← 主机总览', '← Hosts'); back.type = 'button';
+    back.className = 'icon-button home-back'; back.type = 'button';
     back.addEventListener('click', () => { void actions.navigate('home'); });
     topbar.prepend(back);
     const files = document.createElement('button');
-    files.className = 'icon-button home-back'; files.textContent = bilingual('文件管理', 'Files'); files.type = 'button';
+    files.className = 'icon-button home-back'; files.type = 'button';
     files.addEventListener('click', () => { void actions.navigate('files'); });
     topbar.prepend(files);
     const forwarding = document.createElement('button');
-    forwarding.className = 'icon-button home-back'; forwarding.textContent = bilingual('端口转发', 'Forwarding'); forwarding.type = 'button';
+    forwarding.className = 'icon-button home-back'; forwarding.type = 'button';
     forwarding.addEventListener('click', () => { void actions.navigate('forward'); });
     topbar.append(forwarding);
+    // 顶栏快捷入口由脚本动态创建，语言切换时需同步刷新文案（与 data-i18n 静态节点一致）。
+    const applyTopbarLanguage = (): void => {
+      back.textContent = bilingual('← 主机总览', '← Hosts');
+      files.textContent = bilingual('文件管理', 'Files');
+      forwarding.textContent = bilingual('端口转发', 'Forwarding');
+    };
+    applyTopbarLanguage();
+    window.addEventListener('edgessh:language-change', applyTopbarLanguage);
   }
 
   private load<K extends AppShellPageName>(name: K, background = false): Promise<AppShellPages[K]> {

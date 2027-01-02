@@ -605,8 +605,11 @@ test('主机可复制/打开独立标签页路径链接，并自动连接且进�
   expect(directRequests).toContain('GET /api/hosts/alpha');
   expect(directRequests).not.toContain('GET /api/hosts');
   expect(directRequests).not.toContain('GET /api/hosts/alpha/status');
-  const recents = await page.evaluate(() => JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]'));
-  expect(recents).toEqual([expect.objectContaining({ id: 'alpha', at: expect.any(Number) })]);
+  // 直达路由首次记录最近连接时会动态加载偏好模块，localStorage 写入是异步的。
+  await expect.poll(() => page.evaluate(() => {
+    const entries = JSON.parse(localStorage.getItem('workers-webssh.recentHosts') ?? '[]') as Array<{ id?: unknown; at?: unknown }>;
+    return Array.isArray(entries) ? entries.map((entry) => ({ id: entry.id, hasAt: typeof entry.at === 'number' })) : [];
+  })).toEqual([{ id: 'alpha', hasAt: true }]);
 
   await page.goto('http://127.0.0.1:5173/connect/missing-host');
   await expect(page.locator('#host-list')).toContainText(host.name);
