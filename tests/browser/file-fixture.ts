@@ -1,4 +1,4 @@
-import type { Page, Route, WebSocketRoute } from '@playwright/test';
+import { expect, type Page, type Route, type WebSocketRoute } from '@playwright/test';
 import { zipArchiveChunks, zipArchiveSize, type ZipStreamEntry } from '../../src/backend/zip-stream.ts';
 import { downloadContentDisposition } from '../../src/backend/download-response.ts';
 
@@ -525,6 +525,8 @@ export async function fileFixture(page: Page, options: { firstSeen?: boolean; cr
     });
   });
   await page.goto('/');
+  // 等待 /api/auth/me 完成后再点击侧栏，避免认证前的导航被路由守卫忽略。
+  await expect(page.locator('#account-action')).toHaveAttribute('href', '/api/auth/logout');
   await page.locator('#rail-files').click();
   return {
     hosts, calls, sshSockets, sftpSockets, processSockets, nativeDownloads, pendingDownloads, uploaded, uploadedFiles, uploadStats,

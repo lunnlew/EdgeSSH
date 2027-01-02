@@ -5,6 +5,8 @@ const privateKey = '-----BEGIN OPENSSH PRIVATE KEY-----\ntest-only-encrypted-key
 const passphrase = 'test-only-host-passphrase';
 const fingerprint = `SHA256:${'A'.repeat(43)}`;
 const changedFingerprint = `SHA256:${'B'.repeat(43)}`;
+const expectedHostKeyMismatch = '主机密钥指纹与已保存的指纹不一致。';
+const expectedClosedBeforeReady = 'SSH 连接在完成前被关闭（代码 1000）。';
 type Credentials = { privateKey?: string; keychainId?: string; keyPassphrase?: string; certificate?: string };
 
 async function fixture(page: Page, credentials: Credentials = { keychainId: keyId, keyPassphrase: passphrase },
@@ -111,7 +113,7 @@ test('快速连接成功后保存私钥口令，改用无口令私钥时明确�
   const f = await fixture(page);
   await page.locator('#quick-connect').click();
   await page.locator('#host').fill('192.0.2.20');
-  await page.getByRole('radio', { name: '上传私钥', exact: true }).check();
+  await page.getByRole('radio', { name: '私钥', exact: true }).check();
   await page.locator('#private-key').fill(privateKey);
   await page.locator('#key-passphrase').fill(passphrase);
   await page.locator('#connect-button').click();
@@ -144,7 +146,7 @@ test('主机与快速连接都支持附加 SSH 用户证书，编辑时回填并
 
   await page.locator('#quick-connect').click();
   await page.locator('#host').fill('192.0.2.21');
-  await page.getByRole('radio', { name: '上传私钥', exact: true }).check();
+  await page.getByRole('radio', { name: '私钥', exact: true }).check();
   await page.locator('#private-key').fill(privateKey);
   await page.locator('#certificate').fill(certificate);
   await page.locator('#connect-button').click();
@@ -158,7 +160,7 @@ test('连接测试拒绝与填写指纹不符的主机，不继续认证', { tag
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
   await dialog.getByRole('button', { name: '测试连接', exact: true }).click();
-  await expect(dialog.locator('#host-form-error')).toContainText('指纹不匹配');
+  await expect(dialog.locator('#host-form-error')).toContainText(expectedHostKeyMismatch);
   expect(f.connections[0].expectedFingerprint).toBe(fingerprint);
   expect(f.decisions.some((message) => message.accept)).toBe(false);
 });
@@ -179,7 +181,7 @@ test('主机与快速连接支持主机 CA 公钥并接受 CA 验证的主机证
 
   await page.locator('#quick-connect').click();
   await page.locator('#host').fill('192.0.2.22');
-  await page.getByRole('radio', { name: '上传私钥', exact: true }).check();
+  await page.getByRole('radio', { name: '私钥', exact: true }).check();
   await page.locator('#private-key').fill(privateKey);
   await page.locator('details.advanced-options summary').click();
   await page.locator('#host-ca-key').fill(hostCaKey);
@@ -254,7 +256,7 @@ test('连接测试在认证前正常关闭时立即报告失败并恢复按钮',
   await page.getByRole('button', { name: '编辑 Tokyo production' }).click();
   const dialog = page.getByRole('dialog', { name: '编辑主机', exact: true });
   await dialog.getByRole('button', { name: '测试连接', exact: true }).click();
-  await expect(dialog.locator('#host-form-error')).toContainText('认证完成前被关闭');
+  await expect(dialog.locator('#host-form-error')).toContainText(expectedClosedBeforeReady);
   await expect(dialog.getByRole('button', { name: '测试连接', exact: true })).toBeEnabled();
 });
 

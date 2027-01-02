@@ -37,11 +37,15 @@ async function i18nFixture(page: Page) {
     return route.fulfill({ json: {} });
   });
   await page.goto('/');
+  // 等待 /api/auth/me 完成后再操作侧栏，避免认证前的导航被路由守卫忽略。
+  await expect(page.locator('#account-action')).toHaveAttribute('href', '/api/auth/logout');
 }
 
 test('英文界面下管理页使用英文文案，切换语言后关键文本随界面语言变化', { tag: '@i18n' }, async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('workers-webssh.language', 'en'));
   await i18nFixture(page);
+  // Topbar shortcut buttons are created dynamically and must follow the language toggle as well.
+  await expect(page.locator('#app .topbar-actions')).toContainText('Files');
 
   // Ops status page: static headings and dynamic section labels render in English.
   await page.locator('#rail-ops').click();
@@ -53,6 +57,9 @@ test('英文界面下管理页使用英文文案，切换语言后关键文本�
   // Toggle to Chinese while the page is visible: static data-i18n nodes and
   // dynamically rendered labels both update.
   await toggleLanguage(page);
+  await expect(page.locator('#app .topbar-actions')).toContainText('文件管理');
+  await expect(page.locator('#app .topbar-actions')).toContainText('端口转发');
+  await expect(page.locator('#app .topbar-actions')).toContainText('← 主机总览');
   await expect(page.locator('#ops-health-heading')).toHaveText('健康总览');
   await expect(page.locator('#ops-events-heading')).toHaveText('离线事件');
   await expect(page.locator('#ops-health-count')).toHaveText('0 台主机');
